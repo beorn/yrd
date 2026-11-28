@@ -2206,9 +2206,6 @@ export async function coreQueueCommand(
         request.command === "drop-issue"
           ? "Issue cleanup inspects the author store and its own component checkouts, plus any other component this issue names. Another worktree's copy is not searched; yrd env close retires an environment's own branches. --dry-run previews. --apply and --submodules are accepted compatibility flags."
           : "Local branch cleanup keeps the exact tip in an event or on the target before deleting its local name."
-      const branchIssue = (branch: string, recordedIssue?: string): string | undefined => {
-        return io.branchIssue === undefined ? recordedIssue : io.branchIssue({ branch, recordedIssue })
-      }
       if (request.command === "drop-local" && request.releaseCheckout) {
         if (
           !request.issue?.trim() ||
@@ -2276,7 +2273,6 @@ export async function coreQueueCommand(
           mode,
           targetLabel,
           command: NAMED[request.command],
-          branchIssue,
           sameIssue,
         })
         emit(
@@ -2301,7 +2297,10 @@ export async function coreQueueCommand(
               )
               .join("") +
             report.unnumbered
-              .map((row) => `\n${row.repo} ${row.branch}: unnumbered (${row.head.slice(0, 12)})`)
+              .map(
+                (row) =>
+                  `\n${row.repo} ${row.branch}: unnumbered (${row.head}, last author ${row.lastAuthor ?? "unread"}; ${row.detail})`,
+              )
               .join("") +
             [...report.eligible, ...report.removed, ...report.kept, ...report.failed]
               .map(

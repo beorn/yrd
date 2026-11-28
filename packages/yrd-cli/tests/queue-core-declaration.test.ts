@@ -5208,18 +5208,14 @@ describe("a queue is the selected origin branch carrying config", () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
-    // No yrd submission, and the trailing segment `dev12-26133-sweep-tests` cannot match by name
-    // (`issueFromBranchName` anchors digits at the start of the last path segment), so the branch is
-    // excluded — and its `Refs:` trailer is never read.
-    await git(["checkout", "--quiet", "-b", "task/dev12-26133-sweep-tests", "main"])
+    // A matching branch name is no evidence that its exact tip belongs to the requested issue.
+    const branch = "task/26133-sweep-tests"
+    await git(["checkout", "--quiet", "-b", branch, "main"])
     writeFileSync(join(repo, "unbound.txt"), "unbound\n")
     await git(["add", "unbound.txt"])
-    await git([
-      "commit",
-      "--quiet",
-      "-m",
-      "unbound work\n\nRefs: @i/22-harness-waist/26133-agents-md-is-the-one-instruction-file",
-    ])
+    await git(["commit", "--quiet", "-m", "unbound work"])
+    const head = (await git(["rev-parse", "HEAD"])).trim()
+    const lastAuthor = (await git(["show", "-s", "--format=%an", head])).trim()
     await git(["checkout", "--quiet", "main"])
     const output = capture(repo)
     expect(
@@ -5231,15 +5227,13 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(0)
     const report = JSON.parse(output.stdout()) as {
       excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[]
-      unnumbered: { branch: string; head: string }[]
+      unnumbered: { branch: string; head: string; lastAuthor: string }[]
     }
     // The command cannot classify this branch, so it must be NAMED with its head, not folded into the count.
     expect(report.excluded).toEqual([
       expect.objectContaining({ repo: expect.any(String), target: 1, unrelated: 0, unnumbered: 1 }),
     ])
-    expect(report.unnumbered).toEqual([
-      expect.objectContaining({ branch: "task/dev12-26133-sweep-tests", head: expect.any(String) }),
-    ])
+    expect(report.unnumbered).toEqual([expect.objectContaining({ branch, head, lastAuthor })])
   })
 
   /**
