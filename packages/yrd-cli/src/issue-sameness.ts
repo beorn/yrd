@@ -56,7 +56,7 @@ export function issueComparer(input: IssueComparerInput): SameIssue {
 }
 
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
-function sigilSpelling(raw: string): string {
+export function sigilSpelling(raw: string): string {
   return raw.length > 1 && raw.startsWith("#") ? raw.slice(1) : raw
 }
 

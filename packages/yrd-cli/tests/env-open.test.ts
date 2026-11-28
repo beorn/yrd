@@ -886,6 +886,42 @@ describe("yrd env open prepares the retained environment", () => {
   })
 
   /**
+   * @failure An implicit --issue open chose task/<issue> despite a different live branch holding the issue's binding.
+   * @level l2 (real Git history, origin and worktree through the CLI)
+   * @consumer operators resuming retained work by recorded issue rather than by branch name
+   */
+  it.each(["tracking", "remote-only"])("adopts a renamed branch with a binding below its %s tip", async (source) => {
+    const w = await world("true")
+    const base = (await w.git(["rev-parse", "main"])).trim()
+    const branch = "task/renamed-existing-work"
+    const issue = "opaque-resumable-issue"
+    await w.git(["checkout", "--quiet", "-b", branch])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind retained work", "-m", `Refs: ${issue}`])
+    writeFileSync(join(w.work, "retained.txt"), "keep this work\n")
+    await w.git(["add", "retained.txt"])
+    await w.git(["commit", "--quiet", "-m", "continue work without another trailer"])
+    const retained = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", branch])
+    const remote = (await w.git(["remote", "get-url", "origin"])).trim()
+    const resumer = join(w.work, "..", "resumer")
+    await w.git([
+      "clone",
+      "--quiet",
+      "--branch",
+      "main",
+      ...(source === "remote-only" ? ["--single-branch"] : []),
+      remote,
+      resumer,
+    ])
+    const run = capture(resumer)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", issue, "--json"], run.io), run.stderr()).toBe(0)
+    const path = join(isolateHome(w.work), "renamed-existing-work")
+    expect(JSON.parse(run.stdout())).toMatchObject({ base, branch, head: retained, path })
+    expect(readFileSync(join(path, "retained.txt"), "utf8")).toBe("keep this work\n")
+    expect((await gitIn(resumer)(["for-each-ref", `refs/heads/task/${issue}`])).trim()).toBe("")
+  })
+
+  /**
    * @failure Occupied issue branches reported claim provenance instead of their actual Git worktree holder.
    * @level l2 (real occupied Git worktree through the CLI)
    * @consumer seats resolving an occupied branch after `yrd env open --issue` refuses
