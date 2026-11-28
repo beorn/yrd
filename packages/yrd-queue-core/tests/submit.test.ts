@@ -10,6 +10,7 @@ import { createProcess, type Process } from "@yrd/process"
 import * as verifying from "../src/verifying.ts"
 import {
   appendNumberedChangeEvent,
+  auditIssueReferencesOf,
   changesRef,
   createEventQueue,
   createEventStore,
@@ -968,6 +969,41 @@ describe("event submit", () => {
       closing.push(field)
     }
     expect(closing).toEqual([{ value: "-opaque one, two", commit: head6, trailer: "Closes" }])
+  })
+
+  it("audits historical orphan closing lines separately from native close intent (29527)", async () => {
+    const w = await world(false)
+    const historical = ["38800", "38788", "38790", "38787", "38799"]
+    const historicalCommits = []
+    for (const issue of historical) {
+      await w.git(["commit", "--quiet", "--allow-empty", "-m", `delivery\n\nCloses: ${issue}\n\nMore context.`])
+      const commit = (await w.git(["rev-parse", "HEAD"])).trim()
+      historicalCommits.push({ commit, value: issue, trailer: "Closes", source: "orphan-line" })
+    }
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "delivery with an explicit footer\n\nCloses: opaque key, unchanged\n\nMore context.\n\nCloses: opaque key, unchanged",
+    ])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const revisions = [`${w.target}..${head}`]
+
+    const audit = []
+    for await (const { atMs, ...reference } of auditIssueReferencesOf(w.git, revisions, "main")) {
+      expect(atMs).toBeGreaterThan(0)
+      audit.push(reference)
+    }
+    expect(audit).toEqual([
+      { commit: head, value: "opaque key, unchanged", trailer: "Closes", source: "trailer" },
+      { commit: head, value: "opaque key, unchanged", trailer: "Closes", source: "orphan-line" },
+      ...historicalCommits.reverse(),
+    ])
+
+    const closing = []
+    for await (const field of closingReferencesOf(w.git, revisions, "main")) closing.push(field)
+    expect(closing).toEqual([{ commit: head, value: "opaque key, unchanged", trailer: "Closes" }])
   })
 
   /** @failure An absolute vault path and a vault-relative bead reference refuse as conflicting bindings (25719).
