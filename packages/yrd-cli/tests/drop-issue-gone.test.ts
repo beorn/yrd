@@ -11,7 +11,15 @@ import { tmpdir } from "node:os"
 import { spawnSync } from "node:child_process"
 import { dirname, join } from "node:path"
 import { afterAll, expect, it } from "vitest"
-import { createEventQueue, createEventStore, readConfig } from "@yrd/queue-core"
+import {
+  changeInput,
+  changesRef,
+  createEventQueue,
+  createEventStore,
+  readConfig,
+  readEventQueue,
+} from "@yrd/queue-core"
+import { openEvents } from "gitomic/events"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import type { YrdCliIO } from "../src/types.ts"
@@ -31,7 +39,6 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
       cwd,
       stderr: (text) => void (stderr += text),
       stdout: (text) => void (stdout += text),
-      branchIssue: ({ branch, recordedIssue }) => (branch === "task/30099-named" ? issue : recordedIssue),
     },
     stderr: () => stderr,
     stdout: () => stdout,
@@ -152,7 +159,7 @@ it("keeps an inner loss unreadable while the registered root still exists", asyn
     "child",
   ])
   await git(["checkout", "--quiet", "-b", "task/30099-named"])
-  await git(["commit", "--quiet", "-am", "register child"])
+  await git(["commit", "--quiet", "-am", `register child\n\nRefs: ${issue}`])
   await git(["push", "--quiet", "origin", "task/30099-named"])
   const extra = join(dirname(repo), "inner-loss-live-root")
   await git(["worktree", "add", "--quiet", "--detach", extra, "HEAD"])
@@ -258,8 +265,26 @@ it("inspects and retires a component the issue names", async () => {
   await repoGit(["checkout", "--quiet", "-b", "task/30099-named"])
   const component = "vendor/ümlaut"
   await repoGit(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", childRemote, component])
-  await repoGit(["commit", "--quiet", "-m", "name child"])
+  await repoGit(["commit", "--quiet", "-m", `name child\n\nRefs: ${issue}`])
   await repoGit(["push", "--quiet", "origin", "task/30099-named"])
+  const rootTip = (await repoGit(["rev-parse", "HEAD"])).trim()
+  const childTip = (await child(["rev-parse", "HEAD"])).trim()
+  const store = createEventStore(repo, "origin", repoGit.selection)
+  const queueTip = (await readEventQueue(store, "main")).tip
+  await (
+    await openEvents({ ...store, ref: changesRef("main", "task/30099-named"), writer: "yrd" })
+  ).append(
+    [
+      changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
+      changeInput("merged", {
+        queueTip,
+        at: new Date(),
+        commit: rootTip,
+        landedGitlinks: [{ path: component, target: childTip }],
+      }),
+    ],
+    { expect: null },
+  )
   const json = await drop(repo, true)
   expect(json.exit, `${json.stderr}\n${json.stdout}`).toBe(0)
   const report = JSON.parse(json.stdout) as {

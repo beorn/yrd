@@ -42,7 +42,6 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
       cwd,
       stderr: (text) => void (stderr += text),
       stdout: (text) => void (stdout += text),
-      branchIssue: () => undefined,
     },
     stderr: () => stderr,
     stdout: () => stdout,
@@ -564,11 +563,7 @@ it("--repo names the author store, so a drop aimed at another checkout retires t
   )
   if (code !== 0) throw new Error(`exit ${code}: ${observed.stderr()}`)
   expect((await git(["for-each-ref", "refs/heads/task/elsewhere"])).trim()).toBe("")
-  const { history } = await readBranchHistory(
-    createEventStore(repo, "origin", git.selection),
-    "main",
-    "task/elsewhere",
-  )
+  const { history } = await readBranchHistory(createEventStore(repo, "origin", git.selection), "main", "task/elsewhere")
   expect(history?.state).toMatchObject({ status: "cancelled", reason: "dropped", commit: tip })
 })
 

@@ -71,8 +71,6 @@ export type YrdCliIO = {
     targetPath?: string,
     budget?: CloseExecutionBudget,
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
-  /** Pure syntactic issue mapping for branch cleanup; never performs external lookups. */
-  branchIssue?: (input: Readonly<{ branch: string; recordedIssue?: string }>) => string | undefined
   /** Fresh host holds, leases and live/dirty work associated with this exact local branch.
    * Rejections preserve the branch. null explicitly selects a standalone repository with no host holds.
    * Explicit retained-checkout release requires the callback and records its non-blocking evidence.

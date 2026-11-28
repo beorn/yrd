@@ -315,17 +315,16 @@ export async function retireIssueBranches(
   const issue = request.issue
   const comparisons = new Map<string, ReturnType<SameIssue>>()
   const matchedKeys = new Set([issue])
-  const matchesIssue = async (bound: string | undefined): Promise<boolean> => {
-    if (bound === undefined) return false
-    if (matchedKeys.has(bound)) return true
+  const compareIssue = async (bound: string): ReturnType<SameIssue> => {
+    if (matchedKeys.has(bound)) return { same: true }
     let comparison = comparisons.get(bound)
     if (comparison === undefined) {
       comparison = sameIssue(bound, issue)
       comparisons.set(bound, comparison)
     }
-    if (!(await comparison).same) return false
-    matchedKeys.add(bound)
-    return true
+    const result = await comparison
+    if (result.same) matchedKeys.add(bound)
+    return result
   }
 
   const eventStore = createEventStore(authorRepo, input.remote, selection)
@@ -342,8 +341,8 @@ export async function retireIssueBranches(
   const eligible: Row[] = []
   const removed: Row[] = []
   const kept: Row[] = []
-  const mismatches: Row[] = []
   const failed: Row[] = []
+  const unreadBindings: Row[] = []
   const inspected: string[] = []
   const excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[] = []
   const unnumbered: { repo: string; branch: string; head: string; lastAuthor: string | null; detail: string }[] = []
@@ -464,26 +463,43 @@ export async function retireIssueBranches(
       try {
         const history = path === "" ? reading.histories.get(branch) : undefined
         const invalid = path === "" ? reading.invalid.get(branch) : undefined
-        if (invalid !== undefined || history?.state.diagnostic !== undefined) {
-          throw new Error(
-            invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`,
-          )
-        }
-        const bindings =
-          path === ""
-            ? new Set(
-                enumerateChangeSegments(history?.events ?? [], changesRef(config.target.branch, branch), repository)
-                  .filter((segment) => segment.head === head && segment.state.issue !== undefined)
-                  .map((segment) => segment.state.issue!),
-              )
-            : (componentBindings.get(`${path}\0${head}`) ?? new Set<string>())
-        if (bindings.size > 1) throw new Error(`conflicting recorded issue bindings ${[...bindings].join(", ")}`)
-        const bound =
-          bindings.values().next().value ??
+        const diagnostic =
+          invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`
+        const readTipIssue = async () =>
           (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))?.issue
-        if (bound === undefined) await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
-        else if (await matchesIssue(bound)) candidates.push(candidate)
-        else counts.unrelated++
+        if (diagnostic !== undefined) {
+          // Read a binding only to route a corrupt chain's diagnostic. The chain
+          // cannot establish custody, even if the pinned Git history names this issue.
+          const detail = `issue binding unread: ${diagnostic}`
+          const reportedKey = await readTipIssue()
+          if (reportedKey !== undefined && (await compareIssue(reportedKey)).same) {
+            unreadBindings.push({ repo: repository, path, branch, head, reason: "unreadable", detail })
+          }
+          await reportUnbound(branch, head, detail)
+          continue
+        }
+        const bindings = new Set<string>()
+        if (history !== undefined) {
+          for (const segment of enumerateChangeSegments(
+            history.events,
+            changesRef(config.target.branch, branch),
+            repository,
+          )) {
+            if (segment.head === head && segment.state.issue !== undefined) bindings.add(segment.state.issue)
+          }
+        } else if (path !== "") {
+          for (const bound of componentBindings.get(`${path}\0${head}`) ?? []) bindings.add(bound)
+        }
+        if (bindings.size > 1) throw new Error(`conflicting recorded issue bindings ${[...bindings].join(", ")}`)
+        const bound = bindings.values().next().value ?? (await readTipIssue())
+        if (bound === undefined) {
+          await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
+          continue
+        }
+        const same = await compareIssue(bound)
+        if (same.same) candidates.push(candidate)
+        else if (same.resolved) counts.unrelated++
+        else await reportUnbound(branch, head, `cannot compare recorded issue ${bound} with ${issue}: ${same.why}`)
       } catch (cause) {
         await reportUnbound(branch, head, `issue binding unread: ${String(cause)}`)
       }
@@ -532,6 +548,8 @@ export async function retireIssueBranches(
     inspected.push(authorStore.repository)
     await collect(authorStore.repository, authorStore.path, authorStore.git, authorStore.commonDirectory, reading)
     const named = new Set<string>()
+    const extraPaths = new Map<string, Set<string>>()
+    const inspectedPaths = new Set(stores.map((store) => store.path))
     for (const history of reading.histories.values()) {
       let state = initial
       for (const event of history.events) {
@@ -543,8 +561,21 @@ export async function retireIssueBranches(
             bindings.add(state.issue)
             componentBindings.set(key, bindings)
             if (matchedKeys.has(state.issue)) named.add(pin.path)
+            else if (!inspectedPaths.has(pin.path) && existsSync(join(authorRepo, pin.path, ".git"))) {
+              const keys = extraPaths.get(pin.path) ?? new Set<string>()
+              keys.add(state.issue)
+              extraPaths.set(pin.path, keys)
+            }
           }
         }
+      }
+    }
+    for (const [path, keys] of extraPaths) {
+      if (named.has(path)) continue
+      for (const key of keys) {
+        if (!(await compareIssue(key)).same) continue
+        named.add(path)
+        break
       }
     }
     const targetTip = (await authorGit(["rev-parse", `${config.target.remote}/${config.target.branch}`])).trim()
@@ -899,9 +930,8 @@ export async function retireIssueBranches(
     unnumbered,
     eligible,
     removed,
-    // These unselected names explain a different binding; they are not child holds.
-    kept: [...kept, ...mismatches],
-    failed,
+    kept,
+    failed: [...failed, ...unreadBindings],
     gone,
   }
   return report
@@ -1785,6 +1815,8 @@ export async function releaseRetainedCheckouts(
         }
       }
       const bindingDetail = `${repository}@${commit}: exact-tip issue binding ${recordedIssue ?? "absent"}`
+      const matchesRecordedIssue = async () =>
+        recordedIssue !== undefined && (await input.sameIssue(recordedIssue, request.issue)).same
       let resumed: string | undefined
       const detachedBranches: string[] = []
       if (
@@ -1801,11 +1833,7 @@ export async function releaseRetainedCheckouts(
         } else {
           for (const [ref, tip] of await listRefs("refs/heads/", createLocalEventStore(repository, input.selection))) {
             const name = ref.slice("refs/heads/".length)
-            if (
-              tip === commit &&
-              recordedIssue !== undefined &&
-              (await input.sameIssue(recordedIssue, request.issue)).same
-            ) {
+            if (tip === commit && (await matchesRecordedIssue())) {
               detachedBranches.push(name)
             }
           }
@@ -1816,7 +1844,7 @@ export async function releaseRetainedCheckouts(
             detachedBranches.length === 0 &&
             rootKept &&
             rootNamedTip === undefined &&
-            (await matchesIssue(request.branch))
+            (await matchesRecordedIssue())
           ) {
             resumed = request.branch
           }
@@ -1828,7 +1856,7 @@ export async function releaseRetainedCheckouts(
         branch !== undefined ||
         resumed !== undefined ||
         detachedBranches.length > 0 ||
-        (attached?.branch !== undefined && (await matchesIssue(attached.branch)))
+        (attached?.branch !== undefined && (await matchesRecordedIssue()))
       ) {
         const selectedBranch = branch ?? attached?.branch ?? resumed ?? detachedBranches[0]
         if (selectedBranch === undefined) throw new Error(`${repository}: selected attached branch became unreadable`)
