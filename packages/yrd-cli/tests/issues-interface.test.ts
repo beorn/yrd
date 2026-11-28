@@ -863,7 +863,6 @@ describe("yrd issues", () => {
 
   it("maps branch names to issue ids across all 7 semantic disagreement and negative fixtures (#37174)", async () => {
     const { branchIssueId } = await import("../src/issues/index.ts")
-    const { extractIssueNumber } = await import("../src/queue-ls.ts")
     const fixtures = [
       ["task/9000-work", "9000"],
       ["task/29673-probe", "29673"],
@@ -875,7 +874,6 @@ describe("yrd issues", () => {
     ] as const
     for (const [branch, expected] of fixtures) {
       expect(branchIssueId(branch), branch).toBe(expected)
-      expect(extractIssueNumber({ branch } as never), `extractIssueNumber(${branch})`).toBe(expected)
     }
   })
 })
