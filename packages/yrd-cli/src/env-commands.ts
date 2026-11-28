@@ -73,7 +73,7 @@ import {
 } from "git-super/worktree"
 import { unaddressedRepository as findRepository } from "./declaration.ts"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
-import { issueComparer, sigilSpelling } from "./issue-sameness.ts"
+import { issueComparer, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import type { IssuesEnvironmentHold } from "./issues/in-progress.ts"
 import { runIssuesVerb } from "./issues/run.ts"
@@ -329,10 +329,11 @@ async function implicitIssueName(
     issue: string
     base: string
     originUnreachable: boolean
+    compareAlias?: SameIssue
     sameIssue: SameIssue
   }>,
 ): Promise<string> {
-  const { root, git, issue, base, originUnreachable, sameIssue } = input
+  const { root, git, issue, base, originUnreachable, compareAlias, sameIssue } = input
   const prefix = "refs/heads/task/"
   const trackingPrefix = "refs/remotes/origin/task/"
   const local = createLocalEventStore(root, git.selection)
@@ -360,9 +361,39 @@ async function implicitIssueName(
   if (branches.size > 0) {
     const branchHeads = [...new Set(branches.values())]
     const revisions = [...branchHeads, `^${base}`]
-    const matchingCommits = new Set<string>()
+    const bindings = new Map<string, Set<string>>()
     for await (const binding of issueBindingsOf(git, revisions, "task branches")) {
-      if (sigilSpelling(binding.issue) === sigilSpelling(issue)) matchingCommits.add(binding.commit)
+      const key = sigilSpelling(binding.issue)
+      const commits = bindings.get(key) ?? new Set<string>()
+      commits.add(binding.commit)
+      bindings.set(key, commits)
+    }
+    const matchingCommits = new Set(bindings.get(sigilSpelling(issue)))
+    if (matchingCommits.size === 0 && compareAlias !== undefined) {
+      const keys = [...bindings.keys()]
+      const unread: string[] = []
+      // Reuse the provider's opaque-key comparer. One request may see many branches sharing an old key.
+      // Bound the number of provider processes while the comparer memoizes both sides for this invocation.
+      const concurrency = 4
+      for (let index = 0; index < keys.length; index += concurrency) {
+        const batch = keys.slice(index, index + concurrency)
+        const comparisons = await Promise.all(
+          batch.map(async (key) => ({ key, answer: await compareAlias(issue, key) })),
+        )
+        for (const { key, answer } of comparisons) {
+          if (answer.same) {
+            for (const commit of bindings.get(key) ?? []) matchingCommits.add(commit)
+          } else if (!answer.resolved && !namesNoBead(answer, key)) {
+            unread.push(`${key}: ${answer.why}`)
+          }
+        }
+      }
+      if (matchingCommits.size === 0 && unread.length > 0) {
+        throw new Error(
+          `yrd env open: could not compare ${unread.length} recorded issue key(s) to ${issue}: ${unread.join("; ")}. ` +
+            `No environment was created. Retry when the provider can resolve those keys, or name the intended branch with --bay <name> --issue ${issue}.`,
+        )
+      }
     }
     const matchingHeads = new Set<string>()
     for (const commit of matchingCommits) {
@@ -697,7 +728,7 @@ async function requireResolvableIssue(
   io: YrdCliIO,
   git: Git,
   caller: IssueResolutionVerb = OPEN_RESOLUTION,
-): Promise<void> {
+): Promise<boolean> {
   const outcome = await runIssuesVerb({
     verb: "resolve",
     args: [issue],
@@ -706,12 +737,12 @@ async function requireResolvableIssue(
     timeoutMs: ISSUE_DISPLAY_TIMEOUT_MS,
     stderr: (text) => io.stderr(text),
   })
-  if (outcome.ok) return
+  if (outcome.ok) return true
   if (outcome.code === ISSUES_CODES.declarationMissing || outcome.code === ISSUES_CODES.unsupported) {
     io.stderr(
       `yrd env ${caller.verb}: --issue ${issue} was not checked against an issues store, because ${root} declares none for it: ${outcome.message}\n`,
     )
-    return
+    return false
   }
   let recovery = ""
   try {
@@ -907,9 +938,9 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     )
   }
   const target = commit === undefined ? await originHead(gitIn(root, undefined, selection)) : "HEAD"
-  if (options.issue !== undefined) {
-    await requireResolvableIssue(root, options.issue, io, gitIn(root, undefined, selection))
-  }
+  const canResolveAliases =
+    options.issue !== undefined &&
+    (await requireResolvableIssue(root, options.issue, io, gitIn(root, undefined, selection)))
   await using process = createProcess({ cwd: root })
   const provisioningProcess = environmentProvisioningProcess(process)
   const git = gitIn(root, process, selection)
@@ -929,6 +960,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
           issue: options.issue,
           base,
           originUnreachable: resolvedBase.originUnreachable,
+          ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
           sameIssue,
         })) ??
     (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))

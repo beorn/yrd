@@ -1692,6 +1692,48 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("--issue 30516-view-only was not checked against an issues store")
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
+
+  it.each(["alias", "split", "fresh"] as const)(
+    "compares opaque branch aliases before provisioning (%s)",
+    async (mode) => {
+      const w = await world(":")
+      const provider = join(w.work, "aliases.ts")
+      writeFileSync(
+        provider,
+        `const raw = process.argv[2]
+if (raw === "old/unrelated-leaf") { console.error("issue not found in saved state"); process.exit(1) }
+const aliases = ${JSON.stringify(["original-key", "requested-alias", ...(mode === "split" ? ["another-issue"] : [])])}
+const keys = raw === "bundled" ? ["unrelated-one", "unrelated-two"] : [aliases.includes(raw) ? "same-issue" : raw]
+console.log(JSON.stringify({keys}))\n`,
+      )
+      await w.git(["add", "aliases.ts"])
+      await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+      const base = (await w.git(["rev-parse", "HEAD"])).trim()
+      for (const [branch, key] of [
+        ["task/renamed", "original-key"],
+        ["task/unrelated", "another-issue"],
+        ["task/stale", "old/unrelated-leaf"],
+        ["task/bundle", "bundled"],
+      ] as const) {
+        await w.git(["switch", "--quiet", "-c", branch, base])
+        await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", `Refs: ${key}`])
+      }
+      await w.git(["switch", "--quiet", "main"])
+      const before = await w.git(["worktree", "list", "--porcelain"])
+      const run = capture(w.work)
+      const key = mode === "fresh" ? "new-issue" : "requested-alias"
+      const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
+      if (mode === "split") {
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain("task/renamed, task/unrelated")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else {
+        expect(code, run.stderr()).toBe(0)
+        expect(JSON.parse(run.stdout()).branch).toBe(mode === "fresh" ? "task/new-issue" : "task/renamed")
+      }
+      expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
+    },
+  )
 })
 
 /**
