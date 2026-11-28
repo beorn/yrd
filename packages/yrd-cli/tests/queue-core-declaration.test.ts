@@ -204,7 +204,14 @@ async function recordRetirementFixture(
   await chain.append(
     [
       changeInput("opened", { queueTip, at: new Date(), commit, by: "fixture", issue }),
-      changeInput(end, { queueTip, at: new Date(), commit, by: "fixture", reason: "fixture custody", landedGitlinks }),
+      changeInput(end, {
+        queueTip,
+        at: new Date(),
+        commit,
+        by: "fixture",
+        reason: end === "cancelled" ? "withdrawn" : "fixture custody",
+        landedGitlinks,
+      }),
     ],
     { expect: null },
   )
