@@ -2199,3 +2199,39 @@ describe("a captured git invocation keeps its raw output only when something wen
     expect(rows[0]?.stdoutBytes).toBe(git.lastInvocation?.outputBytes?.stdout)
   })
 })
+
+// @failure A full clone turned shallow by `git fetch --depth=1` hides merged history, and isAncestor answers "not merged".
+// @level l2; @consumer yrd drop / env cleanup landed checks; @testonly none
+// 39361: on 2026-11-28 /hh/hightea went shallow this way and merged commits read as unmerged in all its worktrees.
+describe("isAncestor in a full clone turned shallow (39361)", () => {
+  function fixture(cwd: string, args: readonly string[]): string {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" })
+    if (result.status !== 0) throw new Error(`fixture: git ${args.join(" ")} failed: ${result.stderr}`)
+    return result.stdout.trim()
+  }
+  function shallowClone(): { clone: string; older: string; tip: string } {
+    const root = temporaryRoot("shallow-39361")
+    const origin = join(root, "origin")
+    const clone = join(root, "clone")
+    mkdirSync(origin, { recursive: true })
+    fixture(origin, ["init", "-q", "-b", "main"])
+    fixture(origin, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "older"])
+    const older = fixture(origin, ["rev-parse", "HEAD"])
+    fixture(root, ["clone", "-q", `file://${origin}`, clone])
+    fixture(origin, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "tip"])
+    const tip = fixture(origin, ["rev-parse", "HEAD"])
+    fixture(clone, ["fetch", "-q", "--depth=1", "origin", "main"])
+    expect(fixture(clone, ["rev-parse", "--is-shallow-repository"])).toBe("true")
+    return { clone, older, tip }
+  }
+
+  it("refuses by name instead of answering not-merged", async () => {
+    const { clone, older, tip } = shallowClone()
+    await expect(gitRunner.isAncestor(gitIn(clone, createProcess()), older, tip)).rejects.toThrow(/shallow/u)
+  })
+
+  it("still answers yes inside the shallow boundary", async () => {
+    const { clone, tip } = shallowClone()
+    await expect(gitRunner.isAncestor(gitIn(clone, createProcess()), tip, tip)).resolves.toBe(true)
+  })
+})
