@@ -242,6 +242,9 @@ export function readPostMergeIssueDiagnostics(
       reportUnavailable(String(error))
       continue
     }
+    // #39306: a failed row's diagnostic is bounded, so the row names where the attempt kept the whole provider
+    // output — the attempt's own stderr log, which took every `issuesProvider:` line the provider wrote.
+    const providerOutput = typeof attempt.value.stderr === "string" ? attempt.value.stderr : undefined
     for (const item of attempt.actions) {
       const identity = JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
       // A launched write has no outcome here to report (hh #38766): the detached child owns it, and its own `failed`
@@ -268,7 +271,10 @@ export function readPostMergeIssueDiagnostics(
         mergedEvent: item.mergedEvent,
         mergeSha: item.mergeSha,
         providerId: item.providerId,
-        diagnostic: item.diagnostic,
+        diagnostic:
+          providerOutput === undefined || item.diagnostic.includes(`full provider output: ${providerOutput}`)
+            ? item.diagnostic
+            : `${item.diagnostic}; full provider output: ${providerOutput}`,
       })
     }
   }
