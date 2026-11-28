@@ -2695,10 +2695,17 @@ describe("a queue is the selected origin branch carrying config", () => {
   ])(
     "drop by issue covers registered stores with compatibility flags $compatibilityFlags",
     async ({ compatibilityFlags }) => {
-      // A configured resolver that always fails proves this mode never consults issue status.
+      // Resolve different keys here, while the retired status read still cannot contribute custody.
       const repo = await world('issuesProvider: {read: ["false"]}\n')
       const seed = await world()
       const git = gitIn(repo)
+      writeFileSync(
+        join(repo, "issues.yml"),
+        JSON.stringify({
+          resolve: ["bun", "-e", "console.log(JSON.stringify({keys: [process.argv[1]]}))", "<raw>"],
+        }),
+      )
+      await git(["add", "issues.yml"])
       await git([
         "-c",
         "protocol.file.allow=always",
@@ -4434,8 +4441,8 @@ describe("a queue is the selected origin branch carrying config", () => {
   )
 
   /**
-   * @failure Issue cleanup treats a legacy archive as permission to retire an unlinked merged head on origin, adds
-   * retention to the selected history, or moves or reports a legacy archive (30683: archives are read, never written).
+   * @failure An archive or a branch name authorizes an unbound descendant, or a verified retention link cannot
+   * identify the same branch head and issue. No cleanup path moves or writes a legacy archive (30683).
    * @level l3 @consumer Applied issue cleanup for a merged root whose submitted commit is distinct from its fresh-main head
    * The sibling table has no exact generated origin archive and does not snapshot the full selected event history.
    */
@@ -4495,7 +4502,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "drop", "--issue", issue, "--submitter", "fixture", "--json"], out.io),
       out.stderr(),
     ).toBe(0)
-    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe("")
+    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
+      keepChild ? "" : `refs/heads/${branch}`,
+    )
     expect(await git(["ls-remote", "origin", `refs/heads/${branch}`])).toBe(keepChild ? "" : originBranchBefore)
     expect(await git(["ls-remote", "origin", originArchive])).toBe(originArchiveBefore)
     expect((await git(["rev-parse", localArchive])).trim()).toBe(head)
@@ -4507,14 +4516,21 @@ describe("a queue is the selected origin branch carrying config", () => {
       removed: { branch: string; head: string; archiveRef?: string; detail?: string }[]
       kept: unknown[]
       failed: unknown[]
+      unnumbered: { branch: string; head: string; lastAuthor: string; detail: string }[]
     }
-    expect(report.removed).toEqual([expect.objectContaining({ branch, head })])
-    expect(report.removed[0]).not.toHaveProperty("archiveRef")
-    if (!keepChild) {
-      const remote = (await git(["remote", "get-url", "origin"])).trim()
-      expect(report.removed[0]?.detail).toContain(`origin ${remote}#${branch}@${head} remains`)
-      expect(report.removed[0]?.detail).toContain(`'--retire' '--tip' '${head}'`)
-      expect(report.removed[0]?.detail).toContain("'--submitter' 'fixture'")
+    if (keepChild) {
+      expect(report.removed).toEqual([expect.objectContaining({ branch, head })])
+      expect(report.removed[0]).not.toHaveProperty("archiveRef")
+    } else {
+      expect(report.removed).toEqual([])
+      expect(report.unnumbered).toContainEqual(
+        expect.objectContaining({
+          branch,
+          head,
+          lastAuthor: expect.any(String),
+          detail: expect.stringContaining("no recorded issue binding"),
+        }),
+      )
     }
     expect(report.kept).toEqual([])
     expect(report.failed).toEqual([])
@@ -9170,7 +9186,7 @@ describe("drop --local --release-checkout", () => {
   it.each(["ancestor", "equal", "inside"] as const)(
     "scopes a declared %s cwd to the retained checkout",
     async (kind) => {
-      const fixture = await releaseWorld(true)
+      const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
       const { spy } = await permitCensus()
       try {
         const output = releaseCapture(fixture.repo)

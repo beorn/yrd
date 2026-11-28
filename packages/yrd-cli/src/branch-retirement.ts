@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
@@ -416,6 +416,8 @@ export async function retireIssueBranches(
     const remoteObjects = remoteRefs.length > 0 ? await readRemoteCommits(childGit, remote, remoteRefs) : new Map()
     const counts = { repo: repository, target: 0, unrelated: 0, unnumbered: 0 }
     excluded.push(counts)
+    const storeCandidates: Candidate[] = []
+    const storeUnbound: typeof unnumbered = []
     const reportUnbound = async (branch: string, head: string, detail: string): Promise<void> => {
       counts.unnumbered++
       let lastAuthor: string | null = null
@@ -426,19 +428,19 @@ export async function retireIssueBranches(
       } catch (cause) {
         detail += `; last author unread: ${String(cause)}`
       }
-      unnumbered.push({ repo: repository, branch, head, lastAuthor, detail })
+      storeUnbound.push({ repo: repository, branch, head, lastAuthor, detail })
     }
-    for (const [ref, head] of new Map([...remoteHeads, ...heads])) {
+    const readRef = async ([ref, head]: readonly [string, string]): Promise<void> => {
       const branch = ref.slice("refs/heads/".length)
       if (branch === targetBranch) {
         counts.target++
-        continue
+        return
       }
       const local = heads.has(ref)
       const originTip = remoteHeads.get(ref)
       if (!local && remoteObjects.get(ref) !== head) {
         await reportUnbound(branch, head, "origin moved before its pinned tip could be read")
-        continue
+        return
       }
       // The local arm and origin arm need evidence for their own tips. A different
       // advertised origin tip cannot borrow the locally selected binding.
@@ -476,7 +478,7 @@ export async function retireIssueBranches(
             unreadBindings.push({ repo: repository, path, branch, head, reason: "unreadable", detail })
           }
           await reportUnbound(branch, head, detail)
-          continue
+          return
         }
         const bindings = new Set<string>()
         if (history !== undefined) {
@@ -485,7 +487,20 @@ export async function retireIssueBranches(
             changesRef(config.target.branch, branch),
             repository,
           )) {
-            if (segment.head === head && segment.state.issue !== undefined) bindings.add(segment.state.issue)
+            const recorded = segment.state.issue
+            if (recorded === undefined) continue
+            if (segment.head === head) bindings.add(recorded)
+            else if (
+              segment.state.status === "merged" &&
+              (await isAncestor(childGit, segment.head, head)) &&
+              (await keptLinkAdmits(
+                childGit,
+                head,
+                segment.events.flatMap((event) => event.links),
+              ))
+            ) {
+              bindings.add(recorded)
+            }
           }
         } else if (path !== "") {
           for (const bound of componentBindings.get(`${path}\0${head}`) ?? []) bindings.add(bound)
@@ -494,16 +509,28 @@ export async function retireIssueBranches(
         const bound = bindings.values().next().value ?? (await readTipIssue())
         if (bound === undefined) {
           await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
-          continue
+          return
         }
         const same = await compareIssue(bound)
-        if (same.same) candidates.push(candidate)
+        if (same.same) storeCandidates.push(candidate)
         else if (same.resolved) counts.unrelated++
         else await reportUnbound(branch, head, `cannot compare recorded issue ${bound} with ${issue}: ${same.why}`)
       } catch (cause) {
         await reportUnbound(branch, head, `issue binding unread: ${String(cause)}`)
       }
     }
+    // These pinned reads can overlap, including configured issue resolution.
+    // Restore discovery order before entering the sequential retirement walk.
+    const refs = [...new Map([...remoteHeads, ...heads])]
+    const order = new Map(refs.map(([ref], index) => [ref.slice("refs/heads/".length), index]))
+    const concurrency = 4
+    for (let index = 0; index < refs.length; index += concurrency) {
+      await Promise.all(refs.slice(index, index + concurrency).map(readRef))
+    }
+    const compareOrder = (a: { branch: string }, b: { branch: string }) =>
+      (order.get(a.branch) ?? 0) - (order.get(b.branch) ?? 0)
+    candidates.push(...storeCandidates.sort(compareOrder))
+    unnumbered.push(...storeUnbound.sort(compareOrder))
   }
   const gone: GoneCheckout[] = []
   const discovery: CheckoutDiscovery = {
