@@ -16,7 +16,7 @@
 import { shellQuote } from "git-super/shell-command"
 import { inspectCheckoutGitMetadata } from "git-super"
 import { readCommitPath } from "git-super/commit-graph"
-import { existsSync, appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { existsSync, appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -49,7 +49,13 @@ import {
   componentsHoldingBranch,
   retentionOf,
 } from "./branch-retirement.ts"
-import { holdsJudgeCommand, type RetentionPace, sweepRoundOutputInRound } from "./log-retention.ts"
+import {
+  holdsJudgeCommand,
+  ROUND_OUTPUT_WINDOW_MS,
+  type RetentionPace,
+  sweepRoundOutputInRound,
+  verdictProblem,
+} from "./log-retention.ts"
 import { RETIRED_ROOT_CUTOVER, retiredRootBeside, retiredRootSweep } from "./retired-root.ts"
 import { runAdmission } from "./admission.ts"
 import {
@@ -118,6 +124,7 @@ import {
   readConfig,
   readJournals,
   readRunLog,
+  runStartedAt,
   readRetainedFile,
   readStatus,
   remoteHead,
@@ -1619,9 +1626,10 @@ export async function coreQueueCommand(
     // A target that declares `retention.holds` (34952, @cto 72645433) has every destructive unit of the pass judged
     // first, by its argv run in the queue repo, under the queue's env.
     const holds = config.retention?.holds
-    await sweepRoundOutputInRound({
+    const now = new Date()
+    const retention = await sweepRoundOutputInRound({
       workdir,
-      now: new Date(),
+      now,
       settled: retentionSettled,
       ...(holds === undefined
         ? {}
@@ -1635,6 +1643,53 @@ export async function coreQueueCommand(
             pace: retentionPace,
           }),
     })
+    if (
+      retention === undefined ||
+      retention.holdsFailure !== undefined ||
+      holds === undefined ||
+      io.recoverStagedWorktrees === undefined ||
+      postMergeSignal?.aborted
+    ) return
+    const worktrees = join(workdir, "worktrees")
+    try {
+      if (!existsSync(worktrees)) return
+      const cutoff = now.getTime() - ROUND_OUTPUT_WINDOW_MS
+      const runs = readdirSync(worktrees, { withFileTypes: true }).flatMap((entry) => {
+        const started = runStartedAt(entry.name)
+        if (!entry.isDirectory() || started === undefined || started.getTime() > cutoff) return []
+        const run = join(worktrees, entry.name)
+        const marker = join(run, ".pid")
+        if (!existsSync(marker)) return []
+        const pid = Number(readFileSync(marker, "utf8").trim())
+        if (!Number.isSafeInteger(pid) || pid <= 0) {
+          io.stderr(`yrd: staged worktree recovery kept '${run}': invalid run owner in '${marker}'\n`)
+          return []
+        }
+        return pidPresence(pid) === "absent" ? [run] : []
+      }).sort()
+      if (runs.length === 0) return
+      const judge = holdsJudgeCommand({ argv: holds, cwd: repo, env, roots: [worktrees] })
+      await io.recoverStagedWorktrees({
+        runs,
+        repositories: [...new Set([repo, authorRepo])],
+        nowMs: now.getTime(),
+        quiescenceMs: ROUND_OUTPUT_WINDOW_MS,
+        async permit(staged, original) {
+          const candidates = [staged, original].map((path) => ({ path, kind: "removal" as const }))
+          const verdicts = await judge(candidates)
+          const problem = verdictProblem(candidates, verdicts)
+          if (problem !== undefined) throw new Error(problem)
+          for (const verdict of verdicts) {
+            if (verdict.held) io.stderr(`yrd: staged worktree '${staged}' held by '${verdict.path}': ${verdict.proof}\n`)
+          }
+          return verdicts.every((verdict) => !verdict.held)
+        },
+        report: (line) => io.stderr(`yrd: ${line}\n`),
+        ...(postMergeSignal === undefined ? {} : { signal: postMergeSignal }),
+      })
+    } catch (cause) {
+      io.stderr(`yrd: staged worktree recovery failed in '${worktrees}': ${String(cause)}\n`)
+    }
   }
 
   let roundCleanup: ((merged: readonly string[]) => Promise<void>) | undefined
