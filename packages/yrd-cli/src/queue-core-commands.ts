@@ -1654,23 +1654,36 @@ export async function coreQueueCommand(
     try {
       if (!existsSync(worktrees)) return
       const cutoff = now.getTime() - ROUND_OUTPUT_WINDOW_MS
-      const runs = readdirSync(worktrees, { withFileTypes: true }).flatMap((entry) => {
+      const owners = new Map<string, number>()
+      for (const entry of readdirSync(worktrees, { withFileTypes: true })) {
         const started = runStartedAt(entry.name)
-        if (!entry.isDirectory() || started === undefined || started.getTime() > cutoff) return []
+        if (!entry.isDirectory() || started === undefined || started.getTime() > cutoff) continue
         const run = join(worktrees, entry.name)
         const marker = join(run, ".pid")
-        if (!existsSync(marker)) return []
-        const pid = Number(readFileSync(marker, "utf8").trim())
-        if (!Number.isSafeInteger(pid) || pid <= 0) {
-          io.stderr(`yrd: staged worktree recovery kept '${run}': invalid run owner in '${marker}'\n`)
-          return []
+        try {
+          const claimed = existsSync(marker) ? Number(readFileSync(marker, "utf8").trim()) : undefined
+          if (claimed !== undefined && (!Number.isSafeInteger(claimed) || claimed <= 0)) {
+            throw new Error(`invalid run owner in '${marker}'`)
+          }
+          const journal = [join(workdir, "logs"), join(workdir, "logs", "check")]
+            .map((directory) => join(directory, `${entry.name}.jsonl`))
+            .find((path) => existsSync(path) || existsSync(`${path}.gz`))
+          const recorded = journal === undefined ? undefined : readRunHeader(journal).pid
+          if (claimed !== undefined && recorded !== undefined && claimed !== recorded) {
+            throw new Error(`run owner disagrees between '${marker}' and '${journal}'`)
+          }
+          const pid = recorded ?? claimed
+          if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && pidPresence(pid) === "absent") {
+            owners.set(run, pid)
+          }
+        } catch (cause) {
+          io.stderr(`yrd: staged worktree recovery kept '${run}': ${String(cause)}\n`)
         }
-        return pidPresence(pid) === "absent" ? [run] : []
-      }).sort()
-      if (runs.length === 0) return
+      }
+      if (owners.size === 0) return
       const judge = holdsJudgeCommand({ argv: holds, cwd: repo, env, roots: [worktrees] })
       await io.recoverStagedWorktrees({
-        runs,
+        runs: [...owners.keys()].sort(),
         repositories: [...new Set([repo, authorRepo])],
         nowMs: now.getTime(),
         quiescenceMs: ROUND_OUTPUT_WINDOW_MS,
@@ -1682,7 +1695,9 @@ export async function coreQueueCommand(
           for (const verdict of verdicts) {
             if (verdict.held) io.stderr(`yrd: staged worktree '${staged}' held by '${verdict.path}': ${verdict.proof}\n`)
           }
-          return verdicts.every((verdict) => !verdict.held)
+          const run = join(worktrees, relative(worktrees, staged).split(sep, 1)[0]!)
+          const pid = owners.get(run)
+          return pid !== undefined && pidPresence(pid) === "absent" && verdicts.every((verdict) => !verdict.held)
         },
         report: (line) => io.stderr(`yrd: ${line}\n`),
         ...(postMergeSignal === undefined ? {} : { signal: postMergeSignal }),
@@ -5662,6 +5677,7 @@ export async function coreQueueCommand(
         base: captured.oid,
         config: config.blob,
         head,
+        pid: process.pid,
       })
       const gitOptions = {
         env: options.env,
