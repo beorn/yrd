@@ -1729,7 +1729,7 @@ console.log(JSON.stringify({keys}))\n`,
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else {
         expect(code, run.stderr()).toBe(0)
-      expect(JSON.parse(run.stdout())).toMatchObject({ branch: mode === "fresh" ? "task/new-issue" : "task/renamed" })
+        expect(JSON.parse(run.stdout())).toMatchObject({ branch: mode === "fresh" ? "task/new-issue" : "task/renamed" })
       }
       expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
     },
