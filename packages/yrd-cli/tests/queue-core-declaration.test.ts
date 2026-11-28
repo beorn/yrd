@@ -4977,6 +4977,7 @@ describe("a queue is the selected origin branch carrying config", () => {
   it.each(["owner", "origin behind", "no reason", "third seat", "held"] as const)(
     "an advanced branch of a merged change drops only for its owner with a reason (30999): %s",
     async (mode) => {
+      const issue = "@example/30999-advanced"
       const repo = await world("{}\n")
       const git = gitIn(repo)
       await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
@@ -4984,7 +4985,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["checkout", "--quiet", "-b", branch, "main"])
       writeFileSync(join(repo, "work.txt"), "merged\n")
       await git(["add", "work.txt"])
-      await git(["commit", "--quiet", "-m", "merged work"])
+      // The issue is recorded at submit, on the chain: a tip with no trailer of its own still
+      // belongs to it. No branch-name parse is involved (@cto 7a15ac39, A only).
+      await git(["commit", "--quiet", "-m", `merged work\n\nRefs: ${issue}`])
       const recorded = (await git(["rev-parse", "HEAD"])).trim()
       const submitted = capture(repo)
       expect(
@@ -5027,7 +5030,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       const reason = mode === "no reason" ? [] : ["--reason", "rejected after merge; chief value call"]
       const output = capture(repo)
       // The issue sweep is the route the 29936 specimen took; `--local` keeps its merged-descendant abandonment.
-      const issue = "@example/30999-advanced"
       const code = await runYrdProcess(
         ["bun", "yrd", "drop", "--issue", issue, ...reason, "--submitter", by, "--json"],
         output.io,

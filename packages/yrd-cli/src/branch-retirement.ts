@@ -369,6 +369,8 @@ export async function retireIssueBranches(
     head: string
     local: boolean
     originHead?: string
+    /** The advertised origin tip even when it differs from this arm's head; report and custody facts only. */
+    originAnyTip?: string
     remote: string
     commonDirectory: string
   }
@@ -453,6 +455,7 @@ export async function retireIssueBranches(
         head,
         local,
         ...(originTip === head ? { originHead: originTip } : {}),
+        ...(originTip === undefined ? {} : { originAnyTip: originTip }),
         remote,
       }
       if (originTip !== undefined && originTip !== head) {
@@ -481,6 +484,7 @@ export async function retireIssueBranches(
           return
         }
         const bindings = new Set<string>()
+        let descendantOfMerged = false
         if (history !== undefined) {
           for (const segment of enumerateChangeSegments(
             history.events,
@@ -490,23 +494,33 @@ export async function retireIssueBranches(
             const recorded = segment.state.issue
             if (recorded === undefined) continue
             if (segment.head === head) bindings.add(recorded)
-            else if (
-              segment.state.status === "merged" &&
-              (await isAncestor(childGit, segment.head, head)) &&
-              (await keptLinkAdmits(
-                childGit,
-                head,
-                segment.events.flatMap((event) => event.links),
-              ))
-            ) {
-              bindings.add(recorded)
+            else if (segment.state.status === "merged" && (await isAncestor(childGit, segment.head, head))) {
+              // A descendant of a merged head is admitted only by its verified retention
+              // link (30432); an archive or a name cannot admit it.
+              descendantOfMerged = true
+              if (await keptLinkAdmits(childGit, head, segment.events.flatMap((event) => event.links))) {
+                bindings.add(recorded)
+              }
             }
           }
         } else if (path !== "") {
           for (const bound of componentBindings.get(`${path}\0${head}`) ?? []) bindings.add(bound)
         }
         if (bindings.size > 1) throw new Error(`conflicting recorded issue bindings ${[...bindings].join(", ")}`)
-        const bound = bindings.values().next().value ?? (await readTipIssue())
+        // @cto 7a15ac39 (A): a tip with no trailer of its own still belongs to the issue Yrd
+        // recorded on its change chain at submit. The trailer stays authoritative when it
+        // exists; the recorded chain binding is the fallback, never a branch-name parse.
+        // A landed descendant still needs its admitted link (30432). One that carries
+        // commits beyond the target is never removed, so its chain may name it.
+        const landedDescendantNeedsAdmission = async () =>
+          descendantOfMerged && (await isAncestor(childGit, head, (await targetFor(candidate)).target))
+        const bound =
+          bindings.values().next().value ??
+          (await readTipIssue()) ??
+          // @cto 7a15ac39 (A): a sibling or unrelated tip carries no trailer of its own,
+          // so its chain's recorded binding names it; the fallback never overrides the
+          // admitted-link guard above.
+          ((await landedDescendantNeedsAdmission()) ? undefined : history?.state.issue)
         if (bound === undefined) {
           await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
           return
@@ -752,7 +766,7 @@ export async function retireIssueBranches(
         }
         const needsExplicitRetention =
           path === "" &&
-          origin &&
+          candidate.originAnyTip !== undefined &&
           history !== undefined &&
           change?.status === "merged" &&
           !(await keptLinkAdmits(
@@ -869,8 +883,8 @@ export async function retireIssueBranches(
             const custodyDetail =
               originEnding !== undefined
                 ? `origin ${candidate.remote}#${branch}@${head} retired by event ${originEnding.event}${result.detail === undefined ? "" : `; ${result.detail}`}`
-                : origin
-                  ? `origin ${candidate.remote}#${branch}@${candidate.originHead} remains; this custody path selects only the local name${result.detail === undefined ? "" : `; ${result.detail}`}` +
+                : candidate.originAnyTip !== undefined
+                  ? `origin ${candidate.remote}#${branch}@${candidate.originAnyTip} remains; this custody path selects only the local name${result.detail === undefined ? "" : `; ${result.detail}`}` +
                     (needsExplicitRetention
                       ? `; retire origin explicitly with ${retireOrigin}; the retained event keeps the exact head`
                       : "")
