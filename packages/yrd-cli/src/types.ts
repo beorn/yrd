@@ -71,6 +71,18 @@ export type YrdCliIO = {
     targetPath?: string,
     budget?: CloseExecutionBudget,
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
+  /** The host's existing staged-removal executor, called after an admitted retention pass. */
+  recoverStagedWorktrees?: (
+    input: Readonly<{
+      runs: readonly string[]
+      repositories: readonly string[]
+      nowMs: number
+      quiescenceMs: number
+      permit: (staged: string, original: string) => Promise<boolean>
+      report: (line: string) => void
+      signal?: AbortSignal
+    }>,
+  ) => Promise<void>
   /** Fresh host holds, leases and live/dirty work associated with this exact local branch.
    * Rejections preserve the branch. null explicitly selects a standalone repository with no host holds.
    * Explicit retained-checkout release requires the callback and records its non-blocking evidence.

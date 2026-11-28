@@ -1884,6 +1884,7 @@ function buildProgram(
       ).preset("manual"),
     )
     .option("--keep", "record this environment as standing so a merge of its branch does not close it")
+    .option("--full", "keep the directories the target's environments.omitCheckoutDirectories leaves out")
     .option(
       "--expires <duration|instant>",
       "keep a bay with no issue until this expiry (duration such as 12h or 7d, at most 7 days, or an ISO instant)",
@@ -2341,7 +2342,10 @@ export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Prom
 
 /** The process entry, shared by `yrd` and `git-yrd`. */
 export async function runYrdExecutable(
-  host: Pick<YrdCliIO, "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand">,
+  host: Pick<
+    YrdCliIO,
+    "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand" | "recoverStagedWorktrees"
+  >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)
   const io: YrdCliIO = {

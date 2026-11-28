@@ -143,6 +143,23 @@ function commandText(argv: readonly string[]): string {
  */
 const RAIL_LOOKUP_COUNTERS = /^lookup-substeps\s/u
 
+/** The most a one-line provider diagnostic keeps; a longer line keeps BOTH ends, so its deciding tail survives. */
+const DIAGNOSTIC_BOUND = 300
+
+/**
+ * One provider line as one bounded field (#39306). Head-only truncation dropped exactly what a reader needs — km's
+ * refusals name the identity contradiction and the failing check at the END, so `identity token con…` reached the
+ * post-merge record and the cause had to be dug out of the raw log. A longer line keeps its first 150 and last 149
+ * characters around an ellipsis; the whole text stays where the caller's own stream keeps it.
+ */
+function boundedDiagnostic(line: string): string {
+  const collapsed = line.replace(/\s+/gu, " ")
+  if (collapsed.length <= DIAGNOSTIC_BOUND) return collapsed
+  const head = Math.ceil((DIAGNOSTIC_BOUND - 1) / 2)
+  const tail = DIAGNOSTIC_BOUND - 1 - head
+  return `${collapsed.slice(0, head)}…${collapsed.slice(-tail)}`
+}
+
 function providerDiagnostic(stderr: string): string | undefined {
   const lines = stderr
     .split("\n")
@@ -150,8 +167,7 @@ function providerDiagnostic(stderr: string): string | undefined {
     .filter((line) => line !== "" && !RAIL_LOOKUP_COUNTERS.test(line))
   if (lines.length === 0) return undefined
   const named = lines.filter((line) => /^(?:[A-Za-z]*Error|[a-z][a-z0-9-]*):\s*\S/u.test(line))
-  const line = (named.at(-1) ?? lines[0]!).replace(/\s+/gu, " ")
-  return line.length > 300 ? `${line.slice(0, 300)}…` : line
+  return boundedDiagnostic(named.at(-1) ?? lines[0]!)
 }
 
 /**
@@ -186,8 +202,7 @@ function envelopeRefusal(text: string): string | undefined {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
   const refusal = (parsed as { refusal?: unknown }).refusal
   if (refusal !== null && typeof refusal === "object" && typeof (refusal as { reason?: unknown }).reason === "string") {
-    const line = (refusal as { reason: string }).reason.replace(/\s+/gu, " ")
-    return line.length > 300 ? `${line.slice(0, 300)}…` : line
+    return boundedDiagnostic((refusal as { reason: string }).reason)
   }
   const skipped = (parsed as { skipped?: unknown }).skipped
   if (!Array.isArray(skipped)) return undefined
@@ -198,8 +213,7 @@ function envelopeRefusal(text: string): string | undefined {
   )
   const reason = reasons.at(-1)
   if (reason === undefined) return undefined
-  const line = reason.replace(/\s+/gu, " ")
-  return line.length > 300 ? `${line.slice(0, 300)}…` : line
+  return boundedDiagnostic(reason)
 }
 
 function isExpectedOwner(value: unknown): value is string | null {

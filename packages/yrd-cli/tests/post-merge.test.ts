@@ -292,6 +292,38 @@ it("attempts the issue close and cleanup even when its derived artifact director
   expect(unread.join(" ")).toContain(join(root, "post-merge"))
 })
 
+/** @failure A failed post-merge row hides where the full provider output is kept, so a cut refusal has no source to read. @level l2 @consumer yrd issues list diagnostics @testonly none */
+it("points a failed post-merge row at the attempt's full provider output (#39306)", () => {
+  const root = world()
+  const directory = join(root, "post-merge")
+  mkdirSync(directory, { recursive: true })
+  const id = "2026-11-28T17-54-05.502Z-fixture"
+  const stderr = join(directory, id + ".stderr.log")
+  writeFileSync(stderr, "issuesProvider: the whole refusal, kept line by line\n")
+  writeFileSync(
+    join(directory, id + ".json"),
+    JSON.stringify({
+      status: "failed",
+      stdout: join(directory, id + ".stdout.log"),
+      stderr,
+      issueActions: [
+        {
+          verb: "close",
+          branch: "task/one",
+          mergedEvent: "ev-1",
+          mergeSha: "merge-oid",
+          providerId: "yrd1-fixture",
+          status: "failed",
+          diagnostic: "provider ended with exit 1: km: REFUSED — identity token …replay window closed",
+        },
+      ],
+    }) + "\n",
+  )
+  const [row] = readPostMergeIssueDiagnostics(root)
+  expect(row?.diagnostic).toContain("identity token …replay window closed")
+  expect(row?.diagnostic).toContain(`full provider output: ${stderr}`)
+})
+
 it.each([
   { mode: "completion" },
   { mode: "close-stop" },

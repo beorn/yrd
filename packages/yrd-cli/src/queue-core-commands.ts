@@ -16,7 +16,16 @@
 import { shellQuote } from "git-super/shell-command"
 import { inspectCheckoutGitMetadata } from "git-super"
 import { readCommitPath } from "git-super/commit-graph"
-import { existsSync, appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync } from "node:fs"
+import {
+  existsSync,
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -49,7 +58,13 @@ import {
   componentsHoldingBranch,
   retentionOf,
 } from "./branch-retirement.ts"
-import { holdsJudgeCommand, type RetentionPace, sweepRoundOutputInRound } from "./log-retention.ts"
+import {
+  holdsJudgeCommand,
+  ROUND_OUTPUT_WINDOW_MS,
+  type RetentionPace,
+  sweepRoundOutputInRound,
+  verdictProblem,
+} from "./log-retention.ts"
 import { RETIRED_ROOT_CUTOVER, retiredRootBeside, retiredRootSweep } from "./retired-root.ts"
 import { runAdmission } from "./admission.ts"
 import {
@@ -69,6 +84,7 @@ import {
   previewRetire,
   acceptsMergedLocalRetirement,
   retireLocalBranch,
+  isAncestor as isAncestorOf,
   pauseLine,
   eventDirectMergeCommits,
   eventListRows,
@@ -117,6 +133,7 @@ import {
   readConfig,
   readJournals,
   readRunLog,
+  runStartedAt,
   readRetainedFile,
   readStatus,
   remoteHead,
@@ -1393,6 +1410,75 @@ export async function coreQueueCommand(
     housekeepingLog = opened
     return opened
   }
+  const recoverExpiredStages = async (
+    holds: readonly string[],
+    now: Date,
+    authorRepo: string,
+    signal?: AbortSignal,
+  ) => {
+    const recover = io.recoverStagedWorktrees
+    if (recover === undefined || signal?.aborted) return
+    const worktrees = join(workdir, "worktrees")
+    try {
+      if (!existsSync(worktrees)) return
+      const cutoff = now.getTime() - ROUND_OUTPUT_WINDOW_MS
+      const owners = new Map<string, number>()
+      for (const entry of readdirSync(worktrees, { withFileTypes: true })) {
+        const started = runStartedAt(entry.name)
+        if (!entry.isDirectory() || started === undefined || started.getTime() > cutoff) continue
+        const run = join(worktrees, entry.name)
+        const marker = join(run, ".pid")
+        try {
+          const claimed = existsSync(marker) ? Number(readFileSync(marker, "utf8").trim()) : undefined
+          if (claimed !== undefined && (!Number.isSafeInteger(claimed) || claimed <= 0)) {
+            throw new Error(`invalid run owner in '${marker}'`)
+          }
+          const journal = [join(workdir, "logs"), join(workdir, "logs", "check")]
+            .map((directory) => join(directory, `${entry.name}.jsonl`))
+            .find((path) => existsSync(path) || existsSync(`${path}.gz`))
+          const recorded = journal === undefined ? undefined : readRunHeader(journal).pid
+          if (claimed !== undefined && recorded !== undefined && claimed !== recorded) {
+            throw new Error(`run owner disagrees between '${marker}' and '${journal}'`)
+          }
+          const pid = recorded ?? claimed
+          if (typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 && pidPresence(pid) === "absent") {
+            owners.set(run, pid)
+          }
+        } catch (cause) {
+          io.stderr(`yrd: staged worktree recovery kept '${run}': ${String(cause)}\n`)
+        }
+      }
+      if (owners.size === 0) return
+      const judge = holdsJudgeCommand({ argv: holds, cwd: repo, env, roots: [worktrees] })
+      await recover({
+        runs: [...owners.keys()].sort(),
+        repositories: [
+          ...new Set([repo, authorRepo, ...(options.projectRoot === undefined ? [] : [options.projectRoot])]),
+        ],
+        nowMs: now.getTime(),
+        quiescenceMs: ROUND_OUTPUT_WINDOW_MS,
+        async permit(staged, original) {
+          const candidates = [staged, original].map((path) => ({ path, kind: "removal" as const }))
+          const verdicts = await judge(candidates)
+          const problem = verdictProblem(candidates, verdicts)
+          if (problem !== undefined) throw new Error(problem)
+          for (const verdict of verdicts) {
+            if (verdict.held) {
+              io.stderr(`yrd: staged worktree '${staged}' held by '${verdict.path}': ${verdict.proof}\n`)
+            }
+          }
+          const [name = ""] = relative(worktrees, staged).split(sep, 1)
+          const run = join(worktrees, name)
+          const pid = owners.get(run)
+          return pid !== undefined && pidPresence(pid) === "absent" && verdicts.every((verdict) => !verdict.held)
+        },
+        report: (line) => io.stderr(`yrd: ${line}\n`),
+        ...(signal === undefined ? {} : { signal: signal }),
+      })
+    } catch (cause) {
+      io.stderr(`yrd: staged worktree recovery failed in '${worktrees}': ${String(cause)}\n`)
+    }
+  }
   const cleanupAfterRound = async (
     outcome: CleanupOutcome,
     declared: CapturedDeclaration,
@@ -1618,9 +1704,10 @@ export async function coreQueueCommand(
     // A target that declares `retention.holds` (34952, @cto 72645433) has every destructive unit of the pass judged
     // first, by its argv run in the queue repo, under the queue's env.
     const holds = config.retention?.holds
-    await sweepRoundOutputInRound({
+    const now = new Date()
+    const retention = await sweepRoundOutputInRound({
       workdir,
-      now: new Date(),
+      now,
       settled: retentionSettled,
       ...(holds === undefined
         ? {}
@@ -1634,6 +1721,9 @@ export async function coreQueueCommand(
             pace: retentionPace,
           }),
     })
+    if (retention !== undefined && retention.holdsFailure === undefined && holds !== undefined) {
+      await recoverExpiredStages(holds, now, authorRepo, postMergeSignal)
+    }
   }
 
   let roundCleanup: ((merged: readonly string[]) => Promise<void>) | undefined
@@ -2531,6 +2621,25 @@ export async function coreQueueCommand(
             ...(supersededBy === undefined ? [] : [`superseded by ${supersededBy}`]),
             ...(rebound === undefined ? [] : [`rebound from ${rebound.from} to ${rebound.to} by ${request.by}`]),
           ]
+          // #39255 (@cto b3b69ea0, ruling B): a drop that names --local never publishes a never-submitted branch.
+          // Custody goes to origin when origin already knows the branch or tip — a change chain for it, its target,
+          // or one of its branches; otherwise the dropped event stays in this repo's common git dir, nothing pushed.
+          // A submitted change's advanced tip still writes its dropped event to the existing chain (30683, 37360).
+          const originHolds =
+            history !== undefined ||
+            (await isAncestorOf(authorGit, head, target)) ||
+            (
+              await authorGit([
+                "for-each-ref",
+                "--contains",
+                head,
+                "--format=%(refname)",
+                `refs/remotes/${config.target.remote}/`,
+              ])
+            ).trim() !== ""
+          const localCustody = originHolds
+            ? undefined
+            : { commonDirectory: (await inspectCheckoutGitMetadata(authorRepo)).commonDirectory }
           const result = await retireLocalBranch({
             repo: authorRepo,
             git: authorGit,
@@ -2566,6 +2675,7 @@ export async function coreQueueCommand(
               queue: config.target.branch,
               target,
               ...(advanced === undefined ? {} : { advanced }),
+              ...(localCustody === undefined ? {} : { localCustody }),
             },
           })
           const output = {
@@ -2588,13 +2698,19 @@ export async function coreQueueCommand(
                 }
               : {}),
             // The event that keeps the tip lives on the change chain at origin (30683).
-            ...(result.outcome === "removed" && result.event !== undefined
+            ...(result.outcome === "removed" && result.event !== undefined && localCustody !== undefined
               ? {
-                  recovery:
-                    `git -C ${shellQuote(authorRepo)} fetch ${shellQuote(eventStore.remote)} ${shellQuote(result.event.ref)}` +
-                    ` && git -C ${shellQuote(authorRepo)} branch ${shellQuote(branch)} ${shellQuote(head)}`,
+                  // #39255: the tip never left this repo; its local custody ref keeps it, so no fetch is needed.
+                  custody: `${localCustody.commonDirectory}#${result.event.ref}`,
+                  recovery: `git -C ${shellQuote(authorRepo)} branch ${shellQuote(branch)} ${shellQuote(head)}`,
                 }
-              : {}),
+              : result.outcome === "removed" && result.event !== undefined
+                ? {
+                    recovery:
+                      `git -C ${shellQuote(authorRepo)} fetch ${shellQuote(eventStore.remote)} ${shellQuote(result.event.ref)}` +
+                      ` && git -C ${shellQuote(authorRepo)} branch ${shellQuote(branch)} ${shellQuote(head)}`,
+                  }
+                : {}),
           }
           if (result.outcome === "eligible") eligible.push(output)
           else if (result.outcome === "removed") removed.push(output)
@@ -5579,6 +5695,7 @@ export async function coreQueueCommand(
         base: captured.oid,
         config: config.blob,
         head,
+        pid: process.pid,
       })
       const gitOptions = {
         env: options.env,

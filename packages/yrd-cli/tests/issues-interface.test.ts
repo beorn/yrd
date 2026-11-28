@@ -485,6 +485,22 @@ describe("yrd issues", () => {
     expect(ran.stderr).not.toContain("provider ended with exit 1: lookup-substeps")
   })
 
+  it("keeps the deciding tail of a provider refusal longer than 300 characters (#39306)", async () => {
+    const head = "identity token contradicted for caller dev-7@main.hh.invalid"
+    const tail = "service child launch proof: nonce-check: replay window closed"
+    const root = project({ "issues.yml": declare({ list: provider("raised", `${head} ${"x".repeat(400)} ${tail}`) }) })
+    const ran = await yrd(root, "issues", "list")
+    expect(ran.exitCode).toBe(1)
+    const marker = "provider ended with exit 1: "
+    const line = ran.stderr.split("\n").find((row) => row.includes(marker)) ?? ""
+    const diagnostic = line.slice(line.indexOf(marker) + marker.length)
+    expect(diagnostic).toContain(tail)
+    expect(diagnostic).toContain(head)
+    // Bounded AND both-ended: the middle is what the one line gives up, the tail is not.
+    expect(diagnostic.length).toBeLessThan(320)
+    expect(diagnostic).not.toContain("x".repeat(200))
+  })
+
   it("reads km's refused envelope from stderr, after the counters, past the 300-character cut (#38952)", async () => {
     const reason = 'State operation id "yrd1-0" already belongs to another request (different fingerprint: a, b)'
     const root = project({ "issues.yml": declare({ list: provider("rail-refusal-envelope-stderr", reason) }) })
