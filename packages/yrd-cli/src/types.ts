@@ -71,6 +71,18 @@ export type YrdCliIO = {
     targetPath?: string,
     budget?: CloseExecutionBudget,
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
+  /** The host's existing staged-removal executor, called after an admitted retention pass. */
+  recoverStagedWorktrees?: (
+    input: Readonly<{
+      runs: readonly string[]
+      repositories: readonly string[]
+      nowMs: number
+      quiescenceMs: number
+      permit: (staged: string, original: string) => Promise<boolean>
+      report: (line: string) => void
+      signal?: AbortSignal
+    }>,
+  ) => Promise<void>
   /** Pure syntactic issue mapping for branch cleanup; never performs external lookups. */
   branchIssue?: (input: Readonly<{ branch: string; recordedIssue?: string }>) => string | undefined
   /** Fresh host holds, leases and live/dirty work associated with this exact local branch.
