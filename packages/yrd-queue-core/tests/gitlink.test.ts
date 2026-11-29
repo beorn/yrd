@@ -1141,7 +1141,11 @@ it("refuses a carrier whose pin conflicts with component main inside the compone
   expect(refusal).toContain("diverged submodule could not be merged")
   // The exact merge the author must run, and the remedy that says what to do with it.
   expect(refusal).toContain("merge-tree --write-tree")
-  expect(refusal).toContain("Merge the submodule's own main into the submodule commit")
+  // The re-cut names component main as the base and the pin as what merges into it — the direction the
+  // publication guard accepts (31558) — and carries the command that performs it.
+  expect(refusal).toContain(`next: Re-cut onto ${w.main}`)
+  expect(refusal).toContain(`merge --no-ff ${w.offMain}`)
+  expect(refusal).toContain("re-record the gitlink, and submit again")
   // Nothing moved: neither the root's gitlink nor the component's main.
   expect(await remoteTip(w.git, "refs/heads/main")).toBe(before)
   expect(await submoduleMain(w)).toBe(w.main)
@@ -1169,7 +1173,9 @@ it("refuses the same sibling conflict at land, naming the re-cut, when main move
   expect(status.reason).toContain("gitlink-compose-refused")
   expect(status.reason).toContain("diverged submodule could not be merged")
   expect(status.reason).toContain("merge-tree --write-tree")
-  expect(status.reason).toContain("Merge the submodule's own main into the submodule commit")
+  expect(status.reason).toContain(`next: Re-cut onto ${await submoduleMain(w)}`)
+  expect(status.reason).toContain(`merge --no-ff ${ahead}`)
+  expect(status.reason).toContain("re-record the gitlink, and submit again")
   expect(await remoteTip(w.git, "refs/heads/main")).toBe(before)
 })
 
