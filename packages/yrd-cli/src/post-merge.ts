@@ -21,7 +21,7 @@ import {
   type GitRunner,
   type QueueLocation,
 } from "@yrd/queue-core"
-import { ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
+import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
 import {
   issueEventOperationId,
@@ -117,6 +117,8 @@ type Context = Readonly<{
   /** The target this round's judgements were made against; merged item events need it (#31194). */
   base?: string
   merged: readonly string[]
+  /** Startup can recover closes for landings whose merged events belong to an earlier attempt. */
+  mergedEvents?: readonly string[]
   projectRoot?: string
   queueBranch?: string
   /** The target's remote name; the `merged` item event names the repository by its URL. */
@@ -145,6 +147,9 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
     | { status: "launched"; log: string }
     | { status: "failed" | "unavailable" | "record-failed"; diagnostic: string }
   )
+
+const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
+  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -246,7 +251,7 @@ export function readPostMergeIssueDiagnostics(
     // output — the attempt's own stderr log, which took every `issuesProvider:` line the provider wrote.
     const providerOutput = typeof attempt.value.stderr === "string" ? attempt.value.stderr : undefined
     for (const item of attempt.actions) {
-      const identity = JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
+      const identity = issueActionIdentity(item)
       // A launched write has no outcome here to report (hh #38766): the detached child owns it, and its own `failed`
       // event on the issue is the notify. Only rows this process judged stay diagnostics.
       // hh 38978: a trailer the landing did not carry leaves the issue OPEN, so this skip is not a clean ending and
@@ -1184,27 +1189,41 @@ export function createPostMerge<C extends Context>(
     mkdirSync(directory, { recursive: true })
   })
   // Called only after this service has acquired its existing queue ownership.
-  // Only labels are repaired: neither update nor cleanup decides from these bytes.
-  const recover = (): void => {
+  // Attempts locate stale close candidates. The queue still proves each delivery and its closing intent.
+  const recover = (): readonly Pick<IssueDiagnostic, "branch" | "mergedEvent">[] => {
     let previousNames: string[] = []
     evidence(directory, () => {
-      previousNames = readdirSync(directory)
+      previousNames = readdirSync(directory).sort()
     })
+    const stale = new Map<string, Pick<IssueDiagnostic, "branch" | "mergedEvent">>()
     for (const name of previousNames) {
       if (!name.endsWith(".json")) continue
       const path = join(directory, name)
       try {
-        const previous = readPostMergeAttempt(path).value
+        const { value: previous, actions } = readPostMergeAttempt(path)
         if (previous.status === "running") {
           atomicWriteFileSync(
             path,
             JSON.stringify({ ...previous, status: "interrupted", interruptedAt: new Date().toISOString() }) + "\n",
           )
         }
+        for (const action of actions) {
+          const identity = issueActionIdentity(action)
+          if (
+            action.status === "failed" &&
+            action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
+            /\bHOST_IDENTITY_STALE:/u.test(action.diagnostic)
+          ) {
+            stale.set(identity, { branch: action.branch, mergedEvent: action.mergedEvent })
+          } else {
+            stale.delete(identity)
+          }
+        }
       } catch (error) {
         options.report("post-merge evidence unavailable at " + path + ": " + String(error))
       }
     }
+    return [...stale.values()]
   }
   /** The next attempt's context, and the base of every round coalesced into it: the attempt resolves the earliest. */
   let pending: Readonly<{ context: C; bases: ReadonlyArray<string | undefined> }> | undefined
@@ -1222,12 +1241,17 @@ export function createPostMerge<C extends Context>(
   let cleanupPending: C | undefined
   let cleanupActive: Promise<void> | undefined
   let closing = false
+  const eventBranches = (context: C): readonly string[] =>
+    context.mergedEvents === undefined
+      ? context.merged
+      : context.mergedEvents.filter((branch) => context.merged.includes(branch))
   const coalesce = (previous: C | undefined, context: C): C =>
     previous === undefined
       ? context
       : {
           ...context,
           merged: [...new Set([...previous.merged, ...context.merged])],
+          mergedEvents: [...new Set([...eventBranches(previous), ...eventBranches(context)])],
         }
   // The existing service stays resident: keep only its last validated snapshot across sequential attempts.
   let completedQueue: Readonly<{ branch: string; value: EventQueue }> | undefined
@@ -1285,7 +1309,8 @@ export function createPostMerge<C extends Context>(
     context: C,
     rounds: ReadonlyArray<string | undefined>,
   ): Promise<Readonly<{ actions: Array<Record<string, unknown>>; failed: boolean }>> => {
-    if (context.merged.length === 0) return { actions: [], failed: false }
+    const branches = eventBranches(context)
+    if (branches.length === 0) return { actions: [], failed: false }
     const { git, store } = options
     const { queueBranch, remote } = context
     const bases = rounds.filter((base): base is string => base !== undefined)
@@ -1312,7 +1337,7 @@ export function createPostMerge<C extends Context>(
     }
     try {
       const actions = await recordMergedEvents({
-        branches: context.merged,
+        branches,
         queue: queueBranch,
         store,
         git,

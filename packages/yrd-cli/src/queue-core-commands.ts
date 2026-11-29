@@ -1775,6 +1775,7 @@ export async function coreQueueCommand(
             target: string
             base: string
             merged: readonly string[]
+            mergedEvents?: readonly string[]
             projectRoot?: string
             queueBranch: string
             remote: string
@@ -4722,7 +4723,7 @@ export async function coreQueueCommand(
           // One fresh startup catch-up, after the existing run-index precondition.
           // Provider position is its own; cleanup reads native Git facts and holds.
           if (startupCatchup) {
-            postMerge?.recover()
+            const staleCloses = Map.groupBy(postMerge?.recover() ?? [], ({ branch }) => branch)
             const declared = await declaration()
             if (declared !== undefined) {
               // Housekeeping evidence is not a queue round; keep it outside the round reader's population.
@@ -4735,6 +4736,7 @@ export async function coreQueueCommand(
                 target: targetLabel,
               })
               const merged: string[] = []
+              const retry: string[] = []
               const recoveryWarning = (branch: string | undefined, cause: unknown): void => {
                 const reason = `startup terminal cleanup recovery unavailable: ${String(cause)}`
                 startupLog.write({ kind: "warning", branch, scope: "local-branch-retirement", reason })
@@ -4747,16 +4749,26 @@ export async function coreQueueCommand(
                 const branches = new Set(
                   inventory.rows.flatMap((row) => (row.branch === undefined ? [] : [row.branch])),
                 )
+                const candidates = new Set([...branches, ...staleCloses.keys()])
                 const histories = await listChangeHistories(eventStore, declared.config.target.branch, {
-                  branches: [...branches],
+                  branches: [...candidates],
                 })
-                for (const branch of branches) {
+                for (const branch of candidates) {
                   try {
                     const error = histories.errors.get(branch)
                     if (error !== undefined) throw error
                     const defect = histories.invalid.get(branch)
                     if (defect !== undefined) throw new Error(`${defect.ref}@${defect.tip}: ${defect.error}`)
                     const history = histories.histories.get(branch)
+                    const stale = staleCloses.get(branch)
+                    if (stale !== undefined) {
+                      const deliveries = new Set(stale.map(({ mergedEvent }) => mergedEvent))
+                      if (!history?.events.some((event) => event.type === "merged" && deliveries.has(event.id))) {
+                        throw new Error("stale close retry has no matching native merge event")
+                      }
+                      retry.push(branch)
+                    }
+                    if (!branches.has(branch)) continue
                     if (history?.state.status !== "merged") continue
                     if (history.state.commit === undefined || history.state.tip === undefined) {
                       throw new Error("merged history has no exact submitted head and event tip")
@@ -4778,13 +4790,20 @@ export async function coreQueueCommand(
                 queue: targetLabel,
                 target: declared.oid,
                 base: declared.oid,
-                merged,
+                merged: [...new Set([...merged, ...retry])],
+                mergedEvents: merged,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
-                cleanup: async (merged) => {
+                cleanup: async (acted) => {
                   await cleanupAfterRound(
-                    { run: startupLog.id, log: startupLog.path, base: declared.oid, target: declared.oid, merged },
+                    {
+                      run: startupLog.id,
+                      log: startupLog.path,
+                      base: declared.oid,
+                      target: declared.oid,
+                      merged: acted.filter((branch) => merged.includes(branch)),
+                    },
                     declared,
                     () => {},
                   )
