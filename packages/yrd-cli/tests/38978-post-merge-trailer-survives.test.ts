@@ -25,7 +25,7 @@ afterEach(() => {
 const fakeProvider = join(import.meta.dirname, "support", "fake-issues-provider.ts")
 
 /** One queue on a bare remote, an author clone, and a provider that logs each close key. */
-const world = async () => {
+const world = async (declaration: Record<string, unknown> = {}) => {
   const root = mkdtempSync(join(tmpdir(), "yrd-38978-"))
   roots.push(root)
   const remote = join(root, "remote.git")
@@ -40,7 +40,7 @@ const world = async () => {
   await git(["config", "user.email", "provider@yrd.test"])
   await git(["config", "user.name", "fixture"])
   await git(["checkout", "--quiet", "-b", "main"])
-  writeFileSync(join(repo, ".yrd.yml"), JSON.stringify({}))
+  writeFileSync(join(repo, ".yrd.yml"), JSON.stringify(declaration))
   writeFileSync(
     join(repo, "issues.yml"),
     JSON.stringify({
@@ -213,6 +213,66 @@ it("records a bound issue as a merged event and never closes it", async () => {
   expect(closedKeys(closeCalls), "a binding never closes").toEqual([])
   expect(launches.map((launch) => launch.issue)).toContain("issue-bound")
   expect(launches.every((launch) => launch.opId.includes("superseded") === false)).toBe(true)
+}, 180_000)
+
+/**
+ * hh #39506: a queue that declares `event-actor` writes its merged event under that name, so "who wrote this" names
+ * the queue and not the supervisor that launched it.
+ */
+it("stamps the declared event actor on the merged event the round launches", async () => {
+  const { repo, workdir, git, queue } = await world({ "event-actor": "yrd" })
+  const launches: IssueEventLaunchInput[] = []
+  const capture = (input: IssueEventLaunchInput): IssueEventLaunch => {
+    launches.push(input)
+    return { launched: true, log: `${input.workdir}/logs/issue-events/${input.opId}.log` }
+  }
+  await queue("task/actor")
+  writeFileSync(join(repo, "actor.txt"), "a change whose merge event names the queue\n")
+  await git(["add", "actor.txt"])
+  await git(["commit", "--quiet", "-m", "docs: work bound to an issue, and no trailer"])
+  await submit(git, "origin", {
+    branch: "task/actor",
+    submitter: "fixture",
+    issue: "issue-actor",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+
+  const stop = new AbortController()
+  const merged: string[] = []
+  const diagnostics: string[] = []
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          cwd: repo,
+          stdout: (line) => diagnostics.push(line),
+          stderr: (line) => diagnostics.push(line),
+          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+        },
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async (outcome) => {
+            merged.push(...outcome.merged)
+            if (!merged.includes("task/actor")) return
+            await vi.waitFor(() => expect(launches.length).toBeGreaterThan(0), { timeout: 20000 })
+            stop.abort()
+          },
+        },
+        { workdir, json: true, launchEvent: capture, projectRoot: repo },
+      ),
+      diagnostics.join(" "),
+    ).toBe(0)
+  } finally {
+    stop.abort()
+  }
+
+  const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor")
+  expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
+  expect(mergedEvent?.actor).toBe("yrd")
 }, 180_000)
 
 /**

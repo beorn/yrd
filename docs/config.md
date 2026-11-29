@@ -29,6 +29,7 @@ notify: # the same shape as checks: a name, when it runs, what runs
       run: bun tools/notify.ts --to ops
 health:
   stallAfter: 45m # waiting changes with none judged for this long is a stalled line; at least 10m
+event-actor: yrd # the name the queue's own km events (merged, and a superseded trailer's) are written under
 ```
 
 Rules about the file itself:
@@ -36,6 +37,7 @@ Rules about the file itself:
 - Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse.
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
+- `event-actor:` names the queue itself on the events its own work writes. Yrd writes them through `km`, which takes an event's actor from the git author of the writing process; a launcher that hands the queue its supervisor's identity (ahpd's process-compose hands `ahpd-codex-trial-services`) would otherwise make every merged event read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name with the launcher's habitat domain kept, and submit-time events still name the seat that submitted.
 - `issuesProvider` (both `read` and `update`) was retired in #29630. A declaration that still carries it is read with the key ignored, so past declarations stay readable, and the declaration in force says so on stderr. Issue display reads `issues.yml`'s `view`, and Yrd's post-merge closer closes the issues a merge's `Closes:`/`Fixes:`/`Resolves:` trailers name through `issues.yml` at `--project-root`.
 
 An `event` entry in `issues.yml` can include `<submitter>` as one argv element. The value is JSON. On submit it carries the selected `name` and a `source` of `explicit` or `default`. When an explicit name differs from the configured default, `launchIdentity` carries the default name. An event without submitter provenance supplies `null`. The tracker controls what its declared command does with that data.
