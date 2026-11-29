@@ -169,10 +169,12 @@ type Context = Readonly<{
   remote?: string
   /**
    * This round's `event-actor` (hh #39534): the declaration the round merged against, which can differ from the one
-   * the queue read at its start. Undefined falls back to the worker's own option, so a queue that started before the
-   * key was declared still names itself once a round carries it.
+   * the queue read at its start. A name is that declaration's value; `null` means the declaration was read and names
+   * no `event-actor`, so the writer's default actor stands and withdrawing the key takes effect on the next round.
+   * Undefined means this round read no declaration at all (a startup-recovery nudge), so the queue's own start-time
+   * value keeps naming its writes. The two absences are distinct on purpose: a bare `undefined` cannot say which.
    */
-  eventActor?: string
+  eventActor?: string | null
 }>
 
 type IssueDiagnostic = Readonly<{
@@ -1360,6 +1362,12 @@ export function createPostMerge<C extends Context>(
     context.mergedEvents === undefined
       ? context.merged
       : context.mergedEvents.filter((branch) => context.merged.includes(branch))
+  /**
+   * The actor this round's writes carry (hh #39534): the round's declaration when it was read — `null` there meaning
+   * it names no key — and the queue's start-time value only for a round that read no declaration at all.
+   */
+  const actorOf = (context: C): string | undefined =>
+    context.eventActor === undefined ? options.eventActor : (context.eventActor ?? undefined)
   const coalesce = (previous: C | undefined, context: C): C =>
     previous === undefined
       ? context
@@ -1455,7 +1463,7 @@ export function createPostMerge<C extends Context>(
       return { actions: [], failed: false }
     }
     try {
-      const eventActor = context.eventActor ?? options.eventActor
+      const eventActor = actorOf(context)
       const actions = await recordMergedEvents({
         branches,
         queue: queueBranch,
@@ -1521,7 +1529,7 @@ export function createPostMerge<C extends Context>(
         context.projectRoot !== undefined &&
         context.queueBranch !== undefined
       ) {
-        const eventActor = context.eventActor ?? options.eventActor
+        const eventActor = actorOf(context)
         const closed = await closeMergedIssues({
           branches: context.merged,
           staleCloses: context.staleCloses?.filter(({ branch }) => !eventBranches(context).includes(branch)),
@@ -1679,13 +1687,18 @@ export function createPostMerge<C extends Context>(
   }
   const nudge = (context: C): void => {
     if (closing) return
-    // hh #39534: a declaration can gain `event-actor` while the queue runs; say so once per change, so a config move
-    // shows in the service log instead of only in the actor of an event nobody reads until something looks wrong.
-    if (context.eventActor !== undefined && context.eventActor !== options.eventActor) {
+    // hh #39534: a declaration can gain or lose `event-actor` while the queue runs; say so per change, so a config
+    // move shows in the service log instead of only in the actor of an event nobody reads until something looks wrong.
+    const roundActor = actorOf(context)
+    if (context.eventActor !== undefined && roundActor !== options.eventActor) {
       options.report(
-        `post-merge: this round's declaration names event-actor ${JSON.stringify(context.eventActor)}; the queue ` +
-          `started with ${options.eventActor === undefined ? "none" : JSON.stringify(options.eventActor)}, so this ` +
-          `round's writes use the declared name`,
+        `post-merge: this round's ${
+          context.eventActor === null
+            ? "declaration has no event-actor"
+            : `declaration names event-actor ${JSON.stringify(context.eventActor)}`
+        }; the queue started with ${
+          options.eventActor === undefined ? "none" : JSON.stringify(options.eventActor)
+        }, so this round's writes ${roundActor === undefined ? "use the default actor" : "use the declared name"}`,
       )
     }
     for (const branch of context.merged) {

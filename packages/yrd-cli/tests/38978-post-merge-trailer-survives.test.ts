@@ -13,9 +13,10 @@ import { join } from "node:path"
 import { afterEach, expect, it, vi } from "vitest"
 import { safeRemoveSync } from "removely"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
+import { createPostMerge } from "../src/post-merge.ts"
 import type { IssueEventLaunch, IssueEventLaunchInput } from "../src/issue-event-edge.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { createEventStore, createEventQueue, readConfig, submit } from "@yrd/queue-core"
+import { createEventStore, createEventQueue, readConfig, readStatus, submit } from "@yrd/queue-core"
 
 const roots: string[] = []
 afterEach(() => {
@@ -72,7 +73,7 @@ const world = async (declaration: Record<string, unknown> = {}) => {
     await git(["checkout", "--quiet", "-b", branch, "origin/main"])
     return branch
   }
-  return { root, repo, workdir, git, closeCalls, queue, store }
+  return { root, repo, workdir, git, closeCalls, queue, store, target }
 }
 
 const closedKeys = (path: string): string[] =>
@@ -357,10 +358,11 @@ it("names the queue when the declaration gains event-actor under a running queue
 }, 180_000)
 
 /**
- * hh #39534 (@cto 65fb5cca): a round that names no actor — the declaration lost the key, or a recovery nudge carries
- * no declaration of its own — keeps the worker's own value rather than falling back to the supervisor identity.
+ * hh #39534 (@cto 50197689): a round whose declaration lost the key carries the writer's default actor again — the
+ * withdrawn key takes effect on the next merge — and the service log says so, since the actor alone never explains a
+ * config move.
  */
-it("keeps the queue's starting event-actor for a round that names none", async () => {
+it("withdraws the queue's event-actor when the declaration drops the key under a running queue", async () => {
   const { repo, workdir, git, queue } = await world({ "event-actor": "yrd" })
   const launches: IssueEventLaunchInput[] = []
   const capture = (input: IssueEventLaunchInput): IssueEventLaunch => {
@@ -427,7 +429,105 @@ it("keeps the queue's starting event-actor for a round that names none", async (
 
   const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor-kept")
   expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
-  expect(mergedEvent?.actor, "no round value keeps the worker's own").toBe("yrd")
+  expect(mergedEvent?.actor, "the withdrawn declaration writes under the default actor").toBeUndefined()
+  expect(diagnostics.join(" ")).toContain(
+    "post-merge: this round's declaration has no event-actor; the queue started with \"yrd\"",
+  )
+}, 180_000)
+
+/**
+ * hh #39534 (@cto 50197689): the other absence — a nudge that read no declaration at all, the startup-recovery shape
+ * — keeps the queue's start-time actor. `null` says the round's declaration named no key; only `undefined` falls back.
+ */
+it("keeps the queue's starting event-actor for a nudge that read no declaration", async () => {
+  const { repo, workdir, git, queue, store } = await world({ "event-actor": "yrd" })
+  await queue("task/actor-recover")
+  writeFileSync(join(repo, "recover.txt"), "a change whose nudge carries no declaration of its own\n")
+  await git(["add", "recover.txt"])
+  await git(["commit", "--quiet", "-m", "docs: work bound to an issue, and no trailer"])
+  await submit(git, "origin", {
+    branch: "task/actor-recover",
+    submitter: "fixture",
+    issue: "issue-actor-recover",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+  const launches: IssueEventLaunchInput[] = []
+  // The round merges the change but its event child is never started, so the branch stays owed with a merged history:
+  // the startup-recovery shape, a nudge whose round read no declaration of its own.
+  const refusing = (input: IssueEventLaunchInput): IssueEventLaunch => {
+    launches.push(input)
+    return { launched: false, why: "fixture: the event child was not started" }
+  }
+  const stop = new AbortController()
+  const bases: string[] = []
+  const diagnostics: string[] = []
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          cwd: repo,
+          stdout: (line) => diagnostics.push(line),
+          stderr: (line) => diagnostics.push(line),
+          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+        },
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async (outcome) => {
+            if (!outcome.merged.includes("task/actor-recover")) return
+            bases.push(outcome.base)
+            stop.abort()
+          },
+        },
+        { workdir, json: true, launchEvent: refusing, projectRoot: repo },
+      ),
+      diagnostics.join(" "),
+    ).toBe(0)
+  } finally {
+    stop.abort()
+  }
+  expect((await readStatus(store, "main", "task/actor-recover")).merge).toBeDefined()
+  launches.length = 0
+  diagnostics.length = 0
+  await git(["fetch", "--quiet", "origin"])
+  const mergeSha = (await git(["rev-parse", "origin/main"])).trim()
+  const runner = createPostMerge({
+    workdir,
+    cwd: repo,
+    git,
+    store,
+    // The queue started with this key declared: it is what a round that read no declaration falls back to.
+    eventActor: "yrd",
+    launchEvent: (input) => {
+      launches.push(input)
+      return { launched: true, log: `${input.workdir}/logs/issue-events/${input.opId}.log` }
+    },
+    cleanup: async () => {},
+    report: (message) => diagnostics.push(message),
+  })
+  runner.nudge({
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "origin#main",
+    target: mergeSha,
+    base: bases[0] ?? mergeSha,
+    merged: ["task/actor-recover"],
+    projectRoot: repo,
+    queueBranch: "main",
+    remote: "origin",
+  })
+  await runner[Symbol.asyncDispose]()
+  const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor-recover")
+  expect(
+    mergedEvent,
+    launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ") + " | " + diagnostics.join(" "),
+  ).toBeDefined()
+  expect(mergedEvent?.actor, "a round that read no declaration keeps the queue's own").toBe("yrd")
+  expect(diagnostics.join(" "), "no declaration to differ from: nothing to report").not.toContain("event-actor")
 }, 180_000)
 
 /**
