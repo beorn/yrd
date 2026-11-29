@@ -119,6 +119,7 @@ type Context = Readonly<{
   merged: readonly string[]
   /** Startup can recover closes for landings whose merged events belong to an earlier attempt. */
   mergedEvents?: readonly string[]
+  staleCloses?: readonly StaleClose[]
   projectRoot?: string
   queueBranch?: string
   /** The target's remote name; the `merged` item event names the repository by its URL. */
@@ -132,6 +133,8 @@ type IssueDiagnostic = Readonly<{
   providerId: string
   diagnostic: string
 }>
+
+type StaleClose = Pick<IssueDiagnostic, "branch" | "mergedEvent" | "providerId">
 
 type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
   (
@@ -478,6 +481,7 @@ async function* componentClosingReferences(
 async function closeMergedIssues(
   input: Readonly<{
     branches: readonly string[]
+    staleCloses?: readonly StaleClose[]
     queue: string
     store: QueueLocation
     git: GitRunner
@@ -508,6 +512,7 @@ async function closeMergedIssues(
   let eventUrlUnreadable: string | undefined
   // Whether each landing's own declaration carries the `event` verb, read once per merge.
   const eventDeclared = new Map<string, boolean>()
+  const staleByBranch = Map.groupBy(input.staleCloses ?? [], ({ branch }) => branch)
 
   for (const branch of new Set(input.branches)) {
     if (input.stop?.aborted) return { outcomes, queue: completed }
@@ -516,6 +521,7 @@ async function closeMergedIssues(
       const history = reading.history
       if (history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
       const segments = enumerateChangeSegments(history.events, reading.ref, input.store.repo)
+      const staleByEvent = Map.groupBy(staleByBranch.get(branch) ?? [], ({ mergedEvent }) => mergedEvent)
       for (const segment of segments) {
         if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
         const mergedEvent = segment.events.findLast((event) => event.type === "merged")
@@ -523,6 +529,9 @@ async function closeMergedIssues(
         if (mergedEvent === undefined || mergeSha === undefined) {
           throw new Error(`${branch}: merged segment ${segment.opened} has no actual merged event or merge SHA`)
         }
+        const selected = new Set(staleByEvent.get(mergedEvent.id)?.map(({ providerId }) => providerId))
+        const scoped = staleByEvent.size > 0
+        if (scoped && selected.size === 0) continue
         try {
           const observed = trailer(mergedEvent, "Reason") === `observed on target at ${mergeSha}`
           if (observed && !(await isAncestor(input.git, segment.head, mergeSha))) {
@@ -639,6 +648,7 @@ async function closeMergedIssues(
                 ? undefined
                 : { base, landing, superseding: survival.superseding, why: survival.why })
             if (superseded !== undefined) {
+              if (scoped) continue
               const tookBack =
                 superseded.why === "landing-empty"
                   ? "the landing itself changed nothing"
@@ -775,9 +785,13 @@ async function closeMergedIssues(
             })
             let keysClosed = true
             let declaration: Readonly<{ repository: string; commit: string }> | undefined
+            const recovered = new Map<string, string>()
+            let selectedHere = false
             for (const key of keys) {
               // km's operation id stays per key, so a provider replay inside its window is still one close.
               const providerId = issueProviderId(mergeSha, "close", "completed", key)
+              const retry = selected.has(providerId)
+              selectedHere ||= retry
               const earlier = closedKeys.get(providerId)
               if (earlier !== undefined) {
                 if (!earlier) keysClosed = false
@@ -793,7 +807,13 @@ async function closeMergedIssues(
                   )
                 }
                 closedKeys.set(providerId, true)
-                outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+                if (!scoped || retry) {
+                  outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+                }
+                continue
+              }
+              if (scoped && !retry) {
+                keysClosed = false
                 continue
               }
               const closed = await runIssuesVerb({
@@ -837,9 +857,12 @@ async function closeMergedIssues(
                     noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
                   })
                   if (settled.ok) {
-                    closedKeys.set(providerId, true)
                     declaration = settled.envelope.declaration
-                    outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+                    if (scoped) recovered.set(providerId, key)
+                    else {
+                      closedKeys.set(providerId, true)
+                      outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+                    }
                     continue
                   }
                   // The retry's own failure is part of this attempt's evidence: the first refusal alone cannot say
@@ -860,62 +883,73 @@ async function closeMergedIssues(
                 input.report(`issuesProvider.close ${JSON.stringify(key)} failed for ${branch}@${mergeSha}: ${failure}`)
                 continue
               }
-              closedKeys.set(providerId, true)
               declaration = closed.envelope.declaration
-              outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+              if (scoped) recovered.set(providerId, key)
+              else {
+                closedKeys.set(providerId, true)
+                outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+              }
             }
-            // A key that failed leaves the trailer unanswered, so the retry resolves and closes it again.
-            if (!keysClosed) continue
-            try {
-              const declarationBlob =
-                declaration === undefined
-                  ? pinnedBlob
-                  : (
-                      await input.git.at(declaration.repository)(["rev-parse", `${declaration.commit}:issues.yml`])
-                    ).trim()
-              if (declarationBlob === "") throw new Error(`issues.yml blob is unreadable at ${declaration?.commit}`)
-              const issueEffect: AppliedIssueEffect = {
-                kind: "issue-effect-v1",
-                mergedEvent: mergedEvent.id,
-                mergeSha,
-                mergeCommitterTime: committerTime,
-                verb: "close",
-                semanticEnding: "completed",
-                issueKey: keys.join(" "),
-                trailer: reference.value,
-                providerId: trailerId,
-                declaration: { path: "issues.yml", blob: declarationBlob },
-              }
+            // A trailer effect requires proof for every key. Scoped recovery can still prove each close it applied.
+            if (scoped && !selectedHere) continue
+            const effects: Array<{ providerId: string; issueKey: string; trailer?: string }> = [
+              ...[...recovered].map(([providerId, issueKey]) => ({ providerId, issueKey })),
+              { providerId: trailerId, issueKey: keys.join(" "), trailer: reference.value },
+            ]
+            for (const effect of effects) {
+              const { providerId } = effect
+              if (effect.trailer !== undefined && !keysClosed) continue
               try {
-                await writeQueueEvent(input.store, input.queue, {
-                  type: "notified",
-                  at: new Date(),
-                  by: "yrd-run",
-                  issueEffect,
+                const declarationBlob =
+                  declaration === undefined
+                    ? pinnedBlob
+                    : (
+                        await input.git.at(declaration.repository)(["rev-parse", `${declaration.commit}:issues.yml`])
+                      ).trim()
+                if (declarationBlob === "") throw new Error(`issues.yml blob is unreadable at ${declaration?.commit}`)
+                const issueEffect: AppliedIssueEffect = {
+                  kind: "issue-effect-v1",
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  mergeCommitterTime: committerTime,
+                  verb: "close",
+                  semanticEnding: "completed",
+                  ...effect,
+                  declaration: { path: "issues.yml", blob: declarationBlob },
+                }
+                try {
+                  await writeQueueEvent(input.store, input.queue, {
+                    type: "notified",
+                    at: new Date(),
+                    by: "yrd-run",
+                    issueEffect,
+                  })
+                } catch (error) {
+                  // A rival append or lost publication reply can already have fulfilled this identity.
+                  completed = await readEventQueue(input.store, input.queue, { knownQueue: completed })
+                  if (completed.issueEffects[providerId] === undefined) throw error
+                }
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId,
+                  status: "fulfilled",
                 })
+                if (effect.trailer === undefined) closedKeys.set(providerId, true)
               } catch (error) {
-                // A rival append or lost publication reply can already have fulfilled this identity.
-                completed = await readEventQueue(input.store, input.queue, { knownQueue: completed })
-                if (completed.issueEffects[trailerId] === undefined) throw error
+                keysClosed = false
+                const diagnostic = `provider succeeded but applied effect could not be recorded: ${String(error)}`
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId,
+                  status: "record-failed",
+                  diagnostic,
+                })
+                input.report(`${branch}@${mergeSha}: ${diagnostic}`)
               }
-              outcomes.push({
-                branch,
-                mergedEvent: mergedEvent.id,
-                mergeSha,
-                providerId: trailerId,
-                status: "fulfilled",
-              })
-            } catch (error) {
-              const diagnostic = `provider succeeded but applied effect could not be recorded: ${String(error)}`
-              outcomes.push({
-                branch,
-                mergedEvent: mergedEvent.id,
-                mergeSha,
-                providerId: trailerId,
-                status: "record-failed",
-                diagnostic,
-              })
-              input.report(`${branch}@${mergeSha}: ${diagnostic}`)
             }
           }
           if (input.stop?.aborted) return { outcomes, queue: completed }
@@ -1190,12 +1224,12 @@ export function createPostMerge<C extends Context>(
   })
   // Called only after this service has acquired its existing queue ownership.
   // Attempts locate stale close candidates. The queue still proves each delivery and its closing intent.
-  const recover = (): readonly Pick<IssueDiagnostic, "branch" | "mergedEvent">[] => {
+  const recover = (): readonly StaleClose[] => {
     let previousNames: string[] = []
     evidence(directory, () => {
       previousNames = readdirSync(directory).sort()
     })
-    const stale = new Map<string, Pick<IssueDiagnostic, "branch" | "mergedEvent">>()
+    const stale = new Map<string, StaleClose>()
     for (const name of previousNames) {
       if (!name.endsWith(".json")) continue
       const path = join(directory, name)
@@ -1214,8 +1248,12 @@ export function createPostMerge<C extends Context>(
             action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
             HOST_IDENTITY_STALE_DIAGNOSTIC.test(action.diagnostic)
           ) {
-            stale.set(identity, { branch: action.branch, mergedEvent: action.mergedEvent })
-          } else {
+            stale.set(identity, {
+              branch: action.branch,
+              mergedEvent: action.mergedEvent,
+              providerId: action.providerId,
+            })
+          } else if (action.status !== "record-failed") {
             stale.delete(identity)
           }
         }
@@ -1252,6 +1290,10 @@ export function createPostMerge<C extends Context>(
           ...context,
           merged: [...new Set([...previous.merged, ...context.merged])],
           mergedEvents: [...new Set([...eventBranches(previous), ...eventBranches(context)])],
+          staleCloses: [
+            ...(previous.staleCloses ?? []).filter(({ branch }) => previous.merged.includes(branch)),
+            ...(context.staleCloses ?? []).filter(({ branch }) => context.merged.includes(branch)),
+          ],
         }
   // The existing service stays resident: keep only its last validated snapshot across sequential attempts.
   let completedQueue: Readonly<{ branch: string; value: EventQueue }> | undefined
@@ -1402,6 +1444,7 @@ export function createPostMerge<C extends Context>(
       ) {
         const closed = await closeMergedIssues({
           branches: context.merged,
+          staleCloses: context.staleCloses?.filter(({ branch }) => !eventBranches(context).includes(branch)),
           queue: context.queueBranch,
           store: options.store,
           git: options.git,

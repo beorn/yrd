@@ -1786,7 +1786,10 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     }
     expect(existsSync(ordinaryRetry), "a stale close cannot authorize replay of its neighbor").toBe(false)
     const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
-    expect(effects).toEqual([expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed" })])
+    expect(effects.filter(({ trailer }) => trailer === undefined)).toEqual([
+      expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed", providerId: id }),
+    ])
+    expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(ending === "neighbor" ? 0 : 1)
     expect(readFileSync(calls, "utf8")).toBe(closeRecord)
     const remaining = readPostMergeIssueDiagnostics(workdir)
     if (ending === "orphaned") {
@@ -1811,7 +1814,6 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
         expect(reports.join("")).toContain(`${JSON.stringify(invalid)} merged event ${JSON.stringify(badEvent)}`)
       }
     } else if (ending === "neighbor") {
-      expect(effects[0]?.providerId).toBe(id)
       expect(remaining).toEqual([
         expect.objectContaining({
           branch,
