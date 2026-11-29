@@ -13,6 +13,12 @@ const TARGET = { branch: "release/1.x", remote: "yrd" } as const
 const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: TARGET } as const
 
 describe("the queue declaration grammar", () => {
+  // hh #39506: the name the queue's own km events are written under, declared once and read by the round that runs it.
+  it("reads the identity its own events carry, and leaves it absent when the declaration names none", () => {
+    expect(parseConfig("event-actor: yrd\n", SOURCE).eventActor).toBe("yrd")
+    expect(parseConfig("{}\n", SOURCE).eventActor).toBeUndefined()
+  })
+
   it("reads a bounded pre-submit admission command", () => {
     expect(
       parseConfig("admission:\n  run: bun tools/yrd-admission.ts\n  timeoutMs: 15000\n", SOURCE).admission,
@@ -419,6 +425,13 @@ describe("the queue declaration grammar", () => {
 
   it.each([
     ["unknown top-level key", "setupp: bun install\n", /unknown key setupp .*known:/u],
+    [
+      "an event-actor with a second word",
+      "event-actor: 'yrd queue'\n",
+      /event-actor: must be one identity name/u,
+    ],
+    ["an empty event-actor", "event-actor: ''\n", /event-actor: must be one identity name/u],
+    ["a number event-actor", "event-actor: 7\n", /event-actor: must be one identity name/u],
     ["empty setup", "setup: ''\n", /setup: must be a non-empty string/u],
     ["retired workdir", "workdir: /var/tmp/yrd\n", /unknown key workdir .*git config yrd\.workdir/u],
     ["retired scratch", "scratch: /var/tmp/yrd\n", /unknown key scratch .*git config yrd\.workdir/u],

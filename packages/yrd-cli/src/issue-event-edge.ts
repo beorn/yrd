@@ -68,6 +68,12 @@ export type IssueEventLaunchInput = Readonly<{
   /** Where the queue keeps its log tree; this event's file is `<workdir>/logs/issue-events/<opId>.log`. */
   readonly workdir: string
   readonly env: NodeJS.ProcessEnv
+  /**
+   * The identity the queue's OWN work writes under (hh #39506). Absent, the child inherits the launcher's git
+   * author, so an ahpd process-compose child writes "who wrote this" as the supervising unit. Set by the queue's
+   * post-merge path from its declaration; submit-time events leave it out and keep the seat's own name.
+   */
+  readonly actor?: string
   /** Written by the child when the primary write fails; omitted, a failure reaches only the log. */
   readonly fallback?: IssueEventFallback
   /** Tests name the argv that re-enters this CLI; production derives it from how this process was started. */
@@ -123,7 +129,10 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
           input.declaration.target,
         ]),
   ]
-  const env = definedEnv(input.env)
+  const inherited = definedEnv(input.env)
+  const identity = input.actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, input.actor)
+  if ("why" in identity) return { launched: false, why: identity.why }
+  const env = identity.env
   const spawn =
     input.spawn ??
     ((command: readonly string[], options: Record<string, unknown>) => Bun.spawn([...command], options as never))
@@ -162,6 +171,38 @@ function selfInvocation(named: readonly string[] | undefined): string[] {
 
 function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
+}
+
+/**
+ * The queue's own work names the queue (hh #39506). ahpd's process-compose child carries the compose service's
+ * GIT_AUTHOR_* (`ahpd-codex-trial-services@main.hh.invalid`), so a queue-written km event reads "who wrote this" as
+ * the supervisor. The declared actor replaces the local part of all four git identity names and the domain is kept:
+ * it is the habitat's, not the supervisor's, and a launcher that carries no email leaves nothing to take it from —
+ * named as the refusal, never papered over with a default.
+ */
+function queueIdentityEnvironment(
+  env: Record<string, string>,
+  actor: string,
+): { env: Record<string, string> } | { why: string } {
+  const inherited = env.GIT_AUTHOR_EMAIL?.trim() ?? ""
+  const at = inherited.lastIndexOf("@")
+  if (at <= 0 || at === inherited.length - 1) {
+    return {
+      why: `event-actor ${JSON.stringify(actor)} needs the launcher's GIT_AUTHOR_EMAIL for its habitat domain, and this process carries ${
+        inherited === "" ? "none" : JSON.stringify(inherited)
+      }; the event was not launched`,
+    }
+  }
+  const email = `${actor}${inherited.slice(at)}`
+  return {
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: actor,
+      GIT_AUTHOR_EMAIL: email,
+      GIT_COMMITTER_NAME: actor,
+      GIT_COMMITTER_EMAIL: email,
+    },
+  }
 }
 
 function messageOf(error: unknown): string {

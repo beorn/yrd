@@ -189,6 +189,13 @@ export type QueueConfig = Readonly<{
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
   /**
+   * The identity the queue's OWN work writes km events under (hh #39506). Absent, the queue writes as whatever git
+   * author its launcher gave it — under ahpd's process-compose that is the supervising unit, so every merged event
+   * read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name, with the
+   * habitat domain of the launcher's email kept.
+   */
+  eventActor?: string
+  /**
    * How the service judges its own line (25669). `stallAfter` is how long waiting
    * changes may go without one being judged before health reads STALLED; the
    * default applies when the declaration names none, and `declared` says which
@@ -290,10 +297,12 @@ export function parseConfig(
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
+  const eventActor = readEventActor(declared["event-actor"])
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
     ...(queueRoot === undefined ? {} : { queueRoot }),
+    ...(eventActor === undefined ? {} : { eventActor }),
     blob,
     checks: readChecks(declared.checks),
     health: readHealth(declared.health),
@@ -584,6 +593,7 @@ const TOP_KEYS = [
   "derive",
   "derive-root-paths",
   "environments",
+  "event-actor",
   "health",
   "ignore",
   "setup",
@@ -605,6 +615,21 @@ function readAdmission(value: unknown): QueueConfig["admission"] {
     throw new Error(".yrd.yml admission.timeoutMs: must be a positive integer")
   }
   return { run: value.run, timeoutMs: value.timeoutMs as number }
+}
+
+/**
+ * `event-actor` (hh #39506): the name the queue's own km events are written under. One identity token — the same
+ * characters git records as an author name — so a value that would need quoting, or that carries a second word,
+ * refuses by name instead of reaching an event line.
+ */
+function readEventActor(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)) {
+    throw new Error(
+      `.yrd.yml event-actor: must be one identity name (a letter or digit, then letters, digits, dot, underscore or hyphen); received ${JSON.stringify(value)}`,
+    )
+  }
+  return value
 }
 
 function readEnvironments(value: unknown): QueueConfig["environments"] {

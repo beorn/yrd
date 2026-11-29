@@ -1752,6 +1752,7 @@ export async function coreQueueCommand(
           workdir,
           cwd: repo,
           env,
+          ...(config.eventActor === undefined ? {} : { eventActor: config.eventActor }),
           stop: postMergeSignal,
           git,
           store: eventStore,

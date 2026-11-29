@@ -537,6 +537,8 @@ async function closeMergedIssues(
     workdir: string
     cwd: string
     env?: NodeJS.ProcessEnv
+    /** The queue's own event identity (hh #39506), for the superseded-trailer event this path writes too. */
+    eventActor?: string
     report: (message: string) => void
     stop?: AbortSignal
     knownQueue?: EventQueue
@@ -742,6 +744,7 @@ async function closeMergedIssues(
                     cwd: input.cwd,
                     workdir: input.workdir,
                     env: input.env ?? process.env,
+                    ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
                   })
                   recorded = launch.launched ? launch.log : undefined
                   if (!launch.launched) {
@@ -1105,6 +1108,8 @@ async function recordMergedEvents(
     /** Where the queue keeps its log tree: each launched write's own log is `<workdir>/logs/issue-events/<id>.log`. */
     workdir: string
     env?: NodeJS.ProcessEnv
+    /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
+    eventActor?: string
     launchEvent: (input: IssueEventLaunchInput) => IssueEventLaunch
     report: (message: string) => void
     stop?: AbortSignal
@@ -1234,6 +1239,7 @@ async function recordMergedEvents(
         cwd: input.cwd,
         workdir: input.workdir,
         env: input.env ?? process.env,
+        ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
         fallback: { kind: "failed", text: `${branch} merged event for ${mergeSha} did not land` },
       })
       if (launched.launched) {
@@ -1257,6 +1263,8 @@ export function createPostMerge<C extends Context>(
     cwd: string
     env?: NodeJS.ProcessEnv
     stop?: AbortSignal
+    /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
+    eventActor?: string
     cleanup: (context: C) => Promise<void>
     report: (message: string) => void
     git?: GitRunner
@@ -1453,6 +1461,7 @@ export function createPostMerge<C extends Context>(
         cwd: options.cwd,
         workdir: options.workdir,
         env: options.env,
+        ...(options.eventActor === undefined ? {} : { eventActor: options.eventActor }),
         launchEvent: options.launchEvent ?? launchIssueEvent,
         report: options.report,
         stop: options.stop,
@@ -1516,6 +1525,7 @@ export function createPostMerge<C extends Context>(
           workdir: options.workdir,
           cwd: options.cwd,
           env: options.env,
+          ...(options.eventActor === undefined ? {} : { eventActor: options.eventActor }),
           report: options.report,
           stop: options.stop,
           knownQueue: completedQueue?.branch === context.queueBranch ? completedQueue.value : undefined,
