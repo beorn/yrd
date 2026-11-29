@@ -1734,14 +1734,15 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     const live = join(fixture, "live-provider")
     const failureText = join(fixture, "stale-refusal.txt")
     const ordinaryRetry = join(fixture, "ordinary-retry")
-    // The state guard nests its named cause between the operation/provenance and the user's retry instructions.
+    // The shape km's Tent resolver actually prints (2026-11-29): the shared HOST_IDENTITY_STALE code is absent and the
+    // failing check sits inside a sentence longer than the diagnostic bound, so the classification must not depend on
+    // the provider having printed the code (#39358).
     const refusal =
       "error: state-mutation-direct-unavailable operation=close; " +
       "the containing project requires its state server; km: REFUSED — preauthored managed bead state refuses a contradicted caller identity; " +
-      "caller=<contradicted> (identity token contradicted (instance-is-live): service launch proof: service-no-instance; " +
-      "HOST_IDENTITY_STALE: presented retired-launch@0; the live generation is not known to this reader; " +
-      "mint a child token for this run (ahpd secrets exec --child <name>)); rule=AGENTS.md; " +
-      "mint a child token for this run (ahpd secrets exec --child <name>); retrying on the same token cannot name a live generation; no changes made"
+      "caller=(contradicted) (identity token contradicted (instance-is-live): yrd launch retired-launch generation 0 is not the live instance; " +
+      "service launch proof: service-no-instance: no session or run of yrd is retired-launch@0); rule=AGENTS.md; " +
+      "retry the operation while the service or timer run is active so its identity token names the live instance; no changes made"
     writeFileSync(failureText, refusal + "\n")
     const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
       ...eventDeclared(join(fixture, "event-calls")),
