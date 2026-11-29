@@ -23,6 +23,19 @@ export {
 } from "./git-super.ts"
 
 export { pidPresence, processStartIdentity, type ProcessStartIdentity } from "./pid-identity.ts"
+export {
+  removeProcessGroupRecord,
+  sweepOrphanedProcessGroups,
+  writeProcessGroupRecord,
+  type GroupSweepOutcome,
+  type GroupSweepRow,
+  type ProcessGroupRecordRequest,
+} from "./group-record.ts"
+import {
+  removeProcessGroupRecord,
+  writeProcessGroupRecord,
+  type ProcessGroupRecordRequest,
+} from "./group-record.ts"
 export { describeRssAtKill, readRssAtKill, type RssAtKill } from "./rss-at-kill.ts"
 
 export type ProcessRequest = Readonly<{
@@ -64,6 +77,9 @@ export type ProcessRequest = Readonly<{
    * {@link DEFAULT_POST_EXIT_DRAIN_GRACE_MS}. */
   postExitDrainGraceMs?: number
   signal?: AbortSignal
+  /** Record this run's process group under a directory, so a later process can stop it if this one is SIGKILLed
+   * (#24052). Removed when the group settles; see {@link sweepOrphanedProcessGroups}. */
+  groupRecord?: ProcessGroupRecordRequest
 }>
 
 /**
@@ -504,6 +520,8 @@ export function createProcess(
       let cancelReap: (() => void) | undefined
       let cancelDrainGrace: (() => void) | undefined
       let untrackGroup: (() => void) | undefined
+      let groupRecordPath: string | undefined
+      let recordedPgid: number | undefined
       let closeExtraStdio: (() => void) | undefined
       // GIT CHATTER LIVES AT TRACE (plan of record, M2). One queue run spawns
       // ~200 git commands, and at DEBUG each one printed a finish line AND a
@@ -535,6 +553,20 @@ export function createProcess(
         // `finally`: between those two points an exit of THIS process would
         // otherwise strand the group.
         if (groupSettlement) untrackGroup = trackProcessGroup(child.pid)
+        // #24052: the exit sweep above never runs on SIGKILL, so a run that asks records its group on disk for the
+        // next process's sweep. A record that cannot be written is loud: that group could never be stopped later.
+        if (groupSettlement && request.groupRecord !== undefined) {
+          recordedPgid = child.pid
+          try {
+            groupRecordPath = writeProcessGroupRecord(request.groupRecord, child.pid)
+          } catch (error) {
+            log.warn?.(
+              `${commandText(argv)} could not record its process group ${String(child.pid)} in ` +
+                `${request.groupRecord.dir}; if this runner is SIGKILLed the group is not swept: ${String(error)}`,
+              { argv, pid: child.pid },
+            )
+          }
+        }
         let terminating = false
         let sweepFailure: string | undefined
         // 21012 S1 — settlement owns the FULL process tree. The default spawn
@@ -816,6 +848,17 @@ export function createProcess(
         cancelKill?.()
         cancelReap?.()
         untrackGroup?.()
+        // A group still live here outlived its run: its record stays, so a sweep stops it once this process is gone.
+        if (groupRecordPath !== undefined && recordedPgid !== undefined && !processGroupLive(recordedPgid)) {
+          try {
+            removeProcessGroupRecord(groupRecordPath)
+          } catch (error) {
+            log.warn?.(`${commandText(argv)} could not remove its process-group record ${groupRecordPath}`, {
+              argv,
+              error: String(error),
+            })
+          }
+        }
         await runScope[Symbol.asyncDispose]()
       }
     },
