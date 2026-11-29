@@ -167,7 +167,12 @@ export async function sweepOrphanedProcessGroups(
   const presence = deps.presence ?? pidPresence
   const groupLive = deps.groupLive ?? liveGroup
   const signal = deps.signal ?? ((pgid, sig) => process.kill(-pgid, sig))
-  const sleep = deps.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const sleep =
+    deps.sleep ??
+    ((ms) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms)
+      }))
   const graceMs = deps.graceMs ?? 5_000
   const signalled: Array<GroupSweepRow & Readonly<{ signal: "SIGTERM" | "SIGKILL" }>> = []
   const dropped: GroupSweepRow[] = []

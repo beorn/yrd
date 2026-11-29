@@ -907,7 +907,8 @@ export async function eventQueueRun(
     const unreadable = (branch: string, run: string | undefined, why: string): void => {
       log.write({ kind: "warning", subject: "orphan-check-unreadable", branch, round: run ?? "none", reason: why })
     }
-    for (const [branch, change] of [...changes]) {
+    // A snapshot: the loop sets entries of the map it walks.
+    for (const [branch, change] of Array.from(changes)) {
       if (change.status !== "merging") continue
       const run = change.run
       if (run === undefined) {
