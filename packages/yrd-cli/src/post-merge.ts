@@ -22,7 +22,7 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import { runIssuesVerb } from "./issues/run.ts"
+import { HOST_IDENTITY_STALE_DIAGNOSTIC, runIssuesVerb } from "./issues/run.ts"
 import {
   issueEventOperationId,
   issueEventSource,
@@ -1212,7 +1212,7 @@ export function createPostMerge<C extends Context>(
           if (
             action.status === "failed" &&
             action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
-            /\bHOST_IDENTITY_STALE:/u.test(action.diagnostic)
+            HOST_IDENTITY_STALE_DIAGNOSTIC.test(action.diagnostic)
           ) {
             stale.set(identity, { branch: action.branch, mergedEvent: action.mergedEvent })
           } else {
