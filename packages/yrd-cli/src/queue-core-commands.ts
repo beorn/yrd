@@ -1781,6 +1781,8 @@ export async function coreQueueCommand(
             projectRoot?: string
             queueBranch: string
             remote: string
+            /** hh #39534: the round's declaration value, `null` when it names none; absent when none was read. */
+            eventActor?: string | null
             cleanup: (merged: readonly string[]) => Promise<void>
           }) => context.cleanup(context.merged),
         })
@@ -2162,6 +2164,9 @@ export async function coreQueueCommand(
             target: outcome.target,
             base: outcome.base,
             merged: outcome.merged,
+            // hh #39534: the round's declaration was read here, so its absent key is `null` — the default actor —
+            // never `undefined`, which would say this round read no declaration and fall back to the queue's start.
+            eventActor: declared.config.eventActor ?? null,
             ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
             queueBranch: config.target.branch,
             remote: config.target.remote,
@@ -4815,6 +4820,7 @@ export async function coreQueueCommand(
                 merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
                 mergedEvents: merged,
                 staleCloses: retry,
+                eventActor: declared.config.eventActor ?? null,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
