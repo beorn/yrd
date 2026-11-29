@@ -2001,6 +2001,12 @@ function buildProgram(
       (value: string, previous: string[]) => [...previous, value],
       [],
     )
+    .option(
+      "--borrower-namespace <path>",
+      "additional borrower proof root outside the .retired ageing scope; repeat for each root",
+      (value: string, previous: string[]) => [...previous, value],
+      [],
+    )
     .option("--artifact-dir <directory>", "external caller-owned directory for retirement evidence")
     .option(
       "--chunk-size <count>",
