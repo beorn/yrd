@@ -145,6 +145,7 @@ const RAIL_LOOKUP_COUNTERS = /^lookup-substeps\s/u
 
 /** The most a one-line provider diagnostic keeps; a longer line keeps BOTH ends, so its deciding tail survives. */
 const DIAGNOSTIC_BOUND = 300
+export const HOST_IDENTITY_STALE_DIAGNOSTIC = /\bHOST_IDENTITY_STALE:/u
 
 /**
  * One provider line as one bounded field (#39306). Head-only truncation dropped exactly what a reader needs — km's
@@ -155,9 +156,16 @@ const DIAGNOSTIC_BOUND = 300
 function boundedDiagnostic(line: string): string {
   const collapsed = line.replace(/\s+/gu, " ")
   if (collapsed.length <= DIAGNOSTIC_BOUND) return collapsed
-  const head = Math.ceil((DIAGNOSTIC_BOUND - 1) / 2)
-  const tail = DIAGNOSTIC_BOUND - 1 - head
-  return `${collapsed.slice(0, head)}…${collapsed.slice(-tail)}`
+  const excerpt = (budget: number): string => {
+    const head = Math.ceil((budget - 1) / 2)
+    const tail = budget - 1 - head
+    return `${collapsed.slice(0, head)}…${collapsed.slice(-tail)}`
+  }
+  const preview = excerpt(DIAGNOSTIC_BOUND)
+  // The state provider can place its recovery code in the middle of a longer refusal.
+  const marker = collapsed.match(HOST_IDENTITY_STALE_DIAGNOSTIC)?.[0]
+  if (marker === undefined || HOST_IDENTITY_STALE_DIAGNOSTIC.test(preview)) return preview
+  return `${marker} ${excerpt(DIAGNOSTIC_BOUND - marker.length - 1)}`
 }
 
 function providerDiagnostic(stderr: string): string | undefined {
