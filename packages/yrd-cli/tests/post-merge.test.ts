@@ -1651,13 +1651,14 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
 })
 
 /** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
-it.each(["pending", "applied", "orphaned"] as const)(
+it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
   "retries a stale merge close when a fresh queue runner starts (%s)",
   async (ending) => {
     const provider = join(import.meta.dirname, "support", "fake-issues-provider.ts")
     const fixture = world()
     const live = join(fixture, "live-provider")
     const failureText = join(fixture, "stale-refusal.txt")
+    const ordinaryRetry = join(fixture, "ordinary-retry")
     // The state guard nests its named cause between the operation/provenance and the user's retry instructions.
     const refusal =
       "error: state-mutation-direct-unavailable operation=close; " +
@@ -1669,11 +1670,13 @@ it.each(["pending", "applied", "orphaned"] as const)(
     writeFileSync(failureText, refusal + "\n")
     const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
       ...eventDeclared(join(fixture, "event-calls")),
-      resolve: [process.execPath, provider, "resolve", "<raw>"],
+      resolve: [process.execPath, provider, "resolve", "<raw>", ...(ending === "neighbor" ? ["issue-ordinary"] : [])],
       close: [
         "sh",
         "-c",
-        'if ! test -f "$4"; then cat "$6" >&2; exit 1; fi; ' +
+        'if test "$1" = issue-ordinary; then if test -f "$4"; then printf "%s\\n" "$3" >> "$7"; fi; ' +
+          'printf "%s\\n" "error: ordinary provider refusal" >&2; exit 1; fi; ' +
+          'if ! test -f "$4"; then cat "$6" >&2; exit 1; fi; ' +
           'if test -f "$5"; then test "$(cat "$5")" = "$(printf "%s\\t%s\\t%s" "$1" "$2" "$3")" || exit 2; ' +
           'printf \'{"noChange":true}\\n\'; else printf "%s\\t%s\\t%s\\n" "$1" "$2" "$3" >> "$5"; ' +
           "printf '{\"applied\":true}\\n'; fi",
@@ -1684,6 +1687,7 @@ it.each(["pending", "applied", "orphaned"] as const)(
         live,
         providerCalls,
         failureText,
+        ordinaryRetry,
       ],
     }))
     const branch = "task/stale-close"
@@ -1780,6 +1784,7 @@ it.each(["pending", "applied", "orphaned"] as const)(
     } finally {
       stop.abort()
     }
+    expect(existsSync(ordinaryRetry), "a stale close cannot authorize replay of its neighbor").toBe(false)
     const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
     expect(effects).toEqual([expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed" })])
     expect(readFileSync(calls, "utf8")).toBe(closeRecord)
@@ -1805,6 +1810,15 @@ it.each(["pending", "applied", "orphaned"] as const)(
         )
         expect(reports.join("")).toContain(`${JSON.stringify(invalid)} merged event ${JSON.stringify(badEvent)}`)
       }
+    } else if (ending === "neighbor") {
+      expect(effects[0]?.providerId).toBe(id)
+      expect(remaining).toEqual([
+        expect.objectContaining({
+          branch,
+          providerId: issueProviderId(merged.merge, "close", "completed", "issue-ordinary"),
+          diagnostic: expect.stringContaining("ordinary provider refusal"),
+        }),
+      ])
     } else {
       expect(remaining).toEqual([])
     }
