@@ -353,7 +353,7 @@ it("names the queue when the declaration gains event-actor under a running queue
   expect(mergedEvent?.actor, "the round's declaration is what names the write").toBe("yrd")
   // The change shows in the service log, not only in the event's actor (@cto 65fb5cca).
   expect(diagnostics.join(" ")).toContain(
-    "post-merge: this round's declaration names event-actor \"yrd\"; the queue started with none",
+    'post-merge: this round\'s declaration names event-actor "yrd"; the queue started with none',
   )
 }, 180_000)
 
@@ -431,7 +431,7 @@ it("withdraws the queue's event-actor when the declaration drops the key under a
   expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
   expect(mergedEvent?.actor, "the withdrawn declaration writes under the default actor").toBeUndefined()
   expect(diagnostics.join(" ")).toContain(
-    "post-merge: this round's declaration has no event-actor; the queue started with \"yrd\"",
+    'post-merge: this round\'s declaration has no event-actor; the queue started with "yrd"',
   )
 }, 180_000)
 
