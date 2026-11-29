@@ -1047,6 +1047,12 @@ it.each(["snapshot", "shared", "advanced", "unsealed", "unreadable"] as const)(
       })
       expect(closed.stderr()).toContain("retirement incomplete; inspect ref and custody")
       expect(closed.stderr()).toContain("root-owned component store kept: no sealed proof")
+      // 39471: the refusal names the checkout and the landed tip it kept, the component store on disk, and the
+      // command that writes the proof the close looked for and did not get.
+      expect(release).toMatchObject({
+        reasons: [expect.stringContaining(`no sealed proof for ${author}@${rootTip} (store ${componentStore})`)],
+      })
+      expect(release).toMatchObject({ reasons: [expect.stringContaining("git super worktree remove")] })
     } else {
       const exit =
         mode === "advanced"

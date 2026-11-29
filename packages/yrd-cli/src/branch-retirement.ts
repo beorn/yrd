@@ -2669,7 +2669,13 @@ export async function retireMergedComponentAuthors(
         !isAbsolute(inside)
       ) {
         const proof = input.proofs?.find((candidate) => resolve(candidate.path) === resolve(author.rootCheckout))
-        if (proof === undefined) throw new Error("root-owned component store kept: no sealed proof")
+        // 39471: the refusal names what it kept and where, and the command that writes the proof it looked for; a
+        // bare "no sealed proof" left the caller unable to tell which store, checkout or tip the close preserved.
+        if (proof === undefined) {
+          throw new Error(
+            `root-owned component store kept: no sealed proof for ${author.rootCheckout}@${author.rootTip} (store ${author.commonDirectory}); a proof is written by \`git super worktree remove <path> --retain <directory>\` when a removal retains a sealed copy, and this close recorded none`,
+          )
+        }
         if (proof.head !== author.rootTip || resolve(proof.modules) !== resolve(modules) || proof.retained === null) {
           throw new Error(
             `root-owned component store kept: removal proof identity does not match ${author.rootCheckout}@${author.rootTip}`,
