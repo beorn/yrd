@@ -556,6 +556,7 @@ export function createProcess(
           try {
             groupRecordPath = writeProcessGroupRecord(request.groupRecord, child.pid)
           } catch (error) {
+            // delete-fallback-allow: a failed write leaves groupRecordPath undefined, so the finally deletes nothing.
             log.warn?.(
               `${commandText(argv)} could not record its process group ${String(child.pid)} in ` +
                 `${request.groupRecord.dir}; if this runner is SIGKILLed the group is not swept: ${String(error)}`,
