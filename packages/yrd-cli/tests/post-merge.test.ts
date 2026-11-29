@@ -1650,6 +1650,169 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
   log: `${String(input.workdir)}/logs/issue-events/${input.opId}.log`,
 })
 
+/** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
+it.each(["pending", "applied", "orphaned"] as const)(
+  "retries a stale merge close when a fresh queue runner starts (%s)",
+  async (ending) => {
+    const provider = join(import.meta.dirname, "support", "fake-issues-provider.ts")
+    const fixture = world()
+    const live = join(fixture, "live-provider")
+    const failureText = join(fixture, "stale-refusal.txt")
+    // The state guard nests its named cause between the operation/provenance and the user's retry instructions.
+    const refusal =
+      "error: state-mutation-direct-unavailable operation=close; " +
+      "the containing project requires its state server; km: REFUSED — preauthored managed bead state refuses a contradicted caller identity; " +
+      "caller=<contradicted> (identity token contradicted (instance-is-live): service launch proof: service-no-instance; " +
+      "HOST_IDENTITY_STALE: presented retired-launch@0; the live generation is not known to this reader; " +
+      "mint a child token for this run (ahpd secrets exec --child <name>)); rule=AGENTS.md; " +
+      "mint a child token for this run (ahpd secrets exec --child <name>); retrying on the same token cannot name a live generation; no changes made"
+    writeFileSync(failureText, refusal + "\n")
+    const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+      ...eventDeclared(join(fixture, "event-calls")),
+      resolve: [process.execPath, provider, "resolve", "<raw>"],
+      close: [
+        "sh",
+        "-c",
+        'if ! test -f "$4"; then cat "$6" >&2; exit 1; fi; ' +
+          'if test -f "$5"; then test "$(cat "$5")" = "$(printf "%s\\t%s\\t%s" "$1" "$2" "$3")" || exit 2; ' +
+          'printf \'{"noChange":true}\\n\'; else printf "%s\\t%s\\t%s\\n" "$1" "$2" "$3" >> "$5"; ' +
+          "printf '{\"applied\":true}\\n'; fi",
+        "close",
+        "<key>",
+        "<reason>",
+        "<id>",
+        live,
+        providerCalls,
+        failureText,
+      ],
+    }))
+    const branch = "task/stale-close"
+    await git(["checkout", "--quiet", "-b", branch, "origin/main"])
+    writeFileSync(join(repo, "stale-close.txt"), "land this change")
+    await git(["add", "stale-close.txt"])
+    await git(["commit", "--quiet", "-m", "land stale close fixture\n\nCloses: issue-stale"])
+    await submit(git, "origin", {
+      branch,
+      issue: "issue-stale",
+      submitter: "fixture",
+      target: { remote: "origin", branch: "main" },
+    })
+    await git(["checkout", "--quiet", "main"])
+    const reports: string[] = []
+    const io = {
+      cwd: repo,
+      stdout: () => {},
+      stderr: (message: string) => reports.push(message),
+      localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+    }
+    const events: string[] = []
+    const options = {
+      workdir,
+      json: true,
+      projectRoot: repo,
+      launchEvent: (input: IssueEventLaunchInput) => {
+        events.push(input.kind)
+        return testLauncher(input)
+      },
+    }
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+    const merged = await readStatus(store, "main", branch)
+    expect(merged.status).toBe("merged")
+    if (merged.merge === undefined) throw new Error("fixture has no merge commit")
+    const id = issueProviderId(merged.merge, "close", "completed", "issue-stale")
+    const closeRecord = `issue-stale\tcompleted\t${id}\n`
+    expect(events).toEqual(["merged"])
+    const originalFailures = readPostMergeIssueDiagnostics(workdir)
+    expect(originalFailures).toContainEqual(
+      expect.objectContaining({ branch, diagnostic: expect.stringContaining("HOST_IDENTITY_STALE") }),
+    )
+    expect(Object.values((await readEventQueue(store, "main")).issueEffects)).toHaveLength(0)
+    expect(existsSync(calls)).toBe(false)
+
+    // A provider may commit the ending while Yrd loses the acknowledgement.
+    if (ending === "applied") writeFileSync(calls, closeRecord)
+    writeFileSync(live, "replacement provider is live")
+    const directory = join(workdir, "post-merge")
+    const badEvent = "a".repeat(40)
+    const badBranch = "task/invalid branch"
+    if (ending === "orphaned") {
+      const failed = originalFailures.find((row) => row.branch === branch)
+      if (failed === undefined) throw new Error("fixture has no stale close")
+      writeFileSync(
+        join(directory, "orphaned-attempts.json"),
+        JSON.stringify({
+          status: "failed",
+          issueActions: [
+            { ...failed, status: "failed", mergedEvent: badEvent },
+            { ...failed, status: "failed", branch: badBranch, mergedEvent: badEvent },
+          ],
+        }),
+      )
+    }
+    const retiredAttempts = new Set(readdirSync(directory))
+    const stop = new AbortController()
+    try {
+      expect(
+        await coreQueueCommand(
+          repo,
+          io,
+          {
+            command: "up",
+            intervalSeconds: 0,
+            stop: stop.signal,
+            afterRound: async () => {
+              await vi.waitFor(
+                () => {
+                  const current = readdirSync(directory).filter(
+                    (name) => name.endsWith(".json") && !retiredAttempts.has(name),
+                  )
+                  expect(current.some((name) => attemptAt(join(directory, name)).status !== "running")).toBe(true)
+                },
+                { timeout: 10000 },
+              )
+              stop.abort()
+            },
+          },
+          options,
+        ),
+        reports.join(""),
+      ).toBe(0)
+    } finally {
+      stop.abort()
+    }
+    const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
+    expect(effects).toEqual([expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed" })])
+    expect(readFileSync(calls, "utf8")).toBe(closeRecord)
+    const remaining = readPostMergeIssueDiagnostics(workdir)
+    if (ending === "orphaned") {
+      expect(remaining.map(({ branch, mergedEvent }) => [branch, mergedEvent])).toEqual([
+        [branch, badEvent],
+        [badBranch, badEvent],
+      ])
+      const journal = join(workdir, "logs", "post-merge")
+      const recorded = readdirSync(journal)
+        .filter((name) => name.endsWith(".jsonl"))
+        .flatMap((name) => readFileSync(join(journal, name), "utf8").trim().split("\n"))
+        .map((line) => JSON.parse(line) as { branch?: string; reason?: string; kind: string; scope?: string })
+      for (const invalid of [branch, badBranch]) {
+        expect(recorded).toContainEqual(
+          expect.objectContaining({
+            kind: "warning",
+            scope: "post-merge",
+            branch: invalid,
+            reason: expect.stringContaining(badEvent),
+          }),
+        )
+        expect(reports.join("")).toContain(`${JSON.stringify(invalid)} merged event ${JSON.stringify(badEvent)}`)
+      }
+    } else {
+      expect(remaining).toEqual([])
+    }
+    expect(events).toEqual(["merged"])
+  },
+  60000,
+)
+
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
 const eventActionsIn = (workdir: string): Array<Record<string, unknown>> =>
   readdirSync(join(workdir, "post-merge"))

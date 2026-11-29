@@ -54,6 +54,32 @@ export type { Change } from "./refs.ts"
 export type { QueueRefKind } from "./refs.ts"
 export { formatQueueKey, parseQueueKey } from "./queue-key.ts"
 export {
+  SCP_LIKE,
+  formatQueueAddress,
+  formatStoredQueueAddress,
+  formatYrdCopyLink,
+  formatYrdUri,
+  hasHumanQueueBranch,
+  legacyQueueDirectory,
+  legacyQueueRoot,
+  parseQueueAddress,
+  parseRunAddress,
+  parseYrdUri,
+  queueDirectory,
+  queueRoot,
+} from "./address.ts"
+export type {
+  LocalQueueAddress,
+  QueueAddress,
+  RemoteQueueAddress,
+  RunAddress,
+  YrdChangeUri,
+  YrdCopyLink,
+  YrdQueueUri,
+  YrdRunUri,
+  YrdUri,
+} from "./address.ts"
+export {
   anchorPreviewCustody,
   PREVIEW_MAX_AGE_MS,
   PREVIEW_REF_ROOT,
