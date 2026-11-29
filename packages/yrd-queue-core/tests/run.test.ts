@@ -1948,8 +1948,9 @@ it.runIf(process.platform === "linux")(
     } finally {
       try {
         process.kill(-pgid, "SIGKILL")
-      } catch {
-        // ESRCH: the round already stopped it, which is what this asserts.
+      } catch (error) {
+        // ESRCH: the round already stopped it, which is what this asserts; anything else is a real failure.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
       }
     }
   },

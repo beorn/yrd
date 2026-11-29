@@ -18,8 +18,9 @@ afterEach(() => {
   for (const pid of spawned.splice(0)) {
     try {
       process.kill(-pid, "SIGKILL")
-    } catch {
-      // ESRCH: the group the test expected gone is gone.
+    } catch (error) {
+      // ESRCH: the group the test expected gone is gone; anything else is a real failure.
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
     }
   }
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
