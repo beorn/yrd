@@ -20,7 +20,9 @@ import { createProcess, shellCommand } from "../src/index.ts"
  * signature that separates an orphan from a child still owned by its runner.
  */
 function census(marker: string): readonly { pid: number; ppid: number; args: string }[] {
-  const listed = Bun.spawnSync(["ps", "-eo", "pid=,ppid=,args="])
+  // `-ww`: procps cuts `args` to $COLUMNS even when stdout is not a terminal, and the marker sits after a long Nix store
+  // path and the JS body, so a seat with COLUMNS=80 saw no tree at all (hh 39584).
+  const listed = Bun.spawnSync(["ps", "-ww", "-eo", "pid=,ppid=,args="])
   if (listed.exitCode !== 0) {
     // NO SILENT ERRORS: an unreadable process table must never read as "no
     // survivors" — that is the reading this whole test exists to distrust.
