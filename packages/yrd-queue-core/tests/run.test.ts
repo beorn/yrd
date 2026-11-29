@@ -1919,7 +1919,7 @@ it.runIf(process.platform === "linux")(
         { dir, labels: { branch: "task/orphan-check", head: killed.head, round: killed.run, phase: "merge", check: "unit" } },
         pgid,
       )
-      const record = JSON.parse(readFileSync(path, "utf8"))
+      const record = JSON.parse(readFileSync(path, "utf8")) as { owner: unknown }
       record.owner = { pid: dead, identity: { ...processStartIdentity(process.pid), tick: 1 } }
       writeFileSync(path, JSON.stringify(record))
       expect(processIsRunning(pgid), "the orphan check runs before the round: the defect's precondition").toBe(true)

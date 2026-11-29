@@ -104,7 +104,7 @@ describe.runIf(process.platform === "linux")("process-group records (#24052)", (
     )
     // The record must name a dead writer, or the sweep would keep it as a live runner's own check.
     const path = join(dir, `${String(stranger.pid)}.json`)
-    const stored = JSON.parse(await Bun.file(path).text())
+    const stored = JSON.parse(await Bun.file(path).text()) as { owner: { pid: number } }
     stored.owner.pid = owner
     writeFileSync(path, JSON.stringify(stored))
 
