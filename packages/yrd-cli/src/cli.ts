@@ -81,6 +81,7 @@ import {
 } from "./queue-location.ts"
 import { retireRetiredRoot } from "./retire-root.ts"
 import { formatQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
+import { registerUriCommands } from "./uri-commands.ts"
 import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
 import {
@@ -1586,6 +1587,72 @@ function buildProgram(
       "Commit your changes on your own branch. A separate git push or git super push is optional and does not queue a change. --dry-run previews admission and pushes nothing.",
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
+
+  registerUriCommands(program, {
+    io,
+    env,
+    cwd,
+    resolveQueueLocation,
+    captureListJson: async (location) => {
+      let captured = ""
+      const captureIo: YrdCliIO = {
+        ...io,
+        stdout: (text) => {
+          captured += text
+        },
+      }
+      const code = await coreQueueCommand(location.repo, captureIo, listRequest([], {}), {
+        selection: location.selection,
+        populateReference: location.owned,
+        queue: location.queue,
+        workdir: location.workdir,
+        json: true,
+        env,
+        interactive: false,
+        localStatusStore: localStatusStore(location),
+        log: log(),
+      })
+      if (code !== 0) {
+        throw new Error(`yrd uri read: queue list exited ${code}`)
+      }
+      return captured.trim()
+    },
+    captureShowJson: async (location, branch) => {
+      let captured = ""
+      const captureIo: YrdCliIO = {
+        ...io,
+        stdout: (text) => {
+          captured += text
+        },
+      }
+      const code = await coreQueueCommand(
+        location.repo,
+        captureIo,
+        { command: "show", branch },
+        {
+          selection: location.selection,
+          populateReference: location.owned,
+          queue: location.queue,
+          workdir: location.workdir,
+          json: true,
+          env,
+          localStatusStore: localStatusStore(location),
+          log: log(),
+        },
+      )
+      if (code !== 0) {
+        throw new Error(`yrd uri read: queue show ${branch} exited ${code}`)
+      }
+      return captured.trim()
+    },
+    runQueueSubmit: async (branch, options) => {
+      await queueSubmit(branch, options)
+    },
+    runQueueView: async (filters, options) => {
+      await queueList(filters, options)
+    },
+    setExit,
+  })
 
   const queueMerge = async (branch: string, options: MergeOptions): Promise<void> => {
     // A change not in line yet is submitted from the checkout this runs in,
