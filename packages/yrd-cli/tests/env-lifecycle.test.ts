@@ -342,8 +342,8 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
       incomplete.io,
     ),
   ).toBe(2)
-  expect(incomplete.stdout()).toContain(join(w.work, "missing-borrowers"))
-  expect(incomplete.stdout()).toContain("inventory cannot be proven complete")
+  expect(incomplete.stdout(), incomplete.stderr()).toContain(join(w.work, "missing-borrowers"))
+  expect(incomplete.stdout(), incomplete.stderr()).toContain("inventory cannot be proven complete")
   expect(existsSync(join(retain, "old", "manifest.json"))).toBe(true)
 })
 
