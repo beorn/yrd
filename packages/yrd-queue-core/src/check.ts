@@ -40,7 +40,14 @@
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, writeSync } from "node:fs"
 import { availableParallelism } from "node:os"
 import { isAbsolute, join } from "node:path"
-import { createProcess, describeRssAtKill, shellCommand, type Process, type ProcessResult } from "@yrd/process"
+import {
+  createProcess,
+  describeRssAtKill,
+  shellCommand,
+  type Process,
+  type ProcessGroupRecordRequest,
+  type ProcessResult,
+} from "@yrd/process"
 import type { JournalCheck } from "./log.ts"
 import type { RunnerClaimState } from "./runner-claim.ts"
 
@@ -268,6 +275,8 @@ export type RunCheck = Readonly<{
   tmpdir: string
   process?: Process
   env?: NodeJS.ProcessEnv
+  /** Record the check's process group so a later round stops it if this runner is SIGKILLed (#24052). */
+  groupRecord?: ProcessGroupRecordRequest
   /** Which check tier is running: normal (default) or long. */
   tier?: "normal" | "long"
   /** Set only by the event queue runner; manual checks default to seat admission. */
@@ -986,6 +995,9 @@ export async function runCheck(run: RunCheck): Promise<CheckResult> {
       onOutput: ({ stream, chunk }) => {
         logFile.append(stream, chunk)
       },
+      ...(run.groupRecord === undefined
+        ? {}
+        : { groupRecord: { dir: run.groupRecord.dir, labels: { ...run.groupRecord.labels, check: run.spec.name } } }),
     })
   } catch (error) {
     logFile.close()

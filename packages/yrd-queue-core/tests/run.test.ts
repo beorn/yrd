@@ -22,7 +22,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
-import { createProcess } from "@yrd/process"
+import { createProcess, processStartIdentity, writeProcessGroupRecord } from "@yrd/process"
 import * as gitomic from "gitomic"
 import { openEvents } from "gitomic/events"
 import type { RefUpdate } from "gitomic"
@@ -1894,6 +1894,67 @@ it("re-queues a merging change whose round died, and the same round merges it", 
   // own verifying, the settle's, and the round's.
   expect(chain.filter((event) => event.type === "verifying").length).toBeGreaterThanOrEqual(2)
 })
+
+/** @failure #24052: a runner SIGKILLed mid-check leaves its check group running and nothing ever stops it; the next
+ *          round re-runs the change beside the orphan instead of ending it first.
+ * @level l3 — a real process group whose recorded writer is dead, the real round and its journal
+ * @consumer @i/10-yrd/24052-recovery-marks-a-check-lost-while-its-orphan-finishes
+ */
+it.runIf(process.platform === "linux")(
+  "stops the check group a dead runner left, names it in an orphan row, and still re-runs the change (24052)",
+  async () => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const dead = exitedPid()
+    const killed = await mergingUnderRound(w, store, "task/orphan-check", dead)
+    const options = await w.options({ exit: 0 })
+    // The check the dead runner left: a real group, recorded by that runner, still running.
+    const orphan = spawn("sleep", ["300"], { detached: true, stdio: "ignore" })
+    const pgid = orphan.pid
+    if (pgid === undefined) throw new Error("could not start the orphan check group")
+    try {
+      const dir = join(options.workdir, "check-groups")
+      const path = writeProcessGroupRecord(
+        {
+          dir,
+          labels: { branch: "task/orphan-check", head: killed.head, round: killed.run, phase: "merge", check: "unit" },
+        },
+        pgid,
+      )
+      const record = JSON.parse(readFileSync(path, "utf8")) as { owner: unknown }
+      record.owner = { pid: dead, identity: { ...processStartIdentity(process.pid), tick: 1 } }
+      writeFileSync(path, JSON.stringify(record))
+      expect(processIsRunning(pgid), "the orphan check runs before the round: the defect's precondition").toBe(true)
+
+      const outcome = await queueRun({ ...options, checks: [], notify: undefined })
+
+      expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/orphan-check"] })
+      expect(logRecords(outcome)).toContainEqual(
+        expect.objectContaining({
+          kind: "orphan",
+          subject: "check-group",
+          decision: "stopped",
+          pgid,
+          branch: "task/orphan-check",
+          round: killed.run,
+          check: "unit",
+        }),
+      )
+      const until = Date.now() + 5_000
+      while (processIsRunning(pgid) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 50))
+      expect(processIsRunning(pgid), "the orphan group is stopped by the round").toBe(false)
+      expect(existsSync(path)).toBe(false)
+    } finally {
+      try {
+        process.kill(-pgid, "SIGKILL")
+      } catch (error) {
+        // ESRCH: the round already stopped it, which is what this asserts; anything else is a real failure.
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
+      }
+    }
+  },
+)
 
 /** @failure A merge that landed before its round died was queued again and merged a second time.
  * @level l3 @consumer queue operator and the target's history

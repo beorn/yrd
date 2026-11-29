@@ -2,7 +2,12 @@
 import { mkdirSync, readFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
-import { pidPresence } from "@yrd/process"
+import {
+  pidPresence,
+  sweepOrphanedProcessGroups,
+  type GroupSweepRow,
+  type ProcessGroupRecordRequest,
+} from "@yrd/process"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { Conflict, PublicationRejected, RetriesExhausted, openEvents, trailer } from "./git.ts"
 import {
@@ -867,11 +872,43 @@ export async function eventQueueRun(
    * A check that cannot be read leaves the change exactly where it is, and names
    * itself, so nothing is retried silently.
    */
+  const checkGroupDir = join(options.workdir, "check-groups")
+  const checkGroupRecord = (labels: Readonly<Record<string, string>>): ProcessGroupRecordRequest => ({
+    dir: checkGroupDir,
+    labels,
+  })
+  const stopOrphanedCheckGroups = async (): Promise<void> => {
+    const outcome = await sweepOrphanedProcessGroups(checkGroupDir)
+    const fields = (row: GroupSweepRow) => ({
+      pgid: row.pgid,
+      branch: row.labels.branch ?? "unknown",
+      head: row.labels.head ?? "unknown",
+      round: row.labels.round ?? "unknown",
+      phase: row.labels.phase ?? "unknown",
+      check: row.labels.check ?? "unknown",
+      reason: row.reason,
+    })
+    for (const row of outcome.signalled) {
+      log.write({ kind: "orphan", subject: "check-group", decision: "stopped", signal: row.signal, ...fields(row) })
+    }
+    for (const row of outcome.dropped) {
+      log.write({ kind: "orphan", subject: "check-group", decision: "retired", ...fields(row) })
+    }
+    // A live runner's own check is the expected case; every other kept record is unproven and named.
+    for (const row of outcome.kept) {
+      if (row.reason.endsWith("is still running")) continue
+      log.write({ kind: "warning", subject: "orphan-check-group-unproven", ...fields(row) })
+    }
+    for (const row of outcome.unreadable) {
+      log.write({ kind: "warning", subject: "orphan-check-group-unreadable", path: row.path, reason: row.reason })
+    }
+  }
   const settleOrphanedMerging = async (changes: Map<string, EventChange>): Promise<void> => {
     const unreadable = (branch: string, run: string | undefined, why: string): void => {
       log.write({ kind: "warning", subject: "orphan-check-unreadable", branch, round: run ?? "none", reason: why })
     }
-    for (const [branch, change] of [...changes]) {
+    // A snapshot: the loop sets entries of the map it walks.
+    for (const [branch, change] of Array.from(changes)) {
       if (change.status !== "merging") continue
       const run = change.run
       if (run === undefined) {
@@ -1341,6 +1378,9 @@ export async function eventQueueRun(
   // the test is the runner's own; a foreground `yrd merge` names one change and
   // picks nothing, so it leaves the rest of the line alone.
   if (options.only === undefined) await settleOrphanedMerging(changes)
+  // #24052: stop a check group a SIGKILLed runner left behind BEFORE this round starts checks of its own. Only a
+  // group whose writer is gone and whose identity still proves it is signalled; a live runner's checks are kept.
+  await stopOrphanedCheckGroups()
   // WHEN THE QUEUE LAST JUDGED A CHANGE (25669): the latest merged or failed
   // ending on any chain, read from the chains themselves so a relaunched service
   // knows it without having watched it happen. A cancel is a person's act, not the
@@ -2873,6 +2913,7 @@ export async function eventQueueRun(
                   process: options.process,
                   env: options.env,
                   tier: options.tier,
+                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
                 })
                 recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
               }
@@ -3147,6 +3188,7 @@ export async function eventQueueRun(
                   env: options.env,
                   extraEnv: checkEnv,
                   tier: options.tier,
+                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: "base" }),
                 })
                 const endedAbout = { ...about, end: new Date().toISOString() }
                 recordProgramEnd({ log }, endedAbout, checked)
