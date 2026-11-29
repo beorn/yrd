@@ -56,7 +56,7 @@
     "vitest": "5.1.0"
   },
   "overrides": {
-    "git-super": "github:beorn/git-super#5e046fb91d7c098415a1da89de2155be15aa165f",
+    "git-super": "github:beorn/git-super#9c2f940886b77ee1b6daf81df9eea06a325fecef",
     "gitomic": "github:beorn/gitomic#2d234efaa8f84aeb69a2399f6f7455682a13b7ae",
     "loggily": "github:beorn/loggily#b19582d416f04d2ace68b98353ff5533f1386ece"
   }
