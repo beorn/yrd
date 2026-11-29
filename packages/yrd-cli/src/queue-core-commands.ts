@@ -1775,6 +1775,7 @@ export async function coreQueueCommand(
             target: string
             base: string
             merged: readonly string[]
+            mergedEvents?: readonly string[]
             projectRoot?: string
             queueBranch: string
             remote: string
@@ -4722,7 +4723,7 @@ export async function coreQueueCommand(
           // One fresh startup catch-up, after the existing run-index precondition.
           // Provider position is its own; cleanup reads native Git facts and holds.
           if (startupCatchup) {
-            postMerge?.recover()
+            const recovered = postMerge?.recover() ?? []
             const declared = await declaration()
             if (declared !== undefined) {
               // Housekeeping evidence is not a queue round; keep it outside the round reader's population.
@@ -4734,7 +4735,26 @@ export async function coreQueueCommand(
                 config: declared.config.blob,
                 target: targetLabel,
               })
+              const staleCloseWarning = (branch: string, mergedEvent: string, detail: string): void => {
+                const reason = `stale close recovery failed for ${JSON.stringify(branch)} merged event ${JSON.stringify(mergedEvent)}: ${detail}`
+                startupLog.write({ kind: "warning", branch, scope: "post-merge", reason })
+                io.stderr(`yrd: ${reason}\n`)
+              }
+              const staleCloses = Map.groupBy(
+                recovered.filter(({ branch, mergedEvent }) => {
+                  try {
+                    // Validate each hint before it can enter the batched native history read.
+                    changesRef(declared.config.target.branch, branch)
+                    return true
+                  } catch (cause) {
+                    staleCloseWarning(branch, mergedEvent, String(cause))
+                    return false
+                  }
+                }),
+                ({ branch }) => branch,
+              )
               const merged: string[] = []
+              const retry: string[] = []
               const recoveryWarning = (branch: string | undefined, cause: unknown): void => {
                 const reason = `startup terminal cleanup recovery unavailable: ${String(cause)}`
                 startupLog.write({ kind: "warning", branch, scope: "local-branch-retirement", reason })
@@ -4747,16 +4767,28 @@ export async function coreQueueCommand(
                 const branches = new Set(
                   inventory.rows.flatMap((row) => (row.branch === undefined ? [] : [row.branch])),
                 )
+                const candidates = new Set([...branches, ...staleCloses.keys()])
                 const histories = await listChangeHistories(eventStore, declared.config.target.branch, {
-                  branches: [...branches],
+                  branches: [...candidates],
                 })
-                for (const branch of branches) {
+                for (const branch of candidates) {
+                  const stale = staleCloses.get(branch) ?? []
                   try {
                     const error = histories.errors.get(branch)
                     if (error !== undefined) throw error
                     const defect = histories.invalid.get(branch)
                     if (defect !== undefined) throw new Error(`${defect.ref}@${defect.tip}: ${defect.error}`)
                     const history = histories.histories.get(branch)
+                    let retryClose = false
+                    for (const { mergedEvent } of stale) {
+                      if (history?.events.some((event) => event.type === "merged" && event.id === mergedEvent)) {
+                        retryClose = true
+                      } else {
+                        staleCloseWarning(branch, mergedEvent, "no matching native merge event")
+                      }
+                    }
+                    if (retryClose) retry.push(branch)
+                    if (!branches.has(branch)) continue
                     if (history?.state.status !== "merged") continue
                     if (history.state.commit === undefined || history.state.tip === undefined) {
                       throw new Error("merged history has no exact submitted head and event tip")
@@ -4764,7 +4796,8 @@ export async function coreQueueCommand(
                     merged.push(branch)
                   } catch (cause) {
                     // delete-fallback-allow: merged only loses unproved terminal candidates; worktrees is independently allocated and claimed in the exclusive check case, unreachable from this up loop.
-                    recoveryWarning(branch, cause)
+                    for (const { mergedEvent } of stale) staleCloseWarning(branch, mergedEvent, String(cause))
+                    if (branches.has(branch)) recoveryWarning(branch, cause)
                   }
                 }
               } catch (cause) {
@@ -4778,13 +4811,20 @@ export async function coreQueueCommand(
                 queue: targetLabel,
                 target: declared.oid,
                 base: declared.oid,
-                merged,
+                merged: [...new Set([...merged, ...retry])],
+                mergedEvents: merged,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
-                cleanup: async (merged) => {
+                cleanup: async (acted) => {
                   await cleanupAfterRound(
-                    { run: startupLog.id, log: startupLog.path, base: declared.oid, target: declared.oid, merged },
+                    {
+                      run: startupLog.id,
+                      log: startupLog.path,
+                      base: declared.oid,
+                      target: declared.oid,
+                      merged: acted.filter((branch) => merged.includes(branch)),
+                    },
                     declared,
                     () => {},
                   )
