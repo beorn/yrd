@@ -8704,7 +8704,7 @@ describe("drop --local --release-checkout", () => {
    * @level l2 @consumer the confined seat reading why its --apply did not queue
    */
   it("29772: a mixed hold under --apply files no request and the needs-delegation detail names the other hold", async () => {
-    const fixture = await releaseWorld(true, true)
+    const fixture = await releaseWorld(true, true, { issue: "29600", childBindings: ["29600"] })
     const workdir = mkdtempSync(join(tmpdir(), "yrd-29772-mixed-hold-"))
     const actual = await vi.importActual<typeof import("removely")>("removely")
     const observed = await actual.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2000 })
@@ -9004,7 +9004,7 @@ describe("drop --local --release-checkout", () => {
   it.each(["child", "root"])(
     "resumes after %s deletion fails and completed replay writes nothing",
     async (failedRepo) => {
-      const fixture = await releaseWorld(true)
+      const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
       const { spy } = await permitCensus()
       try {
         const target = failedRepo === "root" ? fixture.repo : fixture.child!
@@ -9045,7 +9045,7 @@ describe("drop --local --release-checkout", () => {
         const history = (await readEventQueueWithChanges(store, "main")).histories.get(fixture.branch)!
         expect(history.events.filter((event) => event.type === "cancelled")).toHaveLength(1)
         if (failedRepo === "child") {
-          const control = await releaseWorld(true)
+          const control = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
           const oneShot = releaseCapture(control.repo)
           expect(
             await runYrdProcess([...control.argv, "--apply"], oneShot.io),
@@ -9079,7 +9079,7 @@ describe("drop --local --release-checkout", () => {
     60_000,
   )
   it("previews by default, then retains dirty/private/index/lease/lock bytes with the root's event custody, the child's main custody and one root ending", async () => {
-    const fixture = await releaseWorld(true)
+    const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
     fixture.argv.push("--queue", `${fixture.repo}#main`)
     const { spy } = await permitCensus()
     try {
@@ -9174,39 +9174,49 @@ describe("drop --local --release-checkout", () => {
     }
   }, 60_000)
   // @failure An unmerged component branch released with --submodules is deleted with no custody (30683).
-  it.each(["name", "exact-tip"] as const)(
-    "keeps and reports an unmerged component with %s binding and releases nothing",
-    async (kind) => {
-      const issue = "@i/10-yrd/30704-component-branch-owner-delete"
-      const fixture = await releaseWorld(
-        true,
-        true,
-        kind === "exact-tip" ? { issue, childBindings: [issue] } : undefined,
-      )
-      fixture.argv.push("--queue", `${fixture.repo}#main`)
-      const { spy } = await permitCensus()
-      try {
-        const applied = releaseCapture(fixture.repo)
-        // A kept row is reported, not failed; an --apply that kept it did not release and exits 1 (@cto 585d1eac).
-        expect(await runYrdProcess([...fixture.argv, "--apply"], applied.io), applied.stderr()).toBe(1)
-        const report = JSON.parse(applied.stdout()) as ReleaseReport
-        expect(report.removed).toEqual([])
-        expect(report.kept).toEqual([
-          expect.objectContaining({ path: "modules/child", branch: fixture.branch, reason: "unreached" }),
-        ])
-        expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
-        expect((await fixture.git(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
-        expect(await gitIn(fixture.child!)(["ls-remote", "origin", "refs/archive/*"])).toBe("")
-        expect(await fixture.git(["ls-remote", "origin", "refs/archive/*"])).toBe("")
-        expect((await listChanges(createEventStore(fixture.repo, "origin", fixture.git.selection), "main")).size).toBe(
-          0,
-        )
-      } finally {
-        spy.mockRestore()
-      }
-    },
-    60_000,
-  )
+  it("keeps and reports an unmerged component with exact-tip binding and releases nothing", async () => {
+    const issue = "@i/10-yrd/30704-component-branch-owner-delete"
+    const fixture = await releaseWorld(true, true, { issue, childBindings: [issue] })
+    fixture.argv.push("--queue", `${fixture.repo}#main`)
+    const { spy } = await permitCensus()
+    try {
+      const applied = releaseCapture(fixture.repo)
+      // A kept row is reported, not failed; an --apply that kept it did not release and exits 1 (@cto 585d1eac).
+      expect(await runYrdProcess([...fixture.argv, "--apply"], applied.io), applied.stderr()).toBe(1)
+      const report = JSON.parse(applied.stdout()) as ReleaseReport
+      expect(report.removed).toEqual([])
+      expect(report.kept).toEqual([
+        expect.objectContaining({ path: "modules/child", branch: fixture.branch, reason: "unreached" }),
+      ])
+      expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect((await fixture.git(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect(await gitIn(fixture.child!)(["ls-remote", "origin", "refs/archive/*"])).toBe("")
+      expect(await fixture.git(["ls-remote", "origin", "refs/archive/*"])).toBe("")
+      expect((await listChanges(createEventStore(fixture.repo, "origin", fixture.git.selection), "main")).size).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+  }, 60_000)
+  // B retired: a branch name is not a durable binding, so the same unmerged component named
+  // task/29600-retained is excluded rather than selected. A preview leaves both checkouts untouched.
+  it("excludes an unmerged component bound only by a branch name", async () => {
+    const fixture = await releaseWorld(true, true)
+    fixture.argv.push("--queue", `${fixture.repo}#main`)
+    const { spy } = await permitCensus()
+    try {
+      const preview = releaseCapture(fixture.repo)
+      expect(await runYrdProcess(fixture.argv, preview.io), preview.stdout() + preview.stderr()).toBe(0)
+      const report = JSON.parse(preview.stdout()) as ReleaseReport
+      expect(report.eligible).toHaveLength(1)
+      expect(report.excluded).toEqual([
+        { repo: fixture.child, path: "modules/child", reason: expect.stringContaining("does not map to 29600") },
+      ])
+      expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect(await gitIn(fixture.child!)(["for-each-ref", `refs/heads/${fixture.branch}`])).not.toBe("")
+    } finally {
+      spy.mockRestore()
+    }
+  }, 60_000)
   // The existing declared-holder case covered equality only. A container cwd
   // must not hold descendant checkouts, while a real root use holds the batch.
   it.each(["ancestor", "equal", "inside"] as const)(
