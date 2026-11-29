@@ -95,7 +95,12 @@ describe.runIf(process.platform === "linux")("process-group records (#24052)", (
   test("a record whose pid now names a different process is retired and nothing is signalled", async () => {
     const dir = join(scratch(), "check-groups")
     // A live group the test owns, standing for whoever reused the recorded pid.
-    const stranger = Bun.spawn(["sleep", "300"], { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" } as never)
+    const stranger = Bun.spawn(["sleep", "300"], {
+      detached: true,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    } as never)
     spawned.push(stranger.pid)
     const real = processStartIdentity(stranger.pid)
     const owner = exitedPid()
@@ -120,7 +125,12 @@ describe.runIf(process.platform === "linux")("process-group records (#24052)", (
 
   test("a live writer's group is kept, and an unreadable record is named and left for a person", async () => {
     const dir = join(scratch(), "check-groups")
-    const own = Bun.spawn(["sleep", "300"], { detached: true, stdin: "ignore", stdout: "ignore", stderr: "ignore" } as never)
+    const own = Bun.spawn(["sleep", "300"], {
+      detached: true,
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    } as never)
     spawned.push(own.pid)
     writeProcessGroupRecord({ dir, labels: { check: "live" } }, own.pid)
     writeFileSync(join(dir, "999999.json"), "{ not json")

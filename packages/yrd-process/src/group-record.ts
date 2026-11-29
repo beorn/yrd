@@ -159,7 +159,10 @@ function parseRecord(text: string, path: string): StoredGroupRecord {
  * then SIGKILL after `graceMs` once the identity is proven again. Groups of a live writer are left alone, so the
  * sweep is safe at the start of every round, not only at service start.
  */
-export async function sweepOrphanedProcessGroups(dir: string, deps: SweepDependencies = {}): Promise<GroupSweepOutcome> {
+export async function sweepOrphanedProcessGroups(
+  dir: string,
+  deps: SweepDependencies = {},
+): Promise<GroupSweepOutcome> {
   const read = deps.read ?? processStartIdentity
   const presence = deps.presence ?? pidPresence
   const groupLive = deps.groupLive ?? liveGroup

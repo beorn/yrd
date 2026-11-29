@@ -31,11 +31,7 @@ export {
   type GroupSweepRow,
   type ProcessGroupRecordRequest,
 } from "./group-record.ts"
-import {
-  removeProcessGroupRecord,
-  writeProcessGroupRecord,
-  type ProcessGroupRecordRequest,
-} from "./group-record.ts"
+import { removeProcessGroupRecord, writeProcessGroupRecord, type ProcessGroupRecordRequest } from "./group-record.ts"
 export { describeRssAtKill, readRssAtKill, type RssAtKill } from "./rss-at-kill.ts"
 
 export type ProcessRequest = Readonly<{

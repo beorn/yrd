@@ -1916,7 +1916,10 @@ it.runIf(process.platform === "linux")(
     try {
       const dir = join(options.workdir, "check-groups")
       const path = writeProcessGroupRecord(
-        { dir, labels: { branch: "task/orphan-check", head: killed.head, round: killed.run, phase: "merge", check: "unit" } },
+        {
+          dir,
+          labels: { branch: "task/orphan-check", head: killed.head, round: killed.run, phase: "merge", check: "unit" },
+        },
         pgid,
       )
       const record = JSON.parse(readFileSync(path, "utf8")) as { owner: unknown }
