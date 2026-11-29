@@ -1223,15 +1223,26 @@ async function remoteRefReader(git: Git, remote: string, what: string) {
   return { repo, fetchRefs }
 }
 
-/** Whether `sha` is an ancestor of `of`. */
+/**
+ * Whether `sha` is an ancestor of `of`. A "no" from a shallow clone is refused, never returned (39361): `.git/shallow`
+ * hides every commit past its boundary, so on 2026-11-28 a `git fetch --depth=1` in /hh/hightea made merged commits
+ * read as unmerged in all its worktrees. A "yes" found inside the boundary stays true, so only the negative is checked.
+ */
 export async function isAncestor(git: Git, sha: string, of: string): Promise<boolean> {
   try {
     await git(["merge-base", "--is-ancestor", sha, of])
     return true
   } catch (error) {
-    if (isExit(error, 1)) return false
-    throw error
+    if (!isExit(error, 1)) throw error
   }
+  if ((await git(["rev-parse", "--is-shallow-repository"])).trim() === "true") {
+    throw new Error(
+      `yrd: this repository is a shallow clone, so it cannot answer whether ${sha} is an ancestor of ${of} ` +
+        "(history past .git/shallow is hidden). Run 'git fetch --unshallow origin' in it; never pass --depth to a " +
+        "fetch in a shared clone.",
+    )
+  }
+  return false
 }
 
 const EXACT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u

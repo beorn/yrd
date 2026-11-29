@@ -1776,6 +1776,7 @@ export async function coreQueueCommand(
             base: string
             merged: readonly string[]
             mergedEvents?: readonly string[]
+            staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
             projectRoot?: string
             queueBranch: string
             remote: string
@@ -4753,7 +4754,7 @@ export async function coreQueueCommand(
                 ({ branch }) => branch,
               )
               const merged: string[] = []
-              const retry: string[] = []
+              const retry: (typeof recovered)[number][] = []
               const recoveryWarning = (branch: string | undefined, cause: unknown): void => {
                 const reason = `startup terminal cleanup recovery unavailable: ${String(cause)}`
                 startupLog.write({ kind: "warning", branch, scope: "local-branch-retirement", reason })
@@ -4778,15 +4779,14 @@ export async function coreQueueCommand(
                     const defect = histories.invalid.get(branch)
                     if (defect !== undefined) throw new Error(`${defect.ref}@${defect.tip}: ${defect.error}`)
                     const history = histories.histories.get(branch)
-                    let retryClose = false
-                    for (const { mergedEvent } of stale) {
+                    for (const hint of stale) {
+                      const { mergedEvent } = hint
                       if (history?.events.some((event) => event.type === "merged" && event.id === mergedEvent)) {
-                        retryClose = true
+                        retry.push(hint)
                       } else {
                         staleCloseWarning(branch, mergedEvent, "no matching native merge event")
                       }
                     }
-                    if (retryClose) retry.push(branch)
                     if (!branches.has(branch)) continue
                     if (history?.state.status !== "merged") continue
                     if (history.state.commit === undefined || history.state.tip === undefined) {
@@ -4810,8 +4810,9 @@ export async function coreQueueCommand(
                 queue: targetLabel,
                 target: declared.oid,
                 base: declared.oid,
-                merged: [...new Set([...merged, ...retry])],
+                merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
                 mergedEvents: merged,
+                staleCloses: retry,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,

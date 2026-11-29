@@ -1275,6 +1275,7 @@ export type EnvRetainedOptions = Readonly<{
   apply?: boolean
   limit?: number
   namespace?: readonly string[]
+  borrowerNamespace?: readonly string[]
   artifactDir?: string
   entry?: readonly string[]
   /** 34787: one direct child to discard explicitly; previews unless --apply. */
@@ -1449,6 +1450,13 @@ export async function retainedEnvironments(
   options: EnvRetainedOptions,
   io: EnvironmentCommandIO,
 ): Promise<YrdCliExitCode> {
+  const borrowerNamespaces = options.borrowerNamespace ?? []
+  if (borrowerNamespaces.length > 0 && (options.retireExpired !== true || options.discard !== undefined)) {
+    throw new Error("--borrower-namespace requires --retire-expired; no retained stores were touched")
+  }
+  if (borrowerNamespaces.some((root) => root.trim() === "")) {
+    throw new Error("--borrower-namespace requires a nonempty path; no retained stores were touched")
+  }
   if (options.discard !== undefined) return discardRetained(options, io)
   if (options.reason !== undefined) {
     throw new Error("--reason belongs to --discard <entry>; no retained stores were touched")
@@ -1560,6 +1568,7 @@ export async function retainedEnvironments(
       "retention",
       "retire-batch",
       ...scope,
+      ...borrowerNamespaces.flatMap((root) => ["--borrower-namespace", resolve(io.cwd, root)]),
       ...(publishedBranch === undefined ? [] : ["--custody-target-branch", publishedBranch]),
       ...(options.apply === true ? ["--apply"] : []),
       // 34127: a chunked run proves and retires chunk by chunk and rotates its start through the artifact directory's

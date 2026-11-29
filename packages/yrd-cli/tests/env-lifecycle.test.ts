@@ -320,6 +320,30 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
     apply: false,
     rows: [{ entry: join(retain, "old"), outcome: "kept" }],
   })
+  const incomplete = capture(w.work)
+  expect(
+    await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "env",
+        "retained",
+        "--retire-expired",
+        "--retain",
+        retain,
+        "--namespace",
+        dirname(w.work),
+        "--borrower-namespace",
+        "missing-borrowers",
+        "--artifact-dir",
+        join(dirname(w.work), "proof"),
+        "--json",
+      ],
+      incomplete.io,
+    ),
+  ).toBe(2)
+  expect(incomplete.stdout(), incomplete.stderr()).toContain(join(w.work, "missing-borrowers"))
+  expect(incomplete.stdout(), incomplete.stderr()).toContain("inventory cannot be proven complete")
   expect(existsSync(join(retain, "old", "manifest.json"))).toBe(true)
 })
 
