@@ -466,6 +466,29 @@ describe("yrd issues", () => {
     expect(ran.stderr).not.toContain("provider ended with exit 1: lookup-substeps")
   })
 
+  it("names a contradicted caller identity with the shared stale code when the provider prints only its sentence (#39358)", async () => {
+    // km's Tent resolver refuses a dead child token in prose - "identity token contradicted (instance-is-live)" - and
+    // the sentence sits in the middle of a refusal longer than the 300-character bound. Callers key on the shared
+    // code, so the diagnostic must carry it even though the provider never printed it.
+    const refusal =
+      'error: /hh/pm: state-mutation-direct-unavailable operation=close targets="01M8KPDH0XQ04SJF9DG8NMQ0KK" ' +
+      'route=implicit-host:server: the containing project requires its state server; km: REFUSED — preauthored managed ' +
+      'bead and Tent state refuses a contradicted caller identity; caller=(contradicted) (identity token contradicted ' +
+      '(instance-is-live): yrd launch c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8 generation 0 ' +
+      'is not the live instance; service launch proof: service-no-instance: no session or run of yrd is ' +
+      'c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8@0); rule=AGENTS.md § Tooling categories ' +
+      '(#gate:cat1-cwd-preflight); retry the operation while the service or timer run is active so its identity token ' +
+      'names the live instance; no changes made; working tree untouched'
+    const root = project({ "issues.yml": declare({ list: provider("rail-telemetry", refusal) }) })
+    const ran = await yrd(root, "issues", "list")
+    expect(ran.exitCode).toBe(1)
+    expect(ran.stderr).toContain(
+      "provider ended with exit 1: HOST_IDENTITY_STALE: error: /hh/pm: state-mutation-direct-unavailable",
+    )
+    // The middle of the refusal is what the bound cuts; the code the caller classifies on is kept.
+    expect(ran.stderr).toContain("…")
+  })
+
   it("reads a --json provider's refusal from skipped[].reason, past a 300-character text cut (#38952)", async () => {
     const reason =
       "Recorded state mutation ev1 already belongs to another request (different fingerprint: recorded a, requested b)"
