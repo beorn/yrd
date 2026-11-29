@@ -999,7 +999,9 @@ export async function runIssuesVerb(
       // `refusal.reason`, a batch write's `skipped[].reason`), and km writes that envelope to stderr as well — where
       // the text heuristic would keep it as one 300-character line cut before the cause (#38952). Parse the envelope
       // on either stream first, then fall back to the provider's own words.
-      const diagnostic = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr) ?? providerDiagnostic(result.stderr)
+      const envelope = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr)
+      const diagnostic =
+        envelope === undefined ? providerDiagnostic(result.stderr) : sharedIdentityCode(envelope)
       return fail(
         1,
         ISSUES_CODES.providerFailed,
