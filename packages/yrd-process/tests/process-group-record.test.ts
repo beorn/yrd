@@ -4,6 +4,8 @@
  *          process that merely reused the recorded pid, or a live runner's own check.
  * @level   l2 — a real runner process, a real SIGKILL, a real surviving process group
  * @consumer @i/10-yrd/24052-recovery-marks-a-check-lost-while-its-orphan-finishes
+ * @testonly none: drives only the exported createProcess run, writeProcessGroupRecord and sweepOrphanedProcessGroups
+ * @reach fs-walk <fixture-only: one temporary record directory this test creates and reads>
  */
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
