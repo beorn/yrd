@@ -167,6 +167,12 @@ type Context = Readonly<{
   queueBranch?: string
   /** The target's remote name; the `merged` item event names the repository by its URL. */
   remote?: string
+  /**
+   * This round's `event-actor` (hh #39534): the declaration the round merged against, which can differ from the one
+   * the queue read at its start. Undefined falls back to the worker's own option, so a queue that started before the
+   * key was declared still names itself once a round carries it.
+   */
+  eventActor?: string
 }>
 
 type IssueDiagnostic = Readonly<{
@@ -1449,6 +1455,7 @@ export function createPostMerge<C extends Context>(
       return { actions: [], failed: false }
     }
     try {
+      const eventActor = context.eventActor ?? options.eventActor
       const actions = await recordMergedEvents({
         branches,
         queue: queueBranch,
@@ -1461,7 +1468,7 @@ export function createPostMerge<C extends Context>(
         cwd: options.cwd,
         workdir: options.workdir,
         env: options.env,
-        ...(options.eventActor === undefined ? {} : { eventActor: options.eventActor }),
+        ...(eventActor === undefined ? {} : { eventActor }),
         launchEvent: options.launchEvent ?? launchIssueEvent,
         report: options.report,
         stop: options.stop,
@@ -1514,6 +1521,7 @@ export function createPostMerge<C extends Context>(
         context.projectRoot !== undefined &&
         context.queueBranch !== undefined
       ) {
+        const eventActor = context.eventActor ?? options.eventActor
         const closed = await closeMergedIssues({
           branches: context.merged,
           staleCloses: context.staleCloses?.filter(({ branch }) => !eventBranches(context).includes(branch)),
@@ -1525,7 +1533,7 @@ export function createPostMerge<C extends Context>(
           workdir: options.workdir,
           cwd: options.cwd,
           env: options.env,
-          ...(options.eventActor === undefined ? {} : { eventActor: options.eventActor }),
+          ...(eventActor === undefined ? {} : { eventActor }),
           report: options.report,
           stop: options.stop,
           knownQueue: completedQueue?.branch === context.queueBranch ? completedQueue.value : undefined,
@@ -1671,6 +1679,15 @@ export function createPostMerge<C extends Context>(
   }
   const nudge = (context: C): void => {
     if (closing) return
+    // hh #39534: a declaration can gain `event-actor` while the queue runs; say so once per change, so a config move
+    // shows in the service log instead of only in the actor of an event nobody reads until something looks wrong.
+    if (context.eventActor !== undefined && context.eventActor !== options.eventActor) {
+      options.report(
+        `post-merge: this round's declaration names event-actor ${JSON.stringify(context.eventActor)}; the queue ` +
+          `started with ${options.eventActor === undefined ? "none" : JSON.stringify(options.eventActor)}, so this ` +
+          `round's writes use the declared name`,
+      )
+    }
     for (const branch of context.merged) {
       // A branch still owed keeps its earlier round's base: that base precedes both deliveries, so a re-merge
       // during an outage does not skip the earlier delivery's merged event (@dev/4 GO 546f9f23).

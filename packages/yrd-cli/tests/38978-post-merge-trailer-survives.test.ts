@@ -276,6 +276,161 @@ it("stamps the declared event actor on the merged event the round launches", asy
 }, 180_000)
 
 /**
+ * hh #39534: the key is read per round, not once when the service starts. A queue that came up before `event-actor`
+ * was declared names itself on the first merge that carries the declaration — the shape seen live, where both queues
+ * started before the key merged and every merged event kept the supervisor's name until a restart.
+ */
+it("names the queue when the declaration gains event-actor under a running queue", async () => {
+  const { repo, workdir, git, queue } = await world() // no event-actor at start
+  const launches: IssueEventLaunchInput[] = []
+  const capture = (input: IssueEventLaunchInput): IssueEventLaunch => {
+    launches.push(input)
+    return { launched: true, log: `${input.workdir}/logs/issue-events/${input.opId}.log` }
+  }
+  await queue("task/actor-late")
+  writeFileSync(join(repo, "late.txt"), "a change merged after the declaration gained the key\n")
+  await git(["add", "late.txt"])
+  await git(["commit", "--quiet", "-m", "docs: work bound to an issue, and no trailer"])
+  await git(["checkout", "--quiet", "main"])
+
+  const stop = new AbortController()
+  const merged: string[] = []
+  const diagnostics: string[] = []
+  let declared = false
+  let submitted = false
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          cwd: repo,
+          stdout: (line) => diagnostics.push(line),
+          stderr: (line) => diagnostics.push(line),
+          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+        },
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async (outcome) => {
+            merged.push(...outcome.merged)
+            // The service is up and has judged a round: only now does the declaration gain the key.
+            if (!declared) {
+              declared = true
+              writeFileSync(join(repo, ".yrd.yml"), JSON.stringify({ "event-actor": "yrd" }))
+              await git(["add", ".yrd.yml"])
+              await git(["commit", "--quiet", "-m", "queue: declare event-actor while the service runs"])
+              await git(["push", "--quiet", "origin", "main"])
+              return
+            }
+            // The branch exists only after the key is on main, so the merge cannot precede the declaration.
+            if (!submitted) {
+              submitted = true
+              await submit(git, "origin", {
+                branch: "task/actor-late",
+                submitter: "fixture",
+                issue: "issue-actor-late",
+                target: { remote: "origin", branch: "main" },
+              })
+              return
+            }
+            if (!merged.includes("task/actor-late")) return
+            await vi.waitFor(() => expect(launches.length).toBeGreaterThan(0), { timeout: 20000 })
+            stop.abort()
+          },
+        },
+        { workdir, json: true, launchEvent: capture, projectRoot: repo },
+      ),
+      diagnostics.join(" "),
+    ).toBe(0)
+  } finally {
+    stop.abort()
+  }
+
+  const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor-late")
+  expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
+  expect(mergedEvent?.actor, "the round's declaration is what names the write").toBe("yrd")
+  // The change shows in the service log, not only in the event's actor (@cto 65fb5cca).
+  expect(diagnostics.join(" ")).toContain(
+    "post-merge: this round's declaration names event-actor \"yrd\"; the queue started with none",
+  )
+}, 180_000)
+
+/**
+ * hh #39534 (@cto 65fb5cca): a round that names no actor — the declaration lost the key, or a recovery nudge carries
+ * no declaration of its own — keeps the worker's own value rather than falling back to the supervisor identity.
+ */
+it("keeps the queue's starting event-actor for a round that names none", async () => {
+  const { repo, workdir, git, queue } = await world({ "event-actor": "yrd" })
+  const launches: IssueEventLaunchInput[] = []
+  const capture = (input: IssueEventLaunchInput): IssueEventLaunch => {
+    launches.push(input)
+    return { launched: true, log: `${input.workdir}/logs/issue-events/${input.opId}.log` }
+  }
+  await queue("task/actor-kept")
+  writeFileSync(join(repo, "kept.txt"), "a change whose round declares no actor\n")
+  await git(["add", "kept.txt"])
+  await git(["commit", "--quiet", "-m", "docs: work bound to an issue, and no trailer"])
+  await git(["checkout", "--quiet", "main"])
+
+  const stop = new AbortController()
+  const merged: string[] = []
+  const diagnostics: string[] = []
+  let undeclared = false
+  let submitted = false
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          cwd: repo,
+          stdout: (line) => diagnostics.push(line),
+          stderr: (line) => diagnostics.push(line),
+          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+        },
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async (outcome) => {
+            merged.push(...outcome.merged)
+            if (!undeclared) {
+              undeclared = true
+              writeFileSync(join(repo, ".yrd.yml"), JSON.stringify({}))
+              await git(["add", ".yrd.yml"])
+              await git(["commit", "--quiet", "-m", "queue: withdraw event-actor while the service runs"])
+              await git(["push", "--quiet", "origin", "main"])
+              return
+            }
+            if (!submitted) {
+              submitted = true
+              await submit(git, "origin", {
+                branch: "task/actor-kept",
+                submitter: "fixture",
+                issue: "issue-actor-kept",
+                target: { remote: "origin", branch: "main" },
+              })
+              return
+            }
+            if (!merged.includes("task/actor-kept")) return
+            await vi.waitFor(() => expect(launches.length).toBeGreaterThan(0), { timeout: 20000 })
+            stop.abort()
+          },
+        },
+        { workdir, json: true, launchEvent: capture, projectRoot: repo },
+      ),
+      diagnostics.join(" "),
+    ).toBe(0)
+  } finally {
+    stop.abort()
+  }
+
+  const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor-kept")
+  expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
+  expect(mergedEvent?.actor, "no round value keeps the worker's own").toBe("yrd")
+}, 180_000)
+
+/**
  * @cto 5db8edbf: an empty trailer commit carries no paths of its own, so the whole landing's net diff decides —
  * non-empty closes, empty does not.
  */
