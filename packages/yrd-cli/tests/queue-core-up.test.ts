@@ -1082,7 +1082,7 @@ describe("yrd queue up, the service", () => {
   it("keeps one housekeeping journal for the whole service start and never appends to a finished round journal (30105)", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
-    await redeclare(w, "setup: ':'\n")
+    await redeclare(w, "train: 1\nsetup: ':'\n")
     const workdir = await workdirOf(w.git, { cwd: w.work })
     const branches = ["task/30105-first", "task/30105-second"]
     for (const [index, branch] of branches.entries()) {
@@ -5624,6 +5624,8 @@ describe("yrd queue up, the service", () => {
       ['touch "$1"', ...waitingFor('test ! -f "$2"', "promotion provider not released")].join("\n"),
     )
     // Yrd's closer holds the preparation's post-merge attempt: its resolve waits until the stop kills it (29630).
+    // The final cleanup exercise needs two separate round endings to coalesce.
+    await redeclare(w, "train: 1\n")
     await declareHeldCloser(w, provider, ready, releaseProvider)
     const home = join(dirname(w.work), "work-landings")
     mkdirSync(home)
@@ -9999,7 +10001,13 @@ describe("yrd queue run --tier long", () => {
 
     const normalRun = capture(w.work)
     expect(await queueCommand(w.work, normalRun.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(0)
-    expect((records(normalRun)[0] as { deferred: string[] }).deferred.sort()).toEqual(["task/older", "task/younger"])
+    expect((records(normalRun)[0] as { deferred: string[] }).deferred).toEqual(["task/older", "task/younger"])
+
+    // The older change's check moved it to the long tier. The train left the younger
+    // change untouched, so its own deferred verdict is produced in the next normal round.
+    const nextNormal = capture(w.work)
+    expect(await queueCommand(w.work, nextNormal.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(0)
+    expect((records(nextNormal)[0] as { deferred: string[] }).deferred).toEqual(["task/younger"])
 
     const listed = capture(w.work)
     expect(await queueCommand(w.work, listed.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
@@ -10201,7 +10209,7 @@ describe("yrd queue run --tier long", () => {
   it("cleanup does not materialize change histories unrelated to registered environments", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
-    await redeclare(w, "setup: ':'\n")
+    await redeclare(w, "train: 1\nsetup: ':'\n")
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
     // A native ancestor is eligible for the old population sweep, but it is not
