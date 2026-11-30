@@ -2545,6 +2545,7 @@ export async function eventQueueRun(
           // Re-judgment must observe current component mains even when the old pin was cached.
           noFetch: selectedChange.status !== "verifying" || selectedChange.reason === undefined,
           targetHead: base,
+          ...(base === target ? {} : { predecessor: base }),
           head,
           path,
           // The target's `derive:` regenerates what the merged gitlinks decide, inside this compose (27176); a
@@ -2612,6 +2613,20 @@ export async function eventQueueRun(
         await seamStep({ branch, head, name: "remove", phase: "deprovision" }, () =>
           discardWorktree(verified.failedWorktree),
         )
+        if (
+          verified.verifying.detail.code === "merge-train-predecessor-mismatch" &&
+          verified.verifying.detail.phase === "train-component-base"
+        ) {
+          log.write({
+            kind: "observation",
+            subject: "train-predecessor-refused",
+            branch,
+            head,
+            base,
+            reason: verified.verifying.detail.message,
+          })
+          return result(0, observedMerged, failed, [], [branch])
+        }
         const ended = await appendOwnedChange("verificationFailedWrite", store, queue, branch, tip, {
           type: "failed",
           at: new Date(),
@@ -2623,6 +2638,8 @@ export async function eventQueueRun(
         return undefined
       }
       const candidate = verified.verifying.candidate
+      if (base !== target)
+        log.write({ kind: "observation", subject: "train-predecessor", branch, head, base, candidate })
       let candidateConfig: Awaited<ReturnType<typeof readConfig>>
       try {
         candidateConfig = await readConfig(git, candidate, options.target)

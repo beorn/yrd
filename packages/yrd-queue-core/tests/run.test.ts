@@ -3565,8 +3565,13 @@ it("keeps an intervening root commit and rechecks the unlanded train suffix", as
   const notices = readFileSync(w.notifyLog, "utf8")
     .trim()
     .split("\n")
-    .map((line) => JSON.parse(line).record)
-  expect(notices).toEqual(["merged", "merged-direct", "merged", "merged"])
+    .map((line) => JSON.parse(line))
+  expect(notices).toMatchObject([
+    { record: "merged" },
+    { record: "merged-direct" },
+    { record: "merged" },
+    { record: "merged" },
+  ])
 }, 60_000)
 
 /** @failure #39636: a named merge can judge waiting changes outside its selector.

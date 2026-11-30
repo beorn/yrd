@@ -56,6 +56,7 @@ export type VerifiedCandidate =
   | Readonly<{ state: "failed"; verifying: Extract<Verification, { state: "failed" }>; failedWorktree: Worktree }>
 
 export type VerificationOptions = Readonly<{
+  predecessor?: string
   git: Git
   repo: string
   targetHead: string
@@ -388,7 +389,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
 async function superMerge(
   options: Pick<
     VerificationOptions,
-    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody"
+    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody" | "predecessor"
   >,
   cwd: string,
   commit: string,
@@ -410,6 +411,7 @@ async function superMerge(
       "-m",
       message,
       ...(options.noFetch ? ["--no-fetch"] : []),
+      ...(options.predecessor === undefined ? [] : ["--predecessor", options.predecessor]),
       ...(options.unboundedLocalMain ? ["--unbounded-local-main"] : []),
       // A preview keeps its own custody (27510): the merge writes no pin and pushes no composed child.
       ...(options.previewCustody === undefined ? [] : ["--no-retain-pins"]),

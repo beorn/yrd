@@ -19,6 +19,8 @@ import { afterAll, beforeEach, expect, it, vi } from "vitest"
 import { createProcess } from "@yrd/process"
 import type { Process } from "@yrd/process"
 import { encodePushIntent } from "git-super/push-intent"
+import { readFrozenPushIntent } from "git-super/push-intent"
+import { createLocalGitProcess } from "git-super/process"
 import * as gitomic from "gitomic"
 import type { RefUpdate } from "gitomic"
 import {
@@ -1245,10 +1247,75 @@ it("checks and publishes adjacent train slots that advance the same component", 
   expect(await gitlinkAt(w, first.candidate!)).toBe(firstPin)
   const finalPin = await gitlinkAt(w, outcome.target)
   expect(await submoduleMain(w)).toBe(finalPin)
+  const lease = await readFrozenPushIntent(createLocalGitProcess(), w.work, outcome.target)
+  expect(lease?.children.find((entry) => entry.path === "submodule")?.publication).toMatchObject({
+    predecessor: first.candidate,
+    expectedDestination: { state: "oid", oid: firstPin },
+    source: finalPin,
+  })
+  expect(readRunLog(dirname(outcome.log), outcome.run)).toContainEqual(
+    expect.objectContaining({
+      subject: "train-predecessor",
+      branch: "task/train-second-component",
+      base: first.candidate,
+    }),
+  )
   const child = gitIn(join(dirname(w.work), "submodule-work"))
   await child(["fetch", "--quiet", "origin", "main"])
   expect((await child(["show", `${finalPin}:lib.txt`])).trim()).toBe("train-first")
   expect((await child(["show", `${finalPin}:sibling.txt`])).trim()).toBe("train-second")
+}, 60_000)
+
+/** @failure #39636: a checked successor might publish when its predecessor's child lease fails.
+ * @level l3 — real child CAS refusal after both candidates checked
+ * @consumer queue operator and component authors
+ */
+it("recomposes a checked train when the first child lease refuses", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const store = eventStore(w)
+  const base = await remoteTip(w.git, "refs/heads/main")
+  const first = "task/train-first-component"
+  const second = "task/train-second-component"
+  await submitGitlink(w, first, await aheadOfSubmodule(w, "train-first"))
+  await submitGitlink(w, second, await siblingOfSubmodule(w, "train-second"))
+  const component = gitIn(join(dirname(w.work), "submodule-work"))
+  const intervening = (
+    await component(["commit-tree", `${w.main}^{tree}`, "-p", w.main, "-m", "intervening component commit"])
+  ).trim()
+  await using real = createProcess({ cwd: w.work })
+  let moved = false
+  const process: Process = {
+    ...real,
+    async run(request) {
+      if (!moved && isGitSuper(request.argv, "push") && request.argv.includes("--recurse-submodules=only")) {
+        expect((await readStatus(store, "main", second)).status).toBe("checking")
+        await component(["push", "--quiet", "origin", `${intervening}:refs/heads/main`])
+        moved = true
+      }
+      return real.run(request)
+    },
+  }
+  const check = { run: "test -e submodule/lib.txt", on: ["merge"] as const }
+
+  const refused = await queueRun({ ...(await w.options(check)), notify: [], process, train: 4 })
+
+  expect(moved).toBe(true)
+  expect(refused).toMatchObject({ merged: [], deferred: [first, second], target: base })
+  expect(await remoteTip(w.git, "refs/heads/main")).toBe(base)
+  expect(await submoduleMain(w)).toBe(intervening)
+  expect((await readStatus(store, "main", first)).reason).toContain("destination-changed (leased-child-push)")
+
+  const resumed = await queueRun({ ...(await w.options(check)), notify: [], train: 4 })
+
+  expect(resumed).toMatchObject({ exitCode: 0, merged: [first, second] })
+  const landed = await readStatus(store, "main", first)
+  const pin = await gitlinkAt(w, landed.candidate!)
+  const finalLease = await readFrozenPushIntent(createLocalGitProcess(), w.work, resumed.target)
+  expect(finalLease?.children.find((entry) => entry.path === "submodule")?.publication).toMatchObject({
+    expectedDestination: { state: "oid", oid: pin },
+    predecessor: landed.candidate,
+  })
 }, 60_000)
 
 /** @failure A failed merge check could leave a component main ahead of the root target.
