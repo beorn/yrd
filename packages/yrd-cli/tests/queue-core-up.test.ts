@@ -5612,6 +5612,8 @@ describe("yrd queue up, the service", () => {
   })
 
   /** @failure A stopped relaunch rechecks row-holding roots instead of leaving them to startup catch-up, or abandons whole retirement of the branch whose environment closed. @level l2 @consumer Hab's supervised Yrd service @testonly none */
+  // Five real merge rounds and two immutable Git checkouts took 49 seconds in isolation and exhausted
+  // the 60-second fixture watchdog in the vendor run. The individual handoff assertions still allow 8 seconds.
   it("waits for a promoted immutable landing, then exits 0 for Hab to launch it", async () => {
     const w = await gitlinkWorld()
     await w.git(["config", "yrd.workdir", w.workdir])
@@ -6134,7 +6136,7 @@ describe("yrd queue up, the service", () => {
       await service.catch(() => undefined)
       census.mockRestore()
     }
-  }, 60_000)
+  }, 120_000)
 
   /** @failure A broken declared next-launch source silently selected the old mutable checkout at startup. @level l2 @consumer Hab's supervised Yrd service */
   it("reports an unreadable declared relaunch source at startup while rounds still run", async () => {
