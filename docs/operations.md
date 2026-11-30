@@ -6,6 +6,8 @@ How the queue behaves while it runs: rounds, stops, stalls, health, where it kee
 
 Every round in a queue's work directory takes that directory's round lock first, whether it comes from the service, `yrd queue run` or `yrd merge`.
 
+An automatic round selects up to the configured `train` width. It composes and checks each change on the previous candidate, then publishes the passing prefix under the same lock. Each merge has its own target lease, commit, receipt and notification. The first failing change gets its own result. Later changes keep their position for the next round.
+
 - A second round waits for the first to end and names the process it waits on. Past ten minutes, a foreground command says so once more.
 - The service stays healthy while it waits; its health document names the holder and when the wait began.
 - The lock is a kernel `flock` on `round.lock`. Nothing takes it over: it passes when its holder releases it or exits.
@@ -17,7 +19,6 @@ Every round in a queue's work directory takes that directory's round lock first,
 - Crashes, missing scripts, timeouts, a check that exits 2, and unreachable submodule remotes also make a change stuck.
 - A stuck caused by the remote (a setup that could not fetch, a submodule remote that did not answer) is retried once inside the round before it is recorded. Its record then carries `Retried: 1`.
 - A merge commit carries `Change: <branch>@<sha>` and `Merged-By: yrd queue main [<run id>]`, and is committed as `yrd`.
-- Merging several changes as one tested batch is planned, not built.
 
 ## A stopped line
 

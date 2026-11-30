@@ -2766,15 +2766,16 @@ export async function queueEventsAbove(
   return at < 0 ? undefined : events.slice(at + 1)
 }
 
-async function publishedMergeDecision(
+/** Internal round publisher. Its prepared result identifies the queue fence in the same atomic write. */
+export async function publishedMergeDecision(
   store: QueueLocation,
   queue: string,
   branch: string,
   selectedTip: string,
   request: Parameters<typeof appendPublishedMerge>[4],
-  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  onPrepared?: (oid: Oid, runNumber: number | undefined, queueTip: Oid) => void,
   numbered?: RunIndexIdentity,
-): Promise<Readonly<{ event: string; number?: number }>> {
+): Promise<Readonly<{ event: string; number?: number; queueTip: Oid }>> {
   if (request.commit === request.targetExpect) {
     throw new TypeError(`published merge needs the target to move from ${request.targetExpect}`)
   }
@@ -2797,7 +2798,8 @@ async function publishedMergeDecision(
   const landedGitlinks = (await readCommitSubmodules(seamProcess(git, store.repo), store.repo, request.commit)).map(
     ({ path, target }) => ({ path, target }),
   )
-  return appendDecision(
+  let queueTip = request.queueTip
+  const written = await appendDecision(
     store,
     queue,
     branch,
@@ -2833,12 +2835,14 @@ async function publishedMergeDecision(
         const staged = await (
           await openEvents({ ...store, ref: queueRef(queue), writer: QUEUE_RUN_WRITER })
         ).stage([input], { expect: request.queueTip })
-        return [{ ref: queueRef(queue), expect: request.queueTip, oid: staged.head }]
+        queueTip = staged.head
+        return [{ ref: queueRef(queue), expect: request.queueTip, oid: queueTip }]
       },
     },
-    onPrepared,
+    (oid, runNumber) => onPrepared?.(oid, runNumber, queueTip),
     numbered,
   )
+  return { ...written, queueTip }
 }
 
 async function appendDecision(
@@ -2929,8 +2933,8 @@ async function appendDecision(
       ? await chain.append(planned, { expect: selectedTip, ...(also === undefined ? {} : { also }) })
       : await (async () => {
           const staged = await chain.stage(planned, { expect: selectedTip })
-          onPrepared?.(staged.head)
           const prepared = await write.prepareAlso?.(staged.head)
+          onPrepared?.(staged.head)
           const updates = [...(also ?? []), ...(prepared ?? [])]
           return staged.publish(updates.length === 0 ? {} : { also: updates })
         })()

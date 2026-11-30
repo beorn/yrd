@@ -132,6 +132,8 @@ export type QueueConfig = Readonly<{
   target: Target
   /** Ref deletion is halted; the only accepted retention policy is never. */
   archiveAfter: "never"
+  /** Maximum number of queued changes one automatic round can judge. */
+  train?: number
   /**
    * The compose revert detector's switch (27363, @cto 32105469). `refuse` is
    * the ONE accepted word: a signature hit or an incomplete/ambiguous proof
@@ -316,7 +318,14 @@ export function parseConfig(
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
     teardown,
     target,
+    train: readTrainWidth(declared.train),
   }
+}
+
+function readTrainWidth(value: unknown): number {
+  if (value === undefined) return 4
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value
+  throw new Error(`.yrd.yml train: expected a positive integer, received ${JSON.stringify(value)}`)
 }
 
 function readArchiveAfter(value: unknown): "never" {
@@ -602,6 +611,7 @@ const TOP_KEYS = [
   "queue-root",
   "retention",
   "revert-guard",
+  "train",
 ] as const
 
 function readAdmission(value: unknown): QueueConfig["admission"] {

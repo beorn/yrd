@@ -24,13 +24,12 @@ import { readEventChain, readRetainedEvent } from "./event-read.ts"
 import {
   appendChangeEvent,
   appendNumberedChangeEvent,
-  appendNumberedPublishedMerge,
-  appendPublishedMerge,
   changesRef,
   enumerateChangeSegments,
   expireQueueOverrides,
   EVENT_TRAILERS,
   listChangeHistories,
+  publishedMergeDecision,
   readChangeEvents,
   queueEventsAbove,
   queueResumedAfter,
@@ -595,6 +594,7 @@ export async function eventQueueRun(
   // the funnel. The landed probe reads it to tell "the push landed anyway" from
   // "a rival moved the ref" without re-staging (28793, @cto).
   type StagedEvent = Readonly<{ oid: string; number?: number }>
+  type StagedMerge = StagedEvent & Readonly<{ queueTip: string }>
   const recordRunNumber = (number: number): void => {
     if (runNumber !== undefined) throw new Error(`${runIndexRef(queue)}: run ${log.id} was numbered twice`)
     runNumber = number
@@ -688,30 +688,22 @@ export async function eventQueueRun(
     return staged.oid
   }
   const appendOwnedMergeOnce = async (
-    prepared: (staged: StagedEvent) => void,
-    ...args: Parameters<typeof appendPublishedMerge>
-  ): Promise<StagedEvent> => {
-    const [store, targetQueue, branch, selectedTip, request] = args
-    const onPrepared = (oid: string, number?: number): void => {
-      prepared({ oid, ...(number === undefined ? {} : { number }) })
-    }
-    const staged =
-      runNumber === undefined
-        ? await (async () => {
-            const written = await appendNumberedPublishedMerge(
-              store,
-              targetQueue,
-              branch,
-              selectedTip,
-              request,
-              runIdentity,
-              onPrepared,
-            )
-            recordRunNumber(written.number)
-            return { oid: written.event, number: written.number }
-          })()
-        : { oid: await appendPublishedMerge(store, targetQueue, branch, selectedTip, request, onPrepared) }
-    return staged
+    prepared: (staged: StagedMerge) => void,
+    branch: string,
+    selectedTip: string,
+    request: Parameters<typeof publishedMergeDecision>[4],
+  ): Promise<StagedMerge> => {
+    const written = await publishedMergeDecision(
+      store,
+      queue,
+      branch,
+      selectedTip,
+      request,
+      (oid, number, queueTip) => prepared({ oid, number, queueTip }),
+      runNumber === undefined ? runIdentity : undefined,
+    )
+    if (written.number !== undefined) recordRunNumber(written.number)
+    return { oid: written.event, number: written.number, queueTip: written.queueTip }
   }
   const rivalOrThrow = async (
     branch: string,
@@ -1889,20 +1881,16 @@ export async function eventQueueRun(
     })
     return result(0, observedMerged, failed, [branch])
   }
-  /**
-   * Publish one judged merge on the round's queue tip. When the queue-ref lease is lost and EVERY row written above
-   * that tip is a `notified` row (a prior merge's notice or issue close), no authority changed, so the round takes
-   * the fresh ops read as its own and publishes again on the fresh tip, at most NOTIFIED_PUBLISH_RETRIES times.
-   * Any other mover, an unreadable span, or one retry too many rethrows the Conflict to the queue-lease-lost path.
-   */
-  const publishOverNotified = async <T>(
+  let publishQueueTip = queueState.tip
+  // Reuse a fresh tip only when the entire gap consists of notification records.
+  const publishOverNotifications = async <T>(
     branch: string,
     head: string,
     attempt: (queueTip: string) => Promise<T>,
   ): Promise<T> => {
     for (let retries = 0; ; retries++) {
       try {
-        return await attempt(queueState.tip)
+        return await attempt(publishQueueTip)
       } catch (error) {
         if (
           retries >= NOTIFIED_PUBLISH_RETRIES ||
@@ -1913,9 +1901,9 @@ export async function eventQueueRun(
           throw error
         }
         const fresh = await readOps("notifiedRetryOpsRead")
-        if (fresh.queue.tip === queueState.tip) throw error
+        if (fresh.queue.tip === publishQueueTip) throw error
         const movers = await withRemoteSeamGap("notifiedRetryMovers", () =>
-          queueEventsAbove(store, queue, queueState.tip, fresh.queue.tip),
+          queueEventsAbove(store, queue, publishQueueTip, fresh.queue.tip),
         )
         if (movers === undefined || movers.length === 0 || movers.some((event) => event.type !== "notified")) {
           throw error
@@ -1926,14 +1914,14 @@ export async function eventQueueRun(
           branch,
           head,
           ref: queueRef(queue),
-          expected: queueState.tip,
+          expected: publishQueueTip,
           actual: fresh.queue.tip,
           notified: movers.length,
           attempt: retries + 1,
-          reason: `${queueRef(queue)} advanced from ${queueState.tip} to ${fresh.queue.tip} by ${String(movers.length)} notified event(s) only while judging ${branch}; publishing again on the fresh tip`,
+          reason: `${queueRef(queue)} advanced from ${publishQueueTip} to ${fresh.queue.tip} by ${String(movers.length)} notified event(s) only while judging ${branch}; publishing again on the fresh tip`,
         })
         operational = fresh
-        queueState = fresh.queue
+        publishQueueTip = fresh.queue.tip
       }
     }
   }
@@ -2128,20 +2116,18 @@ export async function eventQueueRun(
       })
       return result(2, observedMerged, failed, [branch])
     }
-    let preparedMerge: string | undefined
+    let preparedMerge: StagedMerge | undefined
     let ended: string | undefined
     try {
-      const stagedMerge = await publishWithTransientRetry<StagedEvent>(
+      const stagedMerge = await publishWithTransientRetry<StagedMerge>(
         (prepared) =>
           seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
-            publishOverNotified(branch, head, (queueTip) =>
+            publishOverNotifications(branch, head, (queueTip) =>
               appendOwnedMergeOnce(
                 (staged) => {
-                  preparedMerge = staged.oid
+                  preparedMerge = staged
                   prepared(staged)
                 },
-                store,
-                queue,
                 branch,
                 marker,
                 {
@@ -2178,6 +2164,9 @@ export async function eventQueueRun(
       // so name it here too: rivalOrThrow reads `owned` to tell this round's own
       // merge from a rival's in a later same-round conflict on the change ref.
       owned.add(stagedMerge.oid)
+      // Both refs moved in the same leased write. A later slot still compares
+      // against this exact fence, so a competing operator change can win.
+      publishQueueTip = stagedMerge.queueTip
       ended = stagedMerge.oid
     } catch (error) {
       if (error instanceof QueuePaused) {
@@ -2212,16 +2201,16 @@ export async function eventQueueRun(
       if (preparedMerge === undefined && !(error instanceof Conflict)) throw error
       if (error instanceof Conflict && error.refs.includes(queueRef(queue)) && !error.refs.includes(ref)) {
         const fresh = await readOps("publishOpsRead")
-        if (fresh.queue.tip === queueState.tip) throw error
+        if (fresh.queue.tip === publishQueueTip) throw error
         log.write({
           kind: "warning",
           subject: "queue-lease-lost",
           branch,
           head,
           ref: queueRef(queue),
-          expected: queueState.tip,
+          expected: publishQueueTip,
           actual: fresh.queue.tip,
-          reason: `${queueRef(queue)} advanced from ${queueState.tip} to ${fresh.queue.tip} while judging ${branch}: ${error.message}`,
+          reason: `${queueRef(queue)} advanced from ${publishQueueTip} to ${fresh.queue.tip} while judging ${branch}: ${error.message}`,
         })
         if (fresh.stop !== undefined && options.foreground !== true) {
           log.write({ kind: "pause", reason: fresh.stop.reason, by: fresh.stop.by, sha: fresh.stop.sha })
@@ -2303,8 +2292,11 @@ export async function eventQueueRun(
           })
           throw new QueueAuthorityUnreadable(ref, readError, error)
         }
-        if (preparedMerge !== undefined && successor === preparedMerge) {
-          const mergedSha = preparedMerge
+        if (preparedMerge !== undefined && successor === preparedMerge.oid) {
+          const mergedSha = preparedMerge.oid
+          owned.add(mergedSha)
+          publishQueueTip = preparedMerge.queueTip
+          if (runNumber === undefined && preparedMerge.number !== undefined) recordRunNumber(preparedMerge.number)
           await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
             tell(branch, "merged", mergedSha),
           )
@@ -2442,7 +2434,64 @@ export async function eventQueueRun(
     await deleteMergedBranch(branch, head)
     return result(failed.length > 0 ? 1 : 0, [...observedMerged, branch], failed, [], [], undefined, candidate)
   }
-  for (const selectedChange of line) {
+  type SelectedChange = (typeof line)[number]
+  type PassingChange = Readonly<{
+    selectedChange: SelectedChange
+    candidate: string
+    tip: string
+    evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string }
+    reason?: string
+  }>
+  const passing: PassingChange[] = []
+  const pendingStop: { write?: () => Promise<void> } = {}
+  const writeJudgementStuckStop = async (...args: Parameters<typeof writeStuckStop>): Promise<void> => {
+    if (passing.length === 0) await writeStuckStop(...args)
+    // The stopped change already has its own durable ending. Recording its
+    // line stop after publication lets the earlier passing prefix finish under
+    // the same queue lease, and still lets a competing operator stop win.
+    else pendingStop.write = () => writeStuckStop(...args)
+  }
+  const reconcileJudgement = async (
+    error: unknown,
+    selectedChange: SelectedChange,
+    tip: string,
+  ): Promise<QueueRunOutcome | undefined> => {
+    const { branch, commit: head } = selectedChange
+    if (error instanceof QueueAuthorityUnreadable) throw error
+    // A persistent change-ref 5xx holds the round before another remote read.
+    if (error instanceof ChangeRefPublicationHeld) {
+      return holdTransientPublication(
+        error.branch,
+        head,
+        error.marker,
+        error.hit,
+        "change-ref publication",
+        selectedChange,
+      )
+    }
+    let current
+    try {
+      current = await readChange(branch, "finalStatus")
+    } catch (readError) {
+      throw new AggregateError(
+        [error, readError],
+        `event queue ${url}#${queue}: ${branch} decision failed and its current chain could not be read`,
+      )
+    }
+    current = await rivalOrThrow(branch, tip, current, error)
+    changes.set(branch, current)
+    log.write({
+      kind: "discarded",
+      branch,
+      head,
+      reason: discardedJudgementReason(current, error),
+    })
+    return undefined
+  }
+  const judgeChange = async (
+    selectedChange: SelectedChange,
+    base: string,
+  ): Promise<PassingChange | QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
     if (unconfirmed.has(branch) && selectedChange.status !== "merging") {
       log.write({ kind: "observation", subject: "branch-confirmation-pending", branch, head })
@@ -2458,18 +2507,16 @@ export async function eventQueueRun(
       !(await withRemoteSeamGap("branchPresence", () => refsList(branchRef))).has(branchRef)
     ) {
       await endDeletedChange({ ...selectedChange, tip })
-      continue
+      return undefined
     }
     if (selectedChange.status === "merging") {
       const candidate = changes.get(branch)?.candidate
       if (candidate === undefined) {
         throw new Error(`event queue ${url}#${queue}: merging ${branch} lost its checked candidate`)
       }
-      const published = await publish(branch, head, candidate, tip, selectedChange.reason)
-      if (published !== undefined) return published
-      continue
+      return publish(branch, head, candidate, tip, selectedChange.reason)
     }
-    log.write({ kind: "change", branch, head })
+    log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
     const path = join(options.workdir, "worktrees", log.id, branch.replaceAll("/", "_"))
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
@@ -2481,7 +2528,8 @@ export async function eventQueueRun(
           // A verifying event with a reason records a lost publication lease.
           // Re-judgment must observe current component mains even when the old pin was cached.
           noFetch: selectedChange.status !== "verifying" || selectedChange.reason === undefined,
-          targetHead: target,
+          targetHead: base,
+          ...(base === target ? {} : { predecessor: base }),
           head,
           path,
           // The target's `derive:` regenerates what the merged gitlinks decide, inside this compose (27176); a
@@ -2526,7 +2574,7 @@ export async function eventQueueRun(
         at: new Date(),
         reason,
       })
-      await writeStuckStop(branch, head, ended, reason)
+      await writeJudgementStuckStop(branch, head, ended, reason)
       await tell(branch, "stuck", ended)
       writeStuck(branch, head, {
         code: "yrd-derive-failed",
@@ -2549,6 +2597,20 @@ export async function eventQueueRun(
         await seamStep({ branch, head, name: "remove", phase: "deprovision" }, () =>
           discardWorktree(verified.failedWorktree),
         )
+        if (
+          verified.verifying.detail.code === "merge-train-predecessor-mismatch" &&
+          verified.verifying.detail.phase === "train-component-base"
+        ) {
+          log.write({
+            kind: "observation",
+            subject: "train-predecessor-refused",
+            branch,
+            head,
+            base,
+            reason: verified.verifying.detail.message,
+          })
+          return result(0, observedMerged, failed, [], [branch])
+        }
         const ended = await appendOwnedChange("verificationFailedWrite", store, queue, branch, tip, {
           type: "failed",
           at: new Date(),
@@ -2557,9 +2619,12 @@ export async function eventQueueRun(
         await tell(branch, "failed", ended)
         log.write({ kind: "change", branch, head, decision: "failed" })
         failed.push(branch)
-        continue
+        return undefined
       }
       const candidate = verified.verifying.candidate
+      if (base !== target) {
+        log.write({ kind: "observation", subject: "train-predecessor", branch, head, base, candidate })
+      }
       let candidateConfig: Awaited<ReturnType<typeof readConfig>>
       try {
         candidateConfig = await readConfig(git, candidate, options.target)
@@ -2577,7 +2642,7 @@ export async function eventQueueRun(
         await tell(branch, "failed", ended)
         log.write({ kind: "change", branch, head, decision: "failed", reason })
         failed.push(branch)
-        continue
+        return undefined
       }
       // #27363: the compose revert detector's durable finding, and — under an explicit
       // `revert-guard: refuse` — the named stick BEFORE the merge CAS. The two decisions are
@@ -2609,7 +2674,7 @@ export async function eventQueueRun(
           at: new Date(),
           reason,
         })
-        await writeStuckStop(branch, head, ended, reason)
+        await writeJudgementStuckStop(branch, head, ended, reason)
         await tell(branch, "stuck", ended)
         writeStuck(branch, head, {
           code: "yrd-revert-guard-refused",
@@ -2657,7 +2722,7 @@ export async function eventQueueRun(
           const baseCommit = await settledBaseCommit({
             git,
             repo: options.repo,
-            targetSha: target,
+            targetSha: base,
             raises,
             candidate,
             ...(options.deriveRootPaths === undefined ? {} : { rootPaths: options.deriveRootPaths }),
@@ -2680,7 +2745,7 @@ export async function eventQueueRun(
           const baseTree = await pool.borrow({
             role: "base",
             commit: baseCommit,
-            targetSha: target,
+            targetSha: base,
             note: (cause) => log.write({ kind: "warning", branch, head, reason: cause }),
             setup: {
               run: options.setup,
@@ -2756,7 +2821,7 @@ export async function eventQueueRun(
       const installInputsMoved =
         options.noCheck === true || options.setup === undefined
           ? false
-          : await installInputsChanged(git, target, candidate)
+          : await installInputsChanged(git, base, candidate)
       // A declaration that names NO check at all is the exception: its setup is
       // then the round's whole work, and skipping it would quietly make the
       // declaration inert rather than merely cheap.
@@ -2829,7 +2894,7 @@ export async function eventQueueRun(
               pool.borrow({
                 role: "candidate",
                 commit: candidate,
-                targetSha: target,
+                targetSha: base,
                 note: (cause) => log.write({ kind: "warning", branch, head, reason: cause }),
                 ...(options.setup === undefined ? {} : { setup: { run: options.setup, logDir, tmpdir } }),
                 starting: ({ log: path, start }) => recordProgramStart({ log }, { ...setupAbout, start, log: path }),
@@ -2871,7 +2936,7 @@ export async function eventQueueRun(
                     queueRun: true,
                     git,
                     repo: options.repo,
-                    targetSha: target,
+                    targetSha: base,
                     tree: worktree.tree,
                     spec: check,
                     branch,
@@ -2896,7 +2961,7 @@ export async function eventQueueRun(
                 }
               } else {
                 await restoreScripts(
-                  { git, targetSha: target, process: options.process, selection: options.selection, gitOptions },
+                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
                   check,
                   worktree.path,
                 )
@@ -3023,14 +3088,14 @@ export async function eventQueueRun(
           type: setupDecision.kind,
           at: new Date(),
           commit: candidate,
-          base: target,
+          base,
           config: options.configBlob,
           checks: attemptedRetry && setupDecision.kind === "stuck" ? results : decisionResults,
           reason: setupDecision.reason,
           ...(attemptedRetry && setupDecision.kind === "stuck" ? { retry: { retried: 1 as const } } : {}),
         })
         if (setupDecision.kind === "stuck") {
-          await writeStuckStop(branch, head, ended, setupDecision.reason, setupStuckNext(setupDecision.fault))
+          await writeJudgementStuckStop(branch, head, ended, setupDecision.reason, setupStuckNext(setupDecision.fault))
         }
         await tell(branch, setupDecision.kind, ended)
         if (setupDecision.kind === "stuck") {
@@ -3045,11 +3110,11 @@ export async function eventQueueRun(
         }
         if (setupDecision.kind === "stuck") return result(2, observedMerged, failed, [branch])
         failed.push(branch)
-        continue
+        return undefined
       }
       const evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string } = {
         checks: attemptedRetry && stoppedCheck?.result === "stuck" ? results : decisionResults,
-        base: target,
+        base,
         config: options.configBlob,
         commit: candidate,
         run: log.id,
@@ -3091,7 +3156,7 @@ export async function eventQueueRun(
             const baseCommit = await settledBaseCommit({
               git,
               repo: options.repo,
-              targetSha: target,
+              targetSha: base,
               raises,
               candidate,
               ...(options.deriveRootPaths === undefined ? {} : { rootPaths: options.deriveRootPaths }),
@@ -3114,7 +3179,7 @@ export async function eventQueueRun(
             baseWorktree = await pool.borrow({
               role: "base",
               commit: baseCommit,
-              targetSha: target,
+              targetSha: base,
               note: (cause) => log.write({ kind: "warning", branch, head, reason: cause }),
               ...(options.setup === undefined
                 ? {}
@@ -3140,7 +3205,7 @@ export async function eventQueueRun(
                   queueRun: true,
                   git,
                   repo: options.repo,
-                  targetSha: target,
+                  targetSha: base,
                   tree: baseWorktree.tree,
                   spec: check,
                   branch,
@@ -3170,7 +3235,7 @@ export async function eventQueueRun(
                 })
               } else {
                 await restoreScripts(
-                  { git, targetSha: target, process: options.process, selection: options.selection, gitOptions },
+                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
                   check,
                   baseWorktree.path,
                 )
@@ -3228,7 +3293,7 @@ export async function eventQueueRun(
               ...evidence,
               reason,
             })
-            await writeStuckStop(branch, head, ended, reason)
+            await writeJudgementStuckStop(branch, head, ended, reason)
             await tell(branch, "stuck", ended)
             writeStuck(branch, head, {
               code,
@@ -3254,7 +3319,7 @@ export async function eventQueueRun(
           reason: `${stoppedCheck.name} exited ${String(stoppedCheck.exit)}`,
         })
         failed.push(branch)
-        continue
+        return undefined
       }
       if (stoppedCheck?.result === "stuck") {
         // A bound kill is named as one (@cto dd0e43f2): "<check> killed at the 420 s bound…", never "could not judge".
@@ -3288,7 +3353,7 @@ export async function eventQueueRun(
             reason: `${stoppedCheck.name} was killed at its bound on both attempts`,
           })
           failed.push(branch)
-          continue
+          return undefined
         }
         const ended = await appendOwnedChange("retriedStuckWrite", store, queue, branch, tip, {
           type: "stuck",
@@ -3299,7 +3364,7 @@ export async function eventQueueRun(
           // the code travels on the stuck record below.
           reason,
         })
-        await writeStuckStop(branch, head, ended, reason)
+        await writeJudgementStuckStop(branch, head, ended, reason)
         await tell(branch, "stuck", ended)
         writeStuck(branch, head, {
           code: "yrd-check-unresolved",
@@ -3327,7 +3392,7 @@ export async function eventQueueRun(
         await tell(branch, "deferred", ended)
         log.write({ kind: "change", branch, head, decision: "deferred", reason })
         deferredChanges.push(branch)
-        continue
+        return undefined
       }
       const passedRuns = decisionResults.filter(
         ({ run }) =>
@@ -3353,50 +3418,96 @@ export async function eventQueueRun(
             : [`merge checks passed (${passedChecks.join(", ")}); logs: ${passedLogs.join(", ")}`]),
           ...(skippedChecks.length === 0 ? [] : [`skipped checks: ${skippedChecks.join(", ")}`]),
         ].join("; ") || undefined
+      return { selectedChange, candidate, tip, evidence, ...(checkReason === undefined ? {} : { reason: checkReason }) }
+    } catch (error) {
+      return reconcileJudgement(error, selectedChange, tip)
+    }
+  }
+  const land = async ({
+    selectedChange,
+    candidate,
+    tip: checkedTip,
+    evidence,
+    reason,
+  }: PassingChange): Promise<QueueRunOutcome | undefined> => {
+    const { branch, commit: head } = selectedChange
+    let tip = checkedTip
+    try {
       tip = await appendOwnedChange("mergingWrite", store, queue, branch, tip, {
         type: "merging",
         at: new Date(),
         ...evidence,
-        ...(checkReason === undefined ? {} : { reason: checkReason }),
+        ...(reason === undefined ? {} : { reason }),
       })
-      const published = await publish(branch, head, candidate, tip, checkReason, true)
-      if (published !== undefined) return published
+      return await publish(branch, head, candidate, tip, reason, true)
     } catch (error) {
-      if (error instanceof QueueAuthorityUnreadable) throw error
-      // ONE place a persistent change-ref 5xx becomes a HOLD, not exit 2 (28793,
-      // @cto). It is recognized BEFORE any further remote read, and holds on the
-      // state this round already read: the same outage that failed the push would
-      // fail a fresh readStatus too, and letting that throw would exit the runner —
-      // the exact outcome this bead removes (@dev/6 P1). Every other error still
-      // reconciles against the remote below; nothing is swallowed.
-      if (error instanceof ChangeRefPublicationHeld) {
-        return holdTransientPublication(
-          error.branch,
-          head,
-          error.marker,
-          error.hit,
-          "change-ref publication",
-          selectedChange,
-        )
-      }
-      let current
-      try {
-        current = await readChange(branch, "finalStatus")
-      } catch (readError) {
-        throw new AggregateError(
-          [error, readError],
-          `event queue ${url}#${queue}: ${branch} decision failed and its current chain could not be read`,
-        )
-      }
-      current = await rivalOrThrow(branch, tip, current, error)
-      changes.set(branch, current)
-      log.write({
-        kind: "discarded",
-        branch,
-        head,
-        reason: discardedJudgementReason(current, error),
-      })
+      return reconcileJudgement(error, selectedChange, tip)
     }
   }
-  return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+  const trainWidth = options.only === undefined ? options.train : 1
+  const slots = trainWidth === undefined ? line : line.slice(0, trainWidth)
+  const deferSuffix = (branch: string, suffix: readonly SelectedChange[], reason: string): void => {
+    if (suffix.length === 0) return
+    const branches = suffix.map((change) => change.branch)
+    deferredChanges.push(...branches)
+    log.write({ kind: "observation", subject: "train-suffix-deferred", branch, branches, reason })
+  }
+  let terminal: QueueRunOutcome | undefined
+  let composeBase = target
+  for (const [index, selectedChange] of slots.entries()) {
+    const { branch, status } = selectedChange
+    if (status === "merging" && passing.length > 0) {
+      deferSuffix(branch, slots.slice(index), "existing merging marker needs its recorded base")
+      break
+    }
+    const judged = await judgeChange(selectedChange, composeBase)
+    if (judged === undefined || "exitCode" in judged) {
+      if (trainWidth === undefined && judged === undefined) continue
+      if (judged !== undefined && (trainWidth === undefined || status === "merging")) return judged
+      terminal = judged
+      deferSuffix(branch, slots.slice(index + 1), "judgement ended the train before the suffix was composed")
+      break
+    }
+    // The older direct queueRun callers have no declaration and still scan
+    // past failed changes to land at most one. Declared rounds freeze a train.
+    if (trainWidth === undefined) {
+      const published = await land(judged)
+      if (published !== undefined) return published
+      continue
+    }
+    passing.push(judged)
+    composeBase = judged.candidate
+  }
+
+  let landedTarget = target
+  for (const [index, judged] of passing.entries()) {
+    const { branch } = judged.selectedChange
+    const published = await land(judged)
+    if (published !== undefined && published.merged.includes(branch)) {
+      observedMerged.push(branch)
+      landedTarget = published.target
+      continue
+    }
+    if (published !== undefined) terminal = published
+    deferSuffix(
+      branch,
+      passing.slice(index + 1).map((item) => item.selectedChange),
+      "publication did not land its base",
+    )
+    break
+  }
+  await pendingStop.write?.()
+  const outcome = result(
+    terminal?.exitCode ?? (failed.length > 0 ? 1 : 0),
+    observedMerged,
+    failed,
+    [...(terminal?.stuck ?? [])],
+    [...(terminal?.deferred ?? [])],
+    terminal?.stopped,
+    terminal !== undefined && terminal.target !== target ? terminal.target : landedTarget,
+  )
+  if (trainWidth === undefined || outcome.deferred.length < 2) return outcome
+  const deferred = new Set(outcome.deferred)
+  const deferredInOrder = slots.map((slot) => slot.branch).filter((branch) => deferred.delete(branch))
+  return { ...outcome, deferred: [...deferredInOrder, ...deferred] }
 }
