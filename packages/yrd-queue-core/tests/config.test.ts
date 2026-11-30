@@ -13,6 +13,18 @@ const TARGET = { branch: "release/1.x", remote: "yrd" } as const
 const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: TARGET } as const
 
 describe("the queue declaration grammar", () => {
+  it("defaults a merge train to four places and accepts an explicit width of one", () => {
+    expect(parseConfig("{}\n", SOURCE).train).toBe(4)
+    expect(parseConfig("train: 1\n", SOURCE).train).toBe(1)
+  })
+
+  it.each(["0", "-1", "1.5", "9007199254740992", '"4"', "true", "null"])(
+    "refuses an invalid train width %s",
+    (width) => {
+      expect(() => parseConfig(`train: ${width}\n`, SOURCE)).toThrow(/\.yrd\.yml train: expected a positive integer/u)
+    },
+  )
+
   // hh #39506: the name the queue's own km events are written under, declared once and read by the round that runs it.
   it("reads the identity its own events carry, and leaves it absent when the declaration names none", () => {
     expect(parseConfig("event-actor: yrd\n", SOURCE).eventActor).toBe("yrd")
@@ -201,6 +213,7 @@ describe("the queue declaration grammar", () => {
       derive: "bun tools/derive.ts",
       revertGuard: "refuse",
       target: TARGET,
+      train: 4,
       teardown: "bun run clean",
     })
     expect(parseConfig("{}\n", SOURCE)).toEqual({
@@ -214,6 +227,7 @@ describe("the queue declaration grammar", () => {
       setup: undefined,
       target: TARGET,
       teardown: undefined,
+      train: 4,
     })
   })
 

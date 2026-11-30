@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A queue round can land a checked train of up to four changes by default (hh #39636). Each passing change keeps its own merge commit, lease and receipt. The first failure gets its own result and the suffix keeps its position. In the hh-dev baseline, merging rounds averaged 1.01 changes and submit-to-merge took 12.7 minutes at p50 and 41.5 minutes at p95.
+
 - A `#` before an issue key is notation, not a different issue (hh 38903): `yrd submit` answered `34127` and
   `#34127` as two conflicting bindings whenever the project's declared `resolve` verb did not answer, so a provider
   that was down, slow or absent refused a branch over punctuation. One leading `#` on an otherwise byte-equal key is

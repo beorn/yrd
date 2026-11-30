@@ -48,6 +48,8 @@ export type QueueRunOptions = Readonly<{
    * not cut its line; the line this round works holds only the change named.
    */
   only?: Change
+  /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
+  train?: number
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
@@ -130,7 +132,7 @@ export type QueueRunOutcome = Readonly<{
   exitCode: 0 | 1 | 2
   log: string
   run: string
-  /** The target's commit every judgement was made against, and the config blob the checks came from. */
+  /** The target captured at round start, and the config blob the checks came from. */
   base: string
   config: string
   /** The target after the run. */

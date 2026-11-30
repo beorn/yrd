@@ -3766,6 +3766,7 @@ export async function coreQueueCommand(
       const upRoundTier = "normal" as const
       let activeChecks = config.checks
       let activeSetup = config.setup
+      let activeTrain = config.train ?? 1
       const flowReading = (): FlowReading | undefined =>
         flow === undefined
           ? undefined
@@ -3960,12 +3961,13 @@ export async function coreQueueCommand(
             throw new Error(`line observation has invalid Candidates: ${String(record.waiting)}`)
           }
           if (record.waiting > 0) {
+            const candidates = Math.min(record.waiting, activeTrain)
             roundPlan = {
               round: openedAt,
               due: new Date(
-                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, record.waiting, upRoundTier),
+                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, candidates, upRoundTier),
               ).toISOString(),
-              candidates: record.waiting,
+              candidates,
             }
             void publisher.publish(runnerClaim())
             if (stated !== undefined) writeHealth(lineDocument(lastStop, 0))
@@ -4867,6 +4869,7 @@ export async function coreQueueCommand(
               threshold = { declared: declared.config.health.declared, ms: declared.config.health.stallAfterMs }
               activeChecks = declared.config.checks
               activeSetup = declared.config.setup
+              activeTrain = declared.config.train ?? 1
               openedAt = new Date().toISOString()
               roundPlan = undefined
               setRunnerState("provisioning", undefined, "line-read", openedAt, STEP_BOUNDS_MS["line-read"])
@@ -7008,6 +7011,7 @@ function runOptions(
     teardown: config.teardown,
     target: config.target,
     targetSha: oid,
+    train: config.train,
     tempRoot,
     workdir,
   }
@@ -7167,7 +7171,11 @@ export function describeRun(
     outcome.directMerges.length > 0
       ? `${String(outcome.directMerges.length)} ${outcome.directMerges.length === 1 ? "commit" : "commits"} around the queue at ${outcome.directMerges.map((sha) => sha.slice(0, 12)).join(", ")}`
       : undefined,
-    outcome.stopped === undefined ? undefined : `${outcome.stopped.says}; no merge was made`,
+    outcome.stopped === undefined
+      ? undefined
+      : outcome.merged.length === 0
+        ? `${outcome.stopped.says}; no merge was made`
+        : outcome.stopped.says,
   ].filter((part): part is string => part !== undefined)
   return `${words}: ${parts.length === 0 ? "nothing to do" : parts.join("; ")} (log ${outcome.log})`
 }
@@ -7235,8 +7243,8 @@ export const READY_SLEEP_MS = 1000
  * another waited the full interval for no reason — at `--interval 120`, two
  * wasted minutes per merge, on top of the check that judged it.
  *
- * A round that merged has more to do NOW: it takes one change per round, so
- * another may be ready behind it, and it goes again at {@link READY_SLEEP_MS}.
+ * A round that merged may leave waiting changes behind its checked prefix.
+ * It goes again at {@link READY_SLEEP_MS}.
  * Never longer than the interval, so a short interval stays a short interval.
  * A round that held a stopped line did neither, and waits the interval.
  */

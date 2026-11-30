@@ -3419,7 +3419,14 @@ it("checks and lands four passing changes as distinct commits in one round", asy
 
   const outcome = await queueRun({ ...(await w.options({})), train: 4 })
 
-  expect(outcome).toMatchObject({ exitCode: 0, merged: branches, failed: [], stuck: [], deferred: [] })
+  const warnings = logRecords(outcome).filter((row) => row.kind === "warning" || row.subject === "train-suffix-deferred")
+  expect(outcome, JSON.stringify(warnings, null, 2)).toMatchObject({
+    exitCode: 0,
+    merged: branches,
+    failed: [],
+    stuck: [],
+    deferred: [],
+  })
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
   expect(checkLines).toHaveLength(branches.length)
   let parent = w.target
@@ -3440,6 +3447,44 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     branches,
   )
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
+})
+
+/** @failure #39636: judgement after a failed slot can use a base that never lands.
+ * @level l3 — real check receipt, change refs and next-round composition
+ * @consumer the failed submitter and the waiting changes behind it
+ */
+it.each([0, 2])("lands exactly the passing prefix before failure at slot %i", async (failedSlot) => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
+  for (const [index, branch] of branches.entries()) {
+    await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
+  }
+  const failedBranch = branches[failedSlot]!
+  const prefix = branches.slice(0, failedSlot)
+  const suffix = branches.slice(failedSlot + 1)
+
+  const first = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
+
+  expect(first).toMatchObject({ exitCode: 1, merged: prefix, failed: [failedBranch], stuck: [], deferred: suffix })
+  expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
+  expect(logRecords(first)).toContainEqual(
+    expect.objectContaining({ kind: "observation", subject: "train-suffix-deferred", branch: failedBranch, branches: suffix }),
+  )
+  for (const branch of suffix) {
+    const change = await readStatus(store, "main", branch)
+    expect(change.status).toBe("queued")
+    expect(change.notices ?? {}).toEqual({})
+  }
+  expect(await remoteTarget(w)).toBe(first.target)
+  expect(first.target === w.target).toBe(prefix.length === 0)
+
+  const second = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
+
+  expect(second).toMatchObject({ exitCode: 0, merged: suffix, failed: [], stuck: [], deferred: [] })
+  const resumed = await readStatus(store, "main", suffix[0]!)
+  expect((await w.git(["show", "-s", "--format=%P", resumed.candidate!])).trim().split(" ")[0]).toBe(first.target)
 })
 
 /** @failure A failed configured event check could stop the event line or lose its failed ending.

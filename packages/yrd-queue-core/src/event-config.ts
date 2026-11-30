@@ -15,6 +15,7 @@ type EventQueueConfigAction = "create" | "run" | "submit"
 const QUEUE_KEYS = {
   target: "supported",
   archiveAfter: "supported",
+  train: "supported",
   checks: "supported",
   health: "supported",
   ignore: "supported",

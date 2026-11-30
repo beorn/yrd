@@ -5,6 +5,7 @@ The config is a file on the queue branch. Each round captures one commit of the 
 ## Every key
 
 ```yml
+train: 4 # maximum changes an automatic round can judge
 setup: bun install --frozen-lockfile # runs once in every fresh checkout the queue makes, before any check
 admission: # optional pre-submit command, run in a clean checkout of the queue branch
   run: bun tools/admission.ts
@@ -37,6 +38,7 @@ Rules about the file itself:
 - Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse.
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
+- `train` is a positive integer and defaults to four. A round checks up to that many waiting changes in queue order and publishes the passing prefix. Set it to one to check a single change per automatic round. `yrd merge <change>` always selects one change.
 - `event-actor:` names the queue itself on the events its own work writes. Yrd writes them through `km`, which takes an event's actor from the git author of the writing process; a launcher that hands the queue its supervisor's identity (ahpd's process-compose hands `ahpd-codex-trial-services`) would otherwise make every merged event read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name with the launcher's habitat domain kept, and submit-time events still name the seat that submitted.
 - `issuesProvider` (both `read` and `update`) was retired in #29630. A declaration that still carries it is read with the key ignored, so past declarations stay readable, and the declaration in force says so on stderr. Issue display reads `issues.yml`'s `view`, and Yrd's post-merge closer closes the issues a merge's `Closes:`/`Fixes:`/`Resolves:` trailers name through `issues.yml` at `--project-root`.
 
@@ -47,7 +49,7 @@ An `event` entry in `issues.yml` can include `<submitter>` as one argv element. 
 A check's environment is built, not inherited. It gets:
 
 - `YRD_CANDIDATE_SHA`: the exact commit being judged. That is the change's head on submit, the prospective merge commit on merge, or the queue branch for a check of the queue branch itself.
-- `YRD_BASE_SHA`: that commit's merge base with the queue branch.
+- `YRD_BASE_SHA`: that commit's merge base with the target used for the check. In a merge train, each merge phase uses the preceding checked candidate as its target.
 - `YRD_REPO`: the path of the fresh checkout.
 - `PATH`, `HOME`, `SHELL`, `LANG`, `USER`, `LOGNAME`, `LC_*`, and a `TMPDIR` under the queue's work directory.
 - The variables named in `environmentPassthrough`.
