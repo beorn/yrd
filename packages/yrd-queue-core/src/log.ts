@@ -2037,6 +2037,7 @@ function runsIn(
       branch: string
       head: string
       checks: JournalCheck[]
+      base?: string
       decision?: string
       reason?: string
       incident?: Incident
@@ -2047,7 +2048,7 @@ function runsIn(
       at: Date
     }
   >()
-  const base = records.find((record) => record.kind === "run")?.base
+  const roundBase = records.find((record) => record.kind === "run")?.base
   const held = (branch: string, head: string, at: Date) => {
     const key = journalKey(branch, head)
     const found = byChange.get(key) ?? {
@@ -2102,6 +2103,13 @@ function runsIn(
           `run journal ${id} has an incomplete incident for ${journalKey(branch, head)}: ${claimed.reason}`,
         )
         continue
+      }
+      if (record.base !== undefined) {
+        if (typeof record.base === "string" && record.base.length > 0) change.base = record.base
+        else {
+          ;(change.malformed ??= []).push(`run journal ${id} has an invalid base for ${journalKey(branch, head)}`)
+          continue
+        }
       }
       if (typeof record.decision === "string") {
         // Only a terminal decision can become the run's decision; a stray
@@ -2204,6 +2212,7 @@ function runsIn(
   }
   const stepped = detail === "include" ? stepsIn(records) : undefined
   return [...byChange.values()].map((change) => {
+    const base = change.base ?? roundBase
     const running = change.checks.findLast((check) => check.endedAt === undefined)
     const own = stepped?.byChange.get(journalKey(change.branch, change.head)) ?? []
     return {

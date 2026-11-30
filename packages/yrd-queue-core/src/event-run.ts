@@ -2476,7 +2476,14 @@ export async function eventQueueRun(
     if (error instanceof QueueAuthorityUnreadable) throw error
     // A persistent change-ref 5xx holds the round before another remote read.
     if (error instanceof ChangeRefPublicationHeld) {
-      return holdTransientPublication(error.branch, head, error.marker, error.hit, "change-ref publication", selectedChange)
+      return holdTransientPublication(
+        error.branch,
+        head,
+        error.marker,
+        error.hit,
+        "change-ref publication",
+        selectedChange,
+      )
     }
     let current
     try {
@@ -2525,7 +2532,7 @@ export async function eventQueueRun(
       }
       return publish(branch, head, candidate, tip, selectedChange.reason)
     }
-    log.write({ kind: "change", branch, head })
+    log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
     const path = join(options.workdir, "worktrees", log.id, branch.replaceAll("/", "_"))
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
@@ -3480,11 +3487,15 @@ export async function eventQueueRun(
       continue
     }
     if (published !== undefined) terminal = published
-    deferSuffix(branch, passing.slice(index + 1).map((item) => item.selectedChange), "publication did not land its base")
+    deferSuffix(
+      branch,
+      passing.slice(index + 1).map((item) => item.selectedChange),
+      "publication did not land its base",
+    )
     break
   }
   await pendingStop.write?.()
-  return result(
+  const outcome = result(
     terminal?.exitCode ?? (failed.length > 0 ? 1 : 0),
     observedMerged,
     failed,
@@ -3493,4 +3504,8 @@ export async function eventQueueRun(
     terminal?.stopped,
     terminal !== undefined && terminal.target !== target ? terminal.target : landedTarget,
   )
+  if (trainWidth === undefined || outcome.deferred.length < 2) return outcome
+  const deferred = new Set(outcome.deferred)
+  const deferredInOrder = slots.map((slot) => slot.branch).filter((branch) => deferred.delete(branch))
+  return { ...outcome, deferred: [...deferredInOrder, ...deferred] }
 }

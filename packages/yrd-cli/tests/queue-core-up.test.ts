@@ -3578,20 +3578,20 @@ describe("yrd queue up, the service", () => {
     const w = await world()
     await redeclare(
       w,
-      "checks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n      long:\n        timeoutMs: 5400000\n",
+      "train: 1\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n      long:\n        timeoutMs: 5400000\n",
     )
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
-    await w.git(["checkout", "--quiet", "-b", "task/beat", "main"])
-    writeFileSync(join(w.work, "beat.txt"), "beat\n")
-    await w.git(["add", "beat.txt"])
-    await w.git(["commit", "--quiet", "-m", "a change with a long check"])
-    await w.git(["checkout", "--quiet", "main"])
-    await submit(w.git, "origin", {
-      branch: "task/beat",
-      submitter: "@dev/5",
-      target: { branch: "main", remote: "origin" },
-    })
+    for (const name of ["beat", "later-beat"]) {
+      const branch = `task/${name}`
+      const file = `${name}.txt`
+      await w.git(["checkout", "--quiet", "-b", branch, "main"])
+      writeFileSync(join(w.work, file), `${name}\n`)
+      await w.git(["add", file])
+      await w.git(["commit", "--quiet", "-m", `queue fixture ${name}`])
+      await w.git(["checkout", "--quiet", "main"])
+      await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
+    }
 
     const stop = new AbortController()
     const run = capture(w.work)
@@ -3618,7 +3618,9 @@ describe("yrd queue up, the service", () => {
     try {
       await vi.waitFor(
         async () => {
-          expect((await readRunnerFacts(w.workdir)).latest?.activeStep?.kind).toBe("check")
+          const round = (await readRunnerFacts(w.workdir)).latest
+          expect(round?.activeStep?.kind).toBe("check")
+          expect(round?.line?.waiting).toBe(2)
         },
         { timeout: 15_000, interval: 100 },
       )

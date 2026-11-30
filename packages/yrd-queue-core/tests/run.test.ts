@@ -30,7 +30,7 @@ import { gitEnvironment } from "../src/git.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
-import { openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
+import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
 import {
   changeName,
@@ -3419,7 +3419,9 @@ it("checks and lands four passing changes as distinct commits in one round", asy
 
   const outcome = await queueRun({ ...(await w.options({})), train: 4 })
 
-  const warnings = logRecords(outcome).filter((row) => row.kind === "warning" || row.subject === "train-suffix-deferred")
+  const warnings = logRecords(outcome).filter(
+    (row) => row.kind === "warning" || row.subject === "train-suffix-deferred",
+  )
   expect(outcome, JSON.stringify(warnings, null, 2)).toMatchObject({
     exitCode: 0,
     merged: branches,
@@ -3429,6 +3431,7 @@ it("checks and lands four passing changes as distinct commits in one round", asy
   })
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
   expect(checkLines).toHaveLength(branches.length)
+  const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
     const change = await readStatus(store, "main", branch)
@@ -3438,14 +3441,25 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     const parents = (await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")
     expect(parents).toEqual([parent, heads[index]])
     expect(checkLines[index]).toContain(`candidate=${candidate} base=${parent}`)
+    expect(journals.runs.get(journalKey(branch, heads[index]!))).toMatchObject([
+      {
+        branch,
+        head: heads[index],
+        id: outcome.run,
+        base: parent,
+        merge: candidate,
+      },
+    ])
     expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
     parent = candidate
   }
   expect(await remoteTarget(w)).toBe(parent)
   expect(outcome.target).toBe(parent)
-  expect(logRecords(outcome).filter((record) => record.kind === "merge").map((record) => record.branch)).toEqual(
-    branches,
-  )
+  expect(
+    logRecords(outcome)
+      .filter((record) => record.kind === "merge")
+      .map((record) => record.branch),
+  ).toEqual(branches)
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 })
 
@@ -3470,7 +3484,12 @@ it.each([0, 2])("lands exactly the passing prefix before failure at slot %i", as
   expect(first).toMatchObject({ exitCode: 1, merged: prefix, failed: [failedBranch], stuck: [], deferred: suffix })
   expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
   expect(logRecords(first)).toContainEqual(
-    expect.objectContaining({ kind: "observation", subject: "train-suffix-deferred", branch: failedBranch, branches: suffix }),
+    expect.objectContaining({
+      kind: "observation",
+      subject: "train-suffix-deferred",
+      branch: failedBranch,
+      branches: suffix,
+    }),
   )
   for (const branch of suffix) {
     const change = await readStatus(store, "main", branch)
@@ -3486,6 +3505,152 @@ it.each([0, 2])("lands exactly the passing prefix before failure at slot %i", as
   const resumed = await readStatus(store, "main", suffix[0]!)
   expect((await w.git(["show", "-s", "--format=%P", resumed.candidate!])).trim().split(" ")[0]).toBe(first.target)
 })
+
+/** @failure #39636: a later slot must not replace a root update made after the first slot landed.
+ * @level l3 — real atomic publication against a bare remote
+ * @consumer the queue operator and submitters
+ */
+it("keeps an intervening root commit and rechecks the unlanded train suffix", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/train-a"
+  const second = "task/train-b"
+  const third = "task/train-c"
+  await submitCommit(w, first, "train-a.txt")
+  await submitCommit(w, second, "train-b.txt")
+  await submitCommit(w, third, "train-c.txt")
+  let intervening: string | undefined
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    const target = updates.find((entry) => entry.ref === "refs/heads/main")
+    if (intervening !== undefined || target === undefined) return
+    if (!updates.some((entry) => entry.ref === changesRef("main", second))) return
+    const parent = await remoteTarget(w)
+    expect(target.expect).toBe(parent)
+    intervening = (
+      await w.git(["commit-tree", `${parent}^{tree}`, "-p", parent, "-m", "Intervening fixture commit"])
+    ).trim()
+    await w.git(["push", "--quiet", "origin", `${intervening}:refs/heads/main`])
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+  if (intervening === undefined) throw new Error("second slot never attempted its publication")
+  expect(outcome).toMatchObject({
+    merged: [first],
+    failed: [],
+    stuck: [],
+    target: intervening,
+    deferred: [second, third],
+  })
+  expect(await remoteTarget(w)).toBe(intervening)
+  const firstChange = await readStatus(store, "main", first)
+  expect(firstChange.status).toBe("merged")
+  expect((await readStatus(store, "main", second)).status).not.toBe("merged")
+  expect((await readStatus(store, "main", third)).status).not.toBe("merged")
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({
+      kind: "observation",
+      subject: "train-suffix-deferred",
+      branch: second,
+      branches: [third],
+    }),
+  )
+
+  const resumed = await queueRun({ ...(await w.options({})), train: 4 })
+
+  expect(resumed).toMatchObject({ exitCode: 0, merged: [second, third], failed: [], stuck: [] })
+  const secondChange = await readStatus(store, "main", second)
+  expect((await w.git(["show", "-s", "--format=%P", secondChange.candidate!])).trim().split(" ")[0]).toBe(intervening)
+  const notices = readFileSync(w.notifyLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).record)
+  expect(notices).toEqual(["merged", "merged-direct", "merged", "merged"])
+}, 60_000)
+
+/** @failure #39636: a named merge can judge waiting changes outside its selector.
+ * @level l3 @consumer an operator merging one exact change through a wide queue
+ */
+it("keeps named and width-one rounds to a single selected change", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/train-a", "train-a.txt")
+  await submitCommit(w, "task/train-b", "train-b.txt")
+  const head = await submitCommit(w, "task/train-c", "train-c.txt")
+  const named = await queueRun({
+    ...(await w.options({})),
+    train: 4,
+    only: { branch: "task/train-c", head },
+  })
+  expect(named.merged).toEqual(["task/train-c"])
+  expect((await readStatus(store, "main", "task/train-a")).status).toBe("queued")
+
+  const next = await queueRun({ ...(await w.options({})), train: 1 })
+
+  expect(next.merged).toEqual(["task/train-a"])
+  expect((await readStatus(store, "main", "task/train-b")).status).toBe("queued")
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(2)
+})
+
+/** @failure #39636: a killed round may lose or publish checked changes after its first landing.
+ * @level l3 — real child termination, remote ref and next-round recovery
+ * @consumer the queue operator and submitters
+ */
+it.runIf(process.platform === "linux")(
+  "recovers the suffix after the train process dies following its first landing",
+  async () => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const first = "task/train-a"
+    const second = "task/train-b"
+    const third = "task/train-c"
+    await submitCommit(w, first, "train-a.txt")
+    await submitCommit(w, second, "train-b.txt")
+    await submitCommit(w, third, "train-c.txt")
+    const { env, ...options } = await w.options({})
+    const runner = [
+      `import { queueRun } from ${JSON.stringify(new URL("../src/run.ts", import.meta.url).pathname)}`,
+      "await queueRun({",
+      "  ...JSON.parse(process.argv[1]),",
+      "  env: process.env,",
+      "  render(record) { if (record.kind === 'merge') process.kill(process.pid, 'SIGKILL') },",
+      "})",
+      "throw new Error('fixture did not reach its first landing')",
+    ].join("\n")
+    const child = spawn(process.execPath, ["-e", runner, JSON.stringify({ ...options, train: 4 })], {
+      cwd: w.work,
+      env,
+      signal: AbortSignal.timeout(45_000),
+      stdio: ["ignore", "ignore", "pipe"],
+    })
+    const stderr: string[] = []
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => stderr.push(chunk))
+    const stopped = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once("error", reject)
+      child.once("close", (code, signal) => resolve({ code, signal }))
+    })
+    expect(stopped, stderr.join("")).toEqual({ code: null, signal: "SIGKILL" })
+    const active = await readStatus(store, "main", first)
+    expect(active.status).toBe("merged")
+    expect(await remoteTarget(w)).toBe(active.candidate)
+    expect((await readStatus(store, "main", second)).status).toBe("checking")
+    expect((await readStatus(store, "main", third)).status).toBe("checking")
+    expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
+
+    const resumed = await queueRun({ ...(await w.options({})), train: 4 })
+
+    expect(resumed).toMatchObject({ exitCode: 0, merged: [second, third], failed: [], stuck: [] })
+    const secondChange = await readStatus(store, "main", second)
+    expect((await w.git(["show", "-s", "--format=%P", secondChange.candidate!])).trim().split(" ")[0]).toBe(
+      active.candidate,
+    )
+    expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(3)
+  },
+  60_000,
+)
 
 /** @failure A failed configured event check could stop the event line or lose its failed ending.
  * @level l3 @consumer queue operator and submitter

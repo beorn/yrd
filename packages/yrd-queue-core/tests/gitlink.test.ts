@@ -37,6 +37,7 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import type { Git, QueueRunOptions } from "../src/index.ts"
 import { appendChangeEvent } from "../src/events.ts"
 import { mergeBases } from "../src/git.ts"
+import { readRunLog } from "../src/log.ts"
 import { publishMovedGitlinks } from "../src/submit.ts"
 import { publishCheckedChildren } from "../src/publication.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
@@ -1205,6 +1206,50 @@ it("publishes the exact checked event component before root main and merged stat
   expect(state).toMatchObject({ status: "merged", commit: head, candidate: target })
   expect(await w.git(["ls-remote", "--refs", "origin", "refs/yrd/main/candidates/*"])).toBe("")
 })
+
+/** @failure #39636: two train slots that move one component can compose against different child histories.
+ * @level l3 — real root and component remotes, merge checks and child-first leased publication
+ * @consumer queue operator and component authors
+ */
+it("checks and publishes adjacent train slots that advance the same component", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const base = await remoteTip(w.git, "refs/heads/main")
+  const firstPin = await aheadOfSubmodule(w, "train-first")
+  const secondPin = await siblingOfSubmodule(w, "train-second")
+  const firstHead = await submitGitlink(w, "task/train-first-component", firstPin)
+  const secondHead = await submitGitlink(w, "task/train-second-component", secondPin)
+  expect(await submoduleMain(w)).toBe(w.main)
+
+  const outcome = await queueRun({
+    ...(await w.options({
+      run: `test "$(cat submodule/lib.txt)" = train-first && if test "$YRD_BASE_SHA" = '${base}'; then test ! -e submodule/sibling.txt; else test "$(cat submodule/sibling.txt)" = train-second; fi`,
+      on: ["merge"],
+    })),
+    notify: [],
+    train: 4,
+  })
+
+  const store = eventStore(w)
+  const first = await readStatus(store, "main", "task/train-first-component")
+  const second = await readStatus(store, "main", "task/train-second-component")
+  const warnings = readRunLog(dirname(outcome.log), outcome.run).filter((line) => line.kind === "warning")
+  expect(outcome, JSON.stringify({ warnings, second: { status: second.status, reason: second.reason } })).toMatchObject(
+    {
+      exitCode: 0,
+      merged: ["task/train-first-component", "task/train-second-component"],
+    },
+  )
+  expect(first).toMatchObject({ status: "merged", commit: firstHead })
+  expect(second).toMatchObject({ status: "merged", commit: secondHead, candidate: outcome.target })
+  expect(await gitlinkAt(w, first.candidate!)).toBe(firstPin)
+  const finalPin = await gitlinkAt(w, outcome.target)
+  expect(await submoduleMain(w)).toBe(finalPin)
+  const child = gitIn(join(dirname(w.work), "submodule-work"))
+  await child(["fetch", "--quiet", "origin", "main"])
+  expect((await child(["show", `${finalPin}:lib.txt`])).trim()).toBe("train-first")
+  expect((await child(["show", `${finalPin}:sibling.txt`])).trim()).toBe("train-second")
+}, 60_000)
 
 /** @failure A failed merge check could leave a component main ahead of the root target.
  * @level l3 @consumer queue operator and submitter
