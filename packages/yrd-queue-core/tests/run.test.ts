@@ -3431,8 +3431,10 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     deferred: [],
   })
   expect(
-    warnings.filter((row) =>
-      ["queue-round-write-retry", "queue-notified-retry", "queue-lease-lost"].includes(row.subject),
+    warnings.filter(
+      (row) =>
+        typeof row.subject === "string" &&
+        ["queue-round-write-retry", "queue-notified-retry", "queue-lease-lost"].includes(row.subject),
     ),
   ).toEqual([])
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
