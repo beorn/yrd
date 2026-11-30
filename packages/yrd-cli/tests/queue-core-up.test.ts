@@ -5487,7 +5487,7 @@ describe("yrd queue up, the service", () => {
     expect(run.stderr()).not.toContain("the relaunch exit is off")
   })
 
-  it.fails("finishes a foreign queue round before relaunching on a deployment pin move", async () => {
+  it("finishes a foreign queue round before relaunching on a deployment pin move", async () => {
     const runtime = await gitlinkWorld()
     const target = await world()
     const branch = "task/foreign-queue-change"
@@ -5503,7 +5503,7 @@ describe("yrd queue up, the service", () => {
     const run = capture(target.work)
     const stop = new AbortController()
     let rounds = 0
-    const exit = await runtime.command(
+    const service = runtime.command(
       target.work,
       run.io,
       {
@@ -5512,23 +5512,42 @@ describe("yrd queue up, the service", () => {
         stop: stop.signal,
         afterRound: async (outcome) => {
           rounds += 1
-          if (rounds !== 1) {
-            stop.abort()
+          if (rounds === 1) {
+            expect(outcome.merged).toEqual([branch])
+            writeFileSync(join(runtime.work, "notes.txt"), "a deployment change with the same runtime pin\n")
+            await runtime.git(["add", "notes.txt"])
+            await runtime.git(["commit", "--quiet", "-m", "unrelated deployment change"])
+            await runtime.git(["push", "--quiet", "origin", "main"])
             return
           }
-          expect(outcome.merged).toEqual([branch])
-          await component(["checkout", "--quiet", runtime.b])
-          await runtime.git(["add", "submodule"])
-          await runtime.git(["commit", "--quiet", "-m", "promote the next runtime pin"])
-          await runtime.git(["push", "--quiet", "origin", "main"])
+          if (rounds === 2) {
+            await runtime.git(["update-index", "--cacheinfo", "160000", runtime.b, "submodule"])
+            await runtime.git(["commit", "--quiet", "-m", "record the next runtime pin before materializing it"])
+            await runtime.git(["push", "--quiet", "origin", "main"])
+          } else stop.abort()
         },
       },
       { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
     )
 
-    const store = createEventStore(target.work, "origin", target.git.selection)
+    try {
+      await vi.waitFor(
+        () =>
+          expect(records(run), run.stderr()).toContainEqual(
+            expect.objectContaining({ reason: "waiting-for-checkout", to: runtime.b, checkout: runtime.a }),
+          ),
+        { timeout: 10_000 },
+      )
+      expect(rounds).toBe(2)
+      await component(["checkout", "--quiet", runtime.b])
+      expect(await service, run.stderr()).toBe(0)
+    } finally {
+      stop.abort()
+      await service.catch(() => undefined)
+    }
+
+    const store = createEventStore(target.work, "origin", gitIn(target.work).selection)
     expect((await readStatus(store, "main", branch)).status).toBe("merged")
-    expect(exit, run.stderr()).toBe(0)
     expect(records(run).at(-1), run.stderr()).toMatchObject({
       exitCode: 0,
       from: runtime.a,
@@ -5536,7 +5555,31 @@ describe("yrd queue up, the service", () => {
       reason: "gitlink-moved",
       to: runtime.b,
     })
-    expect(rounds).toBe(1)
+    expect(rounds).toBe(2)
+  }, 30_000)
+
+  it("names the declared deployment source when it records no runtime pin", async () => {
+    const runtime = await gitlinkWorld()
+    const target = await world()
+    const projected = join(dirname(runtime.work), "next-launch")
+    await runtime.git(["worktree", "add", "--quiet", "--detach", projected, "HEAD"])
+    const projection = gitIn(projected)
+    await projection(["rm", "--quiet", "--cached", "submodule"])
+    await projection(["commit", "--quiet", "-m", "deployment without the runtime pin"])
+
+    const run = capture(target.work)
+    const stop = new AbortController()
+    expect(
+      await runtime.command(
+        target.work,
+        run.io,
+        { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+        { env: { ...process.env, YRD_RELAUNCH_SOURCE: projected }, json: true, workdir: target.workdir },
+      ),
+      run.stderr(),
+    ).toBe(0)
+    expect(run.stderr()).toContain(`deployment source ${projected}`)
+    expect(run.stderr()).toContain("records no gitlink")
   }, 30_000)
 
   // @cto's row, on @i/10-yrd/24515: the wait above used to have no time limit.

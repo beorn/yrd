@@ -122,6 +122,7 @@ import {
   incidentIn,
   incidentLine,
   journalKey,
+  normalizedRemote,
   queueName,
   resolveGitSelection,
   queueRun,
@@ -4050,12 +4051,44 @@ export async function coreQueueCommand(
       const startIntent = readUnitIntent("start", options.env ?? process.env, writer.startedAt)
       const serviceStarted: ServiceIntentFact =
         startIntent.kind === "intent" ? startIntent.fact : { reason: "started", since: writer.startedAt }
+      const deployment =
+        relaunchSource !== undefined && request.gitlink === undefined && "superproject" in sourceAtLoad
+          ? sourceAtLoad.superproject
+          : undefined
+      const deploymentGit = deployment ? git.at(deployment) : undefined
+      // Compare repository identities so a second clone of the same target still follows queue commits.
+      const deploymentTarget =
+        deploymentGit !== undefined &&
+        (await deploymentGit(["remote"])).split("\n").includes("origin") &&
+        normalizedRemote(await remoteUrl(deploymentGit, "origin")) !==
+          normalizedRemote(await remoteUrl(git, config.target.remote))
+      let pinSourceError: string | undefined
+      const runtimeTarget = async (queueOid: string): Promise<RuntimePinTarget | undefined> => {
+        if (!deploymentTarget) return { git, oid: queueOid, label: `captured target ${queueOid}` }
+        try {
+          const source = readRelaunchSource()
+          if (source.resolved === undefined) throw new Error(source.error)
+          const sourceGit = git.at(source.resolved)
+          const oid = (await sourceGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
+          pinSourceError = undefined
+          return { git: sourceGit, oid, label: `deployment source ${source.resolved} at ${oid}` }
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error)
+          if (pinSourceError !== reason) {
+            const message = `cannot read runtime pins from deployment source ${JSON.stringify(relaunchSource)}: ${reason}`
+            log?.warn?.(message)
+            io.stderr(`yrd: ${message}\n`)
+          }
+          pinSourceError = reason
+          return undefined
+        }
+      }
       // THE RELAUNCH EXIT, and whether it is armed (@i/10-yrd/24515). An
       // injected gitlink is a test's, and arms it by construction; otherwise
       // the runtime asks what path IT occupies in ITS OWN superproject.
       const identified: RuntimeGitlink | RuntimeGitlinkOff =
         request.gitlink === undefined
-          ? await gitlinkOf(git, captured.oid, log)
+          ? await gitlinkOf(git, await runtimeTarget(captured.oid), log)
           : {
               kind: "gitlink",
               ...request.gitlink,
@@ -4137,9 +4170,9 @@ export async function coreQueueCommand(
         let targetPins = new Map<string, string | undefined>()
         let moved: RuntimeComponentPin[] = []
         let awaited: RuntimeComponentPin[] = []
-        const classify = async (oid: string): Promise<YrdCliExitCode | undefined> => {
+        const classify = async ({ git: pinGit, oid, label }: RuntimePinTarget): Promise<YrdCliExitCode | undefined> => {
           targetPins = await gitlinkPinsAt(
-            git,
+            pinGit,
             oid,
             gitlink.components.map((component) => component.path),
           )
@@ -4147,7 +4180,7 @@ export async function coreQueueCommand(
           if (ownPin === undefined) {
             return terminalExit(
               "gitlink-absent",
-              `runtime gitlink ${ownPath} is absent at captured target ${oid}; restore it before restarting this service`,
+              `runtime gitlink ${ownPath} is absent at ${label}; restore it before restarting this service`,
             )
           }
           const retired = gitlink.components.filter(
@@ -4156,7 +4189,7 @@ export async function coreQueueCommand(
           if (retired.length > 0 && ownPin === loadedOf(ownPath)) {
             return terminalExit(
               "gitlink-absent",
-              `target ${oid} drops ${retired[0]?.path ?? "a declared component"}, which this unchanged runtime loads`,
+              `${label} drops ${retired[0]?.path ?? "a declared component"}, which this unchanged runtime loads`,
             )
           }
           moved = gitlink.components.filter((component) => targetPins.get(component.path) !== component.sha)
@@ -4178,7 +4211,11 @@ export async function coreQueueCommand(
               }
             }
             if (loadedLauncher !== undefined) {
-              const target = await launcherRevision(git, oid, `target launcher revision at ${repo}`)
+              const target = await launcherRevision(
+                pinGit,
+                oid,
+                `target launcher revision at ${deploymentTarget ? label : repo}`,
+              )
               launcherRevisionError = target.error
               if (target.revision !== undefined && target.revision !== loadedLauncher) {
                 targetPins.set(YRD_RUNTIME_ENTRY, target.revision)
@@ -4199,7 +4236,9 @@ export async function coreQueueCommand(
           }
           return undefined
         }
-        const entry = await classify(targetOid)
+        const initialTarget = await runtimeTarget(targetOid)
+        if (initialTarget === undefined) return undefined
+        const entry = await classify(initialTarget)
         if (entry !== undefined) return entry
         if (moved.length === 0) return undefined
         const targetPin = (path: string): string => targetPins.get(path) as string
@@ -4482,16 +4521,20 @@ export async function coreQueueCommand(
             if (stopped()) return 0
             throw error
           }
-          const latest = await declaration()
-          if (latest === undefined) {
-            return terminalExit("declaration-unreadable", `${targetLabel} no longer carries a .yrd.yml`)
+          if (!deploymentTarget) {
+            const latest = await declaration()
+            if (latest === undefined) {
+              return terminalExit("declaration-unreadable", `${targetLabel} no longer carries a .yrd.yml`)
+            }
+            targetOid = latest.oid
           }
-          targetOid = latest.oid
           // CORRECTION 2: the re-capture classifies the WHOLE vector against the new target, not only the paths
           // that had already moved — a newer target that also moves another component extends THIS wait under the
           // same cap. A re-capture that un-moves everything (the target returned to what we load) needs no
           // relaunch at all, so the round runs on the code it already has.
-          const recaptured = await classify(targetOid)
+          const latestTarget = await runtimeTarget(targetOid)
+          if (latestTarget === undefined) continue
+          const recaptured = await classify(latestTarget)
           if (recaptured !== undefined) return recaptured
           if (moved.length === 0) return undefined
         }
@@ -6402,12 +6445,11 @@ export async function coreQueueCommand(
  * Identify the embedded runtime by checkout PATH, never by target SHA equality:
  * the target may already record the new gitlink while this module still runs the
  * old one. An external/standalone installation is explicitly outside this fence.
- * The exact captured target OID is passed in so this check cannot re-read a
- * mutable tracking ref and disagree with the declaration used by the round.
+ * The runtime target holds the commit already captured from its owning repository.
  */
 async function gitlinkOf(
   git: Git,
-  targetOid: string,
+  target: RuntimePinTarget | undefined,
   log: ConditionalLogger | undefined,
 ): Promise<RuntimeGitlink | RuntimeGitlinkOff> {
   const source = sourceAtLoad
@@ -6437,22 +6479,17 @@ async function gitlinkOf(
   const decided = runtimeGitlinkPath(source.checkout, source.superproject)
   if (decided.kind === "off") return decided
   const { path } = decided
-  // The target's gitlink, read through the QUEUE's clone — same repository as
-  // the runtime's superproject, so the same path addresses the same submodule.
-  // What the queue clone must NOT decide is whether the exit exists at all.
-  const recorded = await gitlinkAt(git, targetOid, path)
-  if (recorded === undefined) {
-    return {
-      kind: "off",
-      reason: "target-records-no-gitlink",
-      why:
-        `the relaunch exit is off: this yrd runs at ${path} of ${source.superproject}, but the captured target ` +
-        `${targetOid} records no gitlink there, so a move cannot be observed`,
+  if (target !== undefined) {
+    const recorded = await gitlinkAt(target.git, target.oid, path)
+    if (recorded === undefined) {
+      return {
+        kind: "off",
+        reason: "target-records-no-gitlink",
+        why: `the relaunch exit is off: this yrd runs at ${path} of ${source.superproject}, but the ${target.label} records no gitlink there, so a move cannot be observed`,
+      }
     }
+    log?.info?.(`runtime ${path} observed at module load: ${source.sha}; ${target.label} records ${recorded}`)
   }
-  log?.info?.(
-    `runtime ${path} observed at module load: ${source.sha}; captured target ${targetOid} records ${recorded}`,
-  )
   // RULING 3(a) (27886): the vector the exit and its wait follow. The own path
   // is first and carries the LOADED pin this process actually runs; a declared
   // path this superproject records follows, with the pin that superproject's
@@ -6514,6 +6551,8 @@ type RuntimeComponentPin = Readonly<{
   /** The working tree its next launch reads. Absent for an injected gitlink. */
   checkout?: string
 }>
+
+type RuntimePinTarget = Readonly<{ git: Git; oid: string; label: string }>
 
 /** This runtime's own gitlink, once identified. */
 type RuntimeGitlink = Readonly<{
