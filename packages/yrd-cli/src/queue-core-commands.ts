@@ -258,6 +258,7 @@ import {
   RUN_INDEX_CODES,
   openEvents,
   discardWorktree,
+  holdQueueNotifyTree,
   removeWorktreeRunScaffold,
   type SubmitGitlink,
 } from "@yrd/queue-core"
@@ -1403,6 +1404,16 @@ export async function coreQueueCommand(
   const retentionSettled = new Set<string>()
   // When the target declares a holds judge (34952), its last judged pass: at most one per spacing, this service start.
   const retentionPace: RetentionPace = {}
+  const withNotifier = async <T>(notify: () => Promise<T>): Promise<T> => {
+    // Recovery runs in after-round housekeeping, outside the scope that held
+    // this lock for the round's verdict. A later round can hold it independently.
+    const hold = await holdQueueNotifyTree(workdir)
+    try {
+      return await notify()
+    } finally {
+      hold.release()
+    }
+  }
   const housekeepingFor = (): ReturnType<typeof openLog> => {
     if (housekeepingLog !== undefined) return housekeepingLog
     const opened = openLog(join(workdir, "logs", "post-merge"))
@@ -1473,6 +1484,7 @@ export async function coreQueueCommand(
           return pid !== undefined && pidPresence(pid) === "absent" && verdicts.every((verdict) => !verdict.held)
         },
         report: (line) => io.stderr(`yrd: ${line}\n`),
+        withNotifier,
         ...(signal === undefined ? {} : { signal: signal }),
       })
     } catch (cause) {

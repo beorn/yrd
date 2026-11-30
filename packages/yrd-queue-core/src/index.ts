@@ -322,6 +322,7 @@ export type {
 } from "./override.ts"
 export {
   dispatchNotifications,
+  holdQueueNotifyTree,
   notifyEnvRetired,
   notifyOutsideRound,
   notifyPostMergeAbandoned,
