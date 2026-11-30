@@ -4062,7 +4062,7 @@ export async function coreQueueCommand(
         (await deploymentGit(["remote"])).split("\n").includes("origin") &&
         normalizedRemote(await remoteUrl(deploymentGit, "origin")) !==
           normalizedRemote(await remoteUrl(git, config.target.remote))
-      let pinSourceError: string | undefined
+      let deploymentSourceOff: RuntimeGitlinkOff | undefined
       const runtimeTarget = async (queueOid: string): Promise<RuntimePinTarget | undefined> => {
         if (!deploymentTarget) return { git, oid: queueOid, label: `captured target ${queueOid}` }
         try {
@@ -4070,16 +4070,16 @@ export async function coreQueueCommand(
           if (source.resolved === undefined) throw new Error(source.error)
           const sourceGit = git.at(source.resolved)
           const oid = (await sourceGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
-          pinSourceError = undefined
+          deploymentSourceOff = undefined
           return { git: sourceGit, oid, label: `deployment source ${source.resolved} at ${oid}` }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
-          if (pinSourceError !== reason) {
-            const message = `cannot read runtime pins from deployment source ${JSON.stringify(relaunchSource)}: ${reason}`
-            log?.warn?.(message)
-            io.stderr(`yrd: ${message}\n`)
+          const why = `cannot read runtime pins from deployment source ${JSON.stringify(relaunchSource)}: ${reason}`
+          if (deploymentSourceOff?.why !== why) {
+            log?.warn?.(why)
+            io.stderr(`yrd: ${why}\n`)
           }
-          pinSourceError = reason
+          deploymentSourceOff = { kind: "off", reason: "deployment-source-unreadable", why }
           return undefined
         }
       }
@@ -4109,7 +4109,10 @@ export async function coreQueueCommand(
         gitlink?.checkout === undefined || gitlink.superproject === undefined ? undefined : launcherAtLoad.error
       let launcherErrorAnnounced: string | undefined
       /** A fact in every health document while the exit is disarmed, so a reader meets it without looking. */
-      const relaunchOff = identified.kind === "off" ? { relaunchExit: identified.reason } : {}
+      const relaunchOff = () => {
+        const off = deploymentSourceOff ?? (identified.kind === "off" ? identified : undefined)
+        return off === undefined ? {} : { relaunchExit: off.reason, relaunchExitWhy: off.why }
+      }
       /**
        * THE PAGE READS THE STOP. What the loop writes for the line as `stop`
        * leaves it: at start, from the stop read then, and at every round's end,
@@ -4126,7 +4129,7 @@ export async function coreQueueCommand(
           ...base,
           facts: {
             ...base.facts,
-            ...relaunchOff,
+            ...relaunchOff(),
             ...(launcherRevisionError === undefined ? {} : { launcherRevisionError }),
             serviceStarted,
             ...(chainPressure === undefined ? {} : { eventChainPressure: chainPressure }),
@@ -4389,7 +4392,7 @@ export async function coreQueueCommand(
             })
             const primaryReading = readingOf(primaryComponent().path)
             waitingFacts = {
-              ...relaunchOff,
+              ...relaunchOff(),
               waitingForCheckout: primaryComponent().path,
               waitingTarget: targetPin(primaryComponent().path),
               waitingLocalGitlink: primaryReading?.projected ?? "absent",

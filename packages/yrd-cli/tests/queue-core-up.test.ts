@@ -5558,29 +5558,39 @@ describe("yrd queue up, the service", () => {
     expect(rounds).toBe(2)
   }, 30_000)
 
-  it("names the declared deployment source when it records no runtime pin", async () => {
-    const runtime = await gitlinkWorld()
-    const target = await world()
-    const projected = join(dirname(runtime.work), "next-launch")
-    await runtime.git(["worktree", "add", "--quiet", "--detach", projected, "HEAD"])
-    const projection = gitIn(projected)
-    await projection(["rm", "--quiet", "--cached", "submodule"])
-    await projection(["commit", "--quiet", "-m", "deployment without the runtime pin"])
+  it.each(["missing pin", "unreadable source"] as const)(
+    "names a foreign deployment with a %s in health",
+    async (mode) => {
+      const runtime = await gitlinkWorld()
+      const target = await world()
+      const projected = join(dirname(runtime.work), "next-launch")
+      if (mode === "missing pin") {
+        await runtime.git(["worktree", "add", "--quiet", "--detach", projected, "HEAD"])
+        const projection = gitIn(projected)
+        await projection(["rm", "--quiet", "--cached", "submodule"])
+        await projection(["commit", "--quiet", "-m", "deployment without the runtime pin"])
+      }
 
-    const run = capture(target.work)
-    const stop = new AbortController()
-    expect(
-      await runtime.command(
-        target.work,
-        run.io,
-        { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
-        { env: { ...process.env, YRD_RELAUNCH_SOURCE: projected }, json: true, workdir: target.workdir },
-      ),
-      run.stderr(),
-    ).toBe(0)
-    expect(run.stderr()).toContain(`deployment source ${projected}`)
-    expect(run.stderr()).toContain("records no gitlink")
-  }, 30_000)
+      const run = capture(target.work)
+      const stop = new AbortController()
+      expect(
+        await runtime.command(
+          target.work,
+          run.io,
+          { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+          { env: { ...process.env, YRD_RELAUNCH_SOURCE: projected }, json: true, workdir: target.workdir },
+        ),
+        run.stderr(),
+      ).toBe(0)
+      expect(await readQueueHealth(target.workdir, SERVICE)).toMatchObject({
+        facts: {
+          relaunchExit: mode === "missing pin" ? "target-records-no-gitlink" : "deployment-source-unreadable",
+          relaunchExitWhy: expect.stringContaining(projected),
+        },
+      })
+    },
+    30_000,
+  )
 
   // @cto's row, on @i/10-yrd/24515: the wait above used to have no time limit.
   // It never ran in production until the relaunch exit was repaired; now it
