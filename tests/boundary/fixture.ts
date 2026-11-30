@@ -60,6 +60,8 @@ export async function git(cwd: string, ...args: string[]): Promise<string> {
 
 /** What the fake check should do when the queue runs it. */
 export type FakeCheckPlan = Readonly<{
+  /** Number of changes the target judges per automatic round, when explicit. */
+  train?: number
   /** Status the check exits with. Default 0. */
   exit?: number
   /** Seconds the check sleeps before exiting. Default 0. */
@@ -107,6 +109,7 @@ export function boundaryRepository(plan: FakeCheckPlan): Promise<BoundaryReposit
       },
     ],
     ...(plan.hooks === true ? { hooks: true } : {}),
+    ...(plan.train === undefined ? {} : { train: plan.train }),
   }))
 }
 
@@ -565,6 +568,7 @@ type PhasedCheck = Readonly<{
 }>
 
 type BoundaryPlan = Readonly<{
+  train?: number
   /** The target's checks, in order. */
   checks: readonly PhasedCheck[]
   /** The target setup run in every materialized check root. */
@@ -656,7 +660,8 @@ async function buildBoundaryRepository(planOf: (checkLog: string) => BoundaryPla
   const recorder = JSON.stringify(`cat >>${hookLog}`)
   const hooks = plan.hooks === true ? `notify: [{recorder: {run: ${recorder}}}]\n` : ""
   const setup = plan.setup === undefined ? "" : `setup: ${JSON.stringify(plan.setup)}\n`
-  await writeFile(join(repo, ".yrd.yml"), `${hooks}${setup}${phasedChecks(plan.checks)}\n`)
+  const train = plan.train === undefined ? "" : `train: ${String(plan.train)}\n`
+  await writeFile(join(repo, ".yrd.yml"), `${hooks}${setup}${train}${phasedChecks(plan.checks)}\n`)
 
   await git(repo, "add", "README.md", ".yrd.yml", "bin/yrd", ...extra.map(([path]) => path))
   await git(repo, "commit", "-qm", "main")

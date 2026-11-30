@@ -25,6 +25,7 @@ import {
   FAKE_CHECK,
   firstParentDistance,
   landAroundQueue,
+  logOfQueueRun,
   mergedIntoTarget,
   parentsOf,
   PROBE_SCRIPT,
@@ -282,13 +283,12 @@ esac`,
   })
 
   /**
-   * "Then the checked change FIRST IN LINE" — singular. One queue run merges
-   * one change; the next keeps its place and merges on the next run, on the
-   * base the first one left behind.
+   * A width-one target merges the first change. The next keeps its place and
+   * merges on the next run, on the base the first one left behind.
    */
   it("one queue run merges the change first in line, and the next waits its turn", async () => {
     const log = await temporaryLog("inline")
-    const { repo } = await boundaryRepositoryWith(passing(log))
+    const { repo } = await boundaryRepositoryWith({ ...passing(log), train: 1 })
     const first = await submitOneCommit(repo, "first")
     const second = await submitOneCommit(repo, "second")
     const before = await targetTip(repo)
@@ -398,7 +398,7 @@ esac`,
    * failed it, and billed the submitter. One head cannot be both the thing
    * that merged and a fault of its author.
    */
-  it("a second branch at a head the same run merged is retired already-merged, and nobody is billed", async () => {
+  it("a second branch at a head the train merged is retired already-merged, and nobody is billed", async () => {
     const log = await temporaryLog("same-head")
     const { repo } = await boundaryRepositoryWith(passing(log))
     const one = await submitOneCommit(repo, "one")
@@ -413,13 +413,23 @@ esac`,
 
     const run = await queueRunOnce(repo)
 
-    // Nothing failed and nothing is stuck: one head merged, and the other name
-    // is that same merged head.
+    // The first round lands once. The other name is still waiting for proof
+    // of the publication and must never receive a failed ending.
     expect(run.exitCode, run.report).toBe(0)
     const after = await targetTip(repo)
     expect(await firstParentDistance(repo, before, after), run.report).toBe(1)
     expect(await mergedIntoTarget(repo, one.headSha), run.report).toBe(true)
-    expect(await checkAttempts(log), run.report).toBeGreaterThan(0)
+    const attempts = await checkAttempts(log)
+    expect(attempts, run.report).toBeGreaterThan(0)
+
+    const reconciled = await queueRunOnce(repo)
+    expect(reconciled.exitCode, reconciled.report).toBe(0)
+    const { records } = await logOfQueueRun(reconciled)
+    expect(records, reconciled.report).toContainEqual(
+      expect.objectContaining({ kind: "change", branch: two.branch, head: two.headSha, decision: "merged" }),
+    )
+    expect(await targetTip(repo), reconciled.report).toBe(after)
+    expect(await checkAttempts(log), reconciled.report).toBe(attempts)
   })
 
   /**
@@ -432,6 +442,7 @@ esac`,
   it("the target moving under a checked change re-judges it, and no earlier pass carries across bases", async () => {
     const log = await temporaryLog("bases")
     const { repo } = await boundaryRepositoryWith({
+      train: 1,
       hooks: true,
       checks: [{ name: "check", run: `PROBE_NAME=check PROBE_LOG=${log} PROBE_FAIL_IF_ALL='a.txt b.txt' sh check.sh` }],
       files: { "check.sh": PROBE_SCRIPT },

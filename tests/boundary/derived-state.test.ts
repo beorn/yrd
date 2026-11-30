@@ -153,7 +153,7 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
     // The event runner does not publish a checked state between a passing
     // verdict and its merge. One round merges the first and leaves the next
     // queued. 25041 retires the legacy checked-state witness.
-    const { repo } = await boundaryRepository({ exit: 0 })
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
     const first = await submitOneCommit(repo, "alpha")
     const second = await submitOneCommit(repo, "beta")
 
@@ -205,7 +205,7 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
   })
 
   it("position — the change behind a merged one moves up, because nothing stores a position", async () => {
-    const { repo } = await boundaryRepository({ exit: 0 })
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
     const first = await submitOneCommit(repo, "alpha")
     const second = await submitOneCommit(repo, "beta")
 
