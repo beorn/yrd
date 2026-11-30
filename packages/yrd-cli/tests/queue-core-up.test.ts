@@ -5487,6 +5487,58 @@ describe("yrd queue up, the service", () => {
     expect(run.stderr()).not.toContain("the relaunch exit is off")
   })
 
+  it.fails("finishes a foreign queue round before relaunching on a deployment pin move", async () => {
+    const runtime = await gitlinkWorld()
+    const target = await world()
+    const branch = "task/foreign-queue-change"
+    await target.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(target.work, "change.txt"), "foreign queue change\n")
+    await target.git(["add", "change.txt"])
+    await target.git(["commit", "--quiet", "-m", "change for the foreign queue"])
+    await target.git(["checkout", "--quiet", "main"])
+    await submit(target.git, "origin", { branch, submitter: "fixture", target: { branch: "main", remote: "origin" } })
+
+    const component = gitIn(join(runtime.work, "submodule"))
+    await component(["fetch", "--quiet", "origin", "main"])
+    const run = capture(target.work)
+    const stop = new AbortController()
+    let rounds = 0
+    const exit = await runtime.command(
+      target.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          rounds += 1
+          if (rounds !== 1) {
+            stop.abort()
+            return
+          }
+          expect(outcome.merged).toEqual([branch])
+          await component(["checkout", "--quiet", runtime.b])
+          await runtime.git(["add", "submodule"])
+          await runtime.git(["commit", "--quiet", "-m", "promote the next runtime pin"])
+          await runtime.git(["push", "--quiet", "origin", "main"])
+        },
+      },
+      { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
+    )
+
+    const store = createEventStore(target.work, "origin", target.git.selection)
+    expect((await readStatus(store, "main", branch)).status).toBe("merged")
+    expect(exit, run.stderr()).toBe(0)
+    expect(records(run).at(-1), run.stderr()).toMatchObject({
+      exitCode: 0,
+      from: runtime.a,
+      gitlink: "submodule",
+      reason: "gitlink-moved",
+      to: runtime.b,
+    })
+    expect(rounds).toBe(1)
+  }, 30_000)
+
   // @cto's row, on @i/10-yrd/24515: the wait above used to have no time limit.
   // It never ran in production until the relaunch exit was repaired; now it
   // runs on every vendor/yrd move, and a shared checkout that is detached,
