@@ -2638,8 +2638,9 @@ export async function eventQueueRun(
         return undefined
       }
       const candidate = verified.verifying.candidate
-      if (base !== target)
+      if (base !== target) {
         log.write({ kind: "observation", subject: "train-predecessor", branch, head, base, candidate })
+      }
       let candidateConfig: Awaited<ReturnType<typeof readConfig>>
       try {
         candidateConfig = await readConfig(git, candidate, options.target)
