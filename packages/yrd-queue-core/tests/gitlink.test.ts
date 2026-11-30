@@ -1266,6 +1266,56 @@ it("checks and publishes adjacent train slots that advance the same component", 
   expect((await child(["show", `${finalPin}:sibling.txt`])).trim()).toBe("train-second")
 }, 60_000)
 
+/** @failure #39636: deriving on a successor can lose its authored tree or freeze a lease against its provisional child.
+ * @level l3 — real derive, merge checks and both leased publications
+ * @consumer queue operator and component authors
+ */
+it("derives the final train successor against the checked predecessor", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const firstPin = await aheadOfSubmodule(w, "train-first")
+  const first = "task/train-derive-first"
+  const second = "task/train-derive-second"
+  await submitGitlink(w, first, firstPin)
+  const secondHead = await submitGitlink(w, second, await siblingOfSubmodule(w, "train-second"))
+  const outcome = await queueRun({
+    ...(await w.options({
+      run: 'if test -e submodule/sibling.txt; then test "$(cat submodule/generated.txt)" = train-second && test "$(tail -n 1 .yrd.yml)" = "# derived"; fi',
+      on: ["merge"],
+    })),
+    derive:
+      "if test -e submodule/sibling.txt; then cp submodule/sibling.txt submodule/generated.txt && printf '{}\\n# derived\\n' > .yrd.yml && echo 'Record generated train inputs'; fi",
+    deriveRootPaths: [".yrd.yml"],
+    notify: [],
+    populateReference: true,
+    train: 4,
+  })
+
+  const store = eventStore(w)
+  const firstStatus = await readStatus(store, "main", first)
+  const secondStatus = await readStatus(store, "main", second)
+  expect(outcome, secondStatus.reason).toMatchObject({ exitCode: 0, merged: [first, second] })
+  expect((await w.git(["rev-list", "--parents", "-n", "1", outcome.target])).trim().split(/\s+/u)).toEqual([
+    outcome.target,
+    firstStatus.candidate,
+    secondHead,
+  ])
+  expect((await w.git(["show", `${outcome.target}:.yrd.yml`])).trim()).toBe("{}\n# derived")
+  const finalPin = await gitlinkAt(w, outcome.target)
+  expect(await submoduleMain(w)).toBe(finalPin)
+  const lease = await readFrozenPushIntent(createLocalGitProcess(), w.work, outcome.target)
+  expect(lease?.children.find((entry) => entry.path === "submodule")?.publication).toMatchObject({
+    predecessor: firstStatus.candidate,
+    expectedDestination: { state: "oid", oid: firstPin },
+    source: finalPin,
+  })
+  const child = gitIn(join(dirname(w.work), "submodule-work"))
+  await child(["fetch", "--quiet", "origin", "main"])
+  expect((await child(["show", `${finalPin}:lib.txt`])).trim()).toBe("train-first")
+  expect((await child(["show", `${finalPin}:sibling.txt`])).trim()).toBe("train-second")
+  expect((await child(["show", `${finalPin}:generated.txt`])).trim()).toBe("train-second")
+}, 60_000)
+
 /** @failure #39636: a checked successor might publish when its predecessor's child lease fails.
  * @level l3 — real child CAS refusal after both candidates checked
  * @consumer queue operator and component authors

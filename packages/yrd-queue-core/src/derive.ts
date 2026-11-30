@@ -15,9 +15,10 @@
  * is the candidate. Exit 0 and changes inside one or more submodules: each
  * changed submodule is committed on its settled pin as one commit whose
  * subject is the command's first non-empty output line, the new pins are
- * carried by one root commit on the target, and that carrier is composed into
- * the merge by the same `git super merge`, so the candidate is again a
- * two-parent merge that freezes its own publication intent. Any other exit, a
+ * carried by one root commit, then folded in by the same `git super merge`.
+ * In a train, the carrier includes the initial composed tree so the final merge
+ * can start from the checked predecessor. The candidate remains a two-parent
+ * merge that freezes its own publication intent. Any other exit, a
  * change outside a submodule, or a command that is not there stops the
  * compose by name: the change is stuck, the queue's, never the submitter's.
  * A root file is admitted ONLY when the target's `derive-root-paths:` names exactly that
@@ -64,7 +65,7 @@ export type Derived = Readonly<{
   submodules: readonly Readonly<{ path: string; from: string; to: string }>[]
   /** Each declared root file the command regenerated, as the exact blob the carrier writes. */
   files: readonly Readonly<{ path: string; mode: string; blob: string }>[]
-  /** The one root commit on the target that carries the new pins. */
+  /** The root commit that carries the derived pins and files. */
   carrier: string
   /** The command's own run. */
   ran: Readonly<{ result: CheckResult; start: string; end: string }>
@@ -88,8 +89,10 @@ export type DeriveInWorktree = Readonly<{
   repo: string
   /** The composed merge the worktree stands at. */
   candidate: string
-  /** The target the merge was composed onto; the carrier's parent. */
+  /** The target the merge was composed onto. */
   targetHead: string
+  /** The final compose will use the checked predecessor's frozen publication intent. */
+  train?: boolean
   derive: DeriveSpec
   process?: Process
   env?: NodeJS.ProcessEnv
@@ -198,17 +201,21 @@ export async function deriveInWorktree(options: DeriveInWorktree): Promise<Deriv
   for (const path of [...changedPaths].sort()) {
     const child = gitAt(join(cwd, path))
     const from = (await child(["rev-parse", "HEAD"])).trim()
-    const main = await rebaseDerivationOnComponentMain({
-      candidate,
-      child,
-      cwd,
-      derive,
-      from,
-      path,
-      ran,
-      repo: options.repo,
-      gitAt,
-    })
+    // The train has already settled the candidate against its checked predecessor.
+    // The final compose proves the generated child against that same frozen authority.
+    const main = options.train
+      ? undefined
+      : await rebaseDerivationOnComponentMain({
+          candidate,
+          child,
+          cwd,
+          derive,
+          from,
+          path,
+          ran,
+          repo: options.repo,
+          gitAt,
+        })
     if (main !== undefined && (await child(["status", "--porcelain=v1", "--untracked-files=all"])).trim() === "") {
       // THE DEFERRED ROUND REUSES WHAT IT PUBLISHED. Main already holds this exact derivation — the earlier round
       // of this change published it and the root land was deferred — so the pin is main, no sibling commit is
@@ -257,9 +264,11 @@ export async function deriveInWorktree(options: DeriveInWorktree): Promise<Deriv
   for (const file of files) await root(["checkout", candidate, "--", file.path])
   const carrier = await composeGitlinkCarrier({
     repo: cwd,
-    base: options.targetHead,
+    base: options.train ? candidate : options.targetHead,
     pins: submodules.map(({ path, to }) => ({ path, commit: to })),
-    ...(files.length === 0 ? {} : { files: files.map((file) => ({ path: file.path, mode: file.mode as "100644", blob: file.blob })) }),
+    ...(files.length === 0
+      ? {}
+      : { files: files.map((file) => ({ path: file.path, mode: file.mode as "100644", blob: file.blob })) }),
     message: `${subject}\n\nDerived-From: ${candidate}\n`,
   })
   return { subject, submodules, files, carrier: carrier.commit, ran }
