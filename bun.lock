@@ -89,7 +89,7 @@
   },
   "overrides": {
     "git-super": "github:beorn/git-super#814d200c452dd35d23103133bafd2da07dcf3be0",
-    "gitomic": "github:beorn/gitomic#41b35e5e9ba4a540e7089f5c3cbd150e3fb8ea38",
+    "gitomic": "github:beorn/gitomic#82c03f08c327d2fcf715567b20a4f72602190061",
     "loggily": "github:beorn/loggily#b19582d416f04d2ace68b98353ff5533f1386ece",
   },
   "packages": {
@@ -389,7 +389,7 @@
 
     "git-super": ["git-super@github:beorn/git-super#814d200", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.1.0", "@silvery/command": "0.23.2", "@silvery/commander": "0.23.2", "gitomic": "^0.4.0", "loggily": "^0.10.2", "react": "19.3.1", "silvery": "0.23.2" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-814d200", "sha512-S8+9l/cM3KW/+AdM7lzZzHVVt8dA69o2vhLttlq54Pjhp93BivX/v1WfmLS8KhlGFdxJdGjJ+byZGl4Cy9KiHA=="],
 
-    "gitomic": ["gitomic@github:beorn/gitomic#41b35e5", { "dependencies": { "@bearly/cli-process": "^0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.1.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-41b35e5", "sha512-gP4aKuTxVM7RPoO11vMK1lsBHCg5rYAVdMrE+y954GYV/lBtnSD74HocXmu/XVBiBZA9/C40ipzQ2Nyhb1lYUA=="],
+    "gitomic": ["gitomic@github:beorn/gitomic#82c03f0", { "dependencies": { "@bearly/cli-process": "^0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.1.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-82c03f0", "sha512-1JP8y3hlbncVi1GddfYQa1jvdv8zEw8cjUhFDJd0L3ciKYBmLRKmlYGZh7BVYtY2rvYwOZJXKUDsw4x3kFwoGw=="],
 
     "hast-util-to-html": ["hast-util-to-html@9.0.5", "", { "dependencies": { "@types/hast": "^3.0.0", "@types/unist": "^3.0.0", "ccount": "^2.0.0", "comma-separated-tokens": "^2.0.0", "hast-util-whitespace": "^3.0.0", "html-void-elements": "^3.0.0", "mdast-util-to-hast": "^13.0.0", "property-information": "^7.0.0", "space-separated-tokens": "^2.0.0", "stringify-entities": "^4.0.0", "zwitch": "^2.0.4" } }, "sha512-OguPdidb+fbHQSU4Q4ZiLKnzWo8Wwsf5bZfbvu7//a9oTYoqD/fWpe96NuHkoS9h0ccGOTe0C4NGXdtS0iObOw=="],
 
