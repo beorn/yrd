@@ -21,6 +21,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { createProcess, processStartIdentity, writeProcessGroupRecord } from "@yrd/process"
 import * as gitomic from "gitomic"
@@ -3660,7 +3661,7 @@ it.runIf(process.platform === "linux")(
     await submitCommit(w, third, "train-c.txt")
     const { env, ...options } = await w.options({})
     const runner = [
-      `import { queueRun } from ${JSON.stringify(new URL("../src/run.ts", import.meta.url).pathname)}`,
+      `import { queueRun } from ${JSON.stringify(fileURLToPath(new URL("../src/run.ts", import.meta.url)))}`,
       "await queueRun({",
       "  ...JSON.parse(process.argv[1]),",
       "  env: process.env,",
