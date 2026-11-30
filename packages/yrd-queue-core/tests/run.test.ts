@@ -3429,6 +3429,11 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     stuck: [],
     deferred: [],
   })
+  expect(
+    warnings.filter((row) =>
+      ["queue-round-write-retry", "queue-notified-retry", "queue-lease-lost"].includes(row.subject),
+    ),
+  ).toEqual([])
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
   expect(checkLines).toHaveLength(branches.length)
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
@@ -3572,6 +3577,44 @@ it("keeps an intervening root commit and rechecks the unlanded train suffix", as
     { record: "merged" },
     { record: "merged" },
   ])
+}, 60_000)
+
+/** @failure #39636: carrying the first slot's fence can miss a pause that wins the second slot's queue lease.
+ * @level l3 — real queue and root refs, competing pause before the atomic push
+ * @consumer the queue operator
+ */
+it("stops a train when an operator pause wins the second slot's queue lease", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/train-a"
+  const second = "task/train-b"
+  const third = "task/train-c"
+  await submitCommit(w, first, "train-a.txt")
+  await submitCommit(w, second, "train-b.txt")
+  await submitCommit(w, third, "train-c.txt")
+  let paused: string | undefined
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    if (paused !== undefined || !updates.some((entry) => entry.ref === "refs/heads/main")) return
+    if (!updates.some((entry) => entry.ref === changesRef("main", second))) return
+    paused = await writeQueueEvent(store, "main", { type: "paused", by: "operator", reason: "hold", at: new Date() })
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+  expect(paused).toBeDefined()
+  const landed = await readStatus(store, "main", first)
+  expect(landed.status).toBe("merged")
+  expect(outcome).toMatchObject({
+    exitCode: 0,
+    merged: [first],
+    deferred: [second, third],
+    target: landed.candidate,
+    stopped: { ring: "pause" },
+  })
+  expect(await remoteTarget(w)).toBe(landed.candidate)
+  expect((await readStatus(store, "main", second)).status).toBe("merging")
+  expect((await readStatus(store, "main", third)).status).toBe("checking")
 }, 60_000)
 
 /** @failure #39636: a named merge can judge waiting changes outside its selector.

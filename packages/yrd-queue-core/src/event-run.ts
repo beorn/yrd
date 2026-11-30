@@ -24,13 +24,12 @@ import { readEventChain, readRetainedEvent } from "./event-read.ts"
 import {
   appendChangeEvent,
   appendNumberedChangeEvent,
-  appendNumberedPublishedMerge,
-  appendPublishedMerge,
   changesRef,
   enumerateChangeSegments,
   expireQueueOverrides,
   EVENT_TRAILERS,
   listChangeHistories,
+  publishedMergeDecision,
   readChangeEvents,
   queueEventsAbove,
   queueResumedAfter,
@@ -595,6 +594,7 @@ export async function eventQueueRun(
   // the funnel. The landed probe reads it to tell "the push landed anyway" from
   // "a rival moved the ref" without re-staging (28793, @cto).
   type StagedEvent = Readonly<{ oid: string; number?: number }>
+  type StagedMerge = StagedEvent & Readonly<{ queueTip: string }>
   const recordRunNumber = (number: number): void => {
     if (runNumber !== undefined) throw new Error(`${runIndexRef(queue)}: run ${log.id} was numbered twice`)
     runNumber = number
@@ -688,30 +688,22 @@ export async function eventQueueRun(
     return staged.oid
   }
   const appendOwnedMergeOnce = async (
-    prepared: (staged: StagedEvent) => void,
-    ...args: Parameters<typeof appendPublishedMerge>
-  ): Promise<StagedEvent> => {
-    const [store, targetQueue, branch, selectedTip, request] = args
-    const onPrepared = (oid: string, number?: number): void => {
-      prepared({ oid, ...(number === undefined ? {} : { number }) })
-    }
-    const staged =
-      runNumber === undefined
-        ? await (async () => {
-            const written = await appendNumberedPublishedMerge(
-              store,
-              targetQueue,
-              branch,
-              selectedTip,
-              request,
-              runIdentity,
-              onPrepared,
-            )
-            recordRunNumber(written.number)
-            return { oid: written.event, number: written.number }
-          })()
-        : { oid: await appendPublishedMerge(store, targetQueue, branch, selectedTip, request, onPrepared) }
-    return staged
+    prepared: (staged: StagedMerge) => void,
+    branch: string,
+    selectedTip: string,
+    request: Parameters<typeof publishedMergeDecision>[4],
+  ): Promise<StagedMerge> => {
+    const written = await publishedMergeDecision(
+      store,
+      queue,
+      branch,
+      selectedTip,
+      request,
+      (oid, number, queueTip) => prepared({ oid, number, queueTip }),
+      runNumber === undefined ? runIdentity : undefined,
+    )
+    if (written.number !== undefined) recordRunNumber(written.number)
+    return { oid: written.event, number: written.number, queueTip: written.queueTip }
   }
   const rivalOrThrow = async (
     branch: string,
@@ -1889,19 +1881,16 @@ export async function eventQueueRun(
     })
     return result(0, observedMerged, failed, [branch])
   }
-  /**
-   * A prior slot's own merge fence and completed delivery do not change the
-   * authority the round judged under. Reuse the fresh tip only if the entire
-   * gap consists of those known fences or notification records.
-   */
-  const publishOverRoundWrites = async <T>(
+  let publishQueueTip = queueState.tip
+  // Reuse a fresh tip only when the entire gap consists of notification records.
+  const publishOverNotifications = async <T>(
     branch: string,
     head: string,
     attempt: (queueTip: string) => Promise<T>,
   ): Promise<T> => {
     for (let retries = 0; ; retries++) {
       try {
-        return await attempt(queueState.tip)
+        return await attempt(publishQueueTip)
       } catch (error) {
         if (
           retries >= NOTIFIED_PUBLISH_RETRIES ||
@@ -1912,36 +1901,27 @@ export async function eventQueueRun(
           throw error
         }
         const fresh = await readOps("notifiedRetryOpsRead")
-        if (fresh.queue.tip === queueState.tip) throw error
+        if (fresh.queue.tip === publishQueueTip) throw error
         const movers = await withRemoteSeamGap("notifiedRetryMovers", () =>
-          queueEventsAbove(store, queue, queueState.tip, fresh.queue.tip),
+          queueEventsAbove(store, queue, publishQueueTip, fresh.queue.tip),
         )
-        if (
-          movers === undefined ||
-          movers.length === 0 ||
-          movers.some(
-            (event) =>
-              event.type !== "notified" &&
-              !(event.type === "merge-fenced" && owned.has(trailer(event, EVENT_TRAILERS.for) ?? "")),
-          )
-        ) {
+        if (movers === undefined || movers.length === 0 || movers.some((event) => event.type !== "notified")) {
           throw error
         }
-        const ownFence = movers.some((event) => event.type === "merge-fenced")
         log.write({
           kind: "warning",
-          subject: ownFence ? "queue-round-write-retry" : "queue-notified-retry",
+          subject: "queue-notified-retry",
           branch,
           head,
           ref: queueRef(queue),
-          expected: queueState.tip,
+          expected: publishQueueTip,
           actual: fresh.queue.tip,
           notified: movers.length,
           attempt: retries + 1,
-          reason: `${queueRef(queue)} advanced from ${queueState.tip} to ${fresh.queue.tip} by ${String(movers.length)} ${ownFence ? "own merge fence or notification" : "notified"} event(s) only while judging ${branch}; publishing again on the fresh tip`,
+          reason: `${queueRef(queue)} advanced from ${publishQueueTip} to ${fresh.queue.tip} by ${String(movers.length)} notified event(s) only while judging ${branch}; publishing again on the fresh tip`,
         })
         operational = fresh
-        queueState = fresh.queue
+        publishQueueTip = fresh.queue.tip
       }
     }
   }
@@ -2136,20 +2116,18 @@ export async function eventQueueRun(
       })
       return result(2, observedMerged, failed, [branch])
     }
-    let preparedMerge: string | undefined
+    let preparedMerge: StagedMerge | undefined
     let ended: string | undefined
     try {
-      const stagedMerge = await publishWithTransientRetry<StagedEvent>(
+      const stagedMerge = await publishWithTransientRetry<StagedMerge>(
         (prepared) =>
           seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
-            publishOverRoundWrites(branch, head, (queueTip) =>
+            publishOverNotifications(branch, head, (queueTip) =>
               appendOwnedMergeOnce(
                 (staged) => {
-                  preparedMerge = staged.oid
+                  preparedMerge = staged
                   prepared(staged)
                 },
-                store,
-                queue,
                 branch,
                 marker,
                 {
@@ -2186,6 +2164,9 @@ export async function eventQueueRun(
       // so name it here too: rivalOrThrow reads `owned` to tell this round's own
       // merge from a rival's in a later same-round conflict on the change ref.
       owned.add(stagedMerge.oid)
+      // Both refs moved in the same leased write. A later slot still compares
+      // against this exact fence, so a competing operator change can win.
+      publishQueueTip = stagedMerge.queueTip
       ended = stagedMerge.oid
     } catch (error) {
       if (error instanceof QueuePaused) {
@@ -2220,16 +2201,16 @@ export async function eventQueueRun(
       if (preparedMerge === undefined && !(error instanceof Conflict)) throw error
       if (error instanceof Conflict && error.refs.includes(queueRef(queue)) && !error.refs.includes(ref)) {
         const fresh = await readOps("publishOpsRead")
-        if (fresh.queue.tip === queueState.tip) throw error
+        if (fresh.queue.tip === publishQueueTip) throw error
         log.write({
           kind: "warning",
           subject: "queue-lease-lost",
           branch,
           head,
           ref: queueRef(queue),
-          expected: queueState.tip,
+          expected: publishQueueTip,
           actual: fresh.queue.tip,
-          reason: `${queueRef(queue)} advanced from ${queueState.tip} to ${fresh.queue.tip} while judging ${branch}: ${error.message}`,
+          reason: `${queueRef(queue)} advanced from ${publishQueueTip} to ${fresh.queue.tip} while judging ${branch}: ${error.message}`,
         })
         if (fresh.stop !== undefined && options.foreground !== true) {
           log.write({ kind: "pause", reason: fresh.stop.reason, by: fresh.stop.by, sha: fresh.stop.sha })
@@ -2311,8 +2292,11 @@ export async function eventQueueRun(
           })
           throw new QueueAuthorityUnreadable(ref, readError, error)
         }
-        if (preparedMerge !== undefined && successor === preparedMerge) {
-          const mergedSha = preparedMerge
+        if (preparedMerge !== undefined && successor === preparedMerge.oid) {
+          const mergedSha = preparedMerge.oid
+          owned.add(mergedSha)
+          publishQueueTip = preparedMerge.queueTip
+          if (runNumber === undefined && preparedMerge.number !== undefined) recordRunNumber(preparedMerge.number)
           await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
             tell(branch, "merged", mergedSha),
           )
