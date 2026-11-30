@@ -3402,6 +3402,46 @@ it("keeps a local post-notice error loud after the receipt lands", async () => {
   expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
 })
 
+/** @failure #39636: a round with four passing changes lands only the first, adding another
+ * round of queue latency to every following change.
+ * @level l3 — a real target ref, compose, checks, change event chains and notifications
+ * @consumer the queue operator and all four submitters
+ */
+it("checks and lands four passing changes as distinct commits in one round", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
+  const heads: string[] = []
+  for (const [index, branch] of branches.entries()) {
+    heads.push(await submitCommit(w, branch, `train-${index}.txt`))
+  }
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches, failed: [], stuck: [], deferred: [] })
+  const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
+  expect(checkLines).toHaveLength(branches.length)
+  let parent = w.target
+  for (const [index, branch] of branches.entries()) {
+    const change = await readStatus(store, "main", branch)
+    expect(change).toMatchObject({ status: "merged", commit: heads[index], run: outcome.run })
+    const candidate = change.candidate
+    if (candidate === undefined) throw new Error(`${branch} lost its checked candidate`)
+    const parents = (await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")
+    expect(parents).toEqual([parent, heads[index]])
+    expect(checkLines[index]).toContain(`candidate=${candidate} base=${parent}`)
+    expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
+    parent = candidate
+  }
+  expect(await remoteTarget(w)).toBe(parent)
+  expect(outcome.target).toBe(parent)
+  expect(logRecords(outcome).filter((record) => record.kind === "merge").map((record) => record.branch)).toEqual(
+    branches,
+  )
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
+})
+
 /** @failure A failed configured event check could stop the event line or lose its failed ending.
  * @level l3 @consumer queue operator and submitter
  */
