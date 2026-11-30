@@ -3460,6 +3460,12 @@ export async function eventQueueRun(
       deferSuffix(branch, slots.slice(index), "existing merging marker needs its recorded base")
       break
     }
+    if (composeBase !== target && (await isAncestor(git, selectedChange.commit, composeBase))) {
+      // Only a published target can prove this change was already integrated.
+      // Leave its ending to the next round's normal reconciliation.
+      deferSuffix(branch, slots.slice(index), "submitted head is contained by the unpublished predecessor")
+      break
+    }
     const judged = await judgeChange(selectedChange, composeBase)
     if (judged === undefined || "exitCode" in judged) {
       if (trainWidth === undefined && judged === undefined) continue
