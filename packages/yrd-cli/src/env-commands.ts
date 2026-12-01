@@ -92,7 +92,13 @@ import {
   type EnvLifetime,
   type EnvOpenRecord,
 } from "./env-open-record.ts"
-import { envCustodyLease, envCustodyRef, mintEnvCustodyRef, retireEnvCustodyRef } from "./env-custody-ref.ts"
+import {
+  envCustodyLease,
+  envCustodyRef,
+  mintEnvCustodyRef,
+  retireEnvCustodyRef,
+  sweepEnvCustodyRefs,
+} from "./env-custody-ref.ts"
 import { readEnvIssueState } from "./env-issue-state.ts"
 import {
   admitEnvironmentClose,
@@ -663,6 +669,7 @@ async function recordOpenedLifetime(
   options: EnvOpenOptions,
   /** The parsed instant from `--expires`; recorded beside the flags it came from. */
   expiresAt?: string,
+  io?: YrdCliIO,
 ): Promise<void> {
   const git = gitIn(path, process, selection)
   const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
@@ -700,6 +707,32 @@ async function recordOpenedLifetime(
     throw new Error(
       `yrd env open created ${path} but could not record opening lifetime in ${gitDir}: ${error instanceof Error ? error.message : String(error)}; the environment remains open, so inspect git worktree list before retrying`,
       { cause: error },
+    )
+  }
+  // #39966: this bay has just published a new opening instant, so older instants of the SAME bay are stale custody.
+  // Only this bay is named: every other group, and any bay whose record is unreadable, is preserved untouched.
+  try {
+    const sweepRun = async (args) => {
+      try {
+        return { code: 0, stdout: await git(args), stderr: "" }
+      } catch (error) {
+        return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    const sweep = await envCustodyLease(common).run(() =>
+      sweepEnvCustodyRefs({
+        git: sweepRun,
+        gitDir: common,
+        unregistered: new Set(),
+        liveAt: new Map([[bay, record.at]]),
+      }),
+    )
+    for (const ref of sweep.retired) io?.stderr(path + ": retired stale custody ref " + ref + "\n")
+  } catch (error) {
+    io?.stderr(
+      path + ": opened, but its stale custody refs were not swept: " +
+        (error instanceof Error ? error.message : String(error)) +
+        "; a later open or close of this bay sweeps them\n",
     )
   }
 }
@@ -1109,7 +1142,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   const { path, baseSha } = provisioned
   await pinSubmoduleConfiguration(path, gitIn(path, process, selection), declaredIdentity, io)
   await pinDeclaredIdentity(path, gitIn(path, process, selection), declaredIdentity, io)
-  await recordOpenedLifetime(path, process, selection, options, expiresAt)
+  await recordOpenedLifetime(path, process, selection, options, expiresAt, io)
   if (options.hold !== undefined) {
     try {
       await createLocalGitWorktreeStore({ repo: root }).lock(path, options.hold)

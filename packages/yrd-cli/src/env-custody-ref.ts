@@ -143,8 +143,12 @@ export async function sweepEnvCustodyRefs(options: Readonly<{
       preserved.push(...group.map((entry) => entry.ref))
       continue
     }
-    // A registered bay whose live record could not be read is unknown custody: preserve every group rather than
-    // guess which instant is the live one (a bay re-opened at a new instant must never lose its older custody to a guess).
+    // A bay the caller said nothing about is not the sweep's to judge: only an explicitly unregistered bay, or one
+    // whose live instant the caller proved, is acted on. A registered bay whose record could not be read is unknown.
+    if (options.unregistered.has(bay) === false && options.liveAt?.has(bay) !== true) {
+      preserved.push(...group.map((entry) => entry.ref))
+      continue
+    }
     if (options.liveAt?.has(bay) === true && options.liveAt.get(bay) === undefined) {
       preserved.push(...group.map((entry) => entry.ref))
       continue
