@@ -90,7 +90,9 @@ import {
   readEnvOpenRecord,
   writeEnvOpenRecord,
   type EnvLifetime,
+  type EnvOpenRecord,
 } from "./env-open-record.ts"
+import { envCustodyLease, mintEnvCustodyRef } from "./env-custody-ref.ts"
 import { readEnvIssueState } from "./env-issue-state.ts"
 import {
   admitEnvironmentClose,
@@ -662,12 +664,36 @@ async function recordOpenedLifetime(
   /** The parsed instant from `--expires`; recorded beside the flags it came from. */
   expiresAt?: string,
 ): Promise<void> {
-  const gitDir = (await gitIn(path, process, selection)(["rev-parse", "--absolute-git-dir"])).trim()
+  const git = gitIn(path, process, selection)
+  const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
+  const record: EnvOpenRecord = {
+    ...envOpenRecordFromFlags(options),
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+  }
+  const bay = options.bay ?? basename(path)
   try {
-    writeEnvOpenRecord(gitDir, {
-      ...envOpenRecordFromFlags(options),
-      ...(expiresAt === undefined ? {} : { expiresAt }),
+    const common = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+    const sha = (await git(["rev-parse", "HEAD"])).trim()
+    const run = async (args: readonly string[]) => {
+      try {
+        return { code: 0, stdout: await git(args), stderr: "" }
+      } catch (error) {
+        return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    await envCustodyLease(common).run(async () => {
+      await mintEnvCustodyRef({ git: run, gitDir, bay, at: record.at, sha })
     })
+  } catch (error) {
+    throw new Error(
+      `yrd env open created ${path} but could not mint its custody ref in ${gitDir}: ` +
+        `${error instanceof Error ? error.message : String(error)}; the environment is not recorded, so inspect ` +
+        "git worktree list before retrying",
+      { cause: error },
+    )
+  }
+  try {
+    writeEnvOpenRecord(gitDir, record)
   } catch (error) {
     throw new Error(
       `yrd env open created ${path} but could not record opening lifetime in ${gitDir}: ${error instanceof Error ? error.message : String(error)}; the environment remains open, so inspect git worktree list before retrying`,
