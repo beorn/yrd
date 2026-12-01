@@ -12,6 +12,10 @@
  *   rail-refusal-envelope-stderr <reason>  the same envelope, written to stderr after the counters, and exit 1
  *   close-id-moved[-behind-telemetry]  refuse the first close id, answer the ref-safe settled retry with no-change
  *   close-id-moved-settled-refused  refuse both, so the attempt can prove it reports the retry's own failure
+ *   close-id-moved-km-noop  the same refusal, then km's real already-ended answer: exit 0, `is already closed` on
+ *                            stderr, and `{applied: [], noChange: [{..., write: "noop"}], skipped: []}`
+ *   close-id-moved-settled-unverifiable  refuse the first id, then answer the settled retry with km's
+ *                            `Cannot verify replayed state mutation ... do not rerun while outcome is uncertain`
  *   raised <message>  write a code frame, then `TypeError: <message>`, and exit 1 (a provider that threw)
  *   sleep  sleep 30 s (the caller's timeout must kill it)
  *   stall  write one stderr line, then sleep 30 s silently (the no-progress lease must kill it)
@@ -62,7 +66,9 @@ if (mode === "json") {
 } else if (
   mode === "close-id-moved" ||
   mode === "close-id-moved-behind-telemetry" ||
-  mode === "close-id-moved-settled-refused"
+  mode === "close-id-moved-settled-refused" ||
+  mode === "close-id-moved-km-noop" ||
+  mode === "close-id-moved-settled-unverifiable"
 ) {
   const [key, reason, id, callsLog] = rest
   if (key === undefined || reason === undefined || id === undefined || callsLog === undefined) {
@@ -95,8 +101,29 @@ if (mode === "json") {
     )
     process.exit(1)
   }
+  if (mode === "close-id-moved-settled-unverifiable" && id.endsWith("-settled")) {
+    // km's rail for a replayed ending whose recorded request it cannot match (state-mutation-rail.ts:2139, #39939):
+    // the entry landed, the request did not verify, and the refusal tells the caller not to rerun. The closer owes
+    // this as an unresolved failure, never as a close.
+    process.stderr.write(
+      `Cannot verify replayed state mutation ${JSON.stringify(id)}: target ${JSON.stringify(key)} is absent at base revision 01M8QPMQBBMW3P583DK5V0QHRY0000000000; inspect km receipt ${id}; do not rerun while outcome is uncertain.\n`,
+    )
+    process.exit(1)
+  }
   if (id.endsWith("-settled")) {
-    process.stdout.write(`${JSON.stringify({ noChange: true })}\n`)
+    if (mode === "close-id-moved-km-noop") {
+      // km `bd close` of an already-ended bead: exit 0, the notice on stderr, the no-change row in the envelope.
+      process.stderr.write(`${key} is already closed\n`)
+      process.stdout.write(
+        `${JSON.stringify({
+          applied: [],
+          noChange: [{ ref: key, from: "done", to: "done", write: "noop" }],
+          skipped: [],
+        })}\n`,
+      )
+    } else {
+      process.stdout.write(`${JSON.stringify({ noChange: true })}\n`)
+    }
   } else {
     // km's rail writes its counters before the refusal it explains (#38952).
     if (mode === "close-id-moved-behind-telemetry") {

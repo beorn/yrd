@@ -353,6 +353,8 @@ it.each([
   { mode: "close-id-moved" },
   { mode: "close-id-moved-behind-telemetry" },
   { mode: "close-id-moved-settled-refused" },
+  { mode: "close-id-moved-km-noop" },
+  { mode: "close-id-moved-settled-unverifiable" },
   { mode: "resolve-retry" },
   { mode: "walk-retry" },
   { mode: "resolve-moved" },
@@ -371,6 +373,8 @@ it.each([
       mode === "close-id-moved" ||
       mode === "close-id-moved-behind-telemetry" ||
       mode === "close-id-moved-settled-refused" ||
+      mode === "close-id-moved-km-noop" ||
+      mode === "close-id-moved-settled-unverifiable" ||
       mode === "resolve-retry" ||
       mode === "walk-retry" ||
       mode === "observed-legacy"
@@ -445,7 +449,9 @@ it.each([
         close:
           mode === "close-id-moved" ||
           mode === "close-id-moved-behind-telemetry" ||
-          mode === "close-id-moved-settled-refused"
+          mode === "close-id-moved-settled-refused" ||
+          mode === "close-id-moved-km-noop" ||
+          mode === "close-id-moved-settled-unverifiable"
             ? [process.execPath, fakeProvider, mode, "<key>", "<reason>", "<id>", closeCalls]
             : mode === "close-already-ended"
               ? [
@@ -979,10 +985,50 @@ it.each([
       expect(recorded?.diagnostic).toContain("settled retry refused by the fake provider")
       return
     }
-    if (mode === "close-id-moved" || mode === "close-id-moved-behind-telemetry") {
+    if (mode === "close-id-moved-settled-unverifiable") {
+      // km answered this attempt's settled write `Cannot verify replayed state mutation ... do not rerun while outcome
+      // is uncertain` (#39939): the entry landed, but the provider cannot match the request recorded under it, so
+      // nothing proves the close. Both refusals belong in the record and NO effect may be written - the next pass
+      // must still carry the branch rather than claim a close the provider never confirmed (@chief 90ee97ef).
+      const { history } = await readBranchHistory(store, "main", "task/first")
+      await using runner = createPostMerge({
+        workdir,
+        launchEvent: testLauncher,
+        cwd: repo,
+        git,
+        store,
+        cleanup: async () => {},
+        report: (message) => diagnostics.push(message),
+      })
+      runner.nudge({
+        ...context,
+        target: history!.state.merge!,
+        merged: ["task/first"],
+        projectRoot: repo,
+        queueBranch: "main",
+      })
+      await runner[Symbol.asyncDispose]()
+      const calls = readFileSync(closeCalls, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => line.split("\t"))
+      expect(calls).toHaveLength(2)
+      expect(calls[1]![2]).toBe(`${calls[0]![2]}-settled`)
+      const [recorded] = readPostMergeIssueDiagnostics(workdir)
+      expect(recorded?.branch).toBe("task/first")
+      expect(recorded?.diagnostic).toContain("already belongs to another request")
+      expect(recorded?.diagnostic).toContain("settled retry: ")
+      expect(recorded?.diagnostic).toContain("do not rerun while outcome is uncertain")
+      expect(Object.values((await readEventQueue(store, "main")).issueEffects)).toHaveLength(0)
+      return
+    }
+    if (mode === "close-id-moved" || mode === "close-id-moved-behind-telemetry" || mode === "close-id-moved-km-noop") {
       // The provider refuses the carried id because the request recorded under it differs, and answers the closed
-      // issue's settled id with no-change. The closer must take that as fulfilled and record the effect, so a restart
-      // neither calls the provider again nor re-escalates the failure (#38945).
+      // issue's settled id with no-change: the bare `{noChange: true}` shape, and (close-id-moved-km-noop) km's real
+      // `bd close` answer for an already-ended bead - exit 0, `<locator> is already closed` on stderr, and an empty
+      // `applied` beside a `noChange` row (packages/km-cli/tests/29644-close-reasons.test.ts A3a). The closer must
+      // take that as fulfilled and record the effect, so a restart neither calls the provider again nor re-escalates
+      // the failure (#38945).
       const mergedBranches = ["task/first", "task/second"]
       for (const branch of mergedBranches) {
         const { history } = await readBranchHistory(store, "main", branch)
