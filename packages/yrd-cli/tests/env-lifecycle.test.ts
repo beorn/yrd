@@ -42,6 +42,7 @@ import {
 import { openEvents } from "gitomic/events"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { gitSuperExecution } from "../../yrd-queue-core/src/verifying.ts"
+import { reconstructibleFromMain } from "../../yrd-queue-core/src/git.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
@@ -4686,6 +4687,27 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(existsSync(composed.path)).toBe(true)
     expect(admittedExit, admitted.stderr()).toBe(0)
     expect(JSON.parse(admitted.stdout())).toMatchObject({ dryRun: true, admitted: true, head: composition })
+
+    // Probe the root proof itself: component close checks must not mask a root comparison that ignores child bytes.
+    const message = await envGit(["log", "-1", "--format=%B", composition])
+    writeFileSync(join(composed.path, "vendor/dependency/private.txt"), "not part of the verified composition\n")
+    await envComponent(["add", "private.txt"])
+    await envComponent([...as, "commit", "--quiet", "-m", "extra component content"])
+    const changedPin = (await envComponent(["rev-parse", "HEAD"])).trim()
+    for (const [label, pin, expected] of [
+      ["changed-component", changedPin, "first differing path vendor/dependency/private.txt"],
+      ["unreadable-component", "f".repeat(40), "vendor/dependency"],
+    ] as const) {
+      await envGit(["read-tree", tree])
+      await envGit(["update-index", "--cacheinfo", `160000,${pin},vendor/dependency`])
+      const alteredTree = (await envGit(["write-tree"])).trim()
+      const alteredRoot = (await envGit([...as, "commit-tree", alteredTree, "-p", main, "-p", task], message)).trim()
+      await envGit(["update-ref", `refs/heads/${label}`, alteredRoot])
+      const result = await reconstructibleFromMain(envGit, alteredRoot, landed)
+      expect(result.kind, JSON.stringify(result)).toBe("refused")
+      if (result.kind !== "refused") throw new Error(`${label} unexpectedly reconstructed`)
+      expect(result.reason).toContain(expected)
+    }
   })
 
   it.each([false, true])("closes a registered clean environment with declared teardown=%s", async (teardown) => {

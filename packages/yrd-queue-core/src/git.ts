@@ -1390,18 +1390,39 @@ async function replayFrozenMerge(
   try {
     const destination = join(scratch, "checkout")
     await using process = createProcess({ cwd: root })
+    const runner = runnerFor(git)
+    const incoming = await replayComparison(runner.at(root), first, second)
+    const inputs = [
+      { path: "", oid: source },
+      { path: "", oid: second },
+      ...intent.children.flatMap((child) => [
+        { path: child.path, oid: child.pin },
+        ...(child.publication === undefined
+          ? []
+          : [
+              { path: child.path, oid: child.publication.source },
+              ...(child.publication.expectedDestination.state !== "oid"
+                ? []
+                : [{ path: child.path, oid: child.publication.expectedDestination.oid }]),
+            ]),
+      ]),
+      ...incoming.consultedRepositories.flatMap(({ path, to }) =>
+        path === "." || to === undefined ? [] : [{ path, oid: to }],
+      ),
+    ]
     const projected = await projectPrivateGitWorktree({
       sourceCheckout: root,
       commit: first,
       branch: "replay",
       destination,
       pinInputs: false,
+      inputs,
       git: adaptProcessGit(process),
     })
     if (projected.state !== "updated" || projected.projection === undefined) {
       throw new Error(projected.detail?.message ?? "private replay projection returned no checkout")
     }
-    const runner = runnerFor(git)
+    if (projected.verifyInputs === undefined) throw new Error("private replay projection returned no input recheck")
     for (const repository of projected.projection.repositories) {
       if (intent.excluded?.some(({ path }) => repository.path === path || repository.path.startsWith(`${path}/`))) {
         continue
@@ -1438,44 +1459,65 @@ async function replayFrozenMerge(
     ) {
       throw new Error("git-super replay returned incomplete or mismatched proof")
     }
-    // Diff's normal missing-object repair is disabled for this proof: it may only read local objects.
-    const difference: unknown = JSON.parse(
-      await at([
-        "-c",
-        "protocol.allow=never",
-        "-c",
-        "protocol.file.allow=never",
-        "-c",
-        "protocol.https.allow=never",
-        "-c",
-        "protocol.ssh.allow=never",
-        "super",
-        "--json",
-        "--repo",
-        destination,
-        "diff",
-        source,
-        replay.replay.tree,
-      ]),
-    )
-    if (
-      typeof difference !== "object" ||
-      difference === null ||
-      !("paths" in difference) ||
-      !Array.isArray(difference.paths) ||
-      !difference.paths.every((path: unknown) => typeof path === "string") ||
-      !("notCompared" in difference) ||
-      !Array.isArray(difference.notCompared)
-    ) {
-      throw new Error("git-super diff returned incomplete replay comparison")
-    }
-    if (difference.notCompared.length > 0) {
-      throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
-    }
-    return difference.paths.length === 0 ? undefined : `first differing path ${String(difference.paths[0])}`
+    const difference = await replayComparison(at, source, replay.replay.tree)
+    await projected.verifyInputs()
+    return difference.paths.length === 0 ? undefined : `first differing path ${difference.paths[0]}`
   } finally {
     await rm(scratch, { recursive: true, force: true })
   }
+}
+
+/** The existing recursive diff supplies both incoming pins and the final content comparison. */
+async function replayComparison(git: Git, from: string, to: string) {
+  // Diff's normal missing-object repair is disabled for this proof: it may only read local objects.
+  const difference: unknown = JSON.parse(
+    await git([
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "protocol.file.allow=never",
+      "-c",
+      "protocol.https.allow=never",
+      "-c",
+      "protocol.ssh.allow=never",
+      "super",
+      "--json",
+      "diff",
+      from,
+      to,
+    ]),
+  )
+  if (
+    typeof difference !== "object" ||
+    difference === null ||
+    !("paths" in difference) ||
+    !Array.isArray(difference.paths) ||
+    !difference.paths.every((path: unknown) => typeof path === "string") ||
+    !("notCompared" in difference) ||
+    !Array.isArray(difference.notCompared)
+  ) {
+    throw new Error("git-super diff returned incomplete replay comparison")
+  }
+  if (difference.notCompared.length > 0) {
+    throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
+  }
+  if (!("consultedRepositories" in difference) || !Array.isArray(difference.consultedRepositories)) {
+    throw new Error("git-super diff returned no compared repository inventory")
+  }
+  const consultedRepositories = difference.consultedRepositories.map((entry: unknown) => {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      !("path" in entry) ||
+      typeof entry.path !== "string" ||
+      (entry.path !== "." && !("to" in entry)) ||
+      ("to" in entry && (typeof entry.to !== "string" || !EXACT_OID.test(entry.to)))
+    ) {
+      throw new Error("git-super diff returned an invalid compared repository")
+    }
+    return { path: entry.path, ...("to" in entry ? { to: String(entry.to) } : {}) }
+  })
+  return { paths: difference.paths as string[], consultedRepositories }
 }
 
 /**
