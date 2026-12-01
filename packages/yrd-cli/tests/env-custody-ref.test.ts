@@ -136,6 +136,36 @@ describe("env custody refs (#39966)", () => {
     expect(() => git(gitDir, ["cat-file", "-e", `${commit}^{commit}`])).toThrow()
   })
 
+  it("bay-reuse: A's leftover group is swept when B opens, B's group stays; a missing record preserves all", async () => {
+    const gitDir = store()
+    const commit = sha(gitDir)
+    const mint = (bay: string, at: string) =>
+      mintEnvCustodyRef({ git: run(gitDir), gitDir, bay, at, sha: commit })
+    // A opened, then its close teardown finished but its pin retirement failed: A's group survives.
+    await mint("reused-bay", "2026-12-01T01:00:00.000Z")
+    // B opens the same bay at a later instant.
+    await mint("reused-bay", "2026-12-01T02:00:00.000Z")
+    const afterB = await sweepEnvCustodyRefs({
+      git: run(gitDir),
+      gitDir,
+      unregistered: new Set<string>(),
+      liveAt: new Map<string, string | undefined>([["reused-bay", "2026-12-01T02:00:00.000Z"]]),
+    })
+    expect(afterB.retired).toEqual([envCustodyRef("reused-bay", "2026-12-01T01:00:00.000Z", commit)])
+    expect(afterB.preserved).toContain(envCustodyRef("reused-bay", "2026-12-01T02:00:00.000Z", commit))
+    expect(git(gitDir, ["cat-file", "-e", `${commit}^{commit}`])).toBe("")
+    // A registration with the same bay but a missing record preserves every group of that bay.
+    await mint("reused-bay", "2026-12-01T03:00:00.000Z")
+    const missingRecord = await sweepEnvCustodyRefs({
+      git: run(gitDir),
+      gitDir,
+      unregistered: new Set<string>(),
+      liveAt: new Map<string, string | undefined>([["reused-bay", undefined]]),
+    })
+    expect(missingRecord.retired).toEqual([])
+    expect(missingRecord.preserved.filter((ref) => ref.includes("/reused-bay/"))).toHaveLength(2)
+  })
+
   it("bay reuse mints a second group and never deletes the old one on mint", async () => {
     const gitDir = store()
     const commit = sha(gitDir)
