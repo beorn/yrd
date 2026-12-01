@@ -14,13 +14,15 @@
  * merge or skip the wrong change (NO SILENT ERRORS).
  */
 
-import { hostname } from "node:os"
+import { hostname, tmpdir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { accessSync, constants, statSync } from "node:fs"
-import { basename, isAbsolute, resolve, sep } from "node:path"
+import { mkdtemp, realpath, rm } from "node:fs/promises"
+import { basename, isAbsolute, join, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import {
   createProcess,
+  adaptProcessGit,
   gitCaptureOptions,
   resolveExecutable,
   type Process,
@@ -50,6 +52,8 @@ import {
 } from "git-super/process"
 import type { QueueObservation } from "./remote.ts"
 import { remoteSeam } from "./remote-calls.ts"
+import { projectPrivateGitWorktree } from "git-super"
+import { readFrozenPushIntent, type FrozenPushIntent } from "git-super/push-intent"
 
 /** Attribution written on a merge made by a queue round. */
 export function mergedBy(queue: string, run: string): string {
@@ -1335,6 +1339,18 @@ export async function reconstructibleFromMain(git: Git, tip: string, mainOid: st
     if (parents.length !== 2 || first === undefined || second === undefined) {
       return refused(`${short(sha)} has ${parents.length} parent(s); only a two-parent merge can be replayed`)
     }
+    try {
+      const root = (await git(["rev-parse", "--show-toplevel"])).trim()
+      const intent = await readFrozenPushIntent(seamProcess(git, root), root, sha)
+      if (intent !== undefined) {
+        const difference = await replayFrozenMerge(git, root, sha, first, second, intent)
+        if (difference !== undefined) return refused(`merge ${short(sha)} does not replay: ${difference}`)
+        commits.push({ sha, subject: (await git(["log", "-1", "--format=%s", sha])).trim() })
+        continue
+      }
+    } catch (error) {
+      return refused(`replaying merge ${short(sha)} failed: ${(error as Error).message}`)
+    }
     let replay: Awaited<ReturnType<typeof mergeTreeWrite>>
     try {
       replay = await mergeTreeWrite(git, first, second)
@@ -1359,6 +1375,149 @@ export async function reconstructibleFromMain(git: Git, tip: string, mainOid: st
     commits.push({ sha, subject })
   }
   return { kind: "reconstructible", commits }
+}
+
+/** GitSuper owns composition and recursive comparison; this proof owns only disposable custody. */
+async function replayFrozenMerge(
+  git: Git,
+  root: string,
+  source: string,
+  first: string,
+  second: string,
+  intent: FrozenPushIntent,
+): Promise<string | undefined> {
+  const scratch = await mkdtemp(join(await realpath(tmpdir()), "yrd-replay-"))
+  try {
+    const destination = join(scratch, "checkout")
+    await using process = createProcess({ cwd: root })
+    const runner = runnerFor(git)
+    const incoming = await replayComparison(runner.at(root), first, second)
+    const inputs = [
+      { path: "", oid: source },
+      { path: "", oid: second },
+      ...intent.children.flatMap((child) => [
+        { path: child.path, oid: child.pin },
+        ...(child.publication === undefined
+          ? []
+          : [
+              { path: child.path, oid: child.publication.source },
+              ...(child.publication.expectedDestination.state !== "oid"
+                ? []
+                : [{ path: child.path, oid: child.publication.expectedDestination.oid }]),
+            ]),
+      ]),
+      ...incoming.consultedRepositories.flatMap(({ path, to }) =>
+        path === "." || to === undefined ? [] : [{ path, oid: to }],
+      ),
+    ]
+    const projected = await projectPrivateGitWorktree({
+      sourceCheckout: root,
+      commit: first,
+      branch: "replay",
+      destination,
+      pinInputs: false,
+      inputs,
+      git: adaptProcessGit(process),
+    })
+    if (projected.state !== "updated" || projected.projection === undefined) {
+      throw new Error(projected.detail?.message ?? "private replay projection returned no checkout")
+    }
+    if (projected.verifyInputs === undefined) throw new Error("private replay projection returned no input recheck")
+    for (const repository of projected.projection.repositories) {
+      if (intent.excluded?.some(({ path }) => repository.path === path || repository.path.startsWith(`${path}/`))) {
+        continue
+      }
+      const remote =
+        repository.path === ""
+          ? intent.rootRemote
+          : intent.children.find((child) => child.path === repository.path)?.remote
+      if (remote === undefined) throw new Error(`replay-input-missing ${repository.path} frozen remote`)
+      const at = runner.at(repository.checkout)
+      await at(["remote", "add", "origin", remote])
+      await at(["config", "user.name", "Yrd reconstruction"])
+      await at(["config", "user.email", "yrd@localhost"])
+    }
+    const at = runner.at(destination)
+    const replay: unknown = JSON.parse(
+      await at(["super", "--json", "--repo", destination, "merge", second, "--replay-of", source]),
+    )
+    if (
+      typeof replay !== "object" ||
+      replay === null ||
+      !("state" in replay) ||
+      replay.state !== "unchanged" ||
+      !("partial" in replay) ||
+      replay.partial !== false ||
+      !("replay" in replay) ||
+      typeof replay.replay !== "object" ||
+      replay.replay === null ||
+      !("source" in replay.replay) ||
+      replay.replay.source !== source ||
+      !("tree" in replay.replay) ||
+      typeof replay.replay.tree !== "string" ||
+      !EXACT_OID.test(replay.replay.tree)
+    ) {
+      throw new Error("git-super replay returned incomplete or mismatched proof")
+    }
+    const difference = await replayComparison(at, source, replay.replay.tree)
+    await projected.verifyInputs()
+    return difference.paths.length === 0 ? undefined : `first differing path ${difference.paths[0]}`
+  } finally {
+    await rm(scratch, { recursive: true, force: true })
+  }
+}
+
+/** The existing recursive diff supplies both incoming pins and the final content comparison. */
+async function replayComparison(git: Git, from: string, to: string) {
+  // Diff's normal missing-object repair is disabled for this proof: it may only read local objects.
+  const difference: unknown = JSON.parse(
+    await git([
+      "-c",
+      "protocol.allow=never",
+      "-c",
+      "protocol.file.allow=never",
+      "-c",
+      "protocol.https.allow=never",
+      "-c",
+      "protocol.ssh.allow=never",
+      "super",
+      "--json",
+      "diff",
+      from,
+      to,
+    ]),
+  )
+  if (
+    typeof difference !== "object" ||
+    difference === null ||
+    !("paths" in difference) ||
+    !Array.isArray(difference.paths) ||
+    !difference.paths.every((path: unknown) => typeof path === "string") ||
+    !("notCompared" in difference) ||
+    !Array.isArray(difference.notCompared)
+  ) {
+    throw new Error("git-super diff returned incomplete replay comparison")
+  }
+  if (difference.notCompared.length > 0) {
+    throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
+  }
+  if (!("consultedRepositories" in difference) || !Array.isArray(difference.consultedRepositories)) {
+    throw new Error("git-super diff returned no compared repository inventory")
+  }
+  const consultedRepositories = difference.consultedRepositories.map((entry: unknown) => {
+    if (
+      typeof entry !== "object" ||
+      entry === null ||
+      !("path" in entry) ||
+      typeof entry.path !== "string" ||
+      (entry.path !== "." && !("to" in entry)) ||
+      ("to" in entry && (typeof entry.to !== "string" || !EXACT_OID.test(entry.to)))
+    ) {
+      throw new Error("git-super diff returned an invalid compared repository")
+    }
+    return { path: entry.path, ...("to" in entry ? { to: String(entry.to) } : {}) }
+  })
+  return { paths: difference.paths as string[], consultedRepositories }
 }
 
 /**

@@ -27,6 +27,20 @@ describe("adaptProcessGit", () => {
       ["ls-tree", "-r", "-z", "--full-tree", "HEAD"],
       ["ls-tree", "-r", "-z", "--full-tree", oid],
       ["-c", "core.hooksPath=/dev/null", "ls-tree", "-r", "-t", "-z", "--full-tree", oid],
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "protocol.allow=never",
+        "ls-tree",
+        "-r",
+        "-t",
+        "-z",
+        "--full-tree",
+        oid,
+      ],
     ]
     const otherReads = [
       ["ls-files", "--stage", "-z", "--", "vendor"],

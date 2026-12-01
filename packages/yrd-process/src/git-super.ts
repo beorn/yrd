@@ -29,7 +29,9 @@ function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | 
 
 /** Complete index and tree reads used to materialize or retire worktree pins. */
 export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest, "maxStdoutBytes"> {
-  const command = args[0] === "-c" && args[1] === "core.hooksPath=/dev/null" ? args.slice(2) : args
+  let start = 0
+  while (args[start] === "-c" && args[start + 1] !== undefined) start += 2
+  const command = args.slice(start)
   const fullIndex = command.length === 3 && command[0] === "ls-files" && command[1] === "--stage" && command[2] === "-z"
   if (fullIndex) return { maxStdoutBytes: 128 * 1024 * 1024 }
   if (command[0] !== "ls-tree" || command[1] !== "-r") return {}
