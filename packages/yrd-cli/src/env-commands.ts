@@ -92,7 +92,7 @@ import {
   type EnvLifetime,
   type EnvOpenRecord,
 } from "./env-open-record.ts"
-import { envCustodyLease, mintEnvCustodyRef } from "./env-custody-ref.ts"
+import { envCustodyLease, envCustodyRef, mintEnvCustodyRef, retireEnvCustodyRef } from "./env-custody-ref.ts"
 import { readEnvIssueState } from "./env-issue-state.ts"
 import {
   admitEnvironmentClose,
@@ -682,7 +682,9 @@ async function recordOpenedLifetime(
       }
     }
     await envCustodyLease(common).run(async () => {
-      await mintEnvCustodyRef({ git: run, gitDir, bay, at: record.at, sha })
+      // The worktree admin dir dies with this environment; the common store is what must still hold the commit after
+      // a close, so the ref is minted (and later retired) there.
+      await mintEnvCustodyRef({ git: run, gitDir: common, bay, at: record.at, sha })
     })
   } catch (error) {
     throw new Error(
@@ -2766,6 +2768,35 @@ export async function closeEnvironment(
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
   const opening = readEnvOpenRecord((await treeGit(["rev-parse", "--absolute-git-dir"])).trim())
+  const custodyCommon = (await treeGit(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+  // #39966: retire this bay's own custody refs only after a successful close, at their exact values. The worktree
+  // admin dir dies with the environment, so the common store is where the ref lives and where it is retired.
+  const retireOpenedCustody = async (): Promise<void> => {
+    if (opening.status !== "recorded") return
+    const bay = opening.record.bay ?? basename(path)
+    const ref = envCustodyRef(bay, opening.record.at, commit)
+    try {
+      // After removal the environment's own path is gone: every command here must run from the surviving root.
+      const survivors = gitIn(root, process, selection)
+      const run = async (args: readonly string[]) => {
+        try {
+          return { code: 0, stdout: await survivors(args), stderr: "" }
+        } catch (error) {
+          return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      const outcome = await envCustodyLease(custodyCommon).run(() =>
+        retireEnvCustodyRef({ git: run, gitDir: custodyCommon, ref, sha: commit }),
+      )
+      io.stderr(`environment ${path}: custody ref ${ref} ${outcome}\n`)
+    } catch (error) {
+      io.stderr(
+        `environment ${path} was closed but its custody ref ${ref} was not retired: ` +
+          `${error instanceof Error ? error.message : String(error)}; the ref still names this bay, so a later ` +
+          "registry sweep can retire it\n",
+      )
+    }
+  }
   const attribution: Record<string, string | null> = {
     actor: requesterOf(globalThis.process.env),
     owner: null,
@@ -3414,6 +3445,7 @@ export async function closeEnvironment(
   const retirementOutcome =
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
+  await retireOpenedCustody()
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded
