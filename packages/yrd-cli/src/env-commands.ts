@@ -93,11 +93,15 @@ import {
   type EnvOpenRecord,
 } from "./env-open-record.ts"
 import {
-  envCustodyLease,
-  envCustodyRef,
-  mintEnvCustodyRef,
-  retireEnvCustodyRef,
-  sweepEnvCustodyRefs,
+  custodyStoreUniverse,
+  mintEnvCustodyGroup,
+  readCustodyCensus,
+  resolveCustodyGroupRefs,
+  resolveCustodyInputs,
+  retireEnvCustodyGroup,
+  sweepCustodyStores,
+  type GitAt,
+  type MintedCustodyRef,
 } from "./env-custody-ref.ts"
 import { readEnvIssueState } from "./env-issue-state.ts"
 import {
@@ -662,8 +666,34 @@ function warnUnknownNotifyEvents(
   io.stderr(formatUnknownNotifyEventWarning(at, command, unknown))
 }
 
+/**
+ * The general custody sweep (#39966 CTO 9cfa65b4 rule 3): at every env open and close, over ALL bays, in every store
+ * that can hold one. The census reads every registered worktree's record first; a group no registered worktree names
+ * is retired, a named (bay, at) is kept, and an unreadable record — or an unreadable worktree list — preserves
+ * everything and says so. Each store's groups retire under that store's own lease.
+ */
+async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | undefined, where: string): Promise<void> {
+  try {
+    const census = await readCustodyCensus({ gitAt, root })
+    if (census.preserveAll) {
+      io?.stderr(`${where}: custody sweep preserved every group: ${census.unreadable.join("; ")}\n`)
+    }
+    const stores = await custodyStoreUniverse({ gitAt, root })
+    const report = await sweepCustodyStores({ gitAt, stores, census })
+    for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
+    for (const skipped of report.skipped) {
+      io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)
+    }
+  } catch (error) {
+    io?.stderr(
+      `${where}: the custody sweep failed: ${error instanceof Error ? error.message : String(error)}; a later open or close runs it again\n`,
+    )
+  }
+}
+
 async function recordOpenedLifetime(
   path: string,
+  root: string,
   process: Parameters<typeof gitIn>[1],
   selection: Awaited<ReturnType<typeof resolveGitSelection>>,
   options: EnvOpenOptions,
@@ -671,31 +701,23 @@ async function recordOpenedLifetime(
   expiresAt?: string,
   io?: YrdCliIO,
 ): Promise<void> {
-  const git = gitIn(path, process, selection)
-  const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
+  const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
+  const gitDir = (await gitAt(path)(["rev-parse", "--absolute-git-dir"])).trim()
   const record: EnvOpenRecord = {
     ...envOpenRecordFromFlags(options),
     ...(expiresAt === undefined ? {} : { expiresAt }),
   }
   const bay = options.bay ?? basename(path)
   try {
-    const common = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
-    const sha = (await git(["rev-parse", "HEAD"])).trim()
-    const run = async (args: readonly string[]) => {
-      try {
-        return { code: 0, stdout: await git(args), stderr: "" }
-      } catch (error) {
-        return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
-      }
-    }
-    await envCustodyLease(common).run(async () => {
-      // The worktree admin dir dies with this environment; the common store is what must still hold the commit after
-      // a close, so the ref is minted (and later retired) there.
-      await mintEnvCustodyRef({ git: run, gitDir: common, bay, at: record.at, sha })
-    })
+    // #39966 (CTO 9cfa65b4): one ref per recorded closure input, each in the store that PHYSICALLY holds it — the
+    // root repo's common dir for HEAD, the module store under `.git/modules/<name>` for each gitlink — minted under
+    // that store's lease and BEFORE the record publishes. A crash between the two leaves extra retention, never a
+    // record naming custody that does not exist.
+    const inputs = await resolveCustodyInputs({ gitAt, root: path })
+    await mintEnvCustodyGroup({ gitAt, bay, at: record.at, inputs })
   } catch (error) {
     throw new Error(
-      `yrd env open created ${path} but could not mint its custody ref in ${gitDir}: ` +
+      `yrd env open created ${path} but could not mint its custody refs: ` +
         `${error instanceof Error ? error.message : String(error)}; the environment is not recorded, so inspect ` +
         "git worktree list before retrying",
       { cause: error },
@@ -709,32 +731,8 @@ async function recordOpenedLifetime(
       { cause: error },
     )
   }
-  // #39966: this bay has just published a new opening instant, so older instants of the SAME bay are stale custody.
-  // Only this bay is named: every other group, and any bay whose record is unreadable, is preserved untouched.
-  try {
-    const sweepRun = async (args) => {
-      try {
-        return { code: 0, stdout: await git(args), stderr: "" }
-      } catch (error) {
-        return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
-      }
-    }
-    const sweep = await envCustodyLease(common).run(() =>
-      sweepEnvCustodyRefs({
-        git: sweepRun,
-        gitDir: common,
-        unregistered: new Set(),
-        liveAt: new Map([[bay, record.at]]),
-      }),
-    )
-    for (const ref of sweep.retired) io?.stderr(path + ": retired stale custody ref " + ref + "\n")
-  } catch (error) {
-    io?.stderr(
-      path + ": opened, but its stale custody refs were not swept: " +
-        (error instanceof Error ? error.message : String(error)) +
-        "; a later open or close of this bay sweeps them\n",
-    )
-  }
+  // The opening is registered now; sweep every bay, not just this one.
+  await sweepCustodyRegistry(gitAt, root, io, path)
 }
 
 /**
@@ -1142,7 +1140,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   const { path, baseSha } = provisioned
   await pinSubmoduleConfiguration(path, gitIn(path, process, selection), declaredIdentity, io)
   await pinDeclaredIdentity(path, gitIn(path, process, selection), declaredIdentity, io)
-  await recordOpenedLifetime(path, process, selection, options, expiresAt, io)
+  await recordOpenedLifetime(path, root, process, selection, options, expiresAt, io)
   if (options.hold !== undefined) {
     try {
       await createLocalGitWorktreeStore({ repo: root }).lock(path, options.hold)
@@ -2801,32 +2799,35 @@ export async function closeEnvironment(
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
   const opening = readEnvOpenRecord((await treeGit(["rev-parse", "--absolute-git-dir"])).trim())
-  const custodyCommon = (await treeGit(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
-  // #39966: retire this bay's own custody refs only after a successful close, at their exact values. The worktree
-  // admin dir dies with the environment, so the common store is where the ref lives and where it is retired.
-  const retireOpenedCustody = async (): Promise<void> => {
-    if (opening.status !== "recorded") return
-    const bay = opening.record.bay ?? basename(path)
-    const ref = envCustodyRef(bay, opening.record.at, commit)
+  // #39966 (CTO 9cfa65b4): resolve the whole group while the environment still exists — each component store resolves
+  // through its checkout and its alternates. What survives the removal is retired exact-value afterwards.
+  let openedCustody: readonly MintedCustodyRef[] = []
+  if (opening.status === "recorded") {
     try {
-      // After removal the environment's own path is gone: every command here must run from the surviving root.
-      const survivors = gitIn(root, process, selection)
-      const run = async (args: readonly string[]) => {
-        try {
-          return { code: 0, stdout: await survivors(args), stderr: "" }
-        } catch (error) {
-          return { code: 1, stdout: "", stderr: error instanceof Error ? error.message : String(error) }
-        }
-      }
-      const outcome = await envCustodyLease(custodyCommon).run(() =>
-        retireEnvCustodyRef({ git: run, gitDir: custodyCommon, ref, sha: commit }),
-      )
-      io.stderr(`environment ${path}: custody ref ${ref} ${outcome}\n`)
+      const bay = opening.record.bay ?? basename(path)
+      const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
+      const inputs = await resolveCustodyInputs({ gitAt, root: path })
+      openedCustody = await resolveCustodyGroupRefs({ gitAt, bay, at: opening.record.at, inputs })
     } catch (error) {
       io.stderr(
-        `environment ${path} was closed but its custody ref ${ref} was not retired: ` +
-          `${error instanceof Error ? error.message : String(error)}; the ref still names this bay, so a later ` +
-          "registry sweep can retire it\n",
+        `environment ${path}: its custody refs could not be resolved (${error instanceof Error ? error.message : String(error)}); ` +
+          "they are not retired here, and the registry sweep after this close retires them\n",
+      )
+    }
+  }
+  const retireOpenedCustody = async (): Promise<void> => {
+    if (openedCustody.length === 0) return
+    // After removal the environment's own path is gone: every command here runs from the surviving root.
+    const survivors: GitAt = (cwd) => gitIn(cwd, process, selection)
+    try {
+      const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: openedCustody })
+      for (const entry of outcomes) {
+        io.stderr(`environment ${path}: custody ref ${entry.ref} in ${entry.gitDir} ${entry.outcome}\n`)
+      }
+    } catch (error) {
+      io.stderr(
+        `environment ${path} was closed but its custody refs were not all retired: ` +
+          `${error instanceof Error ? error.message : String(error)}; the registry sweep after this close retires them\n`,
       )
     }
   }
@@ -3479,6 +3480,7 @@ export async function closeEnvironment(
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
   await retireOpenedCustody()
+  await sweepCustodyRegistry((cwd) => gitIn(cwd, process, selection), root, io, `environment ${path}`)
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded

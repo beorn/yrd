@@ -5,12 +5,19 @@ import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import {
   compactOpenInstant,
+  custodyStoreUniverse,
   encodeEnvBay,
   envCustodyRef,
+  mintEnvCustodyGroup,
   mintEnvCustodyRef,
   parseEnvCustodyRef,
+  readCustodyCensus,
+  resolveCustodyInputs,
   retireEnvCustodyRef,
+  retireEnvCustodyGroup,
+  sweepCustodyStores,
   sweepEnvCustodyRefs,
+  type GitAt,
   type GitRun,
 } from "../src/env-custody-ref.ts"
 
@@ -19,6 +26,14 @@ const scratch: string[] = []
 function git(cwd: string, args: readonly string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" })
 }
+
+/** A throwing reader over one cwd, the shape gitIn(path, ...) has. */
+function gitAt(cwd: string): (args: readonly string[]) => Promise<string> {
+  return async (args) => git(cwd, args)
+}
+
+/** A reader over any cwd; every yrd seam here takes one. */
+const at: GitAt = (cwd) => gitAt(cwd)
 
 function run(gitDir: string): GitRun {
   return async (args) => {
@@ -31,9 +46,14 @@ function run(gitDir: string): GitRun {
   }
 }
 
-function store(name = "store"): string {
+function tmp(name: string): string {
   const root = mkdtempSync(join(tmpdir(), `env-custody-${name}-`))
   scratch.push(root)
+  return root
+}
+
+function store(name = "store"): string {
+  const root = tmp(name)
   const bare = join(root, "bare.git")
   git(root, ["init", "--quiet", "--bare", bare])
   const work = join(root, "work")
@@ -45,6 +65,49 @@ function store(name = "store"): string {
   git(work, ["commit", "--quiet", "-m", "one"])
   git(work, ["push", "--quiet", "origin", "HEAD:refs/heads/main"])
   return bare
+}
+
+/** A normal (non-bare) repository with one commit. */
+function repo(name: string): string {
+  const root = tmp(name)
+  git(root, ["init", "--quiet", "-b", "main", root])
+  git(root, ["config", "user.email", "t@example.com"])
+  git(root, ["config", "user.name", "t"])
+  writeFileSync(join(root, "a.txt"), "a\n")
+  git(root, ["add", "a.txt"])
+  git(root, ["commit", "--quiet", "-m", "one"])
+  return root
+}
+
+/** A superproject with one real submodule `km`, so its objects live in `<root>/.git/modules/km`. */
+function superprojectWithComponent(name: string): Readonly<{ root: string; component: string }> {
+  const root = repo(name)
+  const upstream = repo(`${name}-km-upstream`)
+  writeFileSync(join(upstream, "km.txt"), "km\n")
+  git(upstream, ["add", "km.txt"])
+  git(upstream, ["commit", "--quiet", "-m", "km one"])
+  git(root, ["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", upstream, "km"])
+  git(root, ["commit", "--quiet", "-m", "add km"])
+  const component = git(join(root, "km"), ["rev-parse", "HEAD"]).trim()
+  return { root, component }
+}
+
+function commonDir(path: string): string {
+  return git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim()
+}
+
+function writeRecord(worktree: string, record: Record<string, unknown>): void {
+  const admin = git(worktree, ["rev-parse", "--absolute-git-dir"]).trim()
+  writeFileSync(join(admin, "yrd-open.json"), JSON.stringify(record))
+}
+
+function addWorktree(root: string, path: string): void {
+  git(root, ["worktree", "add", "--quiet", "--detach", path, "HEAD"])
+}
+
+function allRefs(gitDir: string): string[] {
+  const out = git(gitDir, ["for-each-ref", "--format=%(refname)"]).trim()
+  return out === "" ? [] : out.split("\n")
 }
 
 const sha = (gitDir: string): string => git(gitDir, ["rev-parse", "refs/heads/main"]).trim()
@@ -77,7 +140,6 @@ describe("env custody refs (#39966)", () => {
     expect(await mintEnvCustodyRef(options)).toBe("held")
     await expect(mintEnvCustodyRef({ ...options, sha: "b".repeat(40) })).rejects.toThrow(/not readable/u)
     await expect(mintEnvCustodyRef({ ...options, at: "2026-12-02T00:00:00.000Z" })).resolves.toBe("created")
-    await expect(mintEnvCustodyRef({ ...options, bay: "other", sha: "c".repeat(40) })).rejects.toThrow(/not readable/u)
   })
 
   it("retires exact-value, converges on repeat, and refuses a moved ref", async () => {
@@ -88,16 +150,15 @@ describe("env custody refs (#39966)", () => {
     expect(await retireEnvCustodyRef({ git: run(gitDir), gitDir, ref, sha: commit })).toBe("retired")
     expect(await retireEnvCustodyRef({ git: run(gitDir), gitDir, ref, sha: commit })).toBe("absent")
     await mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "bay", at: "2026-12-01T03:21:20.285Z", sha: commit })
-    await expect(
-      retireEnvCustodyRef({ git: run(gitDir), gitDir, ref, sha: "d".repeat(40) }),
-    ).rejects.toThrow(/refusing to delete custody another writer moved/u)
+    await expect(retireEnvCustodyRef({ git: run(gitDir), gitDir, ref, sha: "d".repeat(40) })).rejects.toThrow(
+      /refusing to delete custody another writer moved/u,
+    )
   })
 
-  it("sweeps unregistered bays, keeps the live opening, and preserves unknown custody", async () => {
+  it("sweeps unregistered bays, keeps every live instant, and preserves unknown custody", async () => {
     const gitDir = store()
     const commit = sha(gitDir)
-    const mint = (bay: string, at: string) =>
-      mintEnvCustodyRef({ git: run(gitDir), gitDir, bay, at, sha: commit })
+    const mint = (bay: string, at: string) => mintEnvCustodyRef({ git: run(gitDir), gitDir, bay, at, sha: commit })
     await mint("gone", "2026-12-01T01:00:00.000Z")
     await mint("gone", "2026-12-01T02:00:00.000Z")
     await mint("reused", "2026-12-01T01:00:00.000Z")
@@ -106,15 +167,13 @@ describe("env custody refs (#39966)", () => {
     const outcome = await sweepEnvCustodyRefs({
       git: run(gitDir),
       gitDir,
-      unregistered: new Set(["gone"]),
+      liveAt: new Map([["reused", new Set(["2026-12-01T02:00:00.000Z"])]]),
       unknown: new Set(["unknown"]),
-      liveAt: new Map<string, string | undefined>([
-        ["reused", "2026-12-01T02:00:00.000Z"],
-        ["unreadable-record", undefined],
-      ]),
     })
     expect(outcome.retired.filter((ref) => ref.includes("/gone/"))).toHaveLength(2)
-    expect(outcome.retired.filter((ref) => ref.includes("/reused/"))).toEqual([envCustodyRef("reused", "2026-12-01T01:00:00.000Z", commit)])
+    expect(outcome.retired.filter((ref) => ref.includes("/reused/"))).toEqual([
+      envCustodyRef("reused", "2026-12-01T01:00:00.000Z", commit),
+    ])
     expect(outcome.preserved).toContain(envCustodyRef("reused", "2026-12-01T02:00:00.000Z", commit))
     expect(outcome.preserved).toContain(envCustodyRef("unknown", "2026-12-01T01:00:00.000Z", commit))
   })
@@ -136,36 +195,6 @@ describe("env custody refs (#39966)", () => {
     expect(() => git(gitDir, ["cat-file", "-e", `${commit}^{commit}`])).toThrow()
   })
 
-  it("bay-reuse: A's leftover group is swept when B opens, B's group stays; a missing record preserves all", async () => {
-    const gitDir = store()
-    const commit = sha(gitDir)
-    const mint = (bay: string, at: string) =>
-      mintEnvCustodyRef({ git: run(gitDir), gitDir, bay, at, sha: commit })
-    // A opened, then its close teardown finished but its pin retirement failed: A's group survives.
-    await mint("reused-bay", "2026-12-01T01:00:00.000Z")
-    // B opens the same bay at a later instant.
-    await mint("reused-bay", "2026-12-01T02:00:00.000Z")
-    const afterB = await sweepEnvCustodyRefs({
-      git: run(gitDir),
-      gitDir,
-      unregistered: new Set<string>(),
-      liveAt: new Map<string, string | undefined>([["reused-bay", "2026-12-01T02:00:00.000Z"]]),
-    })
-    expect(afterB.retired).toEqual([envCustodyRef("reused-bay", "2026-12-01T01:00:00.000Z", commit)])
-    expect(afterB.preserved).toContain(envCustodyRef("reused-bay", "2026-12-01T02:00:00.000Z", commit))
-    expect(git(gitDir, ["cat-file", "-e", `${commit}^{commit}`])).toBe("")
-    // A registration with the same bay but a missing record preserves every group of that bay.
-    await mint("reused-bay", "2026-12-01T03:00:00.000Z")
-    const missingRecord = await sweepEnvCustodyRefs({
-      git: run(gitDir),
-      gitDir,
-      unregistered: new Set<string>(),
-      liveAt: new Map<string, string | undefined>([["reused-bay", undefined]]),
-    })
-    expect(missingRecord.retired).toEqual([])
-    expect(missingRecord.preserved.filter((ref) => ref.includes("/reused-bay/"))).toHaveLength(2)
-  })
-
   it("bay reuse mints a second group and never deletes the old one on mint", async () => {
     const gitDir = store()
     const commit = sha(gitDir)
@@ -173,5 +202,122 @@ describe("env custody refs (#39966)", () => {
     await mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "reused", at: "2026-12-01T02:00:00.000Z", sha: commit })
     const refs = git(gitDir, ["for-each-ref", "--format=%(refname)", "refs/yrd/env/reused/"]).trim().split("\n")
     expect(refs).toHaveLength(2)
+  })
+
+  it("keeps every live instant a bay names and retires an instant none names (A's leftover after B opens)", async () => {
+    const gitDir = store()
+    const commit = sha(gitDir)
+    const mint = (bay: string, at: string) => mintEnvCustodyRef({ git: run(gitDir), gitDir, bay, at, sha: commit })
+    await mint("reused-bay", "2026-12-01T01:00:00.000Z")
+    await mint("reused-bay", "2026-12-01T02:00:00.000Z")
+    const afterB = await sweepEnvCustodyRefs({
+      git: run(gitDir),
+      gitDir,
+      liveAt: new Map([["reused-bay", new Set(["2026-12-01T02:00:00.000Z"])]]),
+    })
+    expect(afterB.retired).toEqual([envCustodyRef("reused-bay", "2026-12-01T01:00:00.000Z", commit)])
+    expect(afterB.preserved).toContain(envCustodyRef("reused-bay", "2026-12-01T02:00:00.000Z", commit))
+    expect(git(gitDir, ["cat-file", "-e", `${commit}^{commit}`])).toBe("")
+  })
+
+  it("mints a real component input in the module store that holds it and survives that store's gc", async () => {
+    const { root, component } = superprojectWithComponent("component-gc")
+    const inputs = await resolveCustodyInputs({ gitAt: at, root, commit: "HEAD" })
+    const rootHead = git(root, ["rev-parse", "HEAD"]).trim()
+    expect(inputs.map((input) => input.named).sort()).toEqual(["", "km"])
+    const moduleStore = commonDir(join(root, "km"))
+    expect(moduleStore).toBe(join(root, ".git", "modules", "km"))
+    await mintEnvCustodyGroup({ gitAt: at, bay: "gc-bay", at: "2026-12-01T01:00:00.000Z", inputs })
+    // The root HEAD's ref lives in the root store; the component's ref lives in the component's module store.
+    expect(allRefs(commonDir(root))).toContain(envCustodyRef("gc-bay", "2026-12-01T01:00:00.000Z", rootHead))
+    const componentRef = envCustodyRef("gc-bay", "2026-12-01T01:00:00.000Z", component)
+    expect(allRefs(moduleStore)).toContain(componentRef)
+    // A preview anchor is what used to hold this component input; retire it, drop every other ref but ours, and gc.
+    git(moduleStore, ["update-ref", "refs/yrd/preview/probe/component", component])
+    git(moduleStore, ["update-ref", "-d", "refs/yrd/preview/probe/component"])
+    for (const ref of allRefs(moduleStore)) {
+      if (ref !== componentRef) git(moduleStore, ["update-ref", "-d", ref])
+    }
+    execFileSync("git", ["--git-dir", moduleStore, "reflog", "expire", "--expire=now", "--all"])
+    execFileSync("git", ["--git-dir", moduleStore, "-c", "gc.pruneExpire=now", "gc", "--prune=now", "--quiet"])
+    expect(git(moduleStore, ["cat-file", "-e", `${component}^{commit}`])).toBe("")
+    // Control: with our ref retired, the same gc prunes the component.
+    git(moduleStore, ["update-ref", "-d", componentRef])
+    execFileSync("git", ["--git-dir", moduleStore, "reflog", "expire", "--expire=now", "--all"])
+    execFileSync("git", ["--git-dir", moduleStore, "-c", "gc.pruneExpire=now", "gc", "--prune=now", "--quiet"])
+    expect(() => git(moduleStore, ["cat-file", "-e", `${component}^{commit}`])).toThrow()
+  })
+
+  it("keeps both groups when two live worktrees share a bay", async () => {
+    const root = repo("shared-bay")
+    const first = join(tmp("shared-bay-a"), "env-a")
+    const second = join(tmp("shared-bay-b"), "env-b")
+    addWorktree(root, first)
+    addWorktree(root, second)
+    writeRecord(first, { version: 1, lifetime: "job", at: "2026-12-01T01:00:00.000Z", bay: "shared" })
+    writeRecord(second, { version: 1, lifetime: "job", at: "2026-12-01T02:00:00.000Z", bay: "shared" })
+    const gitDir = commonDir(root)
+    const commit = git(root, ["rev-parse", "HEAD"]).trim()
+    const mint = (at: string) => mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "shared", at, sha: commit })
+    await mint("2026-12-01T00:30:00.000Z")
+    await mint("2026-12-01T01:00:00.000Z")
+    await mint("2026-12-01T02:00:00.000Z")
+    const census = await readCustodyCensus({ gitAt: at, root })
+    expect(census.preserveAll).toBe(false)
+    expect([...(census.liveAt.get("shared") ?? [])].sort()).toEqual([
+      "2026-12-01T01:00:00.000Z",
+      "2026-12-01T02:00:00.000Z",
+    ])
+    const report = await sweepCustodyStores({ gitAt: at, stores: await custodyStoreUniverse({ gitAt: at, root }), census })
+    expect(report.retired.filter((entry) => entry.includes("/shared/"))).toEqual([
+      `${gitDir}: ${envCustodyRef("shared", "2026-12-01T00:30:00.000Z", commit)}`,
+    ])
+    expect(allRefs(gitDir).filter((ref) => ref.startsWith("refs/yrd/env/shared/"))).toHaveLength(2)
+  })
+
+  it("sweeps a crashed bay's residue on the next open of a DIFFERENT bay", async () => {
+    const root = repo("crash-residue")
+    const env = join(tmp("crash-residue-env"), "next-bay")
+    addWorktree(root, env)
+    writeRecord(env, { version: 1, lifetime: "job", at: "2026-12-01T02:00:00.000Z", bay: "next-bay" })
+    const gitDir = commonDir(root)
+    const commit = git(root, ["rev-parse", "HEAD"]).trim()
+    const crashed = envCustodyRef("crashed-bay", "2026-12-01T01:00:00.000Z", commit)
+    await mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "crashed-bay", at: "2026-12-01T01:00:00.000Z", sha: commit })
+    await mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "next-bay", at: "2026-12-01T02:00:00.000Z", sha: commit })
+    const census = await readCustodyCensus({ gitAt: at, root })
+    const report = await sweepCustodyStores({ gitAt: at, stores: await custodyStoreUniverse({ gitAt: at, root }), census })
+    expect(report.retired).toContain(`${gitDir}: ${crashed}`)
+    expect(allRefs(gitDir)).toContain(envCustodyRef("next-bay", "2026-12-01T02:00:00.000Z", commit))
+    expect(allRefs(gitDir)).not.toContain(crashed)
+  })
+
+  it("sweeps an unregistered group while an unreadable record preserves everything", async () => {
+    const root = repo("unreadable-record")
+    const env = join(tmp("unreadable-record-env"), "env")
+    addWorktree(root, env)
+    const admin = git(env, ["rev-parse", "--absolute-git-dir"]).trim()
+    writeFileSync(join(admin, "yrd-open.json"), "{ this is not json")
+    const gitDir = commonDir(root)
+    const commit = git(root, ["rev-parse", "HEAD"]).trim()
+    const residue = envCustodyRef("residue", "2026-12-01T01:00:00.000Z", commit)
+    await mintEnvCustodyRef({ git: run(gitDir), gitDir, bay: "residue", at: "2026-12-01T01:00:00.000Z", sha: commit })
+    const census = await readCustodyCensus({ gitAt: at, root })
+    expect(census.preserveAll).toBe(true)
+    expect(census.unreadable.join("\n")).toMatch(/env.*unreadable/u)
+    const report = await sweepCustodyStores({ gitAt: at, stores: await custodyStoreUniverse({ gitAt: at, root }), census })
+    expect(report.retired).toEqual([])
+    expect(report.preserved).toContain(`${gitDir}: ${residue}`)
+    expect(allRefs(gitDir)).toContain(residue)
+  })
+
+  it("retires a group across the stores that hold it", async () => {
+    const { root, component } = superprojectWithComponent("group-retire")
+    const inputs = await resolveCustodyInputs({ gitAt: at, root, commit: "HEAD" })
+    const minted = await mintEnvCustodyGroup({ gitAt: at, bay: "both", at: "2026-12-01T01:00:00.000Z", inputs })
+    expect(new Set(minted.map((entry) => entry.gitDir)).size).toBe(2)
+    const outcomes = await retireEnvCustodyGroup({ gitAt: at, refs: minted })
+    expect(outcomes.every((entry) => entry.outcome === "retired")).toBe(true)
+    for (const entry of outcomes) expect(allRefs(entry.gitDir)).not.toContain(entry.ref)
   })
 })
