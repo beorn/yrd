@@ -93,7 +93,9 @@ import {
   type EnvOpenRecord,
 } from "./env-open-record.ts"
 import {
+  custodyOwner,
   custodyStoreUniverse,
+  findEnvCustodyGroup,
   mintEnvCustodyGroup,
   readCustodyCensus,
   resolveCustodyGroupRefs,
@@ -678,9 +680,15 @@ async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | u
     if (census.preserveAll) {
       io?.stderr(`${where}: custody sweep preserved every group: ${census.unreadable.join("; ")}\n`)
     }
-    const stores = await custodyStoreUniverse({ gitAt, root })
-    const report = await sweepCustodyStores({ gitAt, stores, census })
+    const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+    const universe = await custodyStoreUniverse({ gitAt, root })
+    for (const skipped of universe.skipped) {
+      io?.stderr(`${where}: custody sweep skipped ${skipped.path}: ${skipped.why}\n`)
+    }
+    const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
+    for (const ref of report.graced) io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
+    for (const ref of report.foreign) io?.stderr(`${where}: preserved another root's custody ref ${ref}\n`)
     for (const skipped of report.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)
     }
@@ -714,7 +722,8 @@ async function recordOpenedLifetime(
     // that store's lease and BEFORE the record publishes. A crash between the two leaves extra retention, never a
     // record naming custody that does not exist.
     const inputs = await resolveCustodyInputs({ gitAt, root: path })
-    await mintEnvCustodyGroup({ gitAt, bay, at: record.at, inputs })
+    const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+    await mintEnvCustodyGroup({ gitAt, owner, bay, at: record.at, inputs })
   } catch (error) {
     throw new Error(
       `yrd env open created ${path} but could not mint its custody refs: ` +
@@ -2806,8 +2815,11 @@ export async function closeEnvironment(
     try {
       const bay = opening.record.bay ?? basename(path)
       const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
-      const inputs = await resolveCustodyInputs({ gitAt, root: path })
-      openedCustody = await resolveCustodyGroupRefs({ gitAt, bay, at: opening.record.at, inputs })
+      const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+      // The env's HEAD may have moved since the open, so the group is found by its exact (owner, bay, instant) prefix
+      // in the stores the sweep would visit — never recomputed from today's commit.
+      const universe = await custodyStoreUniverse({ gitAt, root })
+      openedCustody = await findEnvCustodyGroup({ gitAt, stores: universe.stores, owner, bay, at: opening.record.at })
     } catch (error) {
       io.stderr(
         `environment ${path}: its custody refs could not be resolved (${error instanceof Error ? error.message : String(error)}); ` +

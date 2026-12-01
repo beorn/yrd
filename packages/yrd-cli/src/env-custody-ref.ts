@@ -2,9 +2,11 @@
  * Owned env custody refs (#39966, @cto 369ea083 + 9cfa65b4): an environment opened on an exact commit keeps every
  * recorded closure input readable in the store that PHYSICALLY holds it, under one ref group the environment owns:
  *
- *   refs/yrd/env/<encoded bay>/<compact UTC open instant>/<sha>
+ *   refs/yrd/env/<owner>/<encoded bay>/<compact UTC open instant>/<sha>
  *
- * One group per opening, one ref per recorded input (the root HEAD and every recorded gitlink, recursively). A
+ * One group per opening, one ref per recorded input (the root HEAD and every recorded gitlink, recursively). The
+ * owner segment is a short hash of the MINTING root's absolute common dir: two roots may share a lender store (an env
+ * borrowing /hh/dev's modules), and a sweep must never strip a group another root minted. A
  * component's ref is minted in the module store that holds its objects — the store a later `gc` of that module would
  * otherwise prune — not in the root. Refs are minted create-only inside each holding store's mutation lease and
  * BEFORE the opening-lifetime record (`yrd-open.json`) is published: a crash between the two leaves extra retention,
@@ -19,6 +21,7 @@
  * preserves everything and says why.
  */
 import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type Exclusive } from "git-super/exclusive"
+import { createHash } from "node:crypto"
 import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { registeredWorktrees, walkRecordedClosure } from "@yrd/queue-core"
@@ -40,6 +43,13 @@ export function encodeEnvBay(bay: string): string {
   return encoded
 }
 
+/** The minting root's namespace: a short hash of its absolute common dir, stable across worktrees of one repo. */
+export function custodyOwner(commonDir: string): string {
+  return createHash("sha256").update(resolve(commonDir)).digest("hex").slice(0, 12)
+}
+
+const CUSTODY_OWNER = /^[0-9a-f]{12,64}$/u
+
 /** `2026-12-01T03:21:20.285Z` -> `20261201T032120285Z`: one segment, lexical order equals chronological order. */
 export function compactOpenInstant(at: string): string {
   const parsed = Date.parse(at)
@@ -47,23 +57,24 @@ export function compactOpenInstant(at: string): string {
   return new Date(parsed).toISOString().replace(/[-:]/gu, "").replace(/\./gu, "")
 }
 
-export type ParsedEnvCustodyRef = Readonly<{ bay: string; at: string; sha: string }>
+export type ParsedEnvCustodyRef = Readonly<{ owner: string; bay: string; at: string; sha: string }>
 
-export function envCustodyRef(bay: string, at: string, sha: string): string {
-  return `${ENV_REF_ROOT}/${encodeEnvBay(bay)}/${compactOpenInstant(at)}/${sha}`
+export function envCustodyRef(owner: string, bay: string, at: string, sha: string): string {
+  if (!CUSTODY_OWNER.test(owner)) throw new Error(`yrd env custody: ${JSON.stringify(owner)} is not an owner namespace`)
+  return `${ENV_REF_ROOT}/${owner}/${encodeEnvBay(bay)}/${compactOpenInstant(at)}/${sha}`
 }
 
-const CUSTODY_REF = new RegExp(`^${ENV_REF_ROOT}/([^/]+)/(\\d{8}T\\d{9}Z)/([0-9a-f]{40,64})$`, "u")
+const CUSTODY_REF = new RegExp(`^${ENV_REF_ROOT}/([0-9a-f]{12,64})/([^/]+)/(\\d{8}T\\d{9}Z)/([0-9a-f]{40,64})$`, "u")
 
 /** Undefined when the ref is not one of ours: the sweep preserves what it cannot read rather than guessing. */
 export function parseEnvCustodyRef(ref: string): ParsedEnvCustodyRef | undefined {
   const match = CUSTODY_REF.exec(ref)
   if (match === null) return undefined
-  const [, encoded = "", compact = "", sha = ""] = match
+  const [, owner = "", encoded = "", compact = "", sha = ""] = match
   const at = `${compact.slice(0, 4)}-${compact.slice(4, 6)}-${compact.slice(6, 8)}T${compact.slice(9, 11)}:${compact.slice(11, 13)}:${
     compact.slice(13, 15)
   }.${compact.slice(15, 18)}Z`
-  return { bay: decodeURIComponent(encoded), at, sha }
+  return { owner, bay: decodeURIComponent(encoded), at, sha }
 }
 
 async function objectFormatZeros(git: GitRun): Promise<string> {
@@ -90,11 +101,12 @@ export async function mintEnvCustodyRef(options: Readonly<{
   git: GitRun
   /** The store that holds the commit (its own object dir or a store it borrows through alternates). */
   gitDir: string
+  owner: string
   bay: string
   at: string
   sha: string
 }>): Promise<"created" | "held"> {
-  const ref = envCustodyRef(options.bay, options.at, options.sha)
+  const ref = envCustodyRef(options.owner, options.bay, options.at, options.sha)
   const git: GitRun = (args) => options.git(["--git-dir", options.gitDir, ...args])
   const present = await git(["cat-file", "-e", `${options.sha}^{commit}`])
   if (present.code !== 0) {
@@ -217,6 +229,7 @@ async function physicalHolders(gitAt: GitAt, gitDir: string, sha: string, seen: 
  */
 export async function resolveCustodyGroupRefs(options: Readonly<{
   gitAt: GitAt
+  owner: string
   bay: string
   at: string
   inputs: readonly CustodyInput[]
@@ -233,7 +246,7 @@ export async function resolveCustodyGroupRefs(options: Readonly<{
       )
     }
     for (const holder of holders) {
-      const ref = envCustodyRef(options.bay, options.at, input.sha)
+      const ref = envCustodyRef(options.owner, options.bay, options.at, input.sha)
       const key = `${holder}\u0000${ref}`
       if (seen.has(key)) continue
       seen.add(key)
@@ -246,6 +259,7 @@ export async function resolveCustodyGroupRefs(options: Readonly<{
 /** Mint one group: each resolved ref create-only, under the lease of the store that holds it. */
 export async function mintEnvCustodyGroup(options: Readonly<{
   gitAt: GitAt
+  owner: string
   bay: string
   at: string
   inputs: readonly CustodyInput[]
@@ -253,10 +267,46 @@ export async function mintEnvCustodyGroup(options: Readonly<{
   const refs = await resolveCustodyGroupRefs(options)
   for (const entry of refs) {
     await envCustodyLease(entry.gitDir).run(() =>
-      mintEnvCustodyRef({ git: runIn(options.gitAt, entry.gitDir), gitDir: entry.gitDir, bay: options.bay, at: options.at, sha: entry.sha }),
+      mintEnvCustodyRef({
+        git: runIn(options.gitAt, entry.gitDir),
+        gitDir: entry.gitDir,
+        owner: options.owner,
+        bay: options.bay,
+        at: options.at,
+        sha: entry.sha,
+      }),
     )
   }
   return refs
+}
+
+/**
+ * Every ref of one opening's group, found by its exact (owner, bay, instant) prefix across the stores the sweep would
+ * visit. This is what a close retires: the environment's HEAD may have moved since the open, so the group's shas are
+ * read from the refs, never recomputed from a commit that no longer names them.
+ */
+export async function findEnvCustodyGroup(options: Readonly<{
+  gitAt: GitAt
+  stores: readonly string[]
+  owner: string
+  bay: string
+  at: string
+}>): Promise<readonly MintedCustodyRef[]> {
+  const prefix = `${ENV_REF_ROOT}/${options.owner}/${encodeEnvBay(options.bay)}/${compactOpenInstant(options.at)}/`
+  const found: MintedCustodyRef[] = []
+  const seen = new Set<string>()
+  for (const store of options.stores) {
+    if (seen.has(store)) continue
+    seen.add(store)
+    const listed = await runIn(options.gitAt, store)(["for-each-ref", "--format=%(refname) %(objectname)", prefix])
+    if (listed.code !== 0) continue
+    for (const line of listed.stdout.split("\n")) {
+      const [ref, sha] = line.trim().split(" ")
+      if (ref === undefined || sha === undefined || !ref.startsWith(prefix)) continue
+      found.push({ gitDir: store, ref, sha })
+    }
+  }
+  return found
 }
 
 /** Retire a group's refs, each exact-value and under its own store's lease. Absent is success (a retried close). */
@@ -275,6 +325,8 @@ export async function retireEnvCustodyGroup(options: Readonly<{
 }
 
 export type CustodyCensus = Readonly<{
+  /** When this census began: the sweep preserves groups minted at/after (this − the grace window). */
+  startedAt: string
   /** Every (bay, at) any registered worktree names. A set per bay: two live worktrees may share a bay. */
   liveAt: ReadonlyMap<string, ReadonlySet<string>>
   /** Bays a registered worktree's missing record might still name (its own path basename, the default bay). */
@@ -283,6 +335,8 @@ export type CustodyCensus = Readonly<{
   preserveAll: boolean
   unreadable: readonly string[]
   missing: readonly string[]
+  /** Worktrees whose read failed; the sweep under-covers, and this is printed rather than swallowed. */
+  skipped: readonly Readonly<{ path: string; why: string }>[]
 }>
 
 /**
@@ -290,30 +344,29 @@ export type CustodyCensus = Readonly<{
  * `yrd env open` is a real answer (it names no custody), not an unknown.
  */
 export async function readCustodyCensus(options: Readonly<{ gitAt: GitAt; root: string }>): Promise<CustodyCensus> {
+  const startedAt = new Date().toISOString()
   const liveAt = new Map<string, Set<string>>()
   const unknownBays = new Set<string>()
   const unreadable: string[] = []
   const missing: string[] = []
+  const skipped: Array<Readonly<{ path: string; why: string }>> = []
   let preserveAll = false
   let rows: Awaited<ReturnType<typeof registeredWorktrees>>
   try {
     rows = await registeredWorktrees(options.gitAt(resolve(options.root)))
   } catch (error) {
-    return {
-      liveAt,
-      unknownBays,
-      preserveAll: true,
-      unreadable: [`worktree list unreadable: ${error instanceof Error ? error.message : String(error)}`],
-      missing,
-    }
+    const why = `worktree list unreadable: ${error instanceof Error ? error.message : String(error)}`
+    return { startedAt, liveAt, unknownBays, preserveAll: true, unreadable: [why], missing, skipped: [{ path: resolve(options.root), why }] }
   }
   for (const row of rows) {
     let admin: string
     try {
       admin = (await options.gitAt(row.path)(["rev-parse", "--absolute-git-dir"])).trim()
     } catch (error) {
+      const why = `worktree admin dir unreadable (${error instanceof Error ? error.message : String(error)})`
       preserveAll = true
-      unreadable.push(`${row.path}: worktree admin dir unreadable (${error instanceof Error ? error.message : String(error)})`)
+      unreadable.push(`${row.path}: ${why}`)
+      skipped.push({ path: row.path, why })
       continue
     }
     const opening = readEnvOpenRecord(admin)
@@ -341,10 +394,19 @@ export async function readCustodyCensus(options: Readonly<{ gitAt: GitAt; root: 
     group.add(opening.record.at)
     liveAt.set(bay, group)
   }
-  return { liveAt, unknownBays, preserveAll, unreadable, missing }
+  return { startedAt, liveAt, unknownBays, preserveAll, unreadable, missing, skipped }
 }
 
-export type EnvCustodySweep = Readonly<{ retired: readonly string[]; preserved: readonly string[] }>
+/** The window before a census in which a group is presumed racing, not residue. */
+export const CUSTODY_GRACE_MS = 10 * 60 * 1000
+
+export type EnvCustodySweep = Readonly<{
+  retired: readonly string[]
+  preserved: readonly string[]
+  /** Foreign-owner groups, and groups minted inside the grace window: preserved and named, never retired. */
+  graced: readonly string[]
+  foreign: readonly string[]
+}>
 
 /**
  * Sweep one store's groups. A bay a registered worktree names keeps exactly the instants it names; any group no
@@ -354,6 +416,10 @@ export type EnvCustodySweep = Readonly<{ retired: readonly string[]; preserved: 
 export async function sweepEnvCustodyRefs(options: Readonly<{
   git: GitRun
   gitDir: string
+  /** Only this owner's groups are candidates; every other root's group is preserved and named. */
+  owner: string
+  /** The census start: a group minted at/after (this − CUSTODY_GRACE_MS) may be racing and is preserved. */
+  graceStart?: string
   liveAt?: ReadonlyMap<string, ReadonlySet<string>>
   unknown?: ReadonlySet<string>
   preserveAll?: boolean
@@ -362,12 +428,21 @@ export async function sweepEnvCustodyRefs(options: Readonly<{
   const listed = await git(["for-each-ref", "--format=%(refname) %(objectname)", ENV_REF_ROOT])
   const retired: string[] = []
   const preserved: string[] = []
+  const graced: string[] = []
+  const foreign: string[] = []
+  const graceFloor =
+    options.graceStart === undefined ? undefined : Date.parse(options.graceStart) - CUSTODY_GRACE_MS
   const readable = new Map<string, { ref: string; sha: string; at: string }[]>()
   for (const line of listed.stdout.split("\n")) {
     const [ref, sha] = line.trim().split(" ")
     if (ref === undefined || sha === undefined) continue
     const parsed = parseEnvCustodyRef(ref)
     if (parsed === undefined || parsed.sha !== sha) {
+      preserved.push(ref)
+      continue
+    }
+    if (parsed.owner !== options.owner) {
+      foreign.push(ref)
       preserved.push(ref)
       continue
     }
@@ -386,18 +461,26 @@ export async function sweepEnvCustodyRefs(options: Readonly<{
         preserved.push(entry.ref)
         continue
       }
+      if (graceFloor !== undefined && Date.parse(entry.at) >= graceFloor) {
+        graced.push(entry.ref)
+        preserved.push(entry.ref)
+        continue
+      }
       const outcome = await retireEnvCustodyRef({ git: options.git, gitDir: options.gitDir, ref: entry.ref, sha: entry.sha })
       if (outcome === "retired") retired.push(entry.ref)
       else preserved.push(entry.ref)
     }
   }
-  return { retired, preserved }
+  return { retired, preserved, graced, foreign }
 }
 
 export type CustodySweepReport = Readonly<{
   retired: readonly string[]
   preserved: readonly string[]
-  /** Stores the sweep could not read or lease; their groups were left alone. */
+  /** Presumed-racing groups (inside the grace window) and foreign-owner groups, both preserved. */
+  graced: readonly string[]
+  foreign: readonly string[]
+  /** Stores the sweep could not read or lease, and worktrees it could not walk; their groups were left alone. */
   skipped: readonly Readonly<{ store: string; why: string }>[]
 }>
 
@@ -406,9 +489,12 @@ export async function sweepCustodyStores(options: Readonly<{
   gitAt: GitAt
   stores: readonly string[]
   census: CustodyCensus
+  owner: string
 }>): Promise<CustodySweepReport> {
   const retired: string[] = []
   const preserved: string[] = []
+  const graced: string[] = []
+  const foreign: string[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
   const seen = new Set<string>()
   for (const store of options.stores) {
@@ -419,6 +505,8 @@ export async function sweepCustodyStores(options: Readonly<{
         sweepEnvCustodyRefs({
           git: runIn(options.gitAt, store),
           gitDir: store,
+          owner: options.owner,
+          graceStart: options.census.startedAt,
           liveAt: options.census.liveAt,
           unknown: options.census.unknownBays,
           preserveAll: options.census.preserveAll,
@@ -426,45 +514,70 @@ export async function sweepCustodyStores(options: Readonly<{
       )
       retired.push(...outcome.retired.map((ref) => `${store}: ${ref}`))
       preserved.push(...outcome.preserved.map((ref) => `${store}: ${ref}`))
+      graced.push(...outcome.graced.map((ref) => `${store}: ${ref}`))
+      foreign.push(...outcome.foreign.map((ref) => `${store}: ${ref}`))
     } catch (error) {
       skipped.push({ store, why: error instanceof Error ? error.message : String(error) })
     }
   }
-  return { retired, preserved, skipped }
+  return { retired, preserved, graced, foreign, skipped }
 }
 
 /**
- * The stores a sweep must visit: the root repo's surviving common dir, every registered worktree's recorded closure
- * stores, and the root's own module stores (`<common>/modules/**`, where a submodule's objects physically live).
+ * The stores a sweep must visit: every physical owner reachable from the root's common dir, its module stores, and
+ * each registered worktree's recorded closure — the SAME alternates resolve mint uses, so a group minted into a
+ * lender is swept too. Failures are returned with a reason, never swallowed.
  */
-export async function custodyStoreUniverse(options: Readonly<{ gitAt: GitAt; root: string }>): Promise<readonly string[]> {
+export async function custodyStoreUniverse(options: Readonly<{
+  gitAt: GitAt
+  root: string
+}>): Promise<Readonly<{ stores: readonly string[]; skipped: readonly Readonly<{ path: string; why: string }>[] }>> {
   const root = resolve(options.root)
   const stores = new Set<string>()
+  const skipped: Array<Readonly<{ path: string; why: string }>> = []
+  const addStore = (gitDir: string): void => {
+    for (const owner of physicalOwners(gitDir)) stores.add(owner)
+  }
   const rootCommon = await commonDirOf(options.gitAt, root)
-  if (rootCommon !== undefined) stores.add(rootCommon)
+  if (rootCommon !== undefined) addStore(rootCommon)
   if (rootCommon !== undefined) {
-    const modules = join(rootCommon, "modules")
-    for (const dir of gitDirsBelow(modules, 2)) stores.add(dir)
+    for (const dir of gitDirsBelow(join(rootCommon, "modules"), 2)) addStore(dir)
   }
+  let rows: Awaited<ReturnType<typeof registeredWorktrees>>
   try {
-    const rows = await registeredWorktrees(options.gitAt(root))
-    for (const row of rows) {
-      if ((await commonDirOf(options.gitAt, row.path)) === undefined) continue
-      try {
-        await walkRecordedClosure({ gitIn: options.gitAt, root: row.path, commit: row.head ?? "HEAD", excluded: [] }, async (link) => {
-          const store = await commonDirOf(options.gitAt, link.store)
-          if (store !== undefined) stores.add(store)
-          return store !== undefined
-        })
-      } catch {
-        // A worktree mid-removal or with an unreadable store contributes no stores; the census already decided
-        // whether retirement was allowed at all.
-      }
-    }
-  } catch {
-    // Worktree list unreadable: the census says preserveAll, and the root store is still swept conservatively.
+    rows = await registeredWorktrees(options.gitAt(root))
+  } catch (error) {
+    skipped.push({ path: root, why: `worktree list unreadable: ${error instanceof Error ? error.message : String(error)}` })
+    return { stores: [...stores], skipped }
   }
-  return [...stores]
+  for (const row of rows) {
+    if ((await commonDirOf(options.gitAt, row.path)) === undefined) {
+      skipped.push({ path: row.path, why: "registered worktree is not readable as a repository" })
+      continue
+    }
+    try {
+      await walkRecordedClosure({ gitIn: options.gitAt, root: row.path, commit: row.head ?? "HEAD", excluded: [] }, async (link) => {
+        const store = await commonDirOf(options.gitAt, link.store)
+        if (store !== undefined) addStore(store)
+        return store !== undefined
+      })
+    } catch (error) {
+      skipped.push({ path: row.path, why: `recorded closure walk failed: ${error instanceof Error ? error.message : String(error)}` })
+    }
+  }
+  return { stores: [...stores], skipped }
+}
+
+/** This store plus every alternate owner it borrows from, transitively. */
+function physicalOwners(gitDir: string, seen: Set<string> = new Set()): string[] {
+  if (seen.has(gitDir)) return []
+  seen.add(gitDir)
+  const owners = [gitDir]
+  for (const alternate of alternatesOf(gitDir)) {
+    const objectDir = resolve(join(gitDir, "objects"), alternate)
+    owners.push(...physicalOwners(gitDirOfObjectDir(objectDir), seen))
+  }
+  return owners
 }
 
 /** Directories below `dir` that look like git dirs (have a HEAD file), at most `depth` levels of `modules/` nesting. */
