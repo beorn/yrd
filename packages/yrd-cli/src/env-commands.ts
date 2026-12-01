@@ -31,6 +31,10 @@ import {
   registeredWorktrees,
   runCheck,
   gitIn,
+  createEventStore,
+  createLocalEventStore,
+  listRefs,
+  issueBindingsOf,
   issueOf,
   readConfig,
   readRemoteCommit,
@@ -69,7 +73,7 @@ import {
 } from "git-super/worktree"
 import { unaddressedRepository as findRepository } from "./declaration.ts"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
-import { issueComparer } from "./issue-sameness.ts"
+import { issueComparer, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import type { IssuesEnvironmentHold } from "./issues/in-progress.ts"
 import { runIssuesVerb } from "./issues/run.ts"
@@ -319,17 +323,106 @@ async function resolveBaseSha(
   throw new Error(`yrd: target '${target}' is absent at both ${tracking} and the local branch`)
 }
 
-/** A former full-path branch wins for this issue; otherwise every checkout chooses the same flat leaf. */
-async function implicitIssueName(git: Git, issue: string): Promise<string> {
-  const leaf = issue.split("/").at(-1) ?? issue
-  if (leaf === issue) return issue
-  const branchRef = `refs/heads/task/${issue}`
-  if ((await refAt(git, branchRef)) !== undefined) return issue
-  const remote = (await git(["ls-remote", "--refs", "origin", branchRef])).trim()
-  if (remote === "") return leaf
-  const rows = remote.split("\n")
-  if (rows.every((row) => row.split("\t")[1] === branchRef)) return issue
-  throw new Error(`yrd env open: origin returned unexpected refs while checking ${branchRef}: ${remote}`)
+/** A live recorded binding selects the branch before any path is provisioned. */
+async function implicitIssueName(
+  input: Readonly<{
+    root: string
+    git: GitRunner
+    issue: string
+    base: string
+    originUnreachable: boolean
+    compareAlias?: SameIssue
+    sameIssue: SameIssue
+  }>,
+): Promise<string> {
+  const { root, git, issue, base, originUnreachable, compareAlias, sameIssue } = input
+  const prefix = "refs/heads/task/"
+  const trackingPrefix = "refs/remotes/origin/task/"
+  const local = createLocalEventStore(root, git.selection)
+  const [heads, tracking, remote] = await Promise.all([
+    listRefs(prefix, local),
+    listRefs(trackingPrefix, local),
+    originUnreachable
+      ? Promise.resolve(new Map<string, string>())
+      : listRefs(prefix, createEventStore(root, "origin", git.selection)),
+  ])
+  // These priorities match workspace provisioning. A remote-only tip must be read before classification.
+  const branches = new Map([...tracking].map(([ref, head]) => [prefix + ref.slice(trackingPrefix.length), head]))
+  for (const [ref, head] of heads) branches.set(ref, head)
+  const wanted = [...remote.keys()].filter((ref) => !branches.has(ref))
+  if (wanted.length > 0) {
+    const fetched = await readRemoteCommits(git, "origin", wanted)
+    for (const ref of wanted) {
+      const head = fetched.get(ref)
+      if (head === undefined || head !== remote.get(ref)) {
+        throw new Error(`yrd env open: origin branch ${ref} moved during issue binding lookup; retry the open`)
+      }
+      branches.set(ref, head)
+    }
+  }
+  if (branches.size > 0) {
+    const branchHeads = [...new Set(branches.values())]
+    const revisions = [...branchHeads, `^${base}`]
+    const bindings = new Map<string, Set<string>>()
+    for await (const binding of issueBindingsOf(git, revisions, "task branches")) {
+      const key = sigilSpelling(binding.issue)
+      const commits = bindings.get(key) ?? new Set<string>()
+      commits.add(binding.commit)
+      bindings.set(key, commits)
+    }
+    const matchingCommits = new Set(bindings.get(sigilSpelling(issue)))
+    if (matchingCommits.size === 0 && compareAlias !== undefined) {
+      const keys = [...bindings.keys()]
+      const unread: string[] = []
+      // Reuse the provider's opaque-key comparer. One request may see many branches sharing an old key.
+      // Bound the number of provider processes while the comparer memoizes both sides for this invocation.
+      const concurrency = 4
+      for (let index = 0; index < keys.length; index += concurrency) {
+        const batch = keys.slice(index, index + concurrency)
+        const comparisons = await Promise.all(
+          batch.map(async (key) => ({ key, answer: await compareAlias(issue, key) })),
+        )
+        for (const { key, answer } of comparisons) {
+          if (answer.same) {
+            for (const commit of bindings.get(key) ?? []) matchingCommits.add(commit)
+          } else if (!answer.resolved && !namesNoBead(answer, key)) {
+            unread.push(`${key}: ${answer.why}`)
+          }
+        }
+      }
+      if (matchingCommits.size === 0 && unread.length > 0) {
+        throw new Error(
+          `yrd env open: could not compare ${unread.length} recorded issue key(s) to ${issue}: ${unread.join("; ")}. ` +
+            `No environment was created. Retry when the provider can resolve those keys, or name the intended branch with --bay <name> --issue ${issue}.`,
+        )
+      }
+    }
+    const matchingHeads = new Set<string>()
+    for (const commit of matchingCommits) {
+      matchingHeads.add(commit)
+      const descendants = await git(["rev-list", "--ancestry-path", `^${commit}`, ...branchHeads, "--"])
+      for (const descendant of descendants.trim().split("\n")) matchingHeads.add(descendant)
+    }
+    const matches: string[] = []
+    for (const [ref, head] of branches) {
+      if (!matchingHeads.has(head)) continue
+      const name = ref.slice(prefix.length)
+      // Read the selected branch through normal history validation, including conflicting bindings.
+      await issueOf(git, `task/${name}`, head, base, issue, sameIssue)
+      matches.push(name)
+    }
+    if (matches.length > 1) {
+      throw new Error(
+        `yrd env open: issue ${issue} is bound to ${matches
+          .map((name) => `task/${name}`)
+          .sort()
+          .join(", ")}; select the intended branch with --bay <name> --issue ${issue}`,
+      )
+    }
+    if (matches[0] !== undefined) return matches[0]
+  }
+  // Preserve the old full-path branch if one predates explicit bindings.
+  return branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
 }
 
 /**
@@ -637,7 +730,7 @@ async function requireResolvableIssue(
   io: YrdCliIO,
   git: Git,
   caller: IssueResolutionVerb = OPEN_RESOLUTION,
-): Promise<void> {
+): Promise<boolean> {
   const outcome = await runIssuesVerb({
     verb: "resolve",
     args: [issue],
@@ -646,12 +739,12 @@ async function requireResolvableIssue(
     timeoutMs: ISSUE_DISPLAY_TIMEOUT_MS,
     stderr: (text) => io.stderr(text),
   })
-  if (outcome.ok) return
+  if (outcome.ok) return true
   if (outcome.code === ISSUES_CODES.declarationMissing || outcome.code === ISSUES_CODES.unsupported) {
     io.stderr(
       `yrd env ${caller.verb}: --issue ${issue} was not checked against an issues store, because ${root} declares none for it: ${outcome.message}\n`,
     )
-    return
+    return false
   }
   let recovery = ""
   try {
@@ -847,18 +940,9 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     )
   }
   const target = commit === undefined ? await originHead(gitIn(root, undefined, selection)) : "HEAD"
-  const name = (
-    options.bay ??
-    (options.issue === undefined
-      ? undefined
-      : await implicitIssueName(gitIn(root, undefined, selection), options.issue)) ??
-    (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))
-  ).trim()
-  if (name === "") throw new Error("yrd: --bay needs a name")
-  const branch = commit === undefined ? `task/${name}` : undefined
-  if (options.issue !== undefined) {
-    await requireResolvableIssue(root, options.issue, io, gitIn(root, undefined, selection))
-  }
+  const canResolveAliases =
+    options.issue !== undefined &&
+    (await requireResolvableIssue(root, options.issue, io, gitIn(root, undefined, selection)))
   await using process = createProcess({ cwd: root })
   const provisioningProcess = environmentProvisioningProcess(process)
   const git = gitIn(root, process, selection)
@@ -867,6 +951,24 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       ? await resolveBaseSha(git, target, io)
       : { sha: commit, baseSource: "commit" as const, originUnreachable: false }
   const base = resolvedBase.sha
+  const sameIssue = issueComparer({ projectRoot: root, cwd: root, stderr: (text) => io.stderr(text) })
+  const name = (
+    options.bay ??
+    (options.issue === undefined
+      ? undefined
+      : await implicitIssueName({
+          root,
+          git,
+          issue: options.issue,
+          base,
+          originUnreachable: resolvedBase.originUnreachable,
+          ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
+          sameIssue,
+        })) ??
+    (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))
+  ).trim()
+  if (name === "") throw new Error("yrd: --bay needs a name")
+  const branch = commit === undefined ? `task/${name}` : undefined
   if (commit !== undefined) {
     // A ^{commit} peel of a blob or tree rethrew git's own error in place of this refusal (31210, @cto 21ebb13f):
     // read presence with no peel ("blob" kind), then the object's type.
@@ -1001,7 +1103,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
         head: headSha,
         target: base,
         issue: options.issue,
-        sameIssue: issueComparer({ projectRoot: root, cwd: root, stderr: (text) => io.stderr(text) }),
+        sameIssue,
         verb: "open",
       })
       if (bound.wrote) announceBinding(io, branch, bound.issue, "open")

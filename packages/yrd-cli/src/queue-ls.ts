@@ -1,6 +1,6 @@
 /**
  * `yrd ls` — group changes by status (in check, waiting, draft, ended in the last 24 h)
- * with issue number, title, and owner seat (#27093).
+ * with the recorded issue key, title, and owner seat (#27093).
  */
 
 import type { JournalSummary, Row, WatchRow } from "@yrd/queue-core"
@@ -68,31 +68,6 @@ export type QueueLsResult = Readonly<{
   /** Rounds in the journal window this read did not open, because no printed row names them (#38870). Absent when none.*/
   unreadRounds?: number
 }>
-
-import { branchIssueId } from "./issues/branch-issue.ts"
-
-/**
- * Extract an issue number or leaf identifier from a change's issue reference,
- * branch name, or commit subject.
- */
-export function extractIssueNumber(row: Row): string | undefined {
-  if (row.issue !== undefined && row.issue.trim() !== "") {
-    const raw = row.issue.trim()
-    const leaf = raw.split("/").at(-1) ?? raw
-    const numMatch = branchIssueId(raw.replace(/^#/u, "")) ?? leaf.match(/^#?(\d+)(?:[-/.]|$)/)?.[1]
-    if (numMatch !== undefined) return numMatch
-    if (leaf !== "") return leaf
-  }
-  if (row.branch !== undefined) {
-    const branchId = branchIssueId(row.branch)
-    if (branchId !== undefined) return branchId
-  }
-  if (row.subject !== undefined) {
-    const subMatch = row.subject.match(/(?:#|\b)(\d{4,6})\b\)?$/)
-    if (subMatch !== null) return subMatch[1]
-  }
-  return undefined
-}
 
 /**
  * Classifies a row into one of the four status groups:
@@ -176,8 +151,8 @@ export function queueLs<Run extends JournalSummary>(
     const group = groupOfRow(row, now)
     if (group === undefined) continue
 
-    const issue = extractIssueNumber(row)
-    const title = row.subject ?? (row.issue ? row.issue.split("/").at(-1) : undefined) ?? row.branch
+    const issue = row.issue?.trim() ? row.issue : undefined
+    const title = row.subject ?? issue?.split("/").at(-1) ?? row.branch
     const owner = row.submitter ?? row.author ?? "-"
     const status = stateWord(row)
 
@@ -192,8 +167,7 @@ export function queueLs<Run extends JournalSummary>(
     }
 
     grouped[group].push({
-      issue,
-      ...(row.issue !== undefined ? { issueRef: row.issue } : {}),
+      ...(issue === undefined ? {} : { issue, issueRef: issue }),
       title,
       owner,
       branch: row.branch,
@@ -252,7 +226,7 @@ export function formatQueueLs(result: QueueLsResult): string {
   let maxOwnerLen = 10
 
   for (const change of allChanges) {
-    const issueTag = change.issue !== undefined ? `#${change.issue}` : "-"
+    const issueTag = change.issue ?? "-"
     if (issueTag.length > maxIssueLen) maxIssueLen = issueTag.length
     if (change.owner.length > maxOwnerLen) maxOwnerLen = change.owner.length
   }
@@ -264,7 +238,7 @@ export function formatQueueLs(result: QueueLsResult): string {
       lines.push("  none")
     } else {
       for (const change of group.changes) {
-        const issueStr = (change.issue !== undefined ? `#${change.issue}` : "-").padEnd(maxIssueLen)
+        const issueStr = (change.issue ?? "-").padEnd(maxIssueLen)
         const ownerStr = change.owner.padEnd(maxOwnerLen)
         const branchStr = `(${change.branch})`
         const detailStr = change.detail !== undefined ? `[${change.detail}]` : ""

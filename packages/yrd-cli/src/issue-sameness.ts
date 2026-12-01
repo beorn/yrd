@@ -3,7 +3,7 @@ import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
 
-type Resolution = Readonly<{ key: string } | { why: string; absent?: true }>
+type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
 export type IssueComparerInput = Readonly<{
   /** The project whose `issues.yml` declares `resolve`. */
@@ -34,7 +34,7 @@ export type IssueComparerInput = Readonly<{
  * issue in for it and record the rebinding. Only that exact answer counts. A provider that never answered, or one
  * whose raw had a `/` leaf that did resolve, is silence or a stale path and contributes nothing to `absent`.
  */
-export function issueComparer(input: IssueComparerInput): SameIssue {
+export function issueComparer(input: IssueComparerInput): SameIssue & { forBranchOpen: SameIssue } {
   const resolutions = new Map<string, Promise<Resolution>>()
   function resolveOnce(raw: string): Promise<Resolution> {
     const existing = resolutions.get(raw)
@@ -43,20 +43,27 @@ export function issueComparer(input: IssueComparerInput): SameIssue {
     resolutions.set(raw, reading)
     return reading
   }
-  return async (a, b) => {
+  async function compare(a: string, b: string, forBranchOpen: boolean): ReturnType<SameIssue> {
     if (a === b || sigilSpelling(a) === sigilSpelling(b)) return { same: true }
     const [left, right] = await Promise.all([resolveOnce(a), resolveOnce(b)])
     if ("key" in left && "key" in right) {
       return left.key === right.key ? { same: true } : { same: false, resolved: true }
     }
+    // A stale path or a multi-key reference does not bind a branch. It can still rule out this request when
+    // the provider supplied concrete keys and none is the requested issue. Never use this as a positive match.
+    if (forBranchOpen && "key" in left && "why" in right && right.relatedKeys?.includes(left.key) === false) {
+      return { same: false, resolved: true }
+    }
     const why = [left, right].flatMap((resolution) => ("why" in resolution ? [resolution.why] : []))
     const absent = [a, b].filter((raw, index) => "absent" in (index === 0 ? left : right)).map((raw) => raw.trim())
     return { same: false, resolved: false, why: why.join("; "), ...(absent.length === 0 ? {} : { absent }) }
   }
+  const sameIssue: SameIssue = (a, b) => compare(a, b, false)
+  return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true) })
 }
 
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
-function sigilSpelling(raw: string): string {
+export function sigilSpelling(raw: string): string {
   return raw.length > 1 && raw.startsWith("#") ? raw.slice(1) : raw
 }
 
@@ -119,6 +126,7 @@ async function resolveRaw(
       return {
         why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
         ...(absent ? { absent: true as const } : {}),
+        ...(found !== undefined && "key" in found ? { relatedKeys: [found.key] } : {}),
       }
     }
     return { why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}` }
@@ -126,7 +134,10 @@ async function resolveRaw(
   const keys = (outcome.envelope.result as { keys: readonly string[] }).keys
   const [key] = keys
   if (keys.length !== 1 || key === undefined) {
-    return { why: `resolve ${raw} returned ${keys.length} keys (${keys.join(", ")}), not one issue` }
+    return {
+      why: `resolve ${raw} returned ${keys.length} keys (${keys.join(", ")}), not one issue`,
+      relatedKeys: keys,
+    }
   }
   return { key }
 }

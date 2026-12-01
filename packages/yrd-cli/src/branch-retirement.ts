@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
@@ -18,6 +18,7 @@ import {
   gitIn,
   isAncestor,
   issueBindingsOf,
+  issueOf,
   keptLinkAdmits,
   listRefs,
   openLog,
@@ -31,6 +32,7 @@ import {
   readConfig,
   resolveGitSelection,
   readRemoteCommit,
+  readRemoteCommits,
   refAt,
   registeredWorktrees,
   retireLocalBranch,
@@ -294,7 +296,6 @@ export async function retireIssueBranches(
     mode: string
     targetLabel: string
     command: string
-    branchIssue(branch: string, recordedIssue?: string): string | undefined
     sameIssue: SameIssue
   }>,
 ) {
@@ -309,19 +310,21 @@ export async function retireIssueBranches(
     workdir,
     mode,
     targetLabel,
-    branchIssue,
     sameIssue,
   } = input
   const issue = request.issue
-  // One admission rule for every selection below (31060, 31081): a branch is the issue's when its bound key is the
-  // request, or when its name carries the request and the comparer names its recorded spelling the same issue.
-  const judgeSpelling = (branch: string, bound: string | undefined, recordedIssue: string | undefined) =>
-    bound !== undefined && bound !== issue && recordedIssue !== undefined && branchIssue(branch) === issue
-      ? sameIssue(bound, issue)
-      : undefined
-  const isIssueBranch = async (branch: string, recordedIssue: string | undefined) => {
-    const bound = branchIssue(branch, recordedIssue)
-    return bound === issue || (await judgeSpelling(branch, bound, recordedIssue))?.same === true
+  const comparisons = new Map<string, ReturnType<SameIssue>>()
+  const matchedKeys = new Set([issue])
+  const compareIssue = async (bound: string): ReturnType<SameIssue> => {
+    if (matchedKeys.has(bound)) return { same: true }
+    let comparison = comparisons.get(bound)
+    if (comparison === undefined) {
+      comparison = sameIssue(bound, issue)
+      comparisons.set(bound, comparison)
+    }
+    const result = await comparison
+    if (result.same) matchedKeys.add(bound)
+    return result
   }
 
   const eventStore = createEventStore(authorRepo, input.remote, selection)
@@ -338,11 +341,11 @@ export async function retireIssueBranches(
   const eligible: Row[] = []
   const removed: Row[] = []
   const kept: Row[] = []
-  const mismatches: Row[] = []
   const failed: Row[] = []
+  const unreadBindings: Row[] = []
   const inspected: string[] = []
   const excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[] = []
-  const unnumbered: { repo: string; branch: string; head: string }[] = []
+  const unnumbered: { repo: string; branch: string; head: string; lastAuthor: string | null; detail: string }[] = []
   const log = openLog(join(workdir, "logs"))
   // THE HEADER FIRST, before the walk writes any retirement record. A journal
   // whose first record is not a run or Git row is one the projection reader
@@ -366,6 +369,8 @@ export async function retireIssueBranches(
     head: string
     local: boolean
     originHead?: string
+    /** The advertised origin tip even when it differs from this arm's head; report and custody facts only. */
+    originAnyTip?: string
     remote: string
     commonDirectory: string
   }
@@ -377,6 +382,7 @@ export async function retireIssueBranches(
   const origins = new Map<string, Promise<ReadonlyMap<string, string>>>()
   const defaults = new Map<string, Promise<string>>()
   const targets = new Map<string, Promise<{ target: string; targetRef: string; ownQueue: boolean }>>()
+  const componentBindings = new Map<string, Set<string>>()
   const defaultBranch = (git: Git, remote: string): Promise<string> => {
     let reading = defaults.get(remote)
     if (reading === undefined) {
@@ -406,44 +412,139 @@ export async function retireIssueBranches(
     }
     const remoteHeads = await advertisement
     const targetBranch = path === "" ? config.target.branch : await defaultBranch(childGit, remote)
+    const remoteRefs = [...remoteHeads].flatMap(([ref, head]) =>
+      ref !== `refs/heads/${targetBranch}` && heads.get(ref) !== head ? [ref] : [],
+    )
+    const remoteObjects = remoteRefs.length > 0 ? await readRemoteCommits(childGit, remote, remoteRefs) : new Map()
     const counts = { repo: repository, target: 0, unrelated: 0, unnumbered: 0 }
     excluded.push(counts)
-    for (const [ref, head] of new Map([...remoteHeads, ...heads])) {
+    const storeCandidates: Candidate[] = []
+    const storeUnbound: typeof unnumbered = []
+    const reportUnbound = async (branch: string, head: string, detail: string): Promise<void> => {
+      counts.unnumbered++
+      let lastAuthor: string | null = null
+      try {
+        const author = (await childGit(["show", "-s", "--format=%an", head])).trim()
+        if (author !== "") lastAuthor = author
+        else detail += "; last author was empty"
+      } catch (cause) {
+        detail += `; last author unread: ${String(cause)}`
+      }
+      storeUnbound.push({ repo: repository, branch, head, lastAuthor, detail })
+    }
+    const readRef = async ([ref, head]: readonly [string, string]): Promise<void> => {
       const branch = ref.slice("refs/heads/".length)
-      const recordedIssue = reading.histories.get(branch)?.state.issue
-      const bound =
-        io.branchIssue !== undefined || /^(task|exp)\//u.test(branch) ? branchIssue(branch, recordedIssue) : undefined
-      // Only a would-be mismatch row asks the comparer; unrelated branches never reach the provider (31060).
-      const judged = branch === targetBranch ? undefined : await judgeSpelling(branch, bound, recordedIssue)
-      if (branch === targetBranch) counts.target++
-      else if (bound !== issue && judged?.same !== true) {
-        if (judged !== undefined && bound !== undefined) {
-          mismatches.push({
-            repo: repository,
-            path,
-            branch,
-            head,
-            reason: "mismatch",
-            detail: `recorded issue ${bound} differs from reviewed ${issue}${samenessDetail(bound, issue, judged)}`,
-          })
-        } else if (bound === undefined) {
-          counts.unnumbered++
-          unnumbered.push({ repo: repository, branch, head })
-        } else counts.unrelated++
-      } else {
-        candidates.push({
-          repo: repository,
-          path,
-          git: childGit,
-          commonDirectory,
-          branch,
-          head,
-          local: heads.has(ref),
-          originHead: remoteHeads.get(ref),
-          remote,
-        })
+      if (branch === targetBranch) {
+        counts.target++
+        return
+      }
+      const local = heads.has(ref)
+      const originTip = remoteHeads.get(ref)
+      if (!local && remoteObjects.get(ref) !== head) {
+        await reportUnbound(branch, head, "origin moved before its pinned tip could be read")
+        return
+      }
+      // The local arm and origin arm need evidence for their own tips. A different
+      // advertised origin tip cannot borrow the locally selected binding.
+      const candidate: Candidate = {
+        repo: repository,
+        path,
+        git: childGit,
+        commonDirectory,
+        branch,
+        head,
+        local,
+        ...(originTip === head ? { originHead: originTip } : {}),
+        ...(originTip === undefined ? {} : { originAnyTip: originTip }),
+        remote,
+      }
+      if (originTip !== undefined && originTip !== head) {
+        const detail =
+          remoteObjects.get(ref) === originTip
+            ? `origin tip differs from local ${head}; no shared binding proven`
+            : "origin moved before its pinned tip could be read"
+        await reportUnbound(branch, originTip, detail)
+      }
+      try {
+        const history = path === "" ? reading.histories.get(branch) : undefined
+        const invalid = path === "" ? reading.invalid.get(branch) : undefined
+        const diagnostic =
+          invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`
+        const readTipIssue = async () =>
+          (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))?.issue
+        if (diagnostic !== undefined) {
+          // Read a binding only to route a corrupt chain's diagnostic. The chain
+          // cannot establish custody, even if the pinned Git history names this issue.
+          const detail = `issue binding unread: ${diagnostic}`
+          const reportedKey = await readTipIssue()
+          if (reportedKey !== undefined && (await compareIssue(reportedKey)).same) {
+            unreadBindings.push({ repo: repository, path, branch, head, reason: "unreadable", detail })
+          }
+          await reportUnbound(branch, head, detail)
+          return
+        }
+        const bindings = new Set<string>()
+        let descendantOfMerged = false
+        if (history !== undefined) {
+          for (const segment of enumerateChangeSegments(
+            history.events,
+            changesRef(config.target.branch, branch),
+            repository,
+          )) {
+            const recorded = segment.state.issue
+            if (recorded === undefined) continue
+            if (segment.head === head) bindings.add(recorded)
+            else if (segment.state.status === "merged" && (await isAncestor(childGit, segment.head, head))) {
+              // A descendant of a merged head is admitted only by its verified retention
+              // link (30432); an archive or a name cannot admit it.
+              descendantOfMerged = true
+              if (await keptLinkAdmits(childGit, head, segment.events.flatMap((event) => event.links))) {
+                bindings.add(recorded)
+              }
+            }
+          }
+        } else if (path !== "") {
+          for (const bound of componentBindings.get(`${path}\0${head}`) ?? []) bindings.add(bound)
+        }
+        if (bindings.size > 1) throw new Error(`conflicting recorded issue bindings ${[...bindings].join(", ")}`)
+        // @cto 7a15ac39 (A): a tip with no trailer of its own still belongs to the issue Yrd
+        // recorded on its change chain at submit. The trailer stays authoritative when it
+        // exists; the recorded chain binding is the fallback, never a branch-name parse.
+        // A landed descendant still needs its admitted link (30432). One that carries
+        // commits beyond the target is never removed, so its chain may name it.
+        const landedDescendantNeedsAdmission = async () =>
+          descendantOfMerged && (await isAncestor(childGit, head, (await targetFor(candidate)).target))
+        const bound =
+          bindings.values().next().value ??
+          (await readTipIssue()) ??
+          // @cto 7a15ac39 (A): a sibling or unrelated tip carries no trailer of its own,
+          // so its chain's recorded binding names it; the fallback never overrides the
+          // admitted-link guard above.
+          ((await landedDescendantNeedsAdmission()) ? undefined : history?.state.issue)
+        if (bound === undefined) {
+          await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
+          return
+        }
+        const same = await compareIssue(bound)
+        if (same.same) storeCandidates.push(candidate)
+        else if (same.resolved) counts.unrelated++
+        else await reportUnbound(branch, head, `cannot compare recorded issue ${bound} with ${issue}: ${same.why}`)
+      } catch (cause) {
+        await reportUnbound(branch, head, `issue binding unread: ${String(cause)}`)
       }
     }
+    // These pinned reads can overlap, including configured issue resolution.
+    // Restore discovery order before entering the sequential retirement walk.
+    const refs = [...new Map([...remoteHeads, ...heads])]
+    const order = new Map(refs.map(([ref], index) => [ref.slice("refs/heads/".length), index]))
+    const concurrency = 4
+    for (let index = 0; index < refs.length; index += concurrency) {
+      await Promise.all(refs.slice(index, index + concurrency).map(readRef))
+    }
+    const compareOrder = (a: { branch: string }, b: { branch: string }) =>
+      (order.get(a.branch) ?? 0) - (order.get(b.branch) ?? 0)
+    candidates.push(...storeCandidates.sort(compareOrder))
+    unnumbered.push(...storeUnbound.sort(compareOrder))
   }
   const gone: GoneCheckout[] = []
   const discovery: CheckoutDiscovery = {
@@ -488,21 +589,39 @@ export async function retireIssueBranches(
     inspected.push(authorStore.repository)
     await collect(authorStore.repository, authorStore.path, authorStore.git, authorStore.commonDirectory, reading)
     const named = new Set<string>()
-    for (const [branch, history] of reading.histories) {
-      if (!(await isIssueBranch(branch, history.state.issue))) continue
+    const extraPaths = new Map<string, Set<string>>()
+    const inspectedPaths = new Set(stores.map((store) => store.path))
+    for (const history of reading.histories.values()) {
       let state = initial
       for (const event of history.events) {
         state = evolve(state, event)
-        if (event.type === "merged") {
-          for (const pin of state.landedGitlinks ?? []) named.add(pin.path)
+        if (event.type === "merged" && state.issue !== undefined) {
+          for (const pin of state.landedGitlinks ?? []) {
+            const key = `${pin.path}\0${pin.target}`
+            const bindings = componentBindings.get(key) ?? new Set<string>()
+            bindings.add(state.issue)
+            componentBindings.set(key, bindings)
+            if (matchedKeys.has(state.issue)) named.add(pin.path)
+            else if (!inspectedPaths.has(pin.path) && existsSync(join(authorRepo, pin.path, ".git"))) {
+              const keys = extraPaths.get(pin.path) ?? new Set<string>()
+              keys.add(state.issue)
+              extraPaths.set(pin.path, keys)
+            }
+          }
         }
+      }
+    }
+    for (const [path, keys] of extraPaths) {
+      if (named.has(path)) continue
+      for (const key of keys) {
+        if (!(await compareIssue(key)).same) continue
+        named.add(path)
+        break
       }
     }
     const targetTip = (await authorGit(["rev-parse", `${config.target.remote}/${config.target.branch}`])).trim()
     for (const candidate of candidates) {
       if (candidate.path !== "") continue
-      const recorded = reading.histories.get(candidate.branch)?.state.issue
-      if (!(await isIssueBranch(candidate.branch, recorded))) continue
       const base = (await authorGit(["merge-base", candidate.head, targetTip])).trim()
       // -z and --no-renames match queue-core/worktree.ts: a path may contain anything,
       // and a rename is a delete plus an add so each record has exactly one path.
@@ -647,7 +766,7 @@ export async function retireIssueBranches(
         }
         const needsExplicitRetention =
           path === "" &&
-          origin &&
+          candidate.originAnyTip !== undefined &&
           history !== undefined &&
           change?.status === "merged" &&
           !(await keptLinkAdmits(
@@ -764,8 +883,8 @@ export async function retireIssueBranches(
             const custodyDetail =
               originEnding !== undefined
                 ? `origin ${candidate.remote}#${branch}@${head} retired by event ${originEnding.event}${result.detail === undefined ? "" : `; ${result.detail}`}`
-                : origin
-                  ? `origin ${candidate.remote}#${branch}@${candidate.originHead} remains; this custody path selects only the local name${result.detail === undefined ? "" : `; ${result.detail}`}` +
+                : candidate.originAnyTip !== undefined
+                  ? `origin ${candidate.remote}#${branch}@${candidate.originAnyTip} remains; this custody path selects only the local name${result.detail === undefined ? "" : `; ${result.detail}`}` +
                     (needsExplicitRetention
                       ? `; retire origin explicitly with ${retireOrigin}; the retained event keeps the exact head`
                       : "")
@@ -852,9 +971,8 @@ export async function retireIssueBranches(
     unnumbered,
     eligible,
     removed,
-    // These unselected names explain a different binding; they are not child holds.
-    kept: [...kept, ...mismatches],
-    failed,
+    kept,
+    failed: [...failed, ...unreadBindings],
     gone,
   }
   return report
@@ -1760,11 +1878,8 @@ export async function releaseRetainedCheckouts(
         }
       }
       const bindingDetail = `${repository}@${commit}: exact-tip issue binding ${recordedIssue ?? "absent"}`
-      const matchesIssue = async (name: string): Promise<boolean> => {
-        // Explicit opaque identity wins even if an embedding host ignores recordedIssue and returns a numeric name.
-        const key = recordedIssue ?? io.branchIssue?.({ branch: name, recordedIssue })
-        return key !== undefined && (await input.sameIssue(key, request.issue)).same
-      }
+      const matchesRecordedIssue = async () =>
+        recordedIssue !== undefined && (await input.sameIssue(recordedIssue, request.issue)).same
       let resumed: string | undefined
       const detachedBranches: string[] = []
       if (
@@ -1781,7 +1896,9 @@ export async function releaseRetainedCheckouts(
         } else {
           for (const [ref, tip] of await listRefs("refs/heads/", createLocalEventStore(repository, input.selection))) {
             const name = ref.slice("refs/heads/".length)
-            if (tip === commit && (await matchesIssue(name))) detachedBranches.push(name)
+            if (tip === commit && (await matchesRecordedIssue())) {
+              detachedBranches.push(name)
+            }
           }
           if (detachedBranches.length > 1) {
             throw new Error(`${bindingDetail}; ambiguous detached checkout branches: ${detachedBranches.join(", ")}`)
@@ -1790,7 +1907,7 @@ export async function releaseRetainedCheckouts(
             detachedBranches.length === 0 &&
             rootKept &&
             rootNamedTip === undefined &&
-            (await matchesIssue(request.branch))
+            (await matchesRecordedIssue())
           ) {
             resumed = request.branch
           }
@@ -1802,7 +1919,7 @@ export async function releaseRetainedCheckouts(
         branch !== undefined ||
         resumed !== undefined ||
         detachedBranches.length > 0 ||
-        (attached?.branch !== undefined && (await matchesIssue(attached.branch)))
+        (attached?.branch !== undefined && (await matchesRecordedIssue()))
       ) {
         const selectedBranch = branch ?? attached?.branch ?? resumed ?? detachedBranches[0]
         if (selectedBranch === undefined) throw new Error(`${repository}: selected attached branch became unreadable`)

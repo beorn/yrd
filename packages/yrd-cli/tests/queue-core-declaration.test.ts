@@ -184,13 +184,37 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
       cwd,
       stderr: (text) => void (stderr += text),
       stdout: (text) => void (stdout += text),
-      // These custody fixtures declare their host's naming policy explicitly.
-      // Generic Yrd no longer guesses an issue from these fixture branch names.
-      branchIssue: ({ branch, recordedIssue }) => recordedIssue ?? /^(\d+)-/u.exec(branch.split("/").at(-1) ?? "")?.[1],
     },
     stderr: () => stderr,
     stdout: () => stdout,
   }
+}
+
+async function recordRetirementFixture(
+  repo: string,
+  queueTip: string,
+  branch: string,
+  commit: string,
+  issue: string,
+  end: "merged" | "cancelled",
+  landedGitlinks?: { path: string; target: string }[],
+): Promise<void> {
+  const ref = changesRef("main", branch)
+  const chain = await openEvents({ ...createEventStore(repo, "origin", gitIn(repo).selection), ref, writer: "fixture" })
+  await chain.append(
+    [
+      changeInput("opened", { queueTip, at: new Date(), commit, by: "fixture", issue }),
+      changeInput(end, {
+        queueTip,
+        at: new Date(),
+        commit,
+        by: "fixture",
+        reason: end === "cancelled" ? "withdrawn" : "fixture custody",
+        landedGitlinks,
+      }),
+    ],
+    { expect: null },
+  )
 }
 
 async function world(config?: string, name = "repo"): Promise<string> {
@@ -2679,10 +2703,17 @@ describe("a queue is the selected origin branch carrying config", () => {
   ])(
     "drop by issue covers registered stores with compatibility flags $compatibilityFlags",
     async ({ compatibilityFlags }) => {
-      // A configured resolver that always fails proves this mode never consults issue status.
+      // Resolve different keys here, while the retired status read still cannot contribute custody.
       const repo = await world('issuesProvider: {read: ["false"]}\n')
       const seed = await world()
       const git = gitIn(repo)
+      writeFileSync(
+        join(repo, "issues.yml"),
+        JSON.stringify({
+          resolve: ["bun", "-e", "console.log(JSON.stringify({keys: [process.argv[1]]}))", "<raw>"],
+        }),
+      )
+      await git(["add", "issues.yml"])
       await git([
         "-c",
         "protocol.file.allow=always",
@@ -2694,12 +2725,39 @@ describe("a queue is the selected origin branch carrying config", () => {
       ])
       await git(["commit", "--quiet", "-am", "register child"])
       await git(["push", "--quiet", "origin", "main"])
-      await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
+      const queueTip = await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
       const child = join(repo, "modules/child")
       const childGit = gitIn(child)
       await childGit(["config", "user.name", "yrd test"])
       await childGit(["config", "user.email", "yrd@test.invalid"])
+      const childBase = (await childGit(["rev-parse", "HEAD"])).trim()
+      const issue = "@example/28988-cleanup"
+      await childGit(["commit", "--quiet", "--allow-empty", "-m", `landed component work\n\nRefs: ${issue}`])
       const landed = (await childGit(["rev-parse", "HEAD"])).trim()
+      await childGit(["push", "--quiet", "origin", `${landed}:refs/heads/main`])
+      await git(["add", "modules/child"])
+      await git(["commit", "--quiet", "-m", "advance component"])
+      await git(["push", "--quiet", "origin", "main"])
+      const rootTip = (await git(["rev-parse", "HEAD"])).trim()
+      const rootBranch = "task/1234-root"
+      await (
+        await openEvents({
+          ...createEventStore(repo, "origin", git.selection),
+          ref: changesRef("main", rootBranch),
+          writer: "yrd",
+        })
+      ).append(
+        [
+          changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
+          changeInput("merged", {
+            queueTip,
+            at: new Date(),
+            commit: rootTip,
+            landedGitlinks: [{ path: "modules/child", target: landed }],
+          }),
+        ],
+        { expect: null },
+      )
       // Main's materialized child is not the private author worktree's module store.
       // The previous fixture only checked local refs in the selected checkout, missing both destinations.
       const privateRoot = join(dirname(repo), "private-author")
@@ -2711,45 +2769,26 @@ describe("a queue is the selected origin branch carrying config", () => {
       const privateBranch = "task/1234-private"
       await privateChildGit(["branch", privateBranch, landed])
       await privateChildGit(["push", "--quiet", "origin", `refs/heads/${privateBranch}`])
-      for (const branch of [
-        "task/28988-landed",
-        "exp/28988-landed",
-        "task/28988-held",
-        "task/28988-moved",
-        "task/99999-other",
-        "task/no-number",
-      ]) {
+      for (const branch of ["task/28988-landed", "exp/28988-landed", "task/28988-held", "task/28988-moved"]) {
         await childGit(["branch", branch, landed])
       }
+      await childGit(["branch", "task/no-number", childBase])
+      await childGit(["checkout", "--quiet", "-b", "task/99999-other", landed])
+      await childGit(["commit", "--quiet", "--allow-empty", "-m", "unrelated work\n\nRefs: @example/other"])
       await childGit(["push", "--quiet", "origin", "refs/heads/task/28988-landed"])
-      await childGit(["checkout", "--quiet", "-b", "task/28988-unique"])
+      await childGit(["checkout", "--quiet", "-b", "task/28988-unique", landed])
       writeFileSync(join(child, "unique.txt"), "unpublished\n")
       await childGit(["add", "unique.txt"])
-      await childGit(["commit", "--quiet", "-m", "unique work"])
+      await childGit(["commit", "--quiet", "-m", `unique work\n\nRefs: ${issue}`])
       const unique = (await childGit(["rev-parse", "HEAD"])).trim()
       await childGit(["checkout", "--quiet", "task/28988-held"])
       const refs = async (read: typeof git) =>
         read(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/archive/", "refs/yrd/"])
-      const rootBranch = "task/1234-root"
       await git(["branch", rootBranch])
       await git(["push", "--quiet", "origin", `refs/heads/${rootBranch}`])
       const rootBefore = await refs(git)
       const childBefore = await refs(childGit)
-      const argv = [
-        "bun",
-        "yrd",
-        "drop",
-        "--issue",
-        "@example/28988-cleanup",
-        ...compatibilityFlags,
-        "--submitter",
-        "fixture",
-        "--json",
-      ]
-      const fixtureIssue: NonNullable<YrdCliIO["branchIssue"]> = ({ branch, recordedIssue }) => {
-        const key = recordedIssue ?? /^(\d+)-/u.exec(branch.split("/").at(-1) ?? "")?.[1]
-        return key === "28988" || key === "1234" ? "@example/28988-cleanup" : key
-      }
+      const argv = ["bun", "yrd", "drop", "--issue", issue, ...compatibilityFlags, "--submitter", "fixture", "--json"]
       type Report = {
         inspected: string[]
         notMaterialized: unknown[]
@@ -2762,7 +2801,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       }
       for (const flags of [["--dry-run"]]) {
         const preview = capture(repo)
-        preview.io.branchIssue = fixtureIssue
         expect(await runYrdProcess([...argv, ...flags], preview.io), preview.stderr()).toBe(0)
         const result = JSON.parse(preview.stdout()) as Report
         expect(result.counts).toEqual({
@@ -2792,7 +2830,6 @@ describe("a queue is the selected origin branch carrying config", () => {
         expect(await refs(childGit)).toBe(childBefore)
       }
       const apply = capture(repo)
-      apply.io.branchIssue = fixtureIssue
       let moved = false
       apply.io.localBranchProtections = async (input) => {
         if (input.repo === child && input.branch === "task/28988-moved" && !moved) {
@@ -2825,7 +2862,6 @@ describe("a queue is the selected origin branch carrying config", () => {
         expect(row).toMatchObject({ custody: { kind: "published-main", ref: "refs/heads/main", tip: landed } })
       }
       const retry = capture(repo)
-      retry.io.branchIssue = fixtureIssue
       expect(await runYrdProcess(argv, retry.io), retry.stderr()).toBe(0)
       expect(JSON.parse(retry.stdout())).toMatchObject({
         removed: [],
@@ -2834,8 +2870,8 @@ describe("a queue is the selected origin branch carrying config", () => {
       expect((await childGit(["rev-parse", "refs/heads/task/28988-unique"])).trim()).toBe(unique)
       expect((await childGit(["rev-parse", "refs/heads/task/28988-held"])).trim()).toBe(landed)
       expect(await refs(git)).toBe(rootBefore)
-      // No component cleanup is misrepresented as a dropped root-queue change.
-      expect((await listChanges(createEventStore(repo, "origin", git.selection), "main")).size).toBe(0)
+      // No component cleanup adds a root-queue change beside the fixture landing.
+      expect((await listChanges(createEventStore(repo, "origin", git.selection), "main")).size).toBe(1)
       // Missing materialization must name the child, never discover and mutate the root through Git's upward search.
       const laterBranch = "task/1234-after-discovery"
       await privateChildGit(["branch", laterBranch, landed])
@@ -2905,26 +2941,21 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["push", "--quiet", "origin", rootBranch])
       await childGit(["branch", childBranch, childTip])
       await childGit(["push", "--quiet", "origin", childBranch])
-      if (mode === "ended") {
-        const chain = await openEvents({
-          ...createEventStore(repo, "origin", git.selection),
-          ref: changesRef("main", rootBranch),
-          writer: "fixture",
-        })
-        await chain.append(
-          [
-            changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
-            changeInput("merged", { queueTip, at: new Date(), commit: rootTip }),
-          ],
-          { expect: null },
-        )
-      }
+      await recordRetirementFixture(
+        repo,
+        queueTip,
+        rootBranch,
+        rootTip,
+        issue,
+        mode === "ended" ? "merged" : "cancelled",
+      )
+      await recordRetirementFixture(repo, queueTip, "task/component-landing", rootTip, issue, "merged", [
+        { path: "child", target: childTip },
+      ])
       const argv = ["bun", "yrd", "drop", "--issue", issue, "--submodules", "--submitter", "fixture", "--json"]
       let held = mode === "retry"
       const run = async (flags: string[], format: "json" | "human" = "json") => {
         const out = capture(repo)
-        out.io.branchIssue = ({ branch, recordedIssue }) =>
-          recordedIssue ?? (branch.startsWith("task/1234-") ? issue : undefined)
         out.io.localBranchProtections = async ({ branch }) => ({
           protections: held && branch === childBranch ? ["fixture child hold"] : [],
           evidence: [],
@@ -3085,7 +3116,12 @@ describe("a queue is the selected origin branch carrying config", () => {
     await chain.append(
       [
         changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
-        changeInput("merged", { queueTip, at: new Date(), commit: rootTip }),
+        changeInput("merged", {
+          queueTip,
+          at: new Date(),
+          commit: rootTip,
+          landedGitlinks: [{ path: "child", target: childTip }],
+        }),
       ],
       { expect: null },
     )
@@ -3095,8 +3131,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     fs.renameSync(attached, saved)
     try {
       const out = capture(repo)
-      out.io.branchIssue = ({ branch, recordedIssue }) =>
-        recordedIssue ?? (branch.startsWith("task/1234-") ? issue : undefined)
       out.io.localBranchProtections = async () => ({ protections: [], evidence: [] })
       const exit = await runYrdProcess(
         ["bun", "yrd", "drop", "--issue", issue, "--submodules", "--submitter", "fixture", "--json", "--apply"],
@@ -3154,7 +3188,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["commit", "--quiet", "-am", "register child"])
       await git(["push", "--quiet", "origin", "main"])
       const rootTip = (await git(["rev-parse", "HEAD"])).trim()
-      await createQueue(repo, "main", rootTip, new Date())
+      const queueTip = await createQueue(repo, "main", rootTip, new Date())
       const child = join(repo, "child")
       const childGit = gitIn(child)
       const childTip = (await childGit(["rev-parse", "HEAD"])).trim()
@@ -3175,11 +3209,12 @@ describe("a queue is the selected origin branch carrying config", () => {
         await childGit(["push", "--quiet", "origin", branch])
       }
       const issue = "@example/1234-retirement"
+      await recordRetirementFixture(repo, queueTip, rootBranch, rootTip, issue, "merged", [
+        { path: "child", target: childTip },
+      ])
       const argv = ["bun", "yrd", "drop", "--issue", issue, "--submitter", "fixture", "--json"]
       const run = async (preview: boolean) => {
         const out = capture(repo)
-        out.io.branchIssue = ({ branch, recordedIssue }) =>
-          recordedIssue ?? (branch.startsWith("task/1234-") ? issue : undefined)
         out.io.localBranchProtections = async ({ branch }) => {
           if (!preview && population === "later-failure" && branch === "task/1234-b") {
             throw new Error("fixture retirement read failed for task/1234-b")
@@ -3239,11 +3274,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     60_000,
   )
 
-  /** @failure A recorded root issue is discarded for same-named components, or key mismatches disappear from the receipt.
+  /** @failure A pinned component binding is lost or an unresolved key comparison disappears from the receipt.
    * 31060: `yrd drop --issue 30759` kept a branch recorded as `#30759` as a mismatch although the project's
    * declared resolve verb names one issue for both spellings ("resolved" mode).
-   * @level l3 @consumer The root and expanded issue retirement commands with the host's recorded-or-numeric policy
-   * The ending-custody fixture above maps every fallback to its canonical key, hiding the lost root record.
+   * @level l3 @consumer The root and expanded issue retirement commands
    */
   it.each(["recorded", "unrecorded", "mismatch", "resolved"] as const)(
     "selects one same-named retirement set with %s issue evidence",
@@ -3252,6 +3286,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         mode: string
         eligible: { repo?: string; branch: string }[]
         kept: { branch: string; reason: string; detail?: string }[]
+        unnumbered: { repo: string; branch: string; head: string; detail: string }[]
         removed: unknown[]
         failed: unknown[]
       }
@@ -3296,18 +3331,13 @@ describe("a queue is the selected origin branch carrying config", () => {
       if (mode !== "unrecorded") {
         await git(["branch", branch, rootTip])
         await git(["push", "--quiet", "origin", branch])
-        const chain = await openEvents({
-          ...createEventStore(repo, "origin", git.selection),
-          ref: changesRef("main", branch),
-          writer: "fixture",
-        })
-        await chain.append(
-          [
-            changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue: recordedIssue }),
-            changeInput("merged", { queueTip, at: new Date(), commit: rootTip }),
-          ],
-          { expect: null },
+        const pins = await Promise.all(
+          childNames.map(async (path) => ({
+            path,
+            target: (await gitIn(join(repo, path))(["rev-parse", "HEAD"])).trim(),
+          })),
         )
+        await recordRetirementFixture(repo, queueTip, branch, rootTip, recordedIssue, "merged", pins)
       }
       for (const child of children) {
         const childGit = gitIn(child)
@@ -3316,7 +3346,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       }
       const run = async (issue: string, expanded = true, human = false) => {
         const out = capture(repo)
-        out.io.branchIssue = ({ branch: name, recordedIssue: recorded }) => recorded ?? /^task\/(\d+)-/u.exec(name)?.[1]
         const exit = await runYrdProcess(
           [
             "bun",
@@ -3339,8 +3368,8 @@ describe("a queue is the selected origin branch carrying config", () => {
         expect(report.eligible.map((row) => row.repo).sort()).toEqual([repo, ...children].sort())
       } else if (mode === "unrecorded") {
         const numeric = JSON.parse(await run("1234")) as Report
-        expect(numeric).toMatchObject({ removed: [], failed: [], kept: [] })
-        expect(numeric.eligible.map((row) => row.repo).sort()).toEqual(children.sort())
+        expect(numeric).toMatchObject({ eligible: [], removed: [], failed: [], kept: [] })
+        expect(numeric.unnumbered.map((row) => row.repo).sort()).toEqual(children.sort())
         const canonical = JSON.parse(await run(recordedIssue)) as Report
         expect(canonical).toMatchObject({ eligible: [], removed: [], failed: [], kept: [] })
         expect(canonical.mode).toContain(`No branches matched issue key "${recordedIssue}"`)
@@ -3352,31 +3381,31 @@ describe("a queue is the selected origin branch carrying config", () => {
       } else {
         const expanded = JSON.parse(await run("1234")) as Report
         expect(expanded).toMatchObject({ eligible: [], removed: [], failed: [] })
-        expect(expanded.kept).toHaveLength(3)
-        for (const row of expanded.kept) {
-          expect(row).toMatchObject({ branch, reason: "mismatch", detail: expect.stringContaining(recordedIssue) })
+        expect(expanded.unnumbered).toHaveLength(3)
+        for (const row of expanded.unnumbered) {
+          expect(row).toMatchObject({ branch, detail: expect.stringContaining(recordedIssue) })
           expect(row.detail).toContain("1234")
         }
         const rootOnly = JSON.parse(await run("1234", false)) as Report
         expect(rootOnly).toMatchObject({ eligible: [], removed: [], failed: [] })
         expect(rootOnly.mode).toContain('No branches matched issue key "1234"')
-        expect(rootOnly.kept).toEqual(
+        expect(rootOnly.unnumbered).toEqual(
           [repo, ...children].map((store) =>
             expect.objectContaining({
               repo: store,
               branch,
-              reason: "mismatch",
               detail: expect.stringContaining(recordedIssue),
             }),
           ),
         )
-        // Receipt-only mismatches cannot become a child hold on another selected root.
-        const unrelated = "task/1234-unrecorded"
+        // Unresolved comparisons cannot hold a different root with a proven binding.
+        const unrelated = "task/1234-recorded"
         await git(["branch", unrelated, rootTip])
+        await recordRetirementFixture(repo, queueTip, unrelated, rootTip, "1234", "merged")
         const mixed = JSON.parse(await run("1234")) as Report
         expect(mixed).toMatchObject({ removed: [], failed: [] })
         expect(mixed.eligible.map((row) => row.branch)).toEqual([unrelated])
-        expect(mixed.kept).toHaveLength(3)
+        expect(mixed.unnumbered).toHaveLength(3)
       }
       expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
         mode === "unrecorded" ? "" : `refs/heads/${branch}`,
@@ -3437,7 +3466,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await thirdGit(["checkout", "--quiet", "-b", branch])
       writeFileSync(join(third, "work.txt"), "work")
       await thirdGit(["add", "work.txt"])
-      await thirdGit(["commit", "--quiet", "-m", "component work"])
+      await thirdGit(["commit", "--quiet", "-m", `component work\n\nRefs: ${recordedIssue}`])
       await thirdGit(["push", "--quiet", "origin", branch])
       const thirdTip = (await thirdGit(["rev-parse", "HEAD"])).trim()
       await git(["add", "third"])
@@ -3470,7 +3499,6 @@ describe("a queue is the selected origin branch carrying config", () => {
         await git(["branch", "--quiet", "-D", branch])
       }
       const out = capture(repo)
-      out.io.branchIssue = ({ branch: name, recordedIssue: recorded }) => recorded ?? /^task\/(\d+)-/u.exec(name)?.[1]
       const exit = await runYrdProcess(["bun", "yrd", "drop", "--issue", "1234", "--dry-run", "--json"], out.io)
       expect(exit, out.stderr()).toBe(0)
       const report = JSON.parse(out.stdout()) as {
@@ -3522,7 +3550,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await childGit(["checkout", "--quiet", "-b", branch, "main"])
       writeFileSync(join(child, `${kind}.txt`), kind)
       await childGit(["add", `${kind}.txt`])
-      await childGit(["commit", "--quiet", "-m", kind])
+      await childGit(["commit", "--quiet", "-m", `${kind}\n\nRefs: 28988`])
       const tip = (await childGit(["rev-parse", "HEAD"])).trim()
       tips.set(branch, tip)
       if (kind !== "pin-only") await childGit(["push", "--quiet", "origin", `${branch}:refs/heads/${kind}`])
@@ -3532,7 +3560,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       const rootTip = (await git(["rev-parse", "HEAD"])).trim()
       const written = await chain.append(
         [
-          changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture" }),
+          changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue: "28988" }),
           changeInput("merged", {
             queueTip,
             at: new Date(),
@@ -4423,8 +4451,8 @@ describe("a queue is the selected origin branch carrying config", () => {
   )
 
   /**
-   * @failure Issue cleanup treats a legacy archive as permission to retire an unlinked merged head on origin, adds
-   * retention to the selected history, or moves or reports a legacy archive (30683: archives are read, never written).
+   * @failure An archive or a branch name authorizes an unbound descendant, or a verified retention link cannot
+   * identify the same branch head and issue. No cleanup path moves or writes a legacy archive (30683).
    * @level l3 @consumer Applied issue cleanup for a merged root whose submitted commit is distinct from its fresh-main head
    * The sibling table has no exact generated origin archive and does not snapshot the full selected event history.
    */
@@ -4484,7 +4512,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "drop", "--issue", issue, "--submitter", "fixture", "--json"], out.io),
       out.stderr(),
     ).toBe(0)
-    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe("")
+    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
+      keepChild ? "" : `refs/heads/${branch}`,
+    )
     expect(await git(["ls-remote", "origin", `refs/heads/${branch}`])).toBe(keepChild ? "" : originBranchBefore)
     expect(await git(["ls-remote", "origin", originArchive])).toBe(originArchiveBefore)
     expect((await git(["rev-parse", localArchive])).trim()).toBe(head)
@@ -4496,14 +4526,21 @@ describe("a queue is the selected origin branch carrying config", () => {
       removed: { branch: string; head: string; archiveRef?: string; detail?: string }[]
       kept: unknown[]
       failed: unknown[]
+      unnumbered: { branch: string; head: string; lastAuthor: string; detail: string }[]
     }
-    expect(report.removed).toEqual([expect.objectContaining({ branch, head })])
-    expect(report.removed[0]).not.toHaveProperty("archiveRef")
-    if (!keepChild) {
-      const remote = (await git(["remote", "get-url", "origin"])).trim()
-      expect(report.removed[0]?.detail).toContain(`origin ${remote}#${branch}@${head} remains`)
-      expect(report.removed[0]?.detail).toContain(`'--retire' '--tip' '${head}'`)
-      expect(report.removed[0]?.detail).toContain("'--submitter' 'fixture'")
+    if (keepChild) {
+      expect(report.removed).toEqual([expect.objectContaining({ branch, head })])
+      expect(report.removed[0]).not.toHaveProperty("archiveRef")
+    } else {
+      expect(report.removed).toEqual([])
+      expect(report.unnumbered).toContainEqual(
+        expect.objectContaining({
+          branch,
+          head,
+          lastAuthor: expect.any(String),
+          detail: expect.stringContaining("no recorded issue binding"),
+        }),
+      )
     }
     expect(report.kept).toEqual([])
     expect(report.failed).toEqual([])
@@ -4543,8 +4580,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const advanced = (await git(["rev-parse", "HEAD"])).trim()
     await git(["checkout", "--quiet", "main"])
     const output = capture(repo)
-    output.io.branchIssue = ({ branch, recordedIssue }) =>
-      recordedIssue ?? (saved.has(branch) && branch !== "task/manual-only" ? issue : undefined)
     expect(
       await runYrdProcess(["bun", "yrd", "drop", "--issue", issue, "--submitter", "fixture", "--json"], output.io),
       output.stderr(),
@@ -4824,12 +4859,14 @@ describe("a queue is the selected origin branch carrying config", () => {
         )
       }
       writeFileSync(join(repo, "work.txt"), "advanced\n")
-      await git(["commit", "--quiet", "-am", "work after submission"])
+      await git(["commit", "--quiet", "-am", "work after submission\n\nRefs: @example/30683-advanced"])
       // A merged descendant has its separate retained-history path; a sibling reaches the advanced-drop check.
       const sibling = mode === "sibling" || mode === "issue sibling" || mode === "merged"
       if (sibling) {
         const tree = (await git(["rev-parse", "HEAD^{tree}"])).trim()
-        const siblingTip = (await git(["commit-tree", tree, "-p", "main", "-m", "replacement sibling"])).trim()
+        const siblingTip = (
+          await git(["commit-tree", tree, "-p", "main", "-m", "replacement sibling\n\nRefs: @example/30683-advanced"])
+        ).trim()
         await git(["update-ref", `refs/heads/${branch}`, siblingTip])
       }
       const tip = (await git(["rev-parse", "HEAD"])).trim()
@@ -4844,7 +4881,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       const reason = mode === "no reason" ? [] : ["--reason", "superseded by 30704"]
       const output = capture(repo)
       const issueMode = mode.startsWith("issue ")
-      if (issueMode) output.io.branchIssue = () => "@example/30683-advanced"
       if (mode === "issue legacy archive") {
         await git(["update-ref", `refs/archive/2026-10-22/fixture/${branch}`, tip])
       }
@@ -4941,6 +4977,7 @@ describe("a queue is the selected origin branch carrying config", () => {
   it.each(["owner", "origin behind", "no reason", "third seat", "held"] as const)(
     "an advanced branch of a merged change drops only for its owner with a reason (30999): %s",
     async (mode) => {
+      const issue = "@example/30999-advanced"
       const repo = await world("{}\n")
       const git = gitIn(repo)
       await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
@@ -4948,7 +4985,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["checkout", "--quiet", "-b", branch, "main"])
       writeFileSync(join(repo, "work.txt"), "merged\n")
       await git(["add", "work.txt"])
-      await git(["commit", "--quiet", "-m", "merged work"])
+      // The issue is recorded at submit, on the chain: a tip with no trailer of its own still
+      // belongs to it. No branch-name parse is involved (@cto 7a15ac39, A only).
+      await git(["commit", "--quiet", "-m", `merged work\n\nRefs: ${issue}`])
       const recorded = (await git(["rev-parse", "HEAD"])).trim()
       const submitted = capture(repo)
       expect(
@@ -4976,7 +5015,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       // Then the same-name branch advances with one commit the owner rejects, published to origin too unless behind.
       await git(["checkout", "--quiet", branch])
       writeFileSync(join(repo, "work.txt"), "rejected\n")
-      await git(["commit", "--quiet", "-am", "rejected work after the merge"])
+      await git(["commit", "--quiet", "-am", "rejected work after the merge\n\nRefs: @example/30999-advanced"])
       if (mode === "held") await git(["checkout", "--quiet", "--detach", "main"])
       const advanced = (await git(["rev-parse", "HEAD"])).trim()
       if (mode !== "origin behind") await git(["push", "--quiet", "origin", `${advanced}:refs/heads/${branch}`])
@@ -4991,8 +5030,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       const reason = mode === "no reason" ? [] : ["--reason", "rejected after merge; chief value call"]
       const output = capture(repo)
       // The issue sweep is the route the 29936 specimen took; `--local` keeps its merged-descendant abandonment.
-      const issue = "@example/30999-advanced"
-      output.io.branchIssue = () => issue
       const code = await runYrdProcess(
         ["bun", "yrd", "drop", "--issue", issue, ...reason, "--submitter", by, "--json"],
         output.io,
@@ -5213,18 +5250,14 @@ describe("a queue is the selected origin branch carrying config", () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
-    // No yrd submission, and the trailing segment `dev12-26133-sweep-tests` cannot match by name
-    // (`issueFromBranchName` anchors digits at the start of the last path segment), so the branch is
-    // excluded — and its `Refs:` trailer is never read.
-    await git(["checkout", "--quiet", "-b", "task/dev12-26133-sweep-tests", "main"])
+    // A matching branch name is no evidence that its exact tip belongs to the requested issue.
+    const branch = "task/26133-sweep-tests"
+    await git(["checkout", "--quiet", "-b", branch, "main"])
     writeFileSync(join(repo, "unbound.txt"), "unbound\n")
     await git(["add", "unbound.txt"])
-    await git([
-      "commit",
-      "--quiet",
-      "-m",
-      "unbound work\n\nRefs: @i/22-harness-waist/26133-agents-md-is-the-one-instruction-file",
-    ])
+    await git(["commit", "--quiet", "-m", "unbound work"])
+    const head = (await git(["rev-parse", "HEAD"])).trim()
+    const lastAuthor = (await git(["show", "-s", "--format=%an", head])).trim()
     await git(["checkout", "--quiet", "main"])
     const output = capture(repo)
     expect(
@@ -5236,15 +5269,13 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(0)
     const report = JSON.parse(output.stdout()) as {
       excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[]
-      unnumbered: { branch: string; head: string }[]
+      unnumbered: { branch: string; head: string; lastAuthor: string }[]
     }
     // The command cannot classify this branch, so it must be NAMED with its head, not folded into the count.
     expect(report.excluded).toEqual([
       expect.objectContaining({ repo: expect.any(String), target: 1, unrelated: 0, unnumbered: 1 }),
     ])
-    expect(report.unnumbered).toEqual([
-      expect.objectContaining({ branch: "task/dev12-26133-sweep-tests", head: expect.any(String) }),
-    ])
+    expect(report.unnumbered).toEqual([expect.objectContaining({ branch, head, lastAuthor })])
   })
 
   /**
@@ -5258,9 +5289,23 @@ describe("a queue is the selected origin branch carrying config", () => {
   it("drop by issue names the unnumbered branch in a partial match and keeps exit 0 (29291)", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
-    await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
-    // One branch the issue reaches by name, already held by main and eligible...
-    await git(["branch", "task/26133-landed", "main"])
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    const queueTip = await createQueue(repo, "main", tip, new Date())
+    const landed = "task/released-without-number"
+    await git(["branch", landed, tip])
+    await (
+      await openEvents({
+        ...createEventStore(repo, "origin", git.selection),
+        ref: changesRef("main", landed),
+        writer: "yrd",
+      })
+    ).append(
+      [
+        changeInput("opened", { queueTip, at: new Date(), commit: tip, by: "fixture", issue: "26133" }),
+        changeInput("merged", { queueTip, at: new Date(), commit: tip }),
+      ],
+      { expect: null },
+    )
     // ...and one it cannot bind at all.
     await git(["checkout", "--quiet", "-b", "task/dev12-26133-sweep-tests", "main"])
     writeFileSync(join(repo, "unbound.txt"), "unbound\n")
@@ -5279,7 +5324,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       eligible: unknown[]
       unnumbered: { branch: string; head: string }[]
     }
-    expect(report.eligible.length).toBeGreaterThan(0)
+    expect(report.eligible).toEqual([expect.objectContaining({ branch: landed, head: tip })])
     // The unnumbered branch is named; there is no partial flag and the exit stays 0.
     expect(report.unnumbered).toEqual([
       expect.objectContaining({ branch: "task/dev12-26133-sweep-tests", head: expect.any(String) }),
@@ -5309,7 +5354,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     for (const kind of ["landed", "archived", "wrong-branch", "wrong-tip", "active", "held", "unreadable", "invalid"]) {
       const branch = `task/29010-${kind}`
       await git(["checkout", "--quiet", "-b", branch, "main"])
-      await git(["commit", "--quiet", "--allow-empty", "-m", kind])
+      await git(["commit", "--quiet", "--allow-empty", "-m", `${kind}\n\nRefs: @example/29010-custody`])
       const tip = (await git(["rev-parse", "HEAD"])).trim()
       tips.set(branch, tip)
       if (["landed", "active", "held", "unreadable", "invalid"].includes(kind)) {
@@ -5359,8 +5404,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["checkout", "--quiet", "main"])
     const args = ["bun", "yrd", "drop", "--issue", "@example/29010-custody", "--submitter", "fixture", "--json"]
     const preview = capture(repo)
-    preview.io.branchIssue = ({ branch, recordedIssue }) =>
-      recordedIssue ?? (tips.has(branch) ? "@example/29010-custody" : undefined)
     preview.io.localBranchProtections = async ({ branch }) => ({
       protections: branch.endsWith("-held") ? ["fixture hold"] : [],
       evidence: [],
@@ -5401,7 +5444,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect((await git(["for-each-ref", "--format=%(refname)", "refs/archive/"])).trim()).toBe("")
     for (const [branch, tip] of tips) expect((await git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
     const apply = capture(repo)
-    apply.io.branchIssue = preview.io.branchIssue
     apply.io.localBranchProtections = preview.io.localBranchProtections
     expect(await runYrdProcess(args, apply.io), apply.stderr()).toBe(1)
     const applied = JSON.parse(apply.stdout()) as typeof report
@@ -5481,25 +5523,38 @@ describe("a queue is the selected origin branch carrying config", () => {
     })
   })
 
-  /** @failure A host's pure branch mapping is ignored or recorded issue identity requires a lookup.
+  /** @failure Cleanup requires a conventional branch name even with an exact recorded issue binding.
    * @level l3 @consumer Standalone repositories using nonconventional branch names
    */
-  it("drop by issue uses the host's pure mapping for root and expanded cleanup", async () => {
+  it("drop by issue uses recorded bindings for nonconventional root refs", async () => {
     const repo = await world('issuesProvider: {read: ["false"]}\n')
     const git = gitIn(repo)
     const tip = (await git(["rev-parse", "HEAD"])).trim()
-    await createQueue(repo, "main", tip, new Date())
-    await git(["branch", "custom/work", tip])
-    await git(["push", "--quiet", "origin", `${tip}:refs/archive/2026-10-12/fixture/custom/work`])
+    const queueTip = await createQueue(repo, "main", tip, new Date())
+    const branch = "custom/work"
+    const issue = "@example/29010-custody"
+    await git(["branch", branch, tip])
+    await (
+      await openEvents({
+        ...createEventStore(repo, "origin", git.selection),
+        ref: changesRef("main", branch),
+        writer: "yrd",
+      })
+    ).append(
+      [
+        changeInput("opened", { queueTip, at: new Date(), commit: tip, by: "fixture", issue }),
+        changeInput("merged", { queueTip, at: new Date(), commit: tip }),
+      ],
+      { expect: null },
+    )
     for (const expanded of [false, true]) {
       const preview = capture(repo)
-      preview.io.branchIssue = ({ branch }) => (branch === "custom/work" ? "@example/29010-custody" : undefined)
       const args = [
         "bun",
         "yrd",
         "drop",
         "--issue",
-        "@example/29010-custody",
+        issue,
         "--submitter",
         "fixture",
         "--json",
@@ -5507,7 +5562,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         ...(expanded ? ["--submodules"] : []),
       ]
       expect(await runYrdProcess(args, preview.io), preview.stderr()).toBe(0)
-      expect(JSON.parse(preview.stdout())).toMatchObject({ eligible: [{ branch: "custom/work" }] })
+      expect(JSON.parse(preview.stdout())).toMatchObject({ eligible: [{ branch, head: tip }] })
     }
   })
 
@@ -8249,10 +8304,6 @@ describe("drop --local --release-checkout", () => {
           })
         }
         const applied = releaseCapture(fixture.repo)
-        if (mismatch) {
-          // A host's numeric-only mapper cannot override the observed explicit binding.
-          applied.io.branchIssue = ({ branch }) => /^(\d+)-/u.exec(branch.split("/").at(-1) ?? "")?.[1]
-        }
         expect(await runYrdProcess([...fixture.argv, "--apply"], applied.io), applied.stderr()).toBe(mismatch ? 0 : 1)
         const report = JSON.parse(applied.stdout()) as ReleaseReport
         expect(report.removed).toEqual([])
@@ -8653,7 +8704,7 @@ describe("drop --local --release-checkout", () => {
    * @level l2 @consumer the confined seat reading why its --apply did not queue
    */
   it("29772: a mixed hold under --apply files no request and the needs-delegation detail names the other hold", async () => {
-    const fixture = await releaseWorld(true, true)
+    const fixture = await releaseWorld(true, true, { issue: "29600", childBindings: ["29600"] })
     const workdir = mkdtempSync(join(tmpdir(), "yrd-29772-mixed-hold-"))
     const actual = await vi.importActual<typeof import("removely")>("removely")
     const observed = await actual.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2000 })
@@ -8953,7 +9004,7 @@ describe("drop --local --release-checkout", () => {
   it.each(["child", "root"])(
     "resumes after %s deletion fails and completed replay writes nothing",
     async (failedRepo) => {
-      const fixture = await releaseWorld(true)
+      const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
       const { spy } = await permitCensus()
       try {
         const target = failedRepo === "root" ? fixture.repo : fixture.child!
@@ -8994,7 +9045,7 @@ describe("drop --local --release-checkout", () => {
         const history = (await readEventQueueWithChanges(store, "main")).histories.get(fixture.branch)!
         expect(history.events.filter((event) => event.type === "cancelled")).toHaveLength(1)
         if (failedRepo === "child") {
-          const control = await releaseWorld(true)
+          const control = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
           const oneShot = releaseCapture(control.repo)
           expect(
             await runYrdProcess([...control.argv, "--apply"], oneShot.io),
@@ -9028,7 +9079,7 @@ describe("drop --local --release-checkout", () => {
     60_000,
   )
   it("previews by default, then retains dirty/private/index/lease/lock bytes with the root's event custody, the child's main custody and one root ending", async () => {
-    const fixture = await releaseWorld(true)
+    const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
     fixture.argv.push("--queue", `${fixture.repo}#main`)
     const { spy } = await permitCensus()
     try {
@@ -9123,45 +9174,55 @@ describe("drop --local --release-checkout", () => {
     }
   }, 60_000)
   // @failure An unmerged component branch released with --submodules is deleted with no custody (30683).
-  it.each(["name", "exact-tip"] as const)(
-    "keeps and reports an unmerged component with %s binding and releases nothing",
-    async (kind) => {
-      const issue = "@i/10-yrd/30704-component-branch-owner-delete"
-      const fixture = await releaseWorld(
-        true,
-        true,
-        kind === "exact-tip" ? { issue, childBindings: [issue] } : undefined,
-      )
-      fixture.argv.push("--queue", `${fixture.repo}#main`)
-      const { spy } = await permitCensus()
-      try {
-        const applied = releaseCapture(fixture.repo)
-        // A kept row is reported, not failed; an --apply that kept it did not release and exits 1 (@cto 585d1eac).
-        expect(await runYrdProcess([...fixture.argv, "--apply"], applied.io), applied.stderr()).toBe(1)
-        const report = JSON.parse(applied.stdout()) as ReleaseReport
-        expect(report.removed).toEqual([])
-        expect(report.kept).toEqual([
-          expect.objectContaining({ path: "modules/child", branch: fixture.branch, reason: "unreached" }),
-        ])
-        expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
-        expect((await fixture.git(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
-        expect(await gitIn(fixture.child!)(["ls-remote", "origin", "refs/archive/*"])).toBe("")
-        expect(await fixture.git(["ls-remote", "origin", "refs/archive/*"])).toBe("")
-        expect((await listChanges(createEventStore(fixture.repo, "origin", fixture.git.selection), "main")).size).toBe(
-          0,
-        )
-      } finally {
-        spy.mockRestore()
-      }
-    },
-    60_000,
-  )
+  it("keeps and reports an unmerged component with exact-tip binding and releases nothing", async () => {
+    const issue = "@i/10-yrd/30704-component-branch-owner-delete"
+    const fixture = await releaseWorld(true, true, { issue, childBindings: [issue] })
+    fixture.argv.push("--queue", `${fixture.repo}#main`)
+    const { spy } = await permitCensus()
+    try {
+      const applied = releaseCapture(fixture.repo)
+      // A kept row is reported, not failed; an --apply that kept it did not release and exits 1 (@cto 585d1eac).
+      expect(await runYrdProcess([...fixture.argv, "--apply"], applied.io), applied.stderr()).toBe(1)
+      const report = JSON.parse(applied.stdout()) as ReleaseReport
+      expect(report.removed).toEqual([])
+      expect(report.kept).toEqual([
+        expect.objectContaining({ path: "modules/child", branch: fixture.branch, reason: "unreached" }),
+      ])
+      expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect((await fixture.git(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect(await gitIn(fixture.child!)(["ls-remote", "origin", "refs/archive/*"])).toBe("")
+      expect(await fixture.git(["ls-remote", "origin", "refs/archive/*"])).toBe("")
+      expect((await listChanges(createEventStore(fixture.repo, "origin", fixture.git.selection), "main")).size).toBe(0)
+    } finally {
+      spy.mockRestore()
+    }
+  }, 60_000)
+  // B retired: a branch name is not a durable binding, so the same unmerged component named
+  // task/29600-retained is excluded rather than selected. A preview leaves both checkouts untouched.
+  it("excludes an unmerged component bound only by a branch name", async () => {
+    const fixture = await releaseWorld(true, true)
+    fixture.argv.push("--queue", `${fixture.repo}#main`)
+    const { spy } = await permitCensus()
+    try {
+      const preview = releaseCapture(fixture.repo)
+      expect(await runYrdProcess(fixture.argv, preview.io), preview.stdout() + preview.stderr()).toBe(0)
+      const report = JSON.parse(preview.stdout()) as ReleaseReport
+      expect(report.eligible).toHaveLength(1)
+      expect(report.excluded).toEqual([
+        { repo: fixture.child, path: "modules/child", reason: expect.stringContaining("does not map to 29600") },
+      ])
+      expect((await gitIn(fixture.child!)(["symbolic-ref", "HEAD"])).trim()).toBe(`refs/heads/${fixture.branch}`)
+      expect(await gitIn(fixture.child!)(["for-each-ref", `refs/heads/${fixture.branch}`])).not.toBe("")
+    } finally {
+      spy.mockRestore()
+    }
+  }, 60_000)
   // The existing declared-holder case covered equality only. A container cwd
   // must not hold descendant checkouts, while a real root use holds the batch.
   it.each(["ancestor", "equal", "inside"] as const)(
     "scopes a declared %s cwd to the retained checkout",
     async (kind) => {
-      const fixture = await releaseWorld(true)
+      const fixture = await releaseWorld(true, false, { issue: "29600", childBindings: ["29600"] })
       const { spy } = await permitCensus()
       try {
         const output = releaseCapture(fixture.repo)

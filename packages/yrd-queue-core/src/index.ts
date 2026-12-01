@@ -281,6 +281,7 @@ export {
   issueOf,
   issueCandidatesOf,
   issueBindingsOf,
+  auditIssueReferencesOf,
   closingReferencesOf,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"

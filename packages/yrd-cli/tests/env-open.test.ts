@@ -886,6 +886,42 @@ describe("yrd env open prepares the retained environment", () => {
   })
 
   /**
+   * @failure An implicit --issue open chose task/<issue> despite a different live branch holding the issue's binding.
+   * @level l2 (real Git history, origin and worktree through the CLI)
+   * @consumer operators resuming retained work by recorded issue rather than by branch name
+   */
+  it.each(["tracking", "remote-only"])("adopts a renamed branch with a binding below its %s tip", async (source) => {
+    const w = await world("true")
+    const base = (await w.git(["rev-parse", "main"])).trim()
+    const branch = "task/renamed-existing-work"
+    const issue = "opaque-resumable-issue"
+    await w.git(["checkout", "--quiet", "-b", branch])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind retained work", "-m", `Refs: ${issue}`])
+    writeFileSync(join(w.work, "retained.txt"), "keep this work\n")
+    await w.git(["add", "retained.txt"])
+    await w.git(["commit", "--quiet", "-m", "continue work without another trailer"])
+    const retained = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", branch])
+    const remote = (await w.git(["remote", "get-url", "origin"])).trim()
+    const resumer = join(w.work, "..", "resumer")
+    await w.git([
+      "clone",
+      "--quiet",
+      "--branch",
+      "main",
+      ...(source === "remote-only" ? ["--single-branch"] : []),
+      remote,
+      resumer,
+    ])
+    const run = capture(resumer)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", issue, "--json"], run.io), run.stderr()).toBe(0)
+    const path = join(isolateHome(w.work), "renamed-existing-work")
+    expect(JSON.parse(run.stdout())).toMatchObject({ base, branch, head: retained, path })
+    expect(readFileSync(join(path, "retained.txt"), "utf8")).toBe("keep this work\n")
+    expect((await gitIn(resumer)(["for-each-ref", `refs/heads/task/${issue}`])).trim()).toBe("")
+  })
+
+  /**
    * @failure Occupied issue branches reported claim provenance instead of their actual Git worktree holder.
    * @level l2 (real occupied Git worktree through the CLI)
    * @consumer seats resolving an occupied branch after `yrd env open --issue` refuses
@@ -1656,6 +1692,48 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("--issue 30516-view-only was not checked against an issues store")
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
+
+  it.each(["alias", "split", "fresh"] as const)(
+    "compares opaque branch aliases before provisioning (%s)",
+    async (mode) => {
+      const w = await world(":")
+      const provider = join(w.work, "aliases.ts")
+      writeFileSync(
+        provider,
+        `const raw = process.argv[2]
+if (raw === "old/unrelated-leaf") { console.error("issue not found in saved state"); process.exit(1) }
+const aliases = ${JSON.stringify(["original-key", "requested-alias", ...(mode === "split" ? ["another-issue"] : [])])}
+const keys = raw === "bundled" ? ["unrelated-one", "unrelated-two"] : [aliases.includes(raw) ? "same-issue" : raw]
+console.log(JSON.stringify({keys}))\n`,
+      )
+      await w.git(["add", "aliases.ts"])
+      await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+      const base = (await w.git(["rev-parse", "HEAD"])).trim()
+      for (const [branch, key] of [
+        ["task/renamed", "original-key"],
+        ["task/unrelated", "another-issue"],
+        ["task/stale", "old/unrelated-leaf"],
+        ["task/bundle", "bundled"],
+      ] as const) {
+        await w.git(["switch", "--quiet", "-c", branch, base])
+        await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", `Refs: ${key}`])
+      }
+      await w.git(["switch", "--quiet", "main"])
+      const before = await w.git(["worktree", "list", "--porcelain"])
+      const run = capture(w.work)
+      const key = mode === "fresh" ? "new-issue" : "requested-alias"
+      const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
+      if (mode === "split") {
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain("task/renamed, task/unrelated")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else {
+        expect(code, run.stderr()).toBe(0)
+        expect(JSON.parse(run.stdout())).toMatchObject({ branch: mode === "fresh" ? "task/new-issue" : "task/renamed" })
+      }
+      expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
+    },
+  )
 })
 
 /**

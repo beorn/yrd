@@ -1646,26 +1646,85 @@ export async function* closingReferencesOf(
   }
 }
 
-/** One Git field extractor serves strict closing intent and the existing submission binding projection. */
-async function* issueFieldsOf(
+const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
+const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu
+
+type AuditIssueReference = Readonly<{
+  commit: string
+  atMs: number
+  value: string
+  trailer: string
+  source: "trailer" | "orphan-line"
+}>
+
+/** Read opaque issue references for activity reports, retaining Git's distinction between a trailer and a body line. */
+export async function* auditIssueReferencesOf(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+): AsyncGenerator<AuditIssueReference, void> {
+  for await (const { commit, stamp, body, keyed } of issueHistoryOf(
+    git,
+    revisions,
+    branch,
+    ISSUE_REFERENCE_TRAILERS,
+    true,
+  )) {
+    const atMs = Number(stamp) * 1000
+    if (!/^[0-9a-f]{40,64}$/u.test(commit) || !Number.isSafeInteger(atMs) || atMs <= 0) {
+      throw new Error(`invalid commit identity or committer time in ${branch} at ${JSON.stringify(commit)}`)
+    }
+    const nativeLines = new Map<string, number>()
+    for (const entry of keyed.split("\u001e")) {
+      if (entry === "") continue
+      const match = NAMED_ISSUE_REFERENCE.exec(entry)
+      if (match?.[1] === undefined || match[2] === undefined) {
+        throw new Error(`cannot identify issue trailer ${JSON.stringify(entry)} in ${branch} at ${commit}`)
+      }
+      const [, trailer, rawValue] = match
+      const value = rawValue.trim()
+      if (value === "") continue
+      const key = `${trailer.toLowerCase()}:${value.split("\n", 1)[0]?.trim()}`
+      nativeLines.set(key, (nativeLines.get(key) ?? 0) + 1)
+      yield { commit, atMs, value, trailer, source: "trailer" }
+    }
+
+    // Native trailers come at the end of the message. Consume those occurrences
+    // from the end so an equal line earlier in the body remains audit evidence.
+    const orphanLines: AuditIssueReference[] = []
+    for (const line of body.split(/\r?\n/u).reverse()) {
+      const match = NAMED_ISSUE_REFERENCE.exec(line)
+      if (match?.[1] === undefined || match[2] === undefined) continue
+      const [, trailer, rawValue] = match
+      const value = rawValue.trim()
+      if (value === "") continue
+      const key = `${trailer.toLowerCase()}:${value}`
+      const remaining = nativeLines.get(key) ?? 0
+      if (remaining > 0) nativeLines.set(key, remaining - 1)
+      else orphanLines.push({ commit, atMs, value, trailer, source: "orphan-line" })
+    }
+    yield* orphanLines.reverse()
+  }
+}
+
+/** Git provides the native trailer block separately from the complete message. */
+async function* issueHistoryOf(
   git: Git,
   revisions: readonly string[],
   branch: string,
   keywords: readonly string[],
-  bindingFallback: boolean,
-): AsyncGenerator<Readonly<{ issue: string; commit: string; trailer?: string }>, void> {
-  // NUL separates each commit, Git trailer values, body and keyed trailers.
-  // The body fallback accepts colonless Refs/Resolves while excluding subjects.
+  audit = false,
+): AsyncGenerator<{ commit: string; values: string; body: string; keyed: string; stamp?: string }, void> {
   const keys = keywords.map((keyword) => `key=${keyword}`).join(",")
+  const fields = `%H%x00%(trailers:${keys},valueonly,separator=%x1e)%x00%B%x00%(trailers:${keys},separator=%x1e)`
   let history: string
   try {
     history = await git([
       "log",
-      "--reverse",
-      "--topo-order",
+      ...(audit ? revisions : ["--reverse", "--topo-order"]),
       "-z",
-      `--format=%H%x00%(trailers:${keys},valueonly,separator=%x1e)%x00%B%x00%(trailers:${keys},separator=%x1e)`,
-      ...revisions,
+      `--format=${fields}${audit ? "%x00%ct" : ""}`,
+      ...(audit ? [] : revisions),
       "--",
     ])
   } catch (cause) {
@@ -1675,14 +1734,34 @@ async function* issueFieldsOf(
   if (records.pop() !== "") {
     throw new Error(`incomplete issue binding history for ${branch} in ${revisions.join(" ")}`)
   }
-  for (let index = 0; index < records.length; index += 4) {
+  for (let index = 0; index < records.length; index += audit ? 5 : 4) {
     const commit = records[index]
     const values = records[index + 1]
     const body = records[index + 2]
     const keyed = records[index + 3]
-    if (commit === undefined || values === undefined || body === undefined || keyed === undefined) {
+    const stamp = audit ? records[index + 4] : undefined
+    if (
+      commit === undefined ||
+      values === undefined ||
+      body === undefined ||
+      keyed === undefined ||
+      (audit && stamp === undefined)
+    ) {
       throw new Error(`incomplete issue binding history for ${branch} in ${revisions.join(" ")}`)
     }
+    yield { commit, values, body, keyed, ...(stamp === undefined ? {} : { stamp }) }
+  }
+}
+
+/** One Git field extractor serves strict closing intent and the existing submission binding projection. */
+async function* issueFieldsOf(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+  keywords: readonly string[],
+  bindingFallback: boolean,
+): AsyncGenerator<Readonly<{ issue: string; commit: string; trailer?: string }>, void> {
+  for await (const { commit, values, body, keyed } of issueHistoryOf(git, revisions, branch, keywords)) {
     // The second trailer block keeps each key beside its value, so a refusal can
     // name the trailer that bound the second issue instead of guessing (27300).
     const trailerNames = new Map<string, string>()

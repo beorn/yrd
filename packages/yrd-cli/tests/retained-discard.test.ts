@@ -42,7 +42,6 @@ function capture(cwd: string) {
     cwd,
     stderr: (text) => void (stderr += text),
     stdout: (text) => void (stdout += text),
-    branchIssue: () => undefined,
   } as YrdCliIO
   return { io, stdout: () => stdout, stderr: () => stderr }
 }

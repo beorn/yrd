@@ -114,7 +114,7 @@ async function queueWithGroupedChanges(): Promise<string> {
 }
 
 describe("yrd ls", () => {
-  it("groups changes by status (in check, waiting, draft, ended in the last 24 h) with issue number, title, and owner", async () => {
+  it("groups changes by status and displays the recorded issue key when present", async () => {
     const work = await queueWithGroupedChanges()
     const result = await yrd(work, "ls")
     expect(result.exitCode, result.report).toBe(0)
@@ -126,16 +126,16 @@ describe("yrd ls", () => {
     expect(result.stdout).toContain("ENDED IN THE LAST 24 H")
 
     // Waiting change details
-    expect(result.stdout).toContain("#27093")
+    expect(result.stdout).toMatch(/^  27093\s+@dev\/5\s+/mu)
     expect(result.stdout).toContain("@dev/5")
     expect(result.stdout).toContain("feat(yrd): yrd ls groups changes by status (#27093)")
 
     // Draft change details
-    expect(result.stdout).toContain("#27099")
+    expect(result.stdout).toMatch(/^  -\s+\S+\s+wip\(draft\)/mu)
     expect(result.stdout).toContain("wip(draft): some unsubmitted work (#27099)")
 
     // Ended change details
-    expect(result.stdout).toContain("#27043")
+    expect(result.stdout).toMatch(/^  @i\/17-test-system\/27043-\S+\s+@dev\/agy-other\s+/mu)
     expect(result.stdout).toContain("@dev/agy-other")
     expect(result.stdout).toContain("fix(test): reference-count explicit KM_VITEST_RUN_ID (#27043)")
 
@@ -172,7 +172,8 @@ describe("yrd ls", () => {
     if (ended === undefined) throw new Error("ended group missing")
     expect(ended.count).toBeGreaterThanOrEqual(1)
     expect(ended.changes[0]).toMatchObject({
-      issue: "27043",
+      issue:
+        "@i/17-test-system/27043-a-focused-vitest-run-with-an-explicit-km_vitest_run_id-fails-in-global-setup-mkdir-eexist",
       owner: "@dev/agy-other",
       title: "fix(test): reference-count explicit KM_VITEST_RUN_ID (#27043)",
     })
@@ -182,10 +183,11 @@ describe("yrd ls", () => {
     if (draft === undefined) throw new Error("draft group missing")
     expect(draft.count).toBe(1)
     expect(draft.changes[0]).toMatchObject({
-      issue: "27099",
       title: "wip(draft): some unsubmitted work (#27099)",
       branch: "task/27099-draft-work",
     })
+    expect(draft.changes[0]).not.toHaveProperty("issue")
+    expect(draft.changes[0]).not.toHaveProperty("issueRef")
   })
 
   it("filters changes by keyword", async () => {
@@ -193,7 +195,7 @@ describe("yrd ls", () => {
     const result = await yrd(work, "ls", "27093")
     expect(result.exitCode, result.report).toBe(0)
 
-    expect(result.stdout).toContain("#27093")
+    expect(result.stdout).toMatch(/^  27093\s+@dev\/5\s+/mu)
     expect(result.stdout).not.toContain("#27043")
     expect(result.stdout).not.toContain("#27099")
   })
@@ -203,7 +205,7 @@ describe("yrd ls", () => {
     const result = await yrd(work, "queue", "ls")
     expect(result.exitCode, result.report).toBe(0)
     expect(result.stdout).toContain("WAITING")
-    expect(result.stdout).toContain("#27093")
+    expect(result.stdout).toMatch(/^  27093\s+@dev\/5\s+/mu)
   })
 
   it("empty queue outputs fail-loud scope and none under every group", async () => {

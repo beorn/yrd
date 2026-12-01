@@ -40,7 +40,6 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
       cwd,
       stderr: (text) => void (stderr += text),
       stdout: (text) => void (stdout += text),
-      branchIssue: ({ recordedIssue }) => recordedIssue,
     },
     stderr: () => stderr,
     stdout: () => stdout,

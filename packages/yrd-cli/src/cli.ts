@@ -2417,7 +2417,7 @@ export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Prom
 export async function runYrdExecutable(
   host: Pick<
     YrdCliIO,
-    "liveEnvironmentUse" | "localBranchProtections" | "branchIssue" | "formatYrdCommand" | "recoverStagedWorktrees"
+    "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand" | "recoverStagedWorktrees"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)
