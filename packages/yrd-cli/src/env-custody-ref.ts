@@ -6,7 +6,10 @@
  *
  * One group per opening, one ref per recorded input (the root HEAD and every recorded gitlink, recursively). The
  * owner segment is a short hash of the MINTING root's absolute common dir: two roots may share a lender store (an env
- * borrowing /hh/dev's modules), and a sweep must never strip a group another root minted. A
+ * borrowing /hh/dev's modules), and a sweep must never strip a group another root minted.
+ *
+ * KNOWN LEAK (safe direction, @cto 5efd6b99): if a root's common dir MOVES, its old owner segment no longer matches,
+ * so those groups become foreign to the moved root and are never swept. They retain objects; nothing is stripped. A
  * component's ref is minted in the module store that holds its objects — the store a later `gc` of that module would
  * otherwise prune — not in the root. Refs are minted create-only inside each holding store's mutation lease and
  * BEFORE the opening-lifetime record (`yrd-open.json`) is published: a crash between the two leaves extra retention,
@@ -285,28 +288,39 @@ export async function mintEnvCustodyGroup(options: Readonly<{
  * visit. This is what a close retires: the environment's HEAD may have moved since the open, so the group's shas are
  * read from the refs, never recomputed from a commit that no longer names them.
  */
+export type CustodyGroupFind = Readonly<{
+  refs: readonly MintedCustodyRef[]
+  /** Stores whose listing failed: the close does not pretend the group is absent there. */
+  skipped: readonly Readonly<{ store: string; why: string }>[]
+}>
+
 export async function findEnvCustodyGroup(options: Readonly<{
   gitAt: GitAt
   stores: readonly string[]
   owner: string
   bay: string
   at: string
-}>): Promise<readonly MintedCustodyRef[]> {
+}>): Promise<CustodyGroupFind> {
   const prefix = `${ENV_REF_ROOT}/${options.owner}/${encodeEnvBay(options.bay)}/${compactOpenInstant(options.at)}/`
-  const found: MintedCustodyRef[] = []
+  const refs: MintedCustodyRef[] = []
+  const skipped: Array<Readonly<{ store: string; why: string }>> = []
   const seen = new Set<string>()
   for (const store of options.stores) {
     if (seen.has(store)) continue
     seen.add(store)
     const listed = await runIn(options.gitAt, store)(["for-each-ref", "--format=%(refname) %(objectname)", prefix])
-    if (listed.code !== 0) continue
+    if (listed.code !== 0) {
+      // Not a silent absence: the later sweep still retires it, but the close names the store it could not read.
+      skipped.push({ store, why: listed.stderr.trim() || `for-each-ref exited ${listed.code}` })
+      continue
+    }
     for (const line of listed.stdout.split("\n")) {
       const [ref, sha] = line.trim().split(" ")
       if (ref === undefined || sha === undefined || !ref.startsWith(prefix)) continue
-      found.push({ gitDir: store, ref, sha })
+      refs.push({ gitDir: store, ref, sha })
     }
   }
-  return found
+  return { refs, skipped }
 }
 
 /** Retire a group's refs, each exact-value and under its own store's lease. Absent is success (a retried close). */

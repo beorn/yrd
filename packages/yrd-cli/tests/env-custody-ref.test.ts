@@ -394,9 +394,18 @@ describe("env custody refs (#39966)", () => {
     const openedAt = "2026-12-01T01:00:00.000Z"
     await mintEnvCustodyRef({ git: run(gitDir), gitDir, owner: OWNER, bay: "moved", at: openedAt, sha: commit })
     // The ref names the OPEN commit; a close that recomputed today's HEAD would look for the wrong sha.
-    const found = await findEnvCustodyGroup({ gitAt: at, stores: [gitDir], owner: OWNER, bay: "moved", at: openedAt })
-    expect(found).toEqual([{ gitDir, ref: ref("moved", openedAt, commit), sha: commit }])
-    const outcomes = await retireEnvCustodyGroup({ gitAt: at, refs: found })
+    const found = await findEnvCustodyGroup({
+      gitAt: at,
+      stores: [gitDir, join(tmp("not-a-store"), "missing.git")],
+      owner: OWNER,
+      bay: "moved",
+      at: openedAt,
+    })
+    // A store that cannot be listed is reported, never read as "the group is absent here".
+    expect(found.skipped).toHaveLength(1)
+    expect(found.skipped[0]?.why).not.toBe("")
+    expect(found.refs).toEqual([{ gitDir, ref: ref("moved", openedAt, commit), sha: commit }])
+    const outcomes = await retireEnvCustodyGroup({ gitAt: at, refs: found.refs })
     expect(outcomes.map((entry) => entry.outcome)).toEqual(["retired"])
     expect(allRefs(gitDir)).not.toContain(ref("moved", openedAt, commit))
   })

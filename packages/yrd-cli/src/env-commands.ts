@@ -2819,7 +2819,11 @@ export async function closeEnvironment(
       // The env's HEAD may have moved since the open, so the group is found by its exact (owner, bay, instant) prefix
       // in the stores the sweep would visit — never recomputed from today's commit.
       const universe = await custodyStoreUniverse({ gitAt, root })
-      openedCustody = await findEnvCustodyGroup({ gitAt, stores: universe.stores, owner, bay, at: opening.record.at })
+      const group = await findEnvCustodyGroup({ gitAt, stores: universe.stores, owner, bay, at: opening.record.at })
+      for (const entry of group.skipped) {
+        io.stderr(`environment ${path}: custody group listing skipped ${entry.store}: ${entry.why}\n`)
+      }
+      openedCustody = group.refs
     } catch (error) {
       io.stderr(
         `environment ${path}: its custody refs could not be resolved (${error instanceof Error ? error.message : String(error)}); ` +
