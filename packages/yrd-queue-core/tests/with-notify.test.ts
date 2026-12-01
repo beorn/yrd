@@ -9,7 +9,13 @@ import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { spawn } from "node:child_process"
 import { tryAcquireFlock } from "@bearly/flock"
-import { holdNotifyTree, messageFor, notifyEnvRetired, type EnvRetiredNotice } from "../src/with-notify.ts"
+import {
+  holdNotifyTree,
+  holdQueueNotifyTree,
+  messageFor,
+  notifyEnvRetired,
+  type EnvRetiredNotice,
+} from "../src/with-notify.ts"
 import { testGitIn } from "../../../tests/support/test-git-in.ts"
 
 function envRetired(environment: string): EnvRetiredNotice {
@@ -219,6 +225,24 @@ describe("notify tree reuse across dispatches (34755)", () => {
     expect(named).toHaveLength(1)
     expect(named[0]).toMatch(/^yrd notify: a tracked modification.*; building a fresh notify tree\n$/su)
     expect(readFileSync(records, "utf8").trim().split("\n")).toHaveLength(2)
+  })
+
+  it("a background recovery uses the round's notification hold and can acquire it again after dispatch", async () => {
+    const { context, records, workdir } = await dispatchFixture((file) => `cat >> ${file}`)
+    const recoveryHold = await holdQueueNotifyTree(workdir)
+    const verdict = notifyEnvRetired(context, [envRetired("/w/env-a")])
+    try {
+      const lockPath = join(workdir, "worktrees", "pool", "outside-round", "notify.lock")
+      expect(tryAcquireFlock(lockPath)).toBeNull()
+    } finally {
+      recoveryHold.release()
+    }
+    expect((await verdict).map((each) => each.delivery)).toEqual(["sent"])
+    // Callers only start cleanup after the awaited notification dispatch has
+    // returned. Asynchronous cleanup from an earlier round waits separately.
+    const laterRecoveryHold = await holdQueueNotifyTree(workdir)
+    laterRecoveryHold.release()
+    expect(readFileSync(records, "utf8").trim().split("\n")).toHaveLength(1)
   })
 
   it("a non-empty queue hooks directory fails the dispatch's deliveries by name", async () => {

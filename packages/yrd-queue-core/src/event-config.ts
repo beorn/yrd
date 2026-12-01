@@ -15,6 +15,7 @@ type EventQueueConfigAction = "create" | "run" | "submit"
 const QUEUE_KEYS = {
   target: "supported",
   archiveAfter: "supported",
+  train: "supported",
   checks: "supported",
   health: "supported",
   ignore: "supported",
@@ -29,6 +30,8 @@ const QUEUE_KEYS = {
   retention: "supported",
   // hh#39162: read only by `yrd env open`; an event runner's checkouts are not environments.
   environments: "supported",
+  // hh#39506: names the identity the queue's own event children carry; no executor needed, the launch reads it.
+  eventActor: "supported",
   teardown: "refused",
 } as const satisfies Record<keyof QueueConfig, "supported" | "refused">
 const CHECK_KEYS = new Set([

@@ -148,6 +148,14 @@ const DIAGNOSTIC_BOUND = 300
 export const HOST_IDENTITY_STALE_DIAGNOSTIC = /\bHOST_IDENTITY_STALE:/u
 
 /**
+ * The state authority's sentence for a contradicted caller identity (observed 2026-11-29): km's Tent resolver names
+ * the failing check in parentheses instead of printing the shared `HOST_IDENTITY_STALE` code. Without recognising
+ * this shape a close that can never succeed — the token names a generation that no longer exists — reads as an
+ * ordinary provider failure and is retried on the same dead token (#39358).
+ */
+export const HOST_IDENTITY_CONTRADICTED_DIAGNOSTIC = /identity token contradicted \(instance-is-live\)/u
+
+/**
  * One provider line as one bounded field (#39306). Head-only truncation dropped exactly what a reader needs — km's
  * refusals name the identity contradiction and the failing check at the END, so `identity token con…` reached the
  * post-merge record and the cause had to be dug out of the raw log. A longer line keeps its first 150 and last 149
@@ -175,7 +183,17 @@ function providerDiagnostic(stderr: string): string | undefined {
     .filter((line) => line !== "" && !RAIL_LOOKUP_COUNTERS.test(line))
   if (lines.length === 0) return undefined
   const named = lines.filter((line) => /^(?:[A-Za-z]*Error|[a-z][a-z0-9-]*):\s*\S/u.test(line))
-  return boundedDiagnostic(named.at(-1) ?? lines[0]!)
+  return boundedDiagnostic(sharedIdentityCode(named.at(-1) ?? lines[0]!))
+}
+
+/**
+ * Name a contradicted-identity refusal with the shared code, so a caller can classify it from one field without
+ * parsing the provider's prose — and so the code survives the 300-character bound, which cuts the middle of km's
+ * long refusal where the sentence sits (#39358).
+ */
+function sharedIdentityCode(line: string): string {
+  if (!HOST_IDENTITY_CONTRADICTED_DIAGNOSTIC.test(line) || HOST_IDENTITY_STALE_DIAGNOSTIC.test(line)) return line
+  return `HOST_IDENTITY_STALE: ${line}`
 }
 
 /**
@@ -981,7 +999,9 @@ export async function runIssuesVerb(
       // `refusal.reason`, a batch write's `skipped[].reason`), and km writes that envelope to stderr as well — where
       // the text heuristic would keep it as one 300-character line cut before the cause (#38952). Parse the envelope
       // on either stream first, then fall back to the provider's own words.
-      const diagnostic = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr) ?? providerDiagnostic(result.stderr)
+      const envelope = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr)
+      const diagnostic =
+        envelope === undefined ? providerDiagnostic(result.stderr) : sharedIdentityCode(envelope)
       return fail(
         1,
         ISSUES_CODES.providerFailed,

@@ -22,7 +22,7 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import { HOST_IDENTITY_STALE_DIAGNOSTIC, runIssuesVerb } from "./issues/run.ts"
+import { HOST_IDENTITY_STALE_DIAGNOSTIC, runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
 import {
   issueEventOperationId,
   issueEventSource,
@@ -66,6 +66,49 @@ const STATE_OPERATION_ID_MOVED = /already belongs to another request/u
  * still one write.
  */
 const SETTLED_RETRY_SUFFIX = "-settled"
+
+/**
+ * A fault that means the issues service was replaced under this round — a km daemon restart refuses the call or
+ * kills it mid-read — not that the declaration is wrong. The read is retried behind a short gate instead of failing
+ * the landing round (#39332). The round's own stop is never retried: that is the caller ending the round.
+ */
+const TRANSIENT_PROVIDER_FAULT =
+  /operation was aborted|AbortError|ECONNREFUSED|connection refused|connection reset|temporarily unavailable/iu
+
+/** The gates after the first answer: a replaced daemon answers again in seconds, and a real fault still fails. */
+const PROVIDER_READ_GATE_MS = [400, 1_200] as const
+
+/**
+ * The issue id a path-form closing reference names: `@tent/@yrd/39292-yrd-run-logs-and-check-dirs` →
+ * `39292-yrd-run-logs-and-check-dirs`. A closing trailer keeps the path the issue was filed at, and `km mv` retires
+ * that path, so the recorded raw stops resolving while the issue still exists under its id (#39332).
+ */
+export function issueIdOfReference(value: string): string | undefined {
+  const segments = value.split("/").filter((segment) => segment !== "")
+  const last = segments.at(-1)
+  if (last === undefined || segments.length === 1) return undefined
+  return /^\d+(?:-|$)/u.test(last) ? last : undefined
+}
+
+/** A provider refusal saying the issue already ended: the replay's intent already holds, so it is a no-op success. */
+const ISSUE_ALREADY_ENDED = /is already (?:closed|done)\b/iu
+
+/** One issues read, retried across a service replacement (#39332). A healthy answer and the round's own stop are final. */
+async function readProviderWithGate<Answer extends IssuesCommandOutcome>(
+  stop: AbortSignal | undefined,
+  read: () => Promise<Answer>,
+): Promise<Answer> {
+  for (let attempt = 0; ; attempt++) {
+    const answer = await read()
+    if (answer.ok) return answer
+    const wait = PROVIDER_READ_GATE_MS[attempt]
+    if (wait === undefined || stop?.aborted === true) return answer
+    if (!TRANSIENT_PROVIDER_FAULT.test((answer as { message?: string }).message ?? "")) return answer
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, wait)
+    })
+  }
+}
 
 /**
  * A provider's stderr belongs to the attempt's own report, not the closer's process stream: the failure diagnostic
@@ -124,6 +167,14 @@ type Context = Readonly<{
   queueBranch?: string
   /** The target's remote name; the `merged` item event names the repository by its URL. */
   remote?: string
+  /**
+   * This round's `event-actor` (hh #39534): the declaration the round merged against, which can differ from the one
+   * the queue read at its start. A name is that declaration's value; `null` means the declaration was read and names
+   * no `event-actor`, so the writer's default actor stands and withdrawing the key takes effect on the next round.
+   * Undefined means this round read no declaration at all (a startup-recovery nudge), so the queue's own start-time
+   * value keeps naming its writes. The two absences are distinct on purpose: a bare `undefined` cannot say which.
+   */
+  eventActor?: string | null
 }>
 
 type IssueDiagnostic = Readonly<{
@@ -494,6 +545,8 @@ async function closeMergedIssues(
     workdir: string
     cwd: string
     env?: NodeJS.ProcessEnv
+    /** The queue's own event identity (hh #39506), for the superseded-trailer event this path writes too. */
+    eventActor?: string
     report: (message: string) => void
     stop?: AbortSignal
     knownQueue?: EventQueue
@@ -699,6 +752,7 @@ async function closeMergedIssues(
                     cwd: input.cwd,
                     workdir: input.workdir,
                     env: input.env ?? process.env,
+                    ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
                   })
                   recorded = launch.launched ? launch.log : undefined
                   if (!launch.launched) {
@@ -742,9 +796,8 @@ async function closeMergedIssues(
               })
               continue
             }
-            const resolved = await runIssuesVerb({
+            const resolveCall = {
               verb: "resolve",
-              args: [reference.value],
               stderr: reportedProviderStderr(input.report),
               projectRoot: input.projectRoot,
               // The queue's own clone holds the delivered merge; the project root may not have fetched it yet (38780).
@@ -756,10 +809,25 @@ async function closeMergedIssues(
               timeoutMs: UPDATE_TIMEOUT_MS,
               signal: input.stop,
               noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
-            })
-            if (!resolved.ok) {
+            } as const
+            const resolved = await readProviderWithGate(input.stop, () =>
+              runIssuesVerb({ ...resolveCall, args: [reference.value] }),
+            )
+            // #39332: a closing trailer keeps the path its issue was filed at, and `km mv` retires that path. The
+            // issue still exists under its id, so the id from the recorded raw is resolved before this round fails.
+            const movedId = resolved.ok ? undefined : issueIdOfReference(reference.value)
+            const moved =
+              movedId === undefined
+                ? undefined
+                : await readProviderWithGate(input.stop, () => runIssuesVerb({ ...resolveCall, args: [movedId] }))
+            const answer = resolved.ok ? resolved : moved?.ok === true ? moved : undefined
+            if (answer === undefined) {
               const providerId = issueProviderId(mergeSha, "resolve", undefined, reference.value)
-              const diagnostic = resolved.message
+              const recorded = resolved.ok ? "" : resolved.message
+              const diagnostic =
+                moved === undefined || moved.ok || movedId === undefined
+                  ? recorded
+                  : `${recorded}; by issue id ${movedId}: ${moved.message}`
               outcomes.push({
                 branch,
                 mergedEvent: mergedEvent.id,
@@ -772,7 +840,12 @@ async function closeMergedIssues(
               input.report(`issuesProvider.resolve failed for ${branch}@${mergeSha}: ${diagnostic}`)
               continue
             }
-            const keys = (resolved.envelope.result as { keys: string[] }).keys
+            if (!resolved.ok && movedId !== undefined) {
+              input.report(
+                `${branch}@${mergeSha}: ${reference.value} no longer resolves; the trailer's issue id ${movedId} was resolved instead`,
+              )
+            }
+            const keys = (answer.envelope.result as { keys: string[] }).keys
             // Resolving this same raw reference again clears its earlier derived failure,
             // independently of the opaque keys it now names. No applied effect is granted.
             outcomes.push({
@@ -816,7 +889,7 @@ async function closeMergedIssues(
                 keysClosed = false
                 continue
               }
-              const closed = await runIssuesVerb({
+              const closeCall = {
                 verb: "close",
                 args: [key, "completed"],
                 id: providerId,
@@ -830,7 +903,20 @@ async function closeMergedIssues(
                 signal: input.stop,
                 timeoutMs: UPDATE_TIMEOUT_MS,
                 noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
-              })
+              } as const
+              const closed = await readProviderWithGate(input.stop, () => runIssuesVerb(closeCall))
+              if (!closed.ok && ISSUE_ALREADY_ENDED.test(closed.message)) {
+                // #39332: the replay's intent already holds — another closer ended the issue, or this merge's own
+                // earlier attempt did — so the answer is a no-op success, not a provider failure that carries the
+                // branch and re-escalates a close that already applied.
+                input.report(
+                  `${branch}@${mergeSha}: ${JSON.stringify(key)} is already ended, so the close replay is a no-op success`,
+                )
+                closedKeys.set(providerId, true)
+                if (scoped) recovered.set(providerId, key)
+                else outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
+                continue
+              }
               if (!closed.ok) {
                 const diagnostic = closed.message
                 // A retry of this key can carry an identity that moved since the attempt that landed it: the
@@ -841,21 +927,9 @@ async function closeMergedIssues(
                 // and the recorded effect below is what stops the carrying.
                 let failure = diagnostic
                 if (STATE_OPERATION_ID_MOVED.test(diagnostic)) {
-                  const settled = await runIssuesVerb({
-                    verb: "close",
-                    args: [key, "completed"],
-                    id: `${providerId}${SETTLED_RETRY_SUFFIX}`,
-                    stderr: reportedProviderStderr(input.report),
-                    projectRoot: input.projectRoot,
-                    declarationRepository: input.store.repo,
-                    declarationCommit: mergeSha,
-                    targetCommit: input.target,
-                    cwd: input.cwd,
-                    env: input.env,
-                    signal: input.stop,
-                    timeoutMs: UPDATE_TIMEOUT_MS,
-                    noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
-                  })
+                  const settled = await readProviderWithGate(input.stop, () =>
+                    runIssuesVerb({ ...closeCall, id: `${providerId}${SETTLED_RETRY_SUFFIX}` }),
+                  )
                   if (settled.ok) {
                     declaration = settled.envelope.declaration
                     if (scoped) recovered.set(providerId, key)
@@ -1042,6 +1116,8 @@ async function recordMergedEvents(
     /** Where the queue keeps its log tree: each launched write's own log is `<workdir>/logs/issue-events/<id>.log`. */
     workdir: string
     env?: NodeJS.ProcessEnv
+    /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
+    eventActor?: string
     launchEvent: (input: IssueEventLaunchInput) => IssueEventLaunch
     report: (message: string) => void
     stop?: AbortSignal
@@ -1171,6 +1247,7 @@ async function recordMergedEvents(
         cwd: input.cwd,
         workdir: input.workdir,
         env: input.env ?? process.env,
+        ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
         fallback: { kind: "failed", text: `${branch} merged event for ${mergeSha} did not land` },
       })
       if (launched.launched) {
@@ -1194,6 +1271,8 @@ export function createPostMerge<C extends Context>(
     cwd: string
     env?: NodeJS.ProcessEnv
     stop?: AbortSignal
+    /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
+    eventActor?: string
     cleanup: (context: C) => Promise<void>
     report: (message: string) => void
     git?: GitRunner
@@ -1283,6 +1362,12 @@ export function createPostMerge<C extends Context>(
     context.mergedEvents === undefined
       ? context.merged
       : context.mergedEvents.filter((branch) => context.merged.includes(branch))
+  /**
+   * The actor this round's writes carry (hh #39534): the round's declaration when it was read — `null` there meaning
+   * it names no key — and the queue's start-time value only for a round that read no declaration at all.
+   */
+  const actorOf = (context: C): string | undefined =>
+    context.eventActor === undefined ? options.eventActor : (context.eventActor ?? undefined)
   const coalesce = (previous: C | undefined, context: C): C =>
     previous === undefined
       ? context
@@ -1378,6 +1463,7 @@ export function createPostMerge<C extends Context>(
       return { actions: [], failed: false }
     }
     try {
+      const eventActor = actorOf(context)
       const actions = await recordMergedEvents({
         branches,
         queue: queueBranch,
@@ -1390,6 +1476,7 @@ export function createPostMerge<C extends Context>(
         cwd: options.cwd,
         workdir: options.workdir,
         env: options.env,
+        ...(eventActor === undefined ? {} : { eventActor }),
         launchEvent: options.launchEvent ?? launchIssueEvent,
         report: options.report,
         stop: options.stop,
@@ -1442,6 +1529,7 @@ export function createPostMerge<C extends Context>(
         context.projectRoot !== undefined &&
         context.queueBranch !== undefined
       ) {
+        const eventActor = actorOf(context)
         const closed = await closeMergedIssues({
           branches: context.merged,
           staleCloses: context.staleCloses?.filter(({ branch }) => !eventBranches(context).includes(branch)),
@@ -1453,6 +1541,7 @@ export function createPostMerge<C extends Context>(
           workdir: options.workdir,
           cwd: options.cwd,
           env: options.env,
+          ...(eventActor === undefined ? {} : { eventActor }),
           report: options.report,
           stop: options.stop,
           knownQueue: completedQueue?.branch === context.queueBranch ? completedQueue.value : undefined,
@@ -1598,6 +1687,20 @@ export function createPostMerge<C extends Context>(
   }
   const nudge = (context: C): void => {
     if (closing) return
+    // hh #39534: a declaration can gain or lose `event-actor` while the queue runs; say so per change, so a config
+    // move shows in the service log instead of only in the actor of an event nobody reads until something looks wrong.
+    const roundActor = actorOf(context)
+    if (context.eventActor !== undefined && roundActor !== options.eventActor) {
+      options.report(
+        `post-merge: this round's ${
+          context.eventActor === null
+            ? "declaration has no event-actor"
+            : `declaration names event-actor ${JSON.stringify(context.eventActor)}`
+        }; the queue started with ${
+          options.eventActor === undefined ? "none" : JSON.stringify(options.eventActor)
+        }, so this round's writes ${roundActor === undefined ? "use the default actor" : "use the declared name"}`,
+      )
+    }
     for (const branch of context.merged) {
       // A branch still owed keeps its earlier round's base: that base precedes both deliveries, so a re-merge
       // during an outage does not skip the earlier delivery's merged event (@dev/4 GO 546f9f23).

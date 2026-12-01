@@ -298,6 +298,11 @@ function notifyTreeLock(workdir: string): string {
   return `${pooledWorktreePath(workdir, OUTSIDE_ROUND_REF, "notify")}.lock`
 }
 
+/** The existing per-queue hold shared by deliveries and independent recovery notifications. @internal */
+export function holdQueueNotifyTree(workdir: string): Promise<FlockHandle> {
+  return holdNotifyTree(notifyTreeLock(workdir), NOTIFY_TREE_WAIT_MS)
+}
+
 /** The resolved Git selection a queue Git carries, which the pool needs to run Git inside its tree. */
 function selectionOf(git: Git): GitSelection | undefined {
   return (git as Git & { readonly selection?: GitSelection }).selection
@@ -444,7 +449,7 @@ export async function dispatchNotifications(
       // dispatch (each one wrote ~3 GB, ~400 a day). The exclusive hold spans the borrow, every entry and
       // the return, because the round lock does not: a round releases it before its post-merge
       // notifications, and admission and override CLI calls dispatch from their own processes.
-      const hold = await holdNotifyTree(notifyTreeLock(context.workdir), NOTIFY_TREE_WAIT_MS)
+      const hold = await holdQueueNotifyTree(context.workdir)
       resources.defer(() => hold.release())
       const selection = selectionOf(context.git)
       const pool = new WorktreePool({

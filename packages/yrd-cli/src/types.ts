@@ -80,6 +80,8 @@ export type YrdCliIO = {
       quiescenceMs: number
       permit: (staged: string, original: string) => Promise<boolean>
       report: (line: string) => void
+      /** Hold the queue's existing notification lock just around one recovery RPC. */
+      withNotifier: <T>(notify: () => Promise<T>) => Promise<T>
       signal?: AbortSignal
     }>,
   ) => Promise<void>

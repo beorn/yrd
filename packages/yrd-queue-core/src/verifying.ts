@@ -56,6 +56,7 @@ export type VerifiedCandidate =
   | Readonly<{ state: "failed"; verifying: Extract<Verification, { state: "failed" }>; failedWorktree: Worktree }>
 
 export type VerificationOptions = Readonly<{
+  predecessor?: string
   git: Git
   repo: string
   targetHead: string
@@ -142,6 +143,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
           repo: options.repo,
           candidate: composed,
           targetHead: options.targetHead,
+          train: options.predecessor !== undefined,
           derive: options.derive as DeriveSpec,
           process: options.process,
           env: options.env,
@@ -156,16 +158,45 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
       throw error
     }
     if (outcome !== undefined) {
-      // The carrier holds the derived pins on the target; the same compose folds it into the merge, so the
-      // candidate is again a two-parent merge whose frozen intent names the derived child (27176).
+      // A train carrier holds the complete candidate tree, so its final compose can start at the original
+      // predecessor and freeze the generated pins against the predecessor's publication (39636).
+      // A standalone carrier holds the derived changes on the target and is merged into the initial compose (27176).
       const [subject, ...body] = options.message.split("\n\n")
       const message = [
         subject,
         `Derived: ${outcome.subject} (derived into ${options.head.slice(0, 12)})`,
         ...body,
       ].join("\n\n")
-      const recomposed = await superMerge(options, worktree.path, outcome.carrier, message, worktree.excludedSubmodules)
+      const selection =
+        options.worktree?.selection ??
+        (await resolveGitSelection(options.repo, { process: options.process, env: options.env }))
+      const inWorktree = gitIn(worktree.path, options.process, selection, {
+        ...(options.env === undefined ? {} : { env: options.env }),
+        ...options.worktree?.gitOptions,
+      })
+      let recomposed: SuperMergeResult
+      try {
+        if (options.predecessor !== undefined) {
+          // Child worktrees retain the generated pins in their local stores. GitSuper accepts a clean child
+          // already at the prospective index pin and checks that pin before settling the root.
+          await inWorktree(["checkout", "--quiet", "--no-recurse-submodules", "--detach", options.predecessor])
+        }
+        recomposed = await superMerge(options, worktree.path, outcome.carrier, message, worktree.excludedSubmodules)
+      } catch (error) {
+        await discardWorktree(worktree)
+        throw error
+      }
       if (recomposed.state !== "updated" || recomposed.partial || recomposed.commit === undefined) {
+        if (
+          recomposed.detail?.code === "merge-train-predecessor-mismatch" &&
+          recomposed.detail.phase === "train-component-base"
+        ) {
+          return {
+            state: "failed",
+            verifying: { ...evidence, state: "failed", detail: recomposed.detail },
+            failedWorktree: worktree,
+          }
+        }
         // The CHANGE is stuck by name, never the run: the service exited on this very refusal on 2026-10-02
         // 18:02 PDT (27170 round 2) because it surfaced as a run error the runner could not judge.
         await discardWorktree(worktree)
@@ -187,6 +218,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
             repo: options.repo,
             candidate: recomposed.commit as string,
             targetHead: options.targetHead,
+            train: options.predecessor !== undefined,
             derive: { ...(options.derive as DeriveSpec), logDir: join((options.derive as DeriveSpec).logDir, "again") },
             process: options.process,
             env: options.env,
@@ -214,13 +246,6 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
       // compares-and-swaps onto (event-run.ts, `targetExpect: parent`) and a derived candidate could never land —
       // every derived round deferred as "root target moved" and re-derived (27170 round 1, dev11 e1975a26, 27192
       // on 2026-10-02). Same tree, same frozen message and push intent, parents [target, head].
-      const selection =
-        options.worktree?.selection ??
-        (await resolveGitSelection(options.repo, { process: options.process, env: options.env }))
-      const inWorktree = gitIn(worktree.path, options.process, selection, {
-        ...(options.env === undefined ? {} : { env: options.env }),
-        ...options.worktree?.gitOptions,
-      })
       const frozen = await inWorktree(["show", "-s", "--format=%B", recomposed.commit])
       const tree = (await inWorktree(["rev-parse", `${recomposed.commit}^{tree}`])).trim()
       const landable = (
@@ -388,7 +413,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
 async function superMerge(
   options: Pick<
     VerificationOptions,
-    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody"
+    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody" | "predecessor"
   >,
   cwd: string,
   commit: string,
@@ -410,6 +435,7 @@ async function superMerge(
       "-m",
       message,
       ...(options.noFetch ? ["--no-fetch"] : []),
+      ...(options.predecessor === undefined ? [] : ["--predecessor", options.predecessor]),
       ...(options.unboundedLocalMain ? ["--unbounded-local-main"] : []),
       // A preview keeps its own custody (27510): the merge writes no pin and pushes no composed child.
       ...(options.previewCustody === undefined ? [] : ["--no-retain-pins"]),

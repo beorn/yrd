@@ -35,6 +35,88 @@ describe("the issue-event edge's keys", () => {
 })
 
 describe("the issue-event edge's launch", () => {
+  // hh #39506: under ahpd's process-compose the queue inherits the supervising unit's git identity
+  // (`ahpd-codex-trial-services@main.hh.invalid`), so every merged event read "who wrote this" as the supervisor.
+  it("stamps the declared queue identity on the child, keeping the habitat domain the launcher carries", () => {
+    const spawned: Array<{ options: Record<string, unknown> }> = []
+    const outcome = launchIssueEvent({
+      kind: "merged",
+      issue: "#39506",
+      source: "github.com/beorn/hh-dev@abc",
+      text: "task/39506 merged at abc",
+      opId: "yrd-merged-abc",
+      projectRoot: "/hh/dev",
+      cwd: "/hh/dev",
+      workdir: tmp(),
+      actor: "yrd",
+      env: {
+        PATH: "/usr/bin",
+        GIT_AUTHOR_NAME: "ahpd-codex-trial-services",
+        GIT_AUTHOR_EMAIL: "ahpd-codex-trial-services@main.hh.invalid",
+        GIT_COMMITTER_NAME: "ahpd-codex-trial-services",
+        GIT_COMMITTER_EMAIL: "ahpd-codex-trial-services@main.hh.invalid",
+      },
+      self: ["/usr/bin/bun"],
+      spawn: (_argv, options) => {
+        spawned.push({ options })
+        return {}
+      },
+    })
+    expect(outcome.launched).toBe(true)
+    expect(spawned[0]?.options).toMatchObject({
+      env: {
+        PATH: "/usr/bin",
+        GIT_AUTHOR_NAME: "yrd",
+        GIT_AUTHOR_EMAIL: "yrd@main.hh.invalid",
+        GIT_COMMITTER_NAME: "yrd",
+        GIT_COMMITTER_EMAIL: "yrd@main.hh.invalid",
+      },
+    })
+  })
+
+  it("a submit-time event keeps the seat's own identity, because no actor is declared for it", () => {
+    const spawned: Array<{ options: Record<string, unknown> }> = []
+    const outcome = launchIssueEvent({
+      kind: "submitted",
+      issue: "#39506",
+      source: "github.com/beorn/hh-dev@abc",
+      text: "task/39506 submitted at abc",
+      opId: "yrd-submitted-abc",
+      projectRoot: "/hh/dev",
+      cwd: "/hh/dev",
+      workdir: tmp(),
+      env: { GIT_AUTHOR_NAME: "@dev/14", GIT_AUTHOR_EMAIL: "dev-14@main.hh.invalid" },
+      self: ["/usr/bin/bun"],
+      spawn: (_argv, options) => {
+        spawned.push({ options })
+        return {}
+      },
+    })
+    expect(outcome.launched).toBe(true)
+    expect(spawned[0]?.options).toMatchObject({
+      env: { GIT_AUTHOR_NAME: "@dev/14", GIT_AUTHOR_EMAIL: "dev-14@main.hh.invalid" },
+    })
+  })
+
+  it("refuses by name when a declared actor has no habitat domain to take, instead of inventing one", () => {
+    const outcome = launchIssueEvent({
+      kind: "merged",
+      issue: "#39506",
+      source: "github.com/beorn/hh-dev@abc",
+      text: "x merged",
+      opId: "yrd-merged-abc",
+      projectRoot: "/hh/dev",
+      cwd: "/hh/dev",
+      workdir: tmp(),
+      actor: "yrd",
+      env: { GIT_AUTHOR_NAME: "ahpd-codex-trial-services" },
+      self: ["/usr/bin/bun"],
+      spawn: () => ({}),
+    })
+    expect(outcome.launched).toBe(false)
+    expect(outcome.launched ? "" : outcome.why).toMatch(/GIT_AUTHOR_EMAIL.*event was not launched/u)
+  })
+
   it("starts the CLI's own issues event verb detached, with the bound, and leaves the outcome in the queue's log tree", () => {
     const workdir = tmp()
     const spawned: Array<{ argv: readonly string[]; options: Record<string, unknown> }> = []

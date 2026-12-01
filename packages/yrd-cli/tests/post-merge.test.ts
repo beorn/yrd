@@ -10,7 +10,12 @@ import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { afterEach, expect, it, vi } from "vitest"
-import { chargedBranches, createPostMerge, readPostMergeIssueDiagnostics } from "../src/post-merge.ts"
+import {
+  chargedBranches,
+  createPostMerge,
+  issueIdOfReference,
+  readPostMergeIssueDiagnostics,
+} from "../src/post-merge.ts"
 import { coreQueueCommand, readEventListing } from "../src/queue-core-commands.ts"
 import type { IssueEventLaunch, IssueEventLaunchInput } from "../src/issue-event-edge.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
@@ -350,6 +355,9 @@ it.each([
   { mode: "close-id-moved-settled-refused" },
   { mode: "resolve-retry" },
   { mode: "walk-retry" },
+  { mode: "resolve-moved" },
+  { mode: "close-already-ended" },
+  { mode: "provider-restart" },
 ] as const)(
   "preserves the real merge queue while exercising post-merge $mode behavior",
   async ({ mode }) => {
@@ -379,7 +387,8 @@ it.each([
       closeCalls = join(root, "close-calls.jsonl"),
       closeReady = join(root, "close-ready"),
       closeRelease = join(root, "close-release"),
-      resolveCalls = join(root, "resolve-calls")
+      resolveCalls = join(root, "resolve-calls"),
+      resolveAttempts = join(root, "resolve-attempts")
     await git(["config", "user.email", "provider@yrd.test"])
     await git(["config", "user.name", "fixture"])
     await git(["checkout", "--quiet", "-b", "main"])
@@ -405,22 +414,54 @@ it.each([
                 "<raw>",
                 join(root, "resolve-failed"),
               ]
-            : mode === "blob-mismatch" || mode === "observed-legacy"
+            : mode === "resolve-moved"
               ? [
                   "sh",
                   "-c",
-                  'printf "%s\\n" "$1" >> "$2"; printf \'{"keys":["%s"]}\\n\' "$1"',
+                  'case "$1" in */*) printf "issue not found in saved state\\n" >&2; exit 1;; esac; printf \'{"keys":["resolved-%s"]}\\n\' "$1"',
                   "resolve",
                   "<raw>",
-                  resolveCalls,
                 ]
-              : [process.execPath, fakeProvider, "resolve", "<raw>"],
+              : mode === "provider-restart"
+                ? [
+                    "sh",
+                    "-c",
+                    'printf "%s\\n" "$1" >> "$2"; if ! test -f "$3"; then touch "$3"; printf "ECONNREFUSED 127.0.0.1:49210\\n" >&2; exit 1; fi; printf \'{"keys":["resolved-%s"]}\\n\' "$1"',
+                    "resolve",
+                    "<raw>",
+                    resolveAttempts,
+                    join(root, "resolve-restarted"),
+                  ]
+                : mode === "blob-mismatch" || mode === "observed-legacy"
+                  ? [
+                      "sh",
+                      "-c",
+                      'printf "%s\\n" "$1" >> "$2"; printf \'{"keys":["%s"]}\\n\' "$1"',
+                      "resolve",
+                      "<raw>",
+                      resolveCalls,
+                    ]
+                  : [process.execPath, fakeProvider, "resolve", "<raw>"],
         close:
           mode === "close-id-moved" ||
           mode === "close-id-moved-behind-telemetry" ||
           mode === "close-id-moved-settled-refused"
             ? [process.execPath, fakeProvider, mode, "<key>", "<reason>", "<id>", closeCalls]
-            : ["sh", "-c", closeScript, "close", "<key>", "<reason>", "<id>", closeCalls, closeReady, closeRelease],
+            : mode === "close-already-ended"
+              ? [
+                  "sh",
+                  "-c",
+                  closeScript +
+                    '; if ! test -f "$6" && test "$1" = "issue-first"; then touch "$6"; printf "%s is already closed\\n" "$1" >&2; exit 1; fi',
+                  "close",
+                  "<key>",
+                  "<reason>",
+                  "<id>",
+                  closeCalls,
+                  closeReady,
+                  closeRelease,
+                ]
+              : ["sh", "-c", closeScript, "close", "<key>", "<reason>", "<id>", closeCalls, closeReady, closeRelease],
       }),
     )
     const issueDeclaration = readFileSync(join(repo, "issues.yml"), "utf8")
@@ -510,7 +551,10 @@ it.each([
       await git(["checkout", "--quiet", "main"])
       return submitted
     }
-    await queue("task/first", "first\n\nCloses: issue-first")
+    // 39332: the trailer keeps the path an issue was filed at; `km mv` retires that path while the issue lives on
+    // under its id, so one mode carries a retired path as its closing reference.
+    const firstCloses = mode === "resolve-moved" ? "@tent/@yrd/39292-issue-first" : "issue-first"
+    await queue("task/first", `first\n\nCloses: ${firstCloses}`)
     const firstSubmittedHead = (await git(["rev-parse", "task/first"])).trim()
     let firstObservedMerge = firstSubmittedHead
     if (mode === "observed-stacked" || mode === "observed-stacked-merge") {
@@ -833,6 +877,37 @@ it.each([
         { all: true },
       )
       expect(listing.all.find((row) => row.branch === "task/first")?.diagnostic ?? "").not.toContain("exit 7")
+      return
+    }
+    if (mode === "resolve-moved") {
+      // 39332: the retired path refuses to resolve, the issue id parsed from it does, so the replay closes the issue
+      // it names instead of failing the landing round on a path `km mv` took away.
+      expect(diagnostics.join(" ")).toContain(
+        "@tent/@yrd/39292-issue-first no longer resolves; the trailer's issue id 39292-issue-first was resolved instead",
+      )
+      const calls = readFileSync(closeCalls, "utf8").trim().split("\n")
+      expect(calls).toHaveLength(expectedCloses)
+      expect(calls[0]).toMatch(/^resolved-39292-issue-first\tcompleted\t/u)
+      expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
+      return
+    }
+    if (mode === "close-already-ended") {
+      // 39332: a refusal that says the issue already ended is the replay's intent already holding — a no-op
+      // success, never a failure that carries the branch and re-escalates a close that already applied.
+      expect(diagnostics.join(" ")).toContain('"issue-first" is already ended, so the close replay is a no-op success')
+      expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
+      expect(readFileSync(closeCalls, "utf8").trim().split("\n")).toHaveLength(expectedCloses)
+      expect(Object.values((await readEventQueue(store, "main")).issueEffects)).toHaveLength(expectedCloses)
+      return
+    }
+    if (mode === "provider-restart") {
+      // 39332: a replaced km daemon refuses one read; the gated retry answers it, so the round settles instead of
+      // carrying both branches for a fault that was already gone.
+      const attempts = readFileSync(resolveAttempts, "utf8").trim().split("\n")
+      expect(attempts.length).toBeGreaterThanOrEqual(2)
+      expect(diagnostics.join(" ")).not.toContain("issuesProvider.resolve failed")
+      expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
+      expect(readFileSync(closeCalls, "utf8").trim().split("\n")).toHaveLength(expectedCloses)
       return
     }
     if (mode === "provider-lost-reply") {
@@ -1659,14 +1734,15 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     const live = join(fixture, "live-provider")
     const failureText = join(fixture, "stale-refusal.txt")
     const ordinaryRetry = join(fixture, "ordinary-retry")
-    // The state guard nests its named cause between the operation/provenance and the user's retry instructions.
+    // The shape km's Tent resolver actually prints (2026-11-29): the shared HOST_IDENTITY_STALE code is absent and the
+    // failing check sits inside a sentence longer than the diagnostic bound, so the classification must not depend on
+    // the provider having printed the code (#39358).
     const refusal =
       "error: state-mutation-direct-unavailable operation=close; " +
       "the containing project requires its state server; km: REFUSED — preauthored managed bead state refuses a contradicted caller identity; " +
-      "caller=<contradicted> (identity token contradicted (instance-is-live): service launch proof: service-no-instance; " +
-      "HOST_IDENTITY_STALE: presented retired-launch@0; the live generation is not known to this reader; " +
-      "mint a child token for this run (ahpd secrets exec --child <name>)); rule=AGENTS.md; " +
-      "mint a child token for this run (ahpd secrets exec --child <name>); retrying on the same token cannot name a live generation; no changes made"
+      "caller=(contradicted) (identity token contradicted (instance-is-live): yrd launch retired-launch generation 0 is not the live instance; " +
+      "service launch proof: service-no-instance: no session or run of yrd is retired-launch@0); rule=AGENTS.md; " +
+      "retry the operation while the service or timer run is active so its identity token names the live instance; no changes made"
     writeFileSync(failureText, refusal + "\n")
     const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
       ...eventDeclared(join(fixture, "event-calls")),
@@ -2141,6 +2217,20 @@ it("charges a failed attempt to the branch its failure names, and to every branc
   // A failed attempt whose rows name no branch of its own still charges every branch it carried.
   expect(chargedBranches(merged, [{ branch: "task/elsewhere", status: "failed" }], false)).toEqual(merged)
   expect(chargedBranches(merged, [], false)).toEqual(merged)
+})
+
+/** @failure A retired path is resolved as a whole and fails the round; or an id-form raw is re-resolved into something
+ *   else (#39332). @level l1 @consumer Yrd post-merge close replay */
+it("reads the issue id out of a path-form closing reference, and only out of one", () => {
+  expect(issueIdOfReference("@tent/@yrd/39292-yrd-run-logs-and-check-dirs")).toBe("39292-yrd-run-logs-and-check-dirs")
+  expect(issueIdOfReference("@i/10-yrd/39471-component-store-no-proof-names.md")).toBe(
+    "39471-component-store-no-proof-names.md",
+  )
+  // Already an id, a bare number, or a path segment that starts with no number: nothing to retry with.
+  expect(issueIdOfReference("issue-first")).toBeUndefined()
+  expect(issueIdOfReference("39292")).toBeUndefined()
+  expect(issueIdOfReference("@tent/@yrd/untracked")).toBeUndefined()
+  expect(issueIdOfReference("")).toBeUndefined()
 })
 
 /** @failure A status listing opened every post-merge attempt ever written — 38 MB on a queue holding 13,917 (#38870).

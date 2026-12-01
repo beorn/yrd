@@ -1082,7 +1082,7 @@ describe("yrd queue up, the service", () => {
   it("keeps one housekeeping journal for the whole service start and never appends to a finished round journal (30105)", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
-    await redeclare(w, "setup: ':'\n")
+    await redeclare(w, "train: 1\nsetup: ':'\n")
     const workdir = await workdirOf(w.git, { cwd: w.work })
     const branches = ["task/30105-first", "task/30105-second"]
     for (const [index, branch] of branches.entries()) {
@@ -3578,20 +3578,20 @@ describe("yrd queue up, the service", () => {
     const w = await world()
     await redeclare(
       w,
-      "checks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n      long:\n        timeoutMs: 5400000\n",
+      "train: 1\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n      long:\n        timeoutMs: 5400000\n",
     )
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
-    await w.git(["checkout", "--quiet", "-b", "task/beat", "main"])
-    writeFileSync(join(w.work, "beat.txt"), "beat\n")
-    await w.git(["add", "beat.txt"])
-    await w.git(["commit", "--quiet", "-m", "a change with a long check"])
-    await w.git(["checkout", "--quiet", "main"])
-    await submit(w.git, "origin", {
-      branch: "task/beat",
-      submitter: "@dev/5",
-      target: { branch: "main", remote: "origin" },
-    })
+    for (const name of ["beat", "later-beat"]) {
+      const branch = `task/${name}`
+      const file = `${name}.txt`
+      await w.git(["checkout", "--quiet", "-b", branch, "main"])
+      writeFileSync(join(w.work, file), `${name}\n`)
+      await w.git(["add", file])
+      await w.git(["commit", "--quiet", "-m", `queue fixture ${name}`])
+      await w.git(["checkout", "--quiet", "main"])
+      await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
+    }
 
     const stop = new AbortController()
     const run = capture(w.work)
@@ -3618,7 +3618,9 @@ describe("yrd queue up, the service", () => {
     try {
       await vi.waitFor(
         async () => {
-          expect((await readRunnerFacts(w.workdir)).latest?.activeStep?.kind).toBe("check")
+          const round = (await readRunnerFacts(w.workdir)).latest
+          expect(round?.activeStep?.kind).toBe("check")
+          expect(round?.line?.waiting).toBe(2)
         },
         { timeout: 15_000, interval: 100 },
       )
@@ -5485,6 +5487,111 @@ describe("yrd queue up, the service", () => {
     expect(run.stderr()).not.toContain("the relaunch exit is off")
   })
 
+  it("finishes a foreign queue round before relaunching on a deployment pin move", async () => {
+    const runtime = await gitlinkWorld()
+    const target = await world()
+    const branch = "task/foreign-queue-change"
+    await target.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(target.work, "change.txt"), "foreign queue change\n")
+    await target.git(["add", "change.txt"])
+    await target.git(["commit", "--quiet", "-m", "change for the foreign queue"])
+    await target.git(["checkout", "--quiet", "main"])
+    await submit(target.git, "origin", { branch, submitter: "fixture", target: { branch: "main", remote: "origin" } })
+
+    const component = gitIn(join(runtime.work, "submodule"))
+    await component(["fetch", "--quiet", "origin", "main"])
+    const run = capture(target.work)
+    const stop = new AbortController()
+    let rounds = 0
+    const service = runtime.command(
+      target.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          rounds += 1
+          if (rounds === 1) {
+            expect(outcome.merged).toEqual([branch])
+            writeFileSync(join(runtime.work, "notes.txt"), "a deployment change with the same runtime pin\n")
+            await runtime.git(["add", "notes.txt"])
+            await runtime.git(["commit", "--quiet", "-m", "unrelated deployment change"])
+            await runtime.git(["push", "--quiet", "origin", "main"])
+            return
+          }
+          if (rounds === 2) {
+            await runtime.git(["update-index", "--cacheinfo", "160000", runtime.b, "submodule"])
+            await runtime.git(["commit", "--quiet", "-m", "record the next runtime pin before materializing it"])
+            await runtime.git(["push", "--quiet", "origin", "main"])
+          } else stop.abort()
+        },
+      },
+      { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
+    )
+
+    try {
+      await vi.waitFor(
+        () =>
+          expect(records(run), run.stderr()).toContainEqual(
+            expect.objectContaining({ reason: "waiting-for-checkout", to: runtime.b, checkout: runtime.a }),
+          ),
+        { timeout: 10_000 },
+      )
+      expect(rounds).toBe(2)
+      await component(["checkout", "--quiet", runtime.b])
+      expect(await service, run.stderr()).toBe(0)
+    } finally {
+      stop.abort()
+      await service.catch(() => undefined)
+    }
+
+    const store = createEventStore(target.work, "origin", gitIn(target.work).selection)
+    expect((await readStatus(store, "main", branch)).status).toBe("merged")
+    expect(records(run).at(-1), run.stderr()).toMatchObject({
+      exitCode: 0,
+      from: runtime.a,
+      gitlink: "submodule",
+      reason: "gitlink-moved",
+      to: runtime.b,
+    })
+    expect(rounds).toBe(2)
+  }, 30_000)
+
+  it.each(["missing pin", "unreadable source"] as const)(
+    "names a foreign deployment with a %s in health",
+    async (mode) => {
+      const runtime = await gitlinkWorld()
+      const target = await world()
+      const projected = join(dirname(runtime.work), "next-launch")
+      if (mode === "missing pin") {
+        await runtime.git(["worktree", "add", "--quiet", "--detach", projected, "HEAD"])
+        const projection = gitIn(projected)
+        await projection(["rm", "--quiet", "--cached", "submodule"])
+        await projection(["commit", "--quiet", "-m", "deployment without the runtime pin"])
+      }
+
+      const run = capture(target.work)
+      const stop = new AbortController()
+      expect(
+        await runtime.command(
+          target.work,
+          run.io,
+          { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+          { env: { ...process.env, YRD_RELAUNCH_SOURCE: projected }, json: true, workdir: target.workdir },
+        ),
+        run.stderr(),
+      ).toBe(0)
+      expect(await readQueueHealth(target.workdir, SERVICE)).toMatchObject({
+        facts: {
+          relaunchExit: mode === "missing pin" ? "target-records-no-gitlink" : "deployment-source-unreadable",
+          relaunchExitWhy: expect.stringContaining(projected),
+        },
+      })
+    },
+    30_000,
+  )
+
   // @cto's row, on @i/10-yrd/24515: the wait above used to have no time limit.
   // It never ran in production until the relaunch exit was repaired; now it
   // runs on every vendor/yrd move, and a shared checkout that is detached,
@@ -5610,6 +5717,8 @@ describe("yrd queue up, the service", () => {
   })
 
   /** @failure A stopped relaunch rechecks row-holding roots instead of leaving them to startup catch-up, or abandons whole retirement of the branch whose environment closed. @level l2 @consumer Hab's supervised Yrd service @testonly none */
+  // Five real merge rounds and two immutable Git checkouts took 49 seconds in isolation and exhausted
+  // the 60-second fixture watchdog in the vendor run. The individual handoff assertions still allow 8 seconds.
   it("waits for a promoted immutable landing, then exits 0 for Hab to launch it", async () => {
     const w = await gitlinkWorld()
     await w.git(["config", "yrd.workdir", w.workdir])
@@ -5622,6 +5731,8 @@ describe("yrd queue up, the service", () => {
       ['touch "$1"', ...waitingFor('test ! -f "$2"', "promotion provider not released")].join("\n"),
     )
     // Yrd's closer holds the preparation's post-merge attempt: its resolve waits until the stop kills it (29630).
+    // The final cleanup exercise needs two separate round endings to coalesce.
+    await redeclare(w, "train: 1\n")
     await declareHeldCloser(w, provider, ready, releaseProvider)
     const home = join(dirname(w.work), "work-landings")
     mkdirSync(home)
@@ -6130,7 +6241,7 @@ describe("yrd queue up, the service", () => {
       await service.catch(() => undefined)
       census.mockRestore()
     }
-  }, 60_000)
+  }, 120_000)
 
   /** @failure A broken declared next-launch source silently selected the old mutable checkout at startup. @level l2 @consumer Hab's supervised Yrd service */
   it("reports an unreadable declared relaunch source at startup while rounds still run", async () => {
@@ -9997,7 +10108,13 @@ describe("yrd queue run --tier long", () => {
 
     const normalRun = capture(w.work)
     expect(await queueCommand(w.work, normalRun.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(0)
-    expect((records(normalRun)[0] as { deferred: string[] }).deferred.sort()).toEqual(["task/older", "task/younger"])
+    expect((records(normalRun)[0] as { deferred: string[] }).deferred).toEqual(["task/older", "task/younger"])
+
+    // The older change's check moved it to the long tier. The train left the younger
+    // change untouched, so its own deferred verdict is produced in the next normal round.
+    const nextNormal = capture(w.work)
+    expect(await queueCommand(w.work, nextNormal.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(0)
+    expect((records(nextNormal)[0] as { deferred: string[] }).deferred).toEqual(["task/younger"])
 
     const listed = capture(w.work)
     expect(await queueCommand(w.work, listed.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
@@ -10199,7 +10316,7 @@ describe("yrd queue run --tier long", () => {
   it("cleanup does not materialize change histories unrelated to registered environments", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
-    await redeclare(w, "setup: ':'\n")
+    await redeclare(w, "train: 1\nsetup: ':'\n")
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
     // A native ancestor is eligible for the old population sweep, but it is not

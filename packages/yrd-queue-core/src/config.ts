@@ -132,6 +132,8 @@ export type QueueConfig = Readonly<{
   target: Target
   /** Ref deletion is halted; the only accepted retention policy is never. */
   archiveAfter: "never"
+  /** Maximum number of queued changes one automatic round can judge. */
+  train?: number
   /**
    * The compose revert detector's switch (27363, @cto 32105469). `refuse` is
    * the ONE accepted word: a signature hit or an incomplete/ambiguous proof
@@ -188,6 +190,13 @@ export type QueueConfig = Readonly<{
   teardown?: string
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
+  /**
+   * The identity the queue's OWN work writes km events under (hh #39506). Absent, the queue writes as whatever git
+   * author its launcher gave it — under ahpd's process-compose that is the supervising unit, so every merged event
+   * read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name, with the
+   * habitat domain of the launcher's email kept.
+   */
+  eventActor?: string
   /**
    * How the service judges its own line (25669). `stallAfter` is how long waiting
    * changes may go without one being judged before health reads STALLED; the
@@ -290,10 +299,12 @@ export function parseConfig(
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
+  const eventActor = readEventActor(declared["event-actor"])
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
     ...(queueRoot === undefined ? {} : { queueRoot }),
+    ...(eventActor === undefined ? {} : { eventActor }),
     blob,
     checks: readChecks(declared.checks),
     health: readHealth(declared.health),
@@ -307,7 +318,14 @@ export function parseConfig(
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
     teardown,
     target,
+    train: readTrainWidth(declared.train),
   }
+}
+
+function readTrainWidth(value: unknown): number {
+  if (value === undefined) return 4
+  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value
+  throw new Error(`.yrd.yml train: expected a positive integer, received ${JSON.stringify(value)}`)
 }
 
 function readArchiveAfter(value: unknown): "never" {
@@ -584,6 +602,7 @@ const TOP_KEYS = [
   "derive",
   "derive-root-paths",
   "environments",
+  "event-actor",
   "health",
   "ignore",
   "setup",
@@ -592,6 +611,7 @@ const TOP_KEYS = [
   "queue-root",
   "retention",
   "revert-guard",
+  "train",
 ] as const
 
 function readAdmission(value: unknown): QueueConfig["admission"] {
@@ -605,6 +625,21 @@ function readAdmission(value: unknown): QueueConfig["admission"] {
     throw new Error(".yrd.yml admission.timeoutMs: must be a positive integer")
   }
   return { run: value.run, timeoutMs: value.timeoutMs as number }
+}
+
+/**
+ * `event-actor` (hh #39506): the name the queue's own km events are written under. One identity token — the same
+ * characters git records as an author name — so a value that would need quoting, or that carries a second word,
+ * refuses by name instead of reaching an event line.
+ */
+function readEventActor(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(value)) {
+    throw new Error(
+      `.yrd.yml event-actor: must be one identity name (a letter or digit, then letters, digits, dot, underscore or hyphen); received ${JSON.stringify(value)}`,
+    )
+  }
+  return value
 }
 
 function readEnvironments(value: unknown): QueueConfig["environments"] {
