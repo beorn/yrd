@@ -4652,6 +4652,13 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     const landed = (await envGit([...as, "commit-tree", tree, "-p", main, "-p", task], "land composed task\n")).trim()
     await envComponent(["push", "--quiet", "origin", "HEAD:main"])
     await envGit(["push", "--quiet", "origin", `${landed}:main`])
+    // Today's component main is not a replay input: only the original frozen main may be composed.
+    await component(["fetch", "--quiet", "origin", "main"])
+    await component(["merge", "--quiet", "--ff-only", "origin/main"])
+    writeFileSync(join(w.work, "vendor/dependency/later.txt"), "landed after verification\n")
+    await component(["add", "later.txt"])
+    await component([...as, "commit", "--quiet", "-m", "later component main"])
+    await component(["push", "--quiet", "origin", "main"])
 
     const admitted = capture(w.work)
     const admittedExit = await runYrdProcess(
