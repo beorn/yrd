@@ -3728,9 +3728,17 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       await envGit(["-c", "user.email=env@yrd.test", "-c", "user.name=yrd", "commit", "--quiet", "-m", "held"])
       const head = (await envGit(["rev-parse", "HEAD"])).trim()
       await w.git(["branch", "keeper", head])
-      const refsBefore = (
-        await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"])
-      ).trim()
+      // #39966: opening mints the environment's own custody refs under refs/yrd/env/ and closing retires them, so
+      // this row's "close writes no ref" claim is about every OTHER ref; the custody group must be gone afterwards.
+      const withoutCustody = (text: string): string =>
+        text
+          .split("\n")
+          .filter((line) => !line.startsWith("refs/yrd/env/"))
+          .join("\n")
+          .trim()
+      const refsBefore = withoutCustody(
+        await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"]),
+      )
 
       const closed = capture(w.work)
       expect(
@@ -3746,8 +3754,11 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         `the detached HEAD ${head}'s 1 commit(s) ahead of origin/main are all on refs/heads/keeper`,
       )
       expect(
-        (await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"])).trim(),
+        withoutCustody(
+          await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"]),
+        ),
       ).toBe(refsBefore)
+      expect((await w.git(["for-each-ref", "--format=%(refname)", "refs/yrd/env/"])).trim()).toBe("")
     },
   )
 
