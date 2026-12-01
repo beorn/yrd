@@ -1403,6 +1403,9 @@ async function replayFrozenMerge(
     }
     const runner = runnerFor(git)
     for (const repository of projected.projection.repositories) {
+      if (intent.excluded?.some(({ path }) => repository.path === path || repository.path.startsWith(`${path}/`))) {
+        continue
+      }
       const remote =
         repository.path === ""
           ? intent.rootRemote
@@ -1466,8 +1469,9 @@ async function replayFrozenMerge(
     ) {
       throw new Error("git-super diff returned incomplete replay comparison")
     }
-    if (difference.notCompared.length > 0)
+    if (difference.notCompared.length > 0) {
       throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
+    }
     return difference.paths.length === 0 ? undefined : `first differing path ${String(difference.paths[0])}`
   } finally {
     await rm(scratch, { recursive: true, force: true })

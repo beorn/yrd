@@ -4605,6 +4605,8 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     await component(["remote", "set-url", "origin", childUrl])
     await w.git(["config", "--file", ".gitmodules", "submodule.vendor/dependency.url", childUrl])
     await w.git(["config", "submodule.vendor/dependency.url", childUrl])
+    // Unchanged exclusions carry their pin, not a publication remote, in the frozen plan (real 39943 input).
+    await w.git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", childRemote, "vendor/excluded"])
     await w.git(["add", ".gitmodules"])
     await w.git(["commit", "--quiet", "-m", "declare hosted component ownership"])
     await w.git(["push", "--quiet", "origin", "main"])
@@ -4636,6 +4638,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     const envGit = gitIn(composed.path)
     const envComponent = gitIn(join(composed.path, "vendor/dependency"))
     await envComponent(["fetch", "--quiet", "origin", "task/composition", "main"])
+    await envGit(["submodule", "deinit", "--quiet", "--", "vendor/excluded"])
     const merged = await gitSuperExecution({ git: envGit }, composed.path, [
       "merge",
       task,
@@ -4644,8 +4647,11 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       "--no-fetch",
       "--unbounded-local-main",
       "--no-retain-pins",
+      "--exclude-submodule",
+      "vendor/excluded",
     ])
     expect(merged.exitCode, merged.stderr || merged.stdout).toBe(0)
+    await envGit(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--", "vendor/excluded"])
     const composition = (await envGit(["rev-parse", "HEAD"])).trim()
     const tree = (await envGit(["rev-parse", "HEAD^{tree}"])).trim()
     // Land the same inputs under a different root commit, preserving the verification commit off main.
