@@ -6615,7 +6615,13 @@ type OutsideRoundTellContext = Readonly<{
   populateReference?: boolean
 }>
 
-type TellDelivery = Readonly<{ name: string; delivery: string; failure?: string; notice?: NotifyRecord }>
+type TellDelivery = Readonly<{
+  name: string
+  delivery: string
+  failure?: string
+  notice?: NotifyRecord
+  stderr?: string
+}>
 
 /** The `OutsideRound` every outside-round tell dispatches through, built once here. */
 function outsideRoundOf(context: OutsideRoundTellContext): OutsideRound {
@@ -6827,6 +6833,15 @@ async function tellRetiredRoot(
     },
     io,
   )
+  // Forward any structured JSONL alert observation emitted by the notifier entry onto yrd's stderr so Hab's stdio.log
+  // captures it without yrd duplicating the formatter (#31086, @cto 58deaf4e).
+  for (const each of handed) {
+    if (each.delivery !== "sent" || each.stderr === undefined) continue
+    for (const line of each.stderr.split("\n")) {
+      const trimmed = line.trim()
+      if (trimmed.startsWith("{") && trimmed.endsWith("}")) io.stderr(`${trimmed}\n`)
+    }
+  }
   return handed.every((each) => each.delivery !== "failed")
 }
 

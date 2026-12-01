@@ -369,6 +369,7 @@ export type NotifyDelivery = Readonly<{
   delivery: Delivery
   failure?: string
   refused?: string
+  stderr?: string
 }>
 
 /**
@@ -514,7 +515,7 @@ async function deliverWith(
   env: NodeJS.ProcessEnv | undefined,
   entry: Notifier,
   record: NotifyRecord,
-): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string }>> {
+): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string; stderr?: string }>> {
   try {
     const { cwd, runner } = await environment()
     const result = await runner.run({
@@ -524,7 +525,9 @@ async function deliverWith(
       stdin: `${JSON.stringify(record)}\n`,
       timeoutMs: NOTIFY_TIMEOUT_MS,
     })
-    if (result.exitCode === 0) return { delivery: "sent" }
+    if (result.exitCode === 0) {
+      return result.stderr.length > 0 ? { delivery: "sent", stderr: result.stderr } : { delivery: "sent" }
+    }
     const bound = result.timedOut ? ` ran past its ${String(NOTIFY_TIMEOUT_MS)}ms bound and` : ""
     const failure =
       `the notify entry ${entry.name} in ${cwd}${bound} exited ${result.exitCode}: ${result.stderr.trim() || result.stdout.trim()}`.replace(
