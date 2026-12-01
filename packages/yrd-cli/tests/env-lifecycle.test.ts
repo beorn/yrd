@@ -4676,6 +4676,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       2,
     )
     expect(refused.stderr()).toContain("retained history does not rebuild it")
+    expect(refused.stderr()).toContain("first differing path authored.txt")
     expect(existsSync(composed.path)).toBe(true)
     expect(admittedExit, admitted.stderr()).toBe(0)
     expect(JSON.parse(admitted.stdout())).toMatchObject({ dryRun: true, admitted: true, head: composition })
