@@ -41,6 +41,7 @@ import {
 } from "@yrd/queue-core"
 import { openEvents } from "gitomic/events"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
+import { gitSuperExecution } from "../../yrd-queue-core/src/verifying.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
@@ -4572,6 +4573,105 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(refused.stderr()).toContain("retained history does not rebuild it")
       expect(existsSync(authored.path)).toBe(true)
     }
+  })
+
+  /**
+   * @failure A root merge composed by GitSuper is held forever because plain Git cannot replay its gitlink.
+   * @level l2 (real root and component histories, GitSuper composition, production close dry-run)
+   * @consumer an author retiring a delivered verification environment
+   * @testonly none
+   * The plain-root replay case above has no diverged component; it cannot expose this refusal (39943).
+   */
+  it("admits a retained synthetic gitlink composition but holds extra root content (39943)", async () => {
+    const seeded = await world(":")
+    await addMaterializedDependency(seeded)
+    const rootRemote = (await seeded.git(["remote", "get-url", "origin"])).trim()
+    const childRemote = (await gitIn(join(seeded.work, "vendor/dependency"))(["remote", "get-url", "origin"])).trim()
+    // GitSuper requires hosted ownership; all transport remains inside the disposable fixture.
+    const rootUrl = "https://git-super.test/owned/replay-root.git"
+    const childUrl = "https://git-super.test/owned/replay-child.git"
+    vi.stubEnv("GIT_CONFIG_COUNT", "3")
+    for (const [index, local, hosted] of [
+      [1, rootRemote, rootUrl],
+      [2, childRemote, childUrl],
+    ] as const) {
+      vi.stubEnv(`GIT_CONFIG_KEY_${index}`, `url.${local}.insteadOf`)
+      vi.stubEnv(`GIT_CONFIG_VALUE_${index}`, hosted)
+    }
+    const w = { ...seeded, git: gitIn(seeded.work) }
+    const as = ["-c", "user.email=env-open@yrd.test", "-c", "user.name=yrd"]
+    const component = gitIn(join(w.work, "vendor/dependency"))
+    await w.git(["remote", "set-url", "origin", rootUrl])
+    await component(["remote", "set-url", "origin", childUrl])
+    await w.git(["config", "--file", ".gitmodules", "submodule.vendor/dependency.url", childUrl])
+    await w.git(["config", "submodule.vendor/dependency.url", childUrl])
+    await w.git(["add", ".gitmodules"])
+    await w.git(["commit", "--quiet", "-m", "declare hosted component ownership"])
+    await w.git(["push", "--quiet", "origin", "main"])
+
+    await w.git(["switch", "--quiet", "-c", "task/composition"])
+    await component(["switch", "--quiet", "-c", "task/composition"])
+    writeFileSync(join(w.work, "vendor/dependency/task.txt"), "component task\n")
+    await component(["add", "task.txt"])
+    await component([...as, "commit", "--quiet", "-m", "component task"])
+    await component(["push", "--quiet", "origin", "task/composition"])
+    writeFileSync(join(w.work, "task.txt"), "root task\n")
+    await w.git(["add", "task.txt", "vendor/dependency"])
+    await w.git(["commit", "--quiet", "-m", "root task and component pin"])
+    const task = (await w.git(["rev-parse", "HEAD"])).trim()
+
+    await w.git(["switch", "--quiet", "main"])
+    await component(["switch", "--quiet", "main"])
+    writeFileSync(join(w.work, "vendor/dependency/main.txt"), "component main\n")
+    await component(["add", "main.txt"])
+    await component([...as, "commit", "--quiet", "-m", "component main"])
+    await component(["push", "--quiet", "origin", "main"])
+    writeFileSync(join(w.work, "main.txt"), "root main\n")
+    await w.git(["add", "main.txt", "vendor/dependency"])
+    await w.git(["commit", "--quiet", "-m", "root main and component pin"])
+    const main = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", "main"])
+
+    const composed = await openEnvironment(w.work, main)
+    const envGit = gitIn(composed.path)
+    const envComponent = gitIn(join(composed.path, "vendor/dependency"))
+    await envComponent(["fetch", "--quiet", "origin", "task/composition", "main"])
+    const merged = await gitSuperExecution({ git: envGit }, composed.path, [
+      "merge",
+      task,
+      "-m",
+      "verify composed task",
+      "--no-fetch",
+      "--unbounded-local-main",
+      "--no-retain-pins",
+    ])
+    expect(merged.exitCode, merged.stderr || merged.stdout).toBe(0)
+    const composition = (await envGit(["rev-parse", "HEAD"])).trim()
+    const tree = (await envGit(["rev-parse", "HEAD^{tree}"])).trim()
+    // Land the same inputs under a different root commit, preserving the verification commit off main.
+    const landed = (await envGit([...as, "commit-tree", tree, "-p", main, "-p", task], "land composed task\n")).trim()
+    await envComponent(["push", "--quiet", "origin", "HEAD:main"])
+    await envGit(["push", "--quiet", "origin", `${landed}:main`])
+
+    const admitted = capture(w.work)
+    const admittedExit = await runYrdProcess(
+      ["bun", "yrd", "env", "close", composed.path, "--dry-run", "--json"],
+      admitted.io,
+    )
+    expect(existsSync(composed.path)).toBe(true)
+
+    writeFileSync(join(composed.path, "authored.txt"), "only this composition holds it\n")
+    await envGit(["add", "authored.txt"])
+    // Keep the frozen composition inputs: missing provenance must not make this negative pass.
+    await envGit([...as, "commit", "--quiet", "--amend", "--no-edit"])
+    const refused = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "close", composed.path, "--dry-run", "--json"], refused.io)).toBe(
+      2,
+    )
+    expect(refused.stderr()).toContain("retained history does not rebuild it")
+    expect(existsSync(composed.path)).toBe(true)
+    expect(admittedExit, admitted.stderr()).toBe(0)
+    expect(JSON.parse(admitted.stdout())).toMatchObject({ dryRun: true, admitted: true, head: composition })
   })
 
   it.each([false, true])("closes a registered clean environment with declared teardown=%s", async (teardown) => {
