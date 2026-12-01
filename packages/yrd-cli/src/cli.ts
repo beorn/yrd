@@ -278,14 +278,14 @@ function buildProgram(
     .option("-v, --verbose", "raise the log level; repeat for more", (_value, previous: number) => previous + 1, 0)
     .option("-q, --quiet", "lower the log level; repeat for less", (_value, previous: number) => previous + 1, 0)
 
-  const WITHDRAW_DESCRIPTION =
-    "end the branch's open change and take it out of the line; the branch itself is untouched"
+  const WITHDRAW_DESCRIPTION = "end the open change and leave the local branch in place"
   const WITHDRAW_HELP =
-    "Appends a withdrawn record to the change - an ending like merged or failed - so the queue drops the " +
-    "change from the line and never judges it again; resubmitting the branch re-opens it. Withdrawing the " +
-    "change a stuck stop names lifts that stop, and the line behind it runs again. The other way out of the " +
-    "line is the submitter's: replace the branch with a head that clears the stuck reason - resubmitting " +
-    "the same content sticks on the same ground."
+    "Records the submitted commit in a withdrawal event that takes the change out of the line. Yrd attempts " +
+    "to remove the remote branch at the submitted head if protection and custody checks allow it. The result " +
+    "reports whether Yrd removed the remote branch. After withdrawal, resubmitting the branch re-opens it. " +
+    "Withdrawing the change a stuck stop names lifts that stop, and the line behind it runs again. The " +
+    "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
+    "content sticks on the same ground."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -2415,10 +2415,7 @@ export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Prom
 
 /** The process entry, shared by `yrd` and `git-yrd`. */
 export async function runYrdExecutable(
-  host: Pick<
-    YrdCliIO,
-    "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand" | "recoverStagedWorktrees"
-  >,
+  host: Pick<YrdCliIO, "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand" | "recoverStagedWorktrees">,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)
   const io: YrdCliIO = {
