@@ -122,6 +122,8 @@ if (mode === "json") {
   process.stdout.write(`${answer.map((page) => JSON.stringify(page)).join("\n")}\n`)
 } else if (mode === "text") {
   process.stdout.write("this is not json\n")
+} else if (mode === "empty") {
+  // #40120: exit 0 with nothing on stdout.
 } else if (mode === "exit3") {
   process.stderr.write("fake provider refused\n")
   process.exit(3)

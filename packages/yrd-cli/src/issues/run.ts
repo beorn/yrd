@@ -123,6 +123,22 @@ function fail(exitCode: 1 | 2, code: IssuesCode, subject: string, detail: string
   return { ok: false, exitCode, code, message: `${code}: ${subject}: ${detail}` }
 }
 
+/** How much of a not-JSON stdout a refusal quotes, from each end (#40120). */
+const NOT_JSON_EXCERPT_CHARS = 160
+
+/**
+ * #40120: a provider that exits 0 with stdout that is not JSON left no trace of what it printed, so an applied km close
+ * that Yrd recorded as failed could not be diagnosed. The refusal now carries the byte count and both ends, bounded.
+ */
+export function notJsonEvidence(stdout: string): string {
+  const bytes = Buffer.byteLength(stdout)
+  if (stdout.trim() === "") return `${bytes} bytes, ${bytes === 0 ? "empty" : "whitespace only"}`
+  if (stdout.length <= NOT_JSON_EXCERPT_CHARS * 2) return `${bytes} bytes: ${JSON.stringify(stdout)}`
+  const head = JSON.stringify(stdout.slice(0, NOT_JSON_EXCERPT_CHARS))
+  const tail = JSON.stringify(stdout.slice(-NOT_JSON_EXCERPT_CHARS))
+  return `${bytes} bytes, starting ${head} … ending ${tail}`
+}
+
 /** The reads whose rows Yrd can complete with its own environments (#37838). */
 const IN_PROGRESS_VERBS: ReadonlySet<string> = new Set(["view", "list-page", "list"])
 
@@ -1000,8 +1016,7 @@ export async function runIssuesVerb(
       // the text heuristic would keep it as one 300-character line cut before the cause (#38952). Parse the envelope
       // on either stream first, then fall back to the provider's own words.
       const envelope = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr)
-      const diagnostic =
-        envelope === undefined ? providerDiagnostic(result.stderr) : sharedIdentityCode(envelope)
+      const diagnostic = envelope === undefined ? providerDiagnostic(result.stderr) : sharedIdentityCode(envelope)
       return fail(
         1,
         ISSUES_CODES.providerFailed,
@@ -1064,7 +1079,12 @@ export async function runIssuesVerb(
       // Only an answer shaped like a page stream (compact JSON objects, one per line) is re-read as pages: anything
       // else keeps the interface's one refusal for a `list` that is not JSON at all.
       if (verb !== "list" || !ran.stdout.trimStart().startsWith("{")) {
-        return fail(1, ISSUES_CODES.providerNotJson, `${verb} ${command}`, "exit 0 but stdout is not JSON")
+        return fail(
+          1,
+          ISSUES_CODES.providerNotJson,
+          `${verb} ${command}`,
+          `exit 0 but stdout is not JSON (${notJsonEvidence(ran.stdout)})`,
+        )
       }
       const stream = readPageStream(ran.stdout, verb, command)
       if (!stream.ok) return stream

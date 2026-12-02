@@ -18,7 +18,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
-import { runIssuesVerb } from "../src/issues/run.ts"
+import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const PROVIDER = resolve(import.meta.dirname, "support/fake-issues-provider.ts")
@@ -429,6 +429,27 @@ describe("yrd issues", () => {
     expect(ran.exitCode).toBe(1)
     expect(ran.stdout).toBe("")
     expect(ran.stderr).toContain(`yrd-issues-provider-not-json: list ${BUN} ${PROVIDER} text: exit 0`)
+    // #40120: the refusal keeps what the provider printed, so the bytes that broke the contract are never lost.
+    expect(ran.stderr).toContain(`exit 0 but stdout is not JSON (17 bytes: "this is not json\\n")`)
+  })
+
+  it("quotes both ends of a long not-JSON stdout, bounded, so a stray line before or after the JSON shows (#40120)", () => {
+    const stdout = `notice before the document\n${JSON.stringify({ applied: [{ ref: "x".repeat(400) }] })}\nnotice after\n`
+    const evidence = notJsonEvidence(stdout)
+    expect(evidence).toContain(`${Buffer.byteLength(stdout)} bytes, starting "notice before the document\\n`)
+    expect(evidence).toContain(`ending "`)
+    expect(evidence).toContain(`notice after\\n"`)
+    expect(evidence.length).toBeLessThan(400)
+    expect(notJsonEvidence("  \n")).toBe("3 bytes, whitespace only")
+  })
+
+  it("names an EMPTY stdout as empty, with its byte count (#40120)", async () => {
+    const root = project({ "issues.yml": declare({ list: provider("empty") }) })
+    const ran = await yrd(root, "issues", "list")
+    expect(ran.exitCode).toBe(1)
+    expect(ran.stderr).toContain(
+      `yrd-issues-provider-not-json: list ${BUN} ${PROVIDER} empty: exit 0 but stdout is not JSON (0 bytes, empty)`,
+    )
   })
 
   it("fails naming verb, command and exit code when the provider exits non-zero (rule: provider failure)", async () => {
@@ -472,13 +493,13 @@ describe("yrd issues", () => {
     // code, so the diagnostic must carry it even though the provider never printed it.
     const refusal =
       'error: /hh/pm: state-mutation-direct-unavailable operation=close targets="01M8KPDH0XQ04SJF9DG8NMQ0KK" ' +
-      'route=implicit-host:server: the containing project requires its state server; km: REFUSED — preauthored managed ' +
-      'bead and Tent state refuses a contradicted caller identity; caller=(contradicted) (identity token contradicted ' +
-      '(instance-is-live): yrd launch c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8 generation 0 ' +
-      'is not the live instance; service launch proof: service-no-instance: no session or run of yrd is ' +
-      'c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8@0); rule=AGENTS.md § Tooling categories ' +
-      '(#gate:cat1-cwd-preflight); retry the operation while the service or timer run is active so its identity token ' +
-      'names the live instance; no changes made; working tree untouched'
+      "route=implicit-host:server: the containing project requires its state server; km: REFUSED — preauthored managed " +
+      "bead and Tent state refuses a contradicted caller identity; caller=(contradicted) (identity token contradicted " +
+      "(instance-is-live): yrd launch c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8 generation 0 " +
+      "is not the live instance; service launch proof: service-no-instance: no session or run of yrd is " +
+      "c5d5202445e031b8028a84004a0cac1797f91f31b3936dacc90a60750c58f9c8@0); rule=AGENTS.md § Tooling categories " +
+      "(#gate:cat1-cwd-preflight); retry the operation while the service or timer run is active so its identity token " +
+      "names the live instance; no changes made; working tree untouched"
     const root = project({ "issues.yml": declare({ list: provider("rail-telemetry", refusal) }) })
     const ran = await yrd(root, "issues", "list")
     expect(ran.exitCode).toBe(1)
