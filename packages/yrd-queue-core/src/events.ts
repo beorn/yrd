@@ -2747,7 +2747,7 @@ export async function appendPublishedMerge(
     reason?: string
     run?: string
     /** Prepared legacy pause/override fences while those refs remain authoritative. */
-    opsFences?: readonly RefUpdate[]
+    opsFences?: readonly AlsoRef[]
   }>,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
 ): Promise<string> {
@@ -2845,7 +2845,7 @@ export async function publishedBatchDecision(
     queueTip: Oid
     run: string
     reason: string
-    opsFences?: readonly AlsoRef[]
+    opsFences?: readonly RefUpdate[]
   }>,
   onPrepared?: (publication: Readonly<{ events: readonly Oid[]; queueTip: Oid }>) => void,
 ): Promise<Readonly<{ events: readonly Oid[]; queueTip: Oid }>> {
