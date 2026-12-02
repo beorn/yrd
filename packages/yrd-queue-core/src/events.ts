@@ -1,6 +1,7 @@
 /** Yrd's event meaning. Gitomic owns the commits and CAS; this module owns the fold. */
 import { createHash } from "node:crypto"
 
+import type { RefUpdate } from "gitomic"
 import { shellQuote } from "git-super/shell-command"
 import { Conflict, RetriesExhausted } from "./git.ts"
 import { dropTrackingRefs, retireOriginBranch } from "./origin-branch-retirement.ts"
@@ -2844,7 +2845,7 @@ export async function publishedBatchDecision(
     checkedTip: Oid
     queueTip: Oid
     run: string
-    opsFences?: readonly AlsoRef[]
+    opsFences?: readonly RefUpdate[]
   }>,
   onPrepared?: (publication: Readonly<{ events: readonly Oid[]; queueTip: Oid }>) => void,
 ): Promise<Readonly<{ events: readonly Oid[]; queueTip: Oid }>> {
@@ -2855,7 +2856,7 @@ export async function publishedBatchDecision(
   }
   const selected = await readMergeFence(store, queue, request.queueTip, request.opsFences)
   const git = gitIn(store.repo, undefined, store.selection)
-  const updates: AlsoRef[] = [...(request.opsFences ?? [])]
+  const updates: RefUpdate[] = [...(request.opsFences ?? [])]
   const merges: { branch: string; merged: Oid; commit: Oid; at: Date }[] = []
   const reason = `combined merge checks passed at ${request.checkedTip} from ${request.targetExpect}`
   let base = request.targetExpect
