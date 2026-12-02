@@ -3896,6 +3896,8 @@ it.each([
   ["habd code", "ag/packages/habd/src/runtime.ts", undefined],
   ["Claude hook registration", ".claude/settings.local.json", undefined],
   ["agent hook code", ".agents/hooks/on-stop.sh", undefined],
+  ["nested hook code", "tools/agent-rig/hooks/on-stop.sh", undefined],
+  ["hook code outside a hook directory", "tools/session-stop-hook.ts", undefined],
   ["agent hook registration", ".agents/settings.json", undefined],
   ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
 ])(
@@ -3907,7 +3909,7 @@ it.each([
     const prefix = ["task/train-a", "task/train-b"]
     const protectedBranch = "task/train-c"
     const tail = "task/train-d"
-    await submitCommit(w, prefix[0]!, "packages/web/src/hooks/use-room.ts")
+    await submitCommit(w, prefix[0]!, "packages/web/src/room.ts")
     await submitCommit(w, prefix[1]!, "normal.txt")
     await submitCommit(w, protectedBranch, path, verdict)
     await submitCommit(w, tail, "normal-tail.txt")
@@ -3990,6 +3992,63 @@ it.each([
   },
   60_000,
 )
+
+it("lands the earlier changes before stopping on the actual remote publication refusal", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/allowed-first"
+  const second = "task/allowed-second"
+  const rejected = "task/refused-third"
+  await submitCommit(w, first, "first.txt")
+  await submitCommit(w, second, "second.txt")
+  const rejectedHead = await submitCommit(w, rejected, "rejected.txt")
+  const reason = "remote: policy declined the third submitted head"
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    const target = updates.find(({ ref }) => ref === "refs/heads/main")?.oid
+    if (target === undefined || target === null) return
+    const parents = (await w.git(["show", "-s", "--format=%P", target])).trim().split(" ")
+    if (parents[1] === rejectedHead) throw new gitomic.PublicationRejected(updates, [reason], reason)
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+  expect(outcome).toMatchObject({ exitCode: 2, merged: [first, second], stuck: [rejected], failed: [] })
+  expect(await remoteTarget(w)).toBe(outcome.target)
+  expect((await readStatus(store, "main", first)).status).toBe("merged")
+  expect((await readStatus(store, "main", second)).status).toBe("merged")
+  expect((await readStatus(store, "main", rejected)).reason).toContain(reason)
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ decision: "stuck", branch: rejected, code: "yrd-publication-rejected" }),
+  )
+}, 60_000)
+
+it("lists the prepared prefix as deferred when a later change-ref write is held", async () => {
+  const restoreSleep = stubTransientBackoff()
+  try {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const first = "task/prepared-before-hold"
+    const held = "task/held-change-ref"
+    await submitCommit(w, first, "first.txt")
+    await submitCommit(w, held, "held.txt")
+    using _publish = beforeGitomicPublish(async (_repo, updates) => {
+      if (updates.some(({ ref }) => ref === changesRef("main", held))) {
+        throw new gitomic.PublicationRejected(updates, [GITHUB_5XX], GITHUB_5XX)
+      }
+    })
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], stuck: [held], deferred: [first], target: w.target })
+    expect(await remoteTarget(w)).toBe(w.target)
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "train-prefix-deferred", branches: [first], reason: expect.any(String) }),
+    )
+  } finally {
+    restoreSleep()
+  }
+}, 60_000)
 
 it("does not land any batch member when a submitter withdraws another member before publication", async () => {
   const w = await world()

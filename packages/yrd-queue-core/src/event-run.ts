@@ -3655,7 +3655,16 @@ export async function eventQueueRun(
     terminal: QueueRunOutcome | undefined,
   ): Promise<QueueRunOutcome> => {
     if (terminal !== undefined && pendingStop.write === undefined && (terminal.stuck.length > 0 || terminal.stopped)) {
-      return terminal
+      const branches = prefix.map(({ selectedChange }) => selectedChange.branch)
+      if (branches.length > 0) {
+        log.write({
+          kind: "observation",
+          subject: "train-prefix-deferred",
+          branches,
+          reason: terminal.stopped?.says ?? `publication of ${terminal.stuck.join(", ")} is held`,
+        })
+      }
+      return { ...terminal, deferred: [...new Set([...branches, ...terminal.deferred, ...deferredChanges])] }
     }
     const earlier = await judgeSerialPrefix(prefix, submissions)
     await pendingStop.write?.()
@@ -3870,6 +3879,19 @@ export async function eventQueueRun(
           landed = recovered
         } else {
           if (error instanceof PublicationRejected) {
+            const transient = transientPush5xxOf(error)
+            if (transient === undefined) {
+              log.write({
+                kind: "warning",
+                subject: "batch-publication-rejected",
+                branch,
+                head,
+                candidate: last.candidate,
+                reason: error.message,
+                remoteReasons: error.reasons,
+              })
+              return judgeSerialPrefix(prepared, submissions)
+            }
             const { branch: firstBranch, commit: firstHead } = first.selectedChange
             deferSuffix(
               firstBranch,
@@ -3881,7 +3903,7 @@ export async function eventQueueRun(
               log.write({ kind: "discarded", branch: firstBranch, head: firstHead, reason: error.message })
               return result(0, observedMerged, failed, [], [firstBranch])
             }
-            return rejectMergePublication(firstBranch, firstHead, first.tip, target, current, error)
+            return holdTransientPublication(firstBranch, firstHead, first.tip, transient, "merge publication", current)
           }
           if (!(error instanceof Conflict) && !(error instanceof QueuePaused)) throw error
           const [actualTarget, fresh] = await Promise.all([

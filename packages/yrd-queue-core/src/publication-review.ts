@@ -22,6 +22,8 @@ const singletonPaths = [
   "**/.yrd.yml",
   "**/.githooks/**",
   "**/{tools,scripts}/hooks/**",
+  "**/hooks/**/*.{ts,js,mjs,sh}",
+  "**/*hook*.{ts,js,mjs}",
   "**/.claude/settings*.json",
   "**/.agents/hooks/**",
   "**/.agents/settings.json",
