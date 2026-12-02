@@ -21,7 +21,8 @@ const singletonPaths = [
   "**/*migration*.{js,mjs,ts,sql}",
   "**/.yrd.yml",
   "**/.githooks/**",
-  "**/hooks/**",
+  "**/{tools,scripts}/hooks/**",
+  "**/packages/{yrd-cli,yrd-queue-core,yrd-scope}/src/**",
   "**/*daemon*/src/**",
   "**/*guard*.{js,mjs,ts}",
 ]

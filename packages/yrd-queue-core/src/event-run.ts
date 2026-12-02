@@ -1132,6 +1132,45 @@ export async function eventQueueRun(
       })
     }
   }
+  const finishPublishedMerge = async ({
+    branch: mergedBranch,
+    head,
+    candidate,
+    marker,
+    ending,
+    freshNotice,
+    recovered,
+    clearTransientHold,
+  }: Readonly<{
+    branch: string
+    head: string
+    candidate: string
+    marker: string
+    ending: string
+    freshNotice?: boolean
+    recovered?: boolean
+    clearTransientHold?: boolean
+  }>): Promise<void> => {
+    const change = { branch: mergedBranch, head }
+    const ref = changesRef(queue, mergedBranch)
+    await timedStep(log, { ...change, name: "notify", phase: "merge" }, () =>
+      tell(mergedBranch, "merged", ending, undefined, freshNotice),
+    )
+    if (clearTransientHold === true) {
+      log.write({
+        kind: "observation",
+        subject: "transient-push-hold-cleared",
+        ...change,
+        ref,
+        marker,
+        reason: "held 5xx publication landed",
+      })
+    }
+    const detail = recovered === true ? { reason: "landed after unknown publication response" } : {}
+    log.write({ kind: "merge", ...change, commit: candidate, ref, marker, ...detail })
+    log.write({ kind: "change", ...change, decision: "merged", ...detail })
+    await deleteMergedBranch(mergedBranch, head)
+  }
   /**
    * The `opened` event directly above `expected` on this change's chain, when a new submission is what moved it;
    * otherwise undefined, and the caller's conflict stands. A tip moved any other way is still the loud stop.
@@ -2331,26 +2370,7 @@ export async function eventQueueRun(
           owned.add(mergedSha)
           publishQueueTip = preparedMerge.queueTip
           if (runNumber === undefined && preparedMerge.number !== undefined) recordRunNumber(preparedMerge.number)
-          await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
-            tell(branch, "merged", mergedSha),
-          )
-          log.write({
-            kind: "merge",
-            branch,
-            head,
-            commit: candidate,
-            ref,
-            marker,
-            reason: "landed after unknown publication response",
-          })
-          log.write({
-            kind: "change",
-            branch,
-            head,
-            decision: "merged",
-            reason: "landed after unknown publication response",
-          })
-          await deleteMergedBranch(branch, head)
+          await finishPublishedMerge({ branch, head, candidate, marker, ending: mergedSha, recovered: true })
           return result(failed.length > 0 ? 1 : 0, [...observedMerged, branch], failed, [], [], undefined, candidate)
         }
         if (successor === undefined) {
@@ -2449,23 +2469,15 @@ export async function eventQueueRun(
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [branch], undefined, movedTarget)
     }
     if (ended === undefined) throw new Error(`${changesRef(queue, branch)}: merged publication returned no event`)
-    await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
-      tell(branch, "merged", ended, undefined, freshInRound),
-    )
-    if (transientProbe === branch) {
-      log.write({
-        kind: "observation",
-        subject: "transient-push-hold-cleared",
-        branch,
-        head,
-        ref,
-        marker,
-        reason: "held 5xx publication landed",
-      })
-    }
-    log.write({ kind: "merge", branch, head, commit: candidate, ref: changesRef(queue, branch), marker })
-    log.write({ kind: "change", branch, head, decision: "merged" })
-    await deleteMergedBranch(branch, head)
+    await finishPublishedMerge({
+      branch,
+      head,
+      candidate,
+      marker,
+      ending: ended,
+      freshNotice: freshInRound,
+      clearTransientHold: transientProbe === branch,
+    })
     return result(failed.length > 0 ? 1 : 0, [...observedMerged, branch], failed, [], [], undefined, candidate)
   }
   type SelectedChange = (typeof line)[number]
@@ -3836,12 +3848,7 @@ export async function eventQueueRun(
         if (ending === undefined) throw new Error(`${member.branch}: batch publication omitted its merge event`)
         owned.add(ending)
         const { branch, head, candidate, checkedTip: marker } = member
-        await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
-          tell(branch, "merged", ending, undefined, true),
-        )
-        log.write({ kind: "merge", branch, head, commit: candidate, ref: changesRef(queue, branch), marker })
-        log.write({ kind: "change", branch, head, decision: "merged" })
-        await deleteMergedBranch(branch, head)
+        await finishPublishedMerge({ branch, head, candidate, marker, ending, freshNotice: true })
         observedMerged.push(branch)
       }
       return result(0, observedMerged, failed, [], [], undefined, last.candidate)

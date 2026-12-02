@@ -3882,6 +3882,7 @@ it("leaves the whole batch unlanded when an operator pause wins the queue lease"
 
 it.each([
   ["a migration", "migrations/change.sql", undefined],
+  ["queue check selection code", "packages/yrd-scope/src/check.ts", undefined],
   ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
 ])(
   "checks %s alone and keeps the queue order",
@@ -3892,7 +3893,8 @@ it.each([
     const prefix = ["task/train-a", "task/train-b"]
     const protectedBranch = "task/train-c"
     const tail = "task/train-d"
-    for (const [index, branch] of prefix.entries()) await submitCommit(w, branch, `normal-${index}.txt`)
+    await submitCommit(w, prefix[0]!, "packages/web/src/hooks/use-room.ts")
+    await submitCommit(w, prefix[1]!, "normal.txt")
     await submitCommit(w, protectedBranch, path, verdict)
     await submitCommit(w, tail, "normal-tail.txt")
 
