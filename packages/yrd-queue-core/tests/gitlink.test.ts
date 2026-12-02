@@ -42,6 +42,7 @@ import { mergeBases } from "../src/git.ts"
 import { readRunLog } from "../src/log.ts"
 import { publishMovedGitlinks } from "../src/submit.ts"
 import { publishCheckedChildren } from "../src/publication.ts"
+import { reviewPublication } from "../src/publication-review.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
 import { gitSuperBin, siblingGitSuperBin, superprojectRoot } from "../../../tests/support/git-super-bin.ts"
 
@@ -269,6 +270,48 @@ it("runs a gitlink-bearing event change through the checked candidate", async ()
   const state = await readStatus(eventStore(w), "main", "task/event-gitlink")
   expect(state).toMatchObject({ status: "merged", commit: head })
   expect(state.candidate).toBe(await remoteTip(w.git, "refs/heads/main"))
+})
+
+/** @failure #40044: the publication review misses a protected file inside a changed gitlink.
+ * @level l3 @consumer queue publication of root and component targets.
+ */
+it("refuses a protected component change before publishing any target ref", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branch = "task/cto-component-publication"
+  const ahead = await aheadOfSubmodule(w, "cto-component")
+  await submitGitlink(w, branch, ahead)
+  const rootBefore = await remoteTip(w.git, "refs/heads/main")
+  const childBefore = await submoduleMain(w)
+  const outcome = await queueRun({
+    ...(await w.options()),
+    publicationReviewPaths: ["submodule/lib.txt"],
+    notify: [],
+  })
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
+  expect((await readStatus(eventStore(w), "main", branch)).reason).toContain(
+    "@gate/yrd-cto-verdict submodule/lib.txt requires an exact-head CTO GO",
+  )
+  expect(await remoteTip(w.git, "refs/heads/main")).toBe(rootBefore)
+  expect(await submoduleMain(w)).toBe(childBefore)
+})
+
+/** @failure A missing component diff is taken for an unrelated change.
+ * @level l2 @consumer the queue's decision to allow or refuse publication.
+ */
+it("refuses an unreadable component diff without looking up the CTO receipt", async () => {
+  const git: Git = async (args) =>
+    args[0] === "merge-base"
+      ? "a".repeat(40)
+      : JSON.stringify({ paths: [], notCompared: [{ path: "submodule", reason: "missing commit" }] })
+  const readPublicationVerdict = vi.fn()
+  const refusal = await reviewPublication(
+    git,
+    { publicationReviewPaths: ["submodule/lib.txt"], readPublicationVerdict },
+    { head: "b".repeat(40), candidate: "c".repeat(40), targetParent: "a".repeat(40), receipt: "fixture" },
+  )
+  expect(refusal).toMatchObject({ kind: "refuse", reason: expect.stringMatching(/unread component.*submodule/u) })
+  expect(readPublicationVerdict).not.toHaveBeenCalled()
 })
 
 /** @failure A component main moves after the candidate is checked but before the leased child push.

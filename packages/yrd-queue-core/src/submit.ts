@@ -64,6 +64,7 @@ import {
   readEventOps,
   readEventOpsWithRefs,
   readSubmitterProvenance,
+  readCtoVerdict,
   type ComponentAuthor,
   type SubmitterProvenance,
 } from "./events.ts"
@@ -273,6 +274,7 @@ export type SubmitRequest = Readonly<{
   fetchedQueueRefs?: ReadonlyMap<string, string>
   submitter: string
   submitterProvenance?: SubmitterProvenance
+  ctoVerdict?: string
   issue?: string
   /** The host's judgment whether two differing raw issue keys name one issue (31060); absent, keys compare exactly. */
   sameIssue?: SameIssue
@@ -328,6 +330,7 @@ export type Submitted = Readonly<{
   /** The opened event or legacy record's sha. */
   opened: string
   submitterProvenance?: SubmitterProvenance
+  ctoVerdict?: string
   /** True when this branch already had an open change at this head, so this was a retry. */
   retry: boolean
   /** Gitlinks this change moved whose commits submit published to their submodule remotes (24454). */
@@ -1283,6 +1286,7 @@ async function submitEvent(
       commit: head,
       by: request.submitter,
       ...(request.submitterProvenance === undefined ? {} : { submitterProvenance: request.submitterProvenance }),
+      ...(request.ctoVerdict === undefined ? {} : { ctoVerdict: request.ctoVerdict }),
       ...(componentAuthors.length === 0 ? {} : { componentAuthors }),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue.issue }),
       title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}`,
@@ -1366,6 +1370,12 @@ async function submitEvent(
           current.status === "stuck")
       if (retry) {
         retryOpened = events.findLast((event) => event.type === "opened")
+        if (request.ctoVerdict !== undefined && request.ctoVerdict !== current.ctoVerdict) {
+          throw new Error(
+            `${request.branch}@${head}: this opening records CTO verdict ${current.ctoVerdict ?? "none"}; ` +
+              `withdraw the opening before submitting with ${request.ctoVerdict}`,
+          )
+        }
         if (warningInputs.length === 0) return []
         const currentSegment = events.slice(events.findLastIndex((event) => event.type === "opened"))
         written = warningInputs.filter(
@@ -1464,6 +1474,7 @@ async function submitEvent(
     const openedEvent = retryOpened ?? result.events.findLast((event) => event.type === "opened")
     if (openedEvent === undefined) throw new Error(`${ref} in ${root}: submit published no opened event`)
     const submitterProvenance = readSubmitterProvenance(openedEvent)
+    const ctoVerdict = readCtoVerdict(openedEvent)
     const appended = result.events.filter(
       (event) =>
         event.type === "admission-warning" && event.props.some(([key, value]) => key === "Commit" && value === head),
@@ -1485,6 +1496,7 @@ async function submitEvent(
       targetHead: inspected.targetHead,
       opened: openedEvent.id,
       ...(submitterProvenance === undefined ? {} : { submitterProvenance }),
+      ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
       retry,
       published,
       verifying: inspected.verifying,

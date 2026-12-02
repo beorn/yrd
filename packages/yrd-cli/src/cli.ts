@@ -109,6 +109,7 @@ type SubmitOptions = Readonly<{
   submitter?: string
   notify?: string
   issue?: string
+  ctoVerdict?: string
   dryRun?: boolean
   prepare?: boolean
   queue?: string
@@ -638,6 +639,12 @@ function buildProgram(
   }
 
   const queueSubmit = async (branch: string | undefined, options: SubmitOptions): Promise<void> => {
+    if (options.ctoVerdict !== undefined) {
+      if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.ctoVerdict)) {
+        throw new Error(`--cto-verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
+      }
+      if (options.prepare === true) throw new Error("--cto-verdict requires an opening; omit --prepare")
+    }
     if (options.prepare === true && options.dryRun === true) {
       throw new Error("--prepare writes permanent child refs and cannot be combined with --dry-run")
     }
@@ -666,6 +673,7 @@ function buildProgram(
         ...submitterOption(options, env, io),
         ...(branch === undefined ? {} : { branch }),
         ...(options.issue === undefined ? {} : { issue: options.issue }),
+        ...(options.ctoVerdict === undefined ? {} : { ctoVerdict: options.ctoVerdict }),
         ...(options.dryRun === true ? { dryRun: true } : {}),
         ...(options.prepare === true ? { prepare: true } : {}),
         ...(pins.length === 0 ? {} : { pins }),
@@ -762,6 +770,7 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
+    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .option(
@@ -1573,6 +1582,7 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
+    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .option(
@@ -2415,7 +2425,14 @@ export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Prom
 
 /** The process entry, shared by `yrd` and `git-yrd`. */
 export async function runYrdExecutable(
-  host: Pick<YrdCliIO, "liveEnvironmentUse" | "localBranchProtections" | "formatYrdCommand" | "recoverStagedWorktrees">,
+  host: Pick<
+    YrdCliIO,
+    | "liveEnvironmentUse"
+    | "localBranchProtections"
+    | "formatYrdCommand"
+    | "recoverStagedWorktrees"
+    | "readPublicationVerdict"
+  >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)
   const io: YrdCliIO = {

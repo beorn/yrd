@@ -393,6 +393,27 @@ describe("ADR-0028 run-index lookup", () => {
 })
 
 describe("ADR-0016 event fold", () => {
+  it("keeps the CTO verdict on the exact opening and clears it on a new head", () => {
+    const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
+    const opened = evolve(
+      initial,
+      event(
+        "opened",
+        "1".repeat(40),
+        [
+          ["Commit", A],
+          ["Cto-Verdict", verdict],
+        ],
+        [A],
+      ),
+    )
+    expect(opened).toMatchObject({ commit: A, ctoVerdict: verdict })
+    const failed = evolve(opened, event("failed", "2".repeat(40), [["Reason", "fixture refusal"]]))
+    const reopened = evolve(failed, event("opened", "3".repeat(40), [["Commit", B]], [B]))
+    expect(reopened.commit).toBe(B)
+    expect(reopened).not.toHaveProperty("ctoVerdict")
+  })
+
   it("enumerates every opened head segment without collapsing an older failed head", () => {
     const record = "c".repeat(40)
     const chain = [
