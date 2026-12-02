@@ -3813,8 +3813,9 @@ export async function eventQueueRun(
             withRemoteSeamGap("batchTargetReadback", () => readRemoteCommit(git, options.target.remote, targetRef)),
             readOps("batchOpsReadback"),
           ])
-          if (actualTarget === undefined)
+          if (actualTarget === undefined) {
             throw new Error(`${targetRef} disappeared during batch publication`, { cause: error })
+          }
           log.write({ kind: "discarded", branch, head, reason: error.message })
           const stop = fresh.stop
           if (stop !== undefined) log.write({ kind: "pause", reason: stop.reason, by: stop.by, sha: stop.sha })
