@@ -175,14 +175,24 @@ export async function resolveCustodyInputs(options: Readonly<{
   return inputs
 }
 
+/**
+ * The store's common git dir. `undefined` means only one thing: the path does not exist (the expected absence of a
+ * pruned worktree or an unchecked-out component). A path that exists but git cannot read throws with git's cause.
+ */
 async function commonDirOf(gitAt: GitAt, store: string): Promise<string | undefined> {
   if (!existsSync(store)) return undefined
+  let out: string
   try {
-    const out = (await gitAt(store)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
-    return out === "" ? undefined : out
-  } catch {
-    return undefined
+    out = (await gitAt(store)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+  } catch (error) {
+    throw new Error(`yrd env custody: cannot read ${store} as a repository: ${errorText(error)}`, { cause: error })
   }
+  if (out === "") throw new Error(`yrd env custody: git rev-parse --git-common-dir printed nothing in ${store}`)
+  return out
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 async function hasCommit(gitAt: GitAt, gitDir: string, sha: string): Promise<boolean> {
@@ -552,10 +562,21 @@ export async function custodyStoreUniverse(options: Readonly<{
   const addStore = (gitDir: string): void => {
     for (const owner of physicalOwners(gitDir)) stores.add(owner)
   }
-  const rootCommon = await commonDirOf(options.gitAt, root)
-  if (rootCommon !== undefined) addStore(rootCommon)
+  let rootCommon: string | undefined
+  try {
+    rootCommon = await commonDirOf(options.gitAt, root)
+  } catch (error) {
+    skipped.push({ path: root, why: `root not readable as a repository: ${errorText(error)}` })
+    return { stores: [...stores], skipped }
+  }
   if (rootCommon !== undefined) {
-    for (const dir of gitDirsBelow(join(rootCommon, "modules"), 2)) addStore(dir)
+    addStore(rootCommon)
+    const modules = join(rootCommon, "modules")
+    try {
+      for (const dir of gitDirsBelow(modules, 2)) addStore(dir)
+    } catch (error) {
+      skipped.push({ path: modules, why: `module stores unlistable: ${errorText(error)}` })
+    }
   }
   let rows: Awaited<ReturnType<typeof registeredWorktrees>>
   try {
@@ -565,8 +586,15 @@ export async function custodyStoreUniverse(options: Readonly<{
     return { stores: [...stores], skipped }
   }
   for (const row of rows) {
-    if ((await commonDirOf(options.gitAt, row.path)) === undefined) {
-      skipped.push({ path: row.path, why: "registered worktree is not readable as a repository" })
+    let rowCommon: string | undefined
+    try {
+      rowCommon = await commonDirOf(options.gitAt, row.path)
+    } catch (error) {
+      skipped.push({ path: row.path, why: `registered worktree is not readable as a repository: ${errorText(error)}` })
+      continue
+    }
+    if (rowCommon === undefined) {
+      skipped.push({ path: row.path, why: "registered worktree path is missing" })
       continue
     }
     try {
@@ -594,15 +622,18 @@ function physicalOwners(gitDir: string, seen: Set<string> = new Set()): string[]
   return owners
 }
 
-/** Directories below `dir` that look like git dirs (have a HEAD file), at most `depth` levels of `modules/` nesting. */
+/**
+ * Directories below `dir` that look like git dirs (have a HEAD file), at most `depth` levels of `modules/` nesting.
+ * A missing `dir` has none; an existing one that cannot be listed throws with the filesystem's cause.
+ */
 function gitDirsBelow(dir: string, depth: number): string[] {
   if (!existsSync(dir)) return []
   const found: string[] = []
   let entries
   try {
     entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return []
+  } catch (error) {
+    throw new Error(`yrd env custody: cannot list ${dir}: ${errorText(error)}`, { cause: error })
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue

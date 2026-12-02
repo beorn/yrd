@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -418,5 +418,34 @@ describe("env custody refs (#39966)", () => {
     const outcomes = await retireEnvCustodyGroup({ gitAt: at, refs: minted })
     expect(outcomes.every((entry) => entry.outcome === "retired")).toBe(true)
     for (const entry of outcomes) expect(allRefs(entry.gitDir)).not.toContain(entry.ref)
+  })
+
+  // @cto b3af0aaa: a store that is missing is the expected absence; one that exists but git or the filesystem cannot
+  // read is a failure, and the store universe must name it with its cause, never drop it silently.
+  it("skips a missing worktree as absent and names git's cause for one that exists but is not readable", async () => {
+    const root = repo("universe-unreadable-worktree")
+    const missing = join(tmp("universe-missing"), "gone")
+    const broken = join(tmp("universe-broken"), "wt")
+    addWorktree(root, missing)
+    addWorktree(root, broken)
+    rmSync(missing, { recursive: true, force: true })
+    writeFileSync(join(broken, ".git"), "gitdir: /nonexistent/yrd-custody-admin\n")
+    const universe = await custodyStoreUniverse({ gitAt: at, root })
+    const why = (path: string) => universe.skipped.find((entry) => entry.path === path)?.why
+    expect(why(missing)).toBe("registered worktree path is missing")
+    expect(why(broken)).toMatch(/^registered worktree is not readable as a repository: yrd env custody: cannot read .*\/wt as a repository: .*does not point to a valid repository/s)
+  })
+
+  it("names an existing module directory it cannot list instead of treating it as empty", async () => {
+    const { root } = superprojectWithComponent("universe-unlistable-modules")
+    const modules = join(commonDir(root), "modules")
+    chmodSync(modules, 0o000)
+    try {
+      const universe = await custodyStoreUniverse({ gitAt: at, root })
+      const entry = universe.skipped.find((skip) => skip.path === modules)
+      expect(entry?.why).toMatch(/^module stores unlistable: yrd env custody: cannot list .*modules: .*EACCES/s)
+    } finally {
+      chmodSync(modules, 0o755)
+    }
   })
 })
