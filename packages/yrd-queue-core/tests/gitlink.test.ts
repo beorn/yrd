@@ -1316,6 +1316,10 @@ it("checks one combined tip and publishes adjacent train slots that advance the 
  */
 it("derives the final train successor against the checked predecessor", async () => {
   const w = await world()
+  writeFileSync(join(w.work, "generated.marker"), "base\n")
+  await w.git(["add", "generated.marker"])
+  await w.git(["commit", "--quiet", "-m", "seed the tracked derive output"])
+  await w.git(["push", "--quiet", "origin", "main"])
   await createWorldEventQueue(w)
   const firstPin = await aheadOfSubmodule(w, "train-first")
   const first = "task/train-derive-first"
