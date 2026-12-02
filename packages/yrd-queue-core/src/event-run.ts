@@ -3583,7 +3583,17 @@ export async function eventQueueRun(
         ...(sameBase ? {} : { logPrefix: "serial-recheck-" }),
         ...(failedBatchBase === undefined ? {} : { mergeBase: failedBatchBase }),
       })
-      if (judged === undefined) continue
+      if (judged === undefined) {
+        if (deferredChanges.includes(selectedChange.branch)) {
+          deferSuffix(
+            selectedChange.branch,
+            prefix.slice(index + 1).map((member) => member.selectedChange),
+            "judgement deferred the earliest remaining change",
+          )
+          break
+        }
+        continue
+      }
       if ("exitCode" in judged) return judged
       if ("combinedCheckFailure" in judged) throw new Error(judged.combinedCheckFailure)
       const landed = await land(
