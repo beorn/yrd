@@ -71,6 +71,8 @@ export type YrdCliIO = {
     targetPath?: string,
     budget?: CloseExecutionBudget,
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
+  /** Read the host review authority for an exact submitted head, only on matching publication paths. */
+  readPublicationVerdict?: import("@yrd/queue-core").QueueRunOptions["readPublicationVerdict"]
   /** The host's existing staged-removal executor, called after an admitted retention pass. */
   recoverStagedWorktrees?: (
     input: Readonly<{

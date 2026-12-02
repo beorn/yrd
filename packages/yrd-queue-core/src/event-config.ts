@@ -20,6 +20,7 @@ const QUEUE_KEYS = {
   health: "supported",
   ignore: "supported",
   admission: "supported",
+  publicationReviewPaths: "supported",
   blob: "supported",
   notify: "supported",
   queueRoot: "supported",

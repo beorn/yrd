@@ -526,6 +526,7 @@ export type CoreQueueCommand =
       submitter: string
       eventSubmitter?: IssueEventSubmitter
       issue?: string
+      ctoVerdict?: string
       dryRun?: boolean
       prepare?: boolean
       pins?: readonly PinCarrierPin[]
@@ -1825,6 +1826,7 @@ export async function coreQueueCommand(
       )
       outcome = await queueRun({
         ...baseOptions,
+        ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
         ...(onRecord === undefined
           ? {}
           : {
@@ -3335,6 +3337,7 @@ export async function coreQueueCommand(
           branch: prepared.branch,
           submitter: request.submitter,
           submitterProvenance: request.eventSubmitter,
+          ...(request.ctoVerdict === undefined ? {} : { ctoVerdict: request.ctoVerdict }),
           target: config.target,
           expectedTargetHead: captured.oid,
           ...(fetchedQueue === undefined ? {} : { fetchedQueueRefs: fetchedQueue }),
@@ -3432,6 +3435,7 @@ export async function coreQueueCommand(
         branch,
         submitter: request.submitter,
         submitterProvenance: request.eventSubmitter,
+        ...(request.ctoVerdict === undefined ? {} : { ctoVerdict: request.ctoVerdict }),
         target: config.target,
         expectedTargetHead: captured.oid,
         ...(fetchedQueue === undefined ? {} : { fetchedQueueRefs: fetchedQueue }),
@@ -7048,6 +7052,7 @@ function runOptions(
   const { config, oid } = declared
   return {
     checks: config.checks,
+    ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     configBlob: config.blob,
     env,
     populateReference,

@@ -103,6 +103,7 @@ export const EVENT_TRAILERS = {
   gitlinks: "Gitlinks",
   componentAuthors: "Component-Authors",
   submitterProvenance: "Submitter-Provenance",
+  ctoVerdict: "Cto-Verdict",
   issueEffect: "Issue-Effect",
   tip: "Tip",
   uniqueCommits: "Unique-Commits",
@@ -197,6 +198,8 @@ export type EventChange = Readonly<{
   candidate?: string
   issue?: string
   submitter?: string
+  /** Exact Tribe message ID offered by the author when opening this head. */
+  ctoVerdict?: string
   since?: Date
   at?: Date
   endedAt?: Date
@@ -335,6 +338,7 @@ type ChangeInputDetails = Readonly<{
   landedGitlinks?: readonly CommitGitlink[]
   componentAuthors?: readonly ComponentAuthor[]
   submitterProvenance?: SubmitterProvenance
+  ctoVerdict?: string
   advanced?: AdvancedDrop
 }>
 
@@ -661,6 +665,10 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
     }
     props.push([EVENT_TRAILERS.submitterProvenance, JSON.stringify(details.submitterProvenance)])
   }
+  if (details.ctoVerdict !== undefined) {
+    if (type !== "opened") throw new TypeError("Cto-Verdict: belongs on opened")
+    props.push([EVENT_TRAILERS.ctoVerdict, details.ctoVerdict])
+  }
   props.push(...evidenceProps(type, details))
   return {
     type,
@@ -675,6 +683,15 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
 }
 
 type EventShape = Pick<Event, "id" | "type" | "props" | "links"> & Partial<Pick<Event, "writer">>
+
+/** The opening links its verdict receipt and its immutable submitted commit in one event. */
+export function readCtoVerdict(event: EventShape): string | undefined {
+  const values = event.props.filter(([key]) => key === EVENT_TRAILERS.ctoVerdict)
+  if (values.length > 1 || (values.length === 1 && event.type !== "opened")) {
+    throw new Error(`event ${event.id}: Cto-Verdict must occur at most once, on opened`)
+  }
+  return values[0]?.[1]
+}
 
 export function readSubmitterProvenance(event: EventShape): SubmitterProvenance | undefined {
   const value = prop(event, EVENT_TRAILERS.submitterProvenance)
@@ -1070,6 +1087,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
   const at = requireCause(event)
   const landedGitlinks = readLandedGitlinks(event)
   const componentAuthors = readComponentAuthors(event)
+  const ctoVerdict = readCtoVerdict(event)
   const issueEffect = event.type === "notified" ? readIssueEffect(event) : undefined
   checkedRows(event)
   const recipients = event.props.filter(([key]) => key === EVENT_TRAILERS.recipient)
@@ -1106,6 +1124,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         run: _previousRun,
         landedGitlinks: _previousGitlinks,
         componentAuthors: _previousComponentAuthors,
+        ctoVerdict: _previousCtoVerdict,
         advancedDrop: _previousAdvancedDrop,
         ...fresh
       } = next
@@ -1122,6 +1141,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         reason: undefined,
         run: undefined,
         ...(componentAuthors === undefined ? {} : { componentAuthors }),
+        ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
       }
     }
     case "admission-warning": {
