@@ -3965,6 +3965,7 @@ it.each([
   "records a stopped batch publication for $code",
   async ({ transient, exitCode, code }) => {
     const restoreSleep = stubTransientBackoff()
+    const restoreStderr = silenceStderr()
     try {
       const w = await world()
       const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
@@ -3986,6 +3987,7 @@ it.each([
       expect((await readStatus(store, "main", first)).status).toBe("stuck")
       expect(logRecords(outcome)).toContainEqual(expect.objectContaining({ decision: "stuck", branch: first, code }))
     } finally {
+      restoreStderr()
       restoreSleep()
     }
   },
@@ -4024,6 +4026,7 @@ it("lands the earlier changes before stopping on the actual remote publication r
 
 it("lists the prepared prefix as deferred when a later change-ref write is held", async () => {
   const restoreSleep = stubTransientBackoff()
+  const restoreStderr = silenceStderr()
   try {
     const w = await world()
     await createWorldEventQueue(w)
@@ -4045,6 +4048,7 @@ it("lists the prepared prefix as deferred when a later change-ref write is held"
       expect.objectContaining({ subject: "train-prefix-deferred", branches: [first], reason: expect.any(String) }),
     )
   } finally {
+    restoreStderr()
     restoreSleep()
   }
 }, 60_000)

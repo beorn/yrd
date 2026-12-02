@@ -1,7 +1,6 @@
 /** Yrd's event meaning. Gitomic owns the commits and CAS; this module owns the fold. */
 import { createHash } from "node:crypto"
 
-import type { RefUpdate } from "gitomic"
 import { shellQuote } from "git-super/shell-command"
 import { Conflict, RetriesExhausted } from "./git.ts"
 import { dropTrackingRefs, retireOriginBranch } from "./origin-branch-retirement.ts"
@@ -9,7 +8,7 @@ import { readCommitSubmodules, type CommitGitlink } from "git-super/commit-graph
 import { listRefs, openEvents } from "./git.ts"
 import { publishWithTransientRetry } from "./transient-push.ts"
 import { readEventChain, readEventChains, readRetainedEvent, type RecentEventReadOptions } from "./event-read.ts"
-import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid } from "./git.ts"
+import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid, RefUpdate } from "./git.ts"
 
 import {
   assertBranch,
@@ -2748,7 +2747,7 @@ export async function appendPublishedMerge(
     reason?: string
     run?: string
     /** Prepared legacy pause/override fences while those refs remain authoritative. */
-    opsFences?: readonly AlsoRef[]
+    opsFences?: readonly RefUpdate[]
   }>,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
 ): Promise<string> {
@@ -2846,7 +2845,7 @@ export async function publishedBatchDecision(
     queueTip: Oid
     run: string
     reason: string
-    opsFences?: readonly RefUpdate[]
+    opsFences?: readonly AlsoRef[]
   }>,
   onPrepared?: (publication: Readonly<{ events: readonly Oid[]; queueTip: Oid }>) => void,
 ): Promise<Readonly<{ events: readonly Oid[]; queueTip: Oid }>> {
