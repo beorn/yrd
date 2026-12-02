@@ -388,6 +388,50 @@ describe("env custody refs (#39966)", () => {
     expect(universe.stores.length).toBeGreaterThan(0)
   })
 
+  it("skips an unregistered component and walks a registered sibling in its own store", async () => {
+    const { root } = superprojectWithComponent("unregistered-component")
+    const component = join(root, "km")
+    git(root, ["submodule", "deinit", "-f", "--", "km"])
+    expect(commonDir(component)).toBe(commonDir(root))
+
+    const lender = repo("sibling-lender")
+    const sibling = join(root, "z-sibling")
+    git(root, ["clone", "--quiet", "--shared", lender, sibling])
+    git(root, ["config", "-f", ".gitmodules", "submodule.z-sibling.path", "z-sibling"])
+    git(root, ["config", "-f", ".gitmodules", "submodule.z-sibling.url", lender])
+    git(root, ["add", ".gitmodules"])
+    const siblingPin = git(sibling, ["rev-parse", "HEAD"]).trim()
+    git(root, ["update-index", "--add", "--cacheinfo", `160000,${siblingPin},z-sibling`])
+    git(root, ["commit", "--quiet", "-m", "add sibling with alternate lender"])
+
+    const treeReads = new Map<string, readonly string[]>()
+    const traced: GitAt = (cwd) => async (args) => {
+      if (args.includes("ls-tree")) treeReads.set(cwd, args)
+      return git(cwd, args)
+    }
+    const universe = await custodyStoreUniverse({ gitAt: traced, root })
+
+    expect(treeReads.has(component)).toBe(false)
+    expect(treeReads.get(sibling)).toEqual([
+      "--git-dir",
+      commonDir(sibling),
+      "ls-tree",
+      siblingPin,
+      "--",
+      ".gitmodules",
+    ])
+    expect(universe.skipped).toContainEqual({
+      path: component,
+      why: expect.stringContaining("resolved to another repository"),
+    })
+    expect(universe.stores).toEqual(
+      expect.arrayContaining([join(commonDir(root), "modules", "km"), commonDir(sibling), commonDir(lender)]),
+    )
+
+    await expect(resolveCustodyInputs({ gitAt: traced, root })).rejects.toThrow("resolved to another repository")
+    expect(treeReads.has(component)).toBe(false)
+  })
+
   it("finds a group by its opening prefix even after the environment's HEAD moved", async () => {
     const gitDir = store("moved-head")
     const commit = sha(gitDir)

@@ -25,7 +25,7 @@
  */
 import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type Exclusive } from "git-super/exclusive"
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { registeredWorktrees, walkRecordedClosure } from "@yrd/queue-core"
 import { readEnvOpenRecord } from "./env-open-record.ts"
@@ -168,11 +168,27 @@ export async function resolveCustodyInputs(options: Readonly<{
   const root = resolve(options.root)
   const head = (await options.gitAt(root)(["rev-parse", `${options.commit ?? "HEAD"}^{commit}`])).trim()
   const inputs: CustodyInput[] = [{ named: "", sha: head, store: root }]
-  await walkRecordedClosure({ gitIn: options.gitAt, root, commit: head, excluded: [] }, async (link) => {
-    inputs.push({ named: link.named, sha: link.sha, store: link.store })
-    return (await commonDirOf(options.gitAt, link.store)) !== undefined
-  })
+  const componentDirs = new Map<string, string>()
+  await walkRecordedClosure(
+    { gitIn: custodyClosureGit(options.gitAt, componentDirs), root, commit: head, excluded: [] },
+    async (link) => {
+      inputs.push({ named: link.named, sha: link.sha, store: link.store })
+      const gitDir = await commonDirOf(options.gitAt, link.store)
+      if (gitDir === undefined) return false
+      componentDirs.set(link.store, gitDir)
+      return true
+    },
+  )
   return inputs
+}
+
+/** Anchor queued component reads even if their checkout disappears after verification. */
+function custodyClosureGit(gitAt: GitAt, componentDirs: ReadonlyMap<string, string>): GitAt {
+  return (cwd) => {
+    const git = gitAt(cwd)
+    const gitDir = componentDirs.get(cwd)
+    return gitDir === undefined ? git : (args) => git(["--git-dir", gitDir, ...args])
+  }
 }
 
 /**
@@ -183,12 +199,25 @@ async function commonDirOf(gitAt: GitAt, store: string): Promise<string | undefi
   if (!existsSync(store)) return undefined
   let out: string
   try {
-    out = (await gitAt(store)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+    out = await gitAt(store)([
+      "rev-parse",
+      "--is-inside-work-tree",
+      "--show-prefix",
+      "--path-format=absolute",
+      "--git-common-dir",
+    ])
   } catch (error) {
     throw new Error(`yrd env custody: cannot read ${store} as a repository: ${errorText(error)}`, { cause: error })
   }
-  if (out === "") throw new Error(`yrd env custody: git rev-parse --git-common-dir printed nothing in ${store}`)
-  return out
+  const [insideWorktree, prefix, ...commonDirLines] = out.trimEnd().split("\n")
+  const commonDir = commonDirLines.join("\n")
+  if (commonDir === "" || (insideWorktree !== "true" && insideWorktree !== "false")) {
+    throw new Error(`yrd env custody: git rev-parse did not identify the worktree and common directory for ${store}`)
+  }
+  // Git will use the enclosing checkout for an unregistered component directory.
+  const exact = insideWorktree === "true" ? prefix === "" : resolve(commonDir) === realpathSync(store)
+  if (!exact) throw new Error(`yrd env custody: ${store} resolved to another repository (${commonDir})`)
+  return commonDir
 }
 
 function errorText(error: unknown): string {
@@ -198,7 +227,7 @@ function errorText(error: unknown): string {
 async function hasCommit(gitAt: GitAt, gitDir: string, sha: string): Promise<boolean> {
   if (!existsSync(gitDir)) return false
   try {
-    await gitAt(gitDir)(["cat-file", "-e", `${sha}^{commit}`])
+    await gitAt(gitDir)(["--git-dir", gitDir, "cat-file", "-e", `${sha}^{commit}`])
     return true
   } catch {
     return false
@@ -597,12 +626,24 @@ export async function custodyStoreUniverse(options: Readonly<{
       skipped.push({ path: row.path, why: "registered worktree path is missing" })
       continue
     }
+    const componentDirs = new Map<string, string>()
     try {
-      await walkRecordedClosure({ gitIn: options.gitAt, root: row.path, commit: row.head ?? "HEAD", excluded: [] }, async (link) => {
-        const store = await commonDirOf(options.gitAt, link.store)
-        if (store !== undefined) addStore(store)
-        return store !== undefined
-      })
+      await walkRecordedClosure(
+        { gitIn: custodyClosureGit(options.gitAt, componentDirs), root: row.path, commit: row.head ?? "HEAD", excluded: [] },
+        async (link) => {
+          let store: string | undefined
+          try {
+            store = await commonDirOf(options.gitAt, link.store)
+          } catch (error) {
+            skipped.push({ path: link.store, why: `component repository not verified: ${errorText(error)}` })
+            return false
+          }
+          if (store === undefined) return false
+          addStore(store)
+          componentDirs.set(link.store, store)
+          return true
+        },
+      )
     } catch (error) {
       skipped.push({ path: row.path, why: `recorded closure walk failed: ${error instanceof Error ? error.message : String(error)}` })
     }
