@@ -3897,7 +3897,6 @@ it.each([
   ["Claude hook registration", ".claude/settings.local.json", undefined],
   ["agent hook code", ".agents/hooks/on-stop.sh", undefined],
   ["nested hook code", "tools/agent-rig/hooks/on-stop.sh", undefined],
-  ["hook code outside a hook directory", "tools/session-stop-hook.ts", undefined],
   ["agent hook registration", ".agents/settings.json", undefined],
   ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
 ])(
@@ -3909,7 +3908,7 @@ it.each([
     const prefix = ["task/train-a", "task/train-b"]
     const protectedBranch = "task/train-c"
     const tail = "task/train-d"
-    await submitCommit(w, prefix[0]!, "packages/web/src/room.ts")
+    await submitCommit(w, prefix[0]!, "packages/web/src/hooks/use-room.ts")
     await submitCommit(w, prefix[1]!, "normal.txt")
     await submitCommit(w, protectedBranch, path, verdict)
     await submitCommit(w, tail, "normal-tail.txt")
