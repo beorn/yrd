@@ -13,7 +13,7 @@ export type ChildPublication = Readonly<{
   detail?: SuperMergeDetail
 }>
 
-/** The marker's CAS append has already retained candidate as a remote parent. */
+/** The exact remote marker retains the candidate directly or through its verifying predecessor. */
 export async function publishCheckedChildren(
   options: Readonly<{
     git: Git
@@ -21,7 +21,7 @@ export async function publishCheckedChildren(
     candidate: string
     remote: string
     branch: string
-    marker: Readonly<{ ref: string; tip: string }>
+    marker: Readonly<{ ref: string; tip: string; verifying?: string }>
     process?: Process
     env?: NodeJS.ProcessEnv
     hooksPath?: string
@@ -39,8 +39,12 @@ export async function publishCheckedChildren(
     )
   }
   await options.git(["cat-file", "-e", `${options.candidate}^{commit}`])
-  const parents = (await options.git(["show", "-s", "--format=%P", options.marker.tip])).trim().split(/\s+/u)
-  if (!parents.includes(options.candidate)) {
+  const parentsOf = async (commit: string): Promise<string[]> =>
+    (await options.git(["show", "-s", "--format=%P", commit])).trim().split(/\s+/u)
+  const parents = await parentsOf(options.marker.tip)
+  const verifying = options.marker.verifying
+  const retained = verifying !== undefined && parents[0] === verifying ? await parentsOf(verifying) : parents
+  if (!retained.includes(options.candidate)) {
     throw new Error(`publication marker ${options.marker.tip} does not retain candidate ${options.candidate}`)
   }
 

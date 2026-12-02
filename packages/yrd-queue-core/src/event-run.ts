@@ -120,7 +120,7 @@ import { changeName } from "./refs.ts"
 import { setupStuckCode, setupStuckNext, transportFaultIn } from "./setup-transport.ts"
 import { incidentTrailers, type Incident } from "./incident.ts"
 import { readRootChanges, type RootChanges } from "./root-changes.ts"
-import { reviewPublication, singletonPublicationPath } from "./publication-review.ts"
+import { reviewPublication } from "./publication-review.ts"
 import { mergedBy } from "./git.ts"
 import { settledBaseCommit } from "./settled-base.ts"
 import { narrowingOf } from "./narrowing.ts"
@@ -2472,9 +2472,11 @@ export async function eventQueueRun(
   type PreparedChange = Readonly<{
     selectedChange: SelectedChange
     candidate: string
+    verifyingTip: string
     tip: string
     base: string
     raises: RootChanges["changes"]
+    singletonReason?: string
   }>
   type CombinedCheckFailure = Readonly<{ combinedCheckFailure: string }>
   type PassingChange = Readonly<{
@@ -2533,7 +2535,7 @@ export async function eventQueueRun(
   const prepareChange = async (
     selectedChange: SelectedChange,
     base: string,
-    recheck = false,
+    preparation: "serial" | "serial-recheck" | "batch" = "serial",
   ): Promise<PreparedChange | QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
     if (unconfirmed.has(branch) && selectedChange.status !== "merging") {
@@ -2560,6 +2562,7 @@ export async function eventQueueRun(
       return publish(branch, head, candidate, tip, selectedChange.reason)
     }
     log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
+    const recheck = preparation === "serial-recheck"
     const worktreeName = branch.replaceAll("/", "_") + (recheck ? "-serial-recheck" : "")
     const path = join(options.workdir, "worktrees", log.id, worktreeName)
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
@@ -2576,6 +2579,7 @@ export async function eventQueueRun(
           ...(base === target ? {} : { predecessor: base }),
           head,
           path,
+          ...(preparation === "batch" ? { batchReviewPaths: options.publicationReviewPaths ?? [] } : {}),
           // The target's `derive:` regenerates what the merged gitlinks decide, inside this compose (27176); a
           // derive that fails ends the change stuck below, the queue's, never the submitter's.
           ...(options.derive === undefined
@@ -2740,6 +2744,7 @@ export async function eventQueueRun(
         at: new Date(),
         commit: candidate,
       })
+      const verifyingTip = tip
       // The run that checks it, named on the event: a branch-scoped show reads only event-linked journals (28615),
       // so a check still running is found through this trailer before any ending event names the run.
       tip = await appendOwnedChange("checkingWrite", store, queue, branch, tip, {
@@ -2747,7 +2752,16 @@ export async function eventQueueRun(
         at: new Date(),
         run: log.id,
       })
-      return { selectedChange, candidate, tip, base, raises }
+      const { singletonReason } = verified.verifying
+      return {
+        selectedChange,
+        candidate,
+        verifyingTip,
+        tip,
+        base,
+        raises,
+        ...(singletonReason === undefined ? {} : { singletonReason }),
+      }
     } catch (error) {
       return reconcileJudgement(error, selectedChange, tip)
     }
@@ -3529,13 +3543,13 @@ export async function eventQueueRun(
     submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
   ): Promise<QueueRunOutcome> => {
     let landedTarget = target
-    for (const prepared of prefix) {
+    for (const [index, prepared] of prefix.entries()) {
       const { selectedChange, tip } = prepared
       const sameBase = prepared.base === landedTarget
       const submitted = sameBase ? submitChecks.get(selectedChange.branch) : undefined
       const candidate = sameBase
         ? prepared
-        : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, true)
+        : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial-recheck")
       if (candidate === undefined) continue
       if ("exitCode" in candidate) return candidate
       const judged = await judgePreparedChange(
@@ -3554,15 +3568,19 @@ export async function eventQueueRun(
             },
       )
       if (!landed?.merged.includes(selectedChange.branch)) {
-        return landed ?? result(0, observedMerged, failed, [], [selectedChange.branch], undefined, landedTarget)
+        const suffix = prefix.slice(index + 1).map(({ selectedChange }) => selectedChange.branch)
+        const outcome =
+          landed ?? result(0, observedMerged, failed, [], [selectedChange.branch], undefined, landedTarget)
+        return { ...outcome, deferred: [...new Set([...outcome.deferred, ...suffix])] }
       }
       observedMerged.push(selectedChange.branch)
       landedTarget = landed.target
     }
     return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, landedTarget)
   }
-  if (slots.length > 1 && trainWidth !== undefined && options.noCheck !== true) {
+  if (slots.length > 1 && trainWidth !== undefined) {
     const prepared: PreparedChange[] = []
+    const childChanges: PreparedChange[] = []
     const submissions = new Map<string, EventCheck[]>()
     let base = target
     for (const [index, slot] of slots.entries()) {
@@ -3577,26 +3595,20 @@ export async function eventQueueRun(
         deferSuffix(branch, slots.slice(index), "submitted head is contained by the unpublished predecessor")
         break
       }
-      const current = await prepareChange(slot, base)
+      const current = await prepareChange(slot, base, "batch")
       if (current === undefined || "exitCode" in current) {
         deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
         if (current !== undefined) return current
         return judgeSerialPrefix(prepared, new Map())
       }
-      const protectedPath = await singletonPublicationPath(git, options.publicationReviewPaths ?? [], {
-        head,
-        candidate: current.candidate,
-        targetParent: base,
-      })
-      const movesChild = (await gitlinkRows(git, base, current.candidate)).length > 0
-      if (protectedPath !== undefined || movesChild) {
-        const reason = protectedPath ?? "candidate moves a component pin"
-        log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason })
-        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), reason)
+      if (current.singletonReason !== undefined) {
+        log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
+        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), current.singletonReason)
         if (index === 0) return judgeSerialPrefix([current], new Map())
         break
       }
       prepared.push(current)
+      if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
       base = current.candidate
     }
     const last = prepared.at(-1)
@@ -3641,6 +3653,46 @@ export async function eventQueueRun(
         })
         return judgeSerialPrefix(prepared, submissions)
       }
+      for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
+        const { branch, commit: head } = selectedChange
+        const ref = changesRef(queue, branch)
+        let child: ChildPublication
+        try {
+          child = await publishWithTransientRetry(
+            () =>
+              seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
+                publishCheckedChildren({
+                  git,
+                  cwd: options.repo,
+                  candidate,
+                  remote: options.target.remote,
+                  branch: queue,
+                  marker: { ref, tip, verifying: verifyingTip },
+                  process: options.process,
+                  env: options.env,
+                  hooksPath,
+                  gitOptions,
+                }),
+              ),
+            { repository: options.repo, ref, text: childPushRetryText },
+          )
+        } catch (error) {
+          const current = await readChange(branch, "batchChildStatus")
+          if (current.tip === tip) throw error
+          log.write({ kind: "discarded", branch, head, reason: discardedJudgementReason(current, error) })
+          return result(
+            0,
+            observedMerged,
+            failed,
+            [],
+            prepared.map((row) => row.selectedChange.branch),
+          )
+        }
+        if (child.state !== "published") {
+          log.write({ kind: "observation", subject: "batch-child-publication", branch, head, reason: child.evidence })
+          return judgeSerialPrefix(prepared, submissions)
+        }
+      }
       const members = prepared.map(({ selectedChange, candidate, tip }) => ({
         branch: selectedChange.branch,
         head: selectedChange.commit,
@@ -3650,29 +3702,82 @@ export async function eventQueueRun(
         config: options.configBlob,
       }))
       const { branch, commit: head } = last.selectedChange
-      let landed: Awaited<ReturnType<typeof publishedBatchDecision>>
+      type BatchPublication = Awaited<ReturnType<typeof publishedBatchDecision>>
+      let staged: BatchPublication | undefined
+      const readBackBatch = async (expected: BatchPublication): Promise<BatchPublication | undefined> => {
+        const seen = await Promise.all(
+          members.map(async ({ branch }, index) => {
+            const current = await readChange(branch, "batchPublicationStatus")
+            if (current.tip === undefined) return false
+            if (current.tip === expected.events[index]) return true
+            const history = await readHistory(branch, current.tip, "batchPublicationHistory")
+            return history.some((event) => event.id === expected.events[index] && event.type === "merged")
+          }),
+        )
+        if (seen.every((present) => !present)) return undefined
+        if (seen.some((present) => !present)) {
+          throw new Error(`${targetRef}: atomic batch ${last.candidate} has only some of its merge receipts`)
+        }
+        return expected
+      }
+      let landed: BatchPublication
       try {
-        landed = await seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
-          publishOverNotifications(branch, head, (queueTip) =>
-            publishedBatchDecision(store, queue, members, {
-              at: new Date(),
-              targetExpect: target,
-              checkedTip: last.candidate,
-              queueTip,
-              run: log.id,
-            }),
-          ),
+        landed = await publishWithTransientRetry(
+          (prepared) =>
+            seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
+              publishOverNotifications(branch, head, (queueTip) =>
+                publishedBatchDecision(
+                  store,
+                  queue,
+                  members,
+                  {
+                    at: new Date(),
+                    targetExpect: target,
+                    checkedTip: last.candidate,
+                    queueTip,
+                    run: log.id,
+                  },
+                  (value) => {
+                    staged = value
+                    prepared(value)
+                  },
+                ),
+              ),
+            ),
+          { repository: options.target.remote, ref: targetRef, landed: readBackBatch },
         )
       } catch (error) {
-        if (!(error instanceof Conflict)) throw error
-        log.write({ kind: "discarded", branch, head, reason: error.message })
-        return result(
-          0,
-          observedMerged,
-          failed,
-          [],
-          members.map((member) => member.branch),
-        )
+        const recovered = staged === undefined ? undefined : await readBackBatch(staged)
+        if (recovered !== undefined) {
+          log.write({
+            kind: "observation",
+            subject: "batch-publication-recovered",
+            branch,
+            head,
+            candidate: last.candidate,
+          })
+          landed = recovered
+        } else {
+          if (!(error instanceof Conflict) && !(error instanceof QueuePaused)) throw error
+          const [actualTarget, fresh] = await Promise.all([
+            withRemoteSeamGap("batchTargetReadback", () => readRemoteCommit(git, options.target.remote, targetRef)),
+            readOps("batchOpsReadback"),
+          ])
+          if (actualTarget === undefined)
+            throw new Error(`${targetRef} disappeared during batch publication`, { cause: error })
+          log.write({ kind: "discarded", branch, head, reason: error.message })
+          const stop = fresh.stop
+          if (stop !== undefined) log.write({ kind: "pause", reason: stop.reason, by: stop.by, sha: stop.sha })
+          return result(
+            0,
+            observedMerged,
+            failed,
+            [],
+            members.map((member) => member.branch),
+            stop === undefined ? undefined : { ring: "pause", says: stop.reason, what: stop },
+            actualTarget,
+          )
+        }
       }
       publishQueueTip = landed.queueTip
       for (const [index, member] of members.entries()) {

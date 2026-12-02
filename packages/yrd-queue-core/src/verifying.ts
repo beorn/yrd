@@ -17,6 +17,7 @@ import { anchorPreviewCustody } from "./preview-custody.ts"
 import { DeriveFailed, deriveInWorktree, type Derived, type DeriveSpec } from "./derive.ts"
 import { requireFrozenGitSuper, withGitConfig } from "./git-super-selection.ts"
 import { detectReverted, type RevertGuardReport } from "./revert-guard.ts"
+import { singletonPublicationPath } from "./publication-review.ts"
 
 /** `descents` records git-super's two-direction ancestry checks of nested pins (24320). */
 export type Verification =
@@ -35,6 +36,7 @@ export type Verification =
        * proof is. Always present on a verified candidate: absence is not "clean".
        */
       reverted?: RevertGuardReport
+      singletonReason?: string
       gitlinks: readonly SettledGitlink[]
       descents?: readonly SuperMergeDescent[]
       steps?: readonly SuperMergeStep[]
@@ -69,6 +71,8 @@ export type VerificationOptions = Readonly<{
   hooksPath?: string
   noFetch?: boolean
   unboundedLocalMain?: boolean
+  /** Review scope for a candidate being considered for a combined merge check. */
+  batchReviewPaths?: readonly string[]
   /**
    * Run custom preparation or modeling in the candidate worktree before git-super merge runs.
    */
@@ -394,6 +398,22 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
       swallowed: [],
     }
   }
+  let singletonReason: string | undefined
+  if (options.batchReviewPaths !== undefined) {
+    try {
+      singletonReason = await singletonPublicationPath(
+        runnerFor(options.git).at(worktree.path),
+        options.batchReviewPaths,
+        {
+          head: options.head,
+          candidate,
+          targetParent: options.targetHead,
+        },
+      )
+    } catch (error) {
+      singletonReason = `could not prove batch scope: ${error instanceof Error ? error.message : String(error)}`
+    }
+  }
   await discardWorktree(worktree)
   return {
     state: "verified",
@@ -405,6 +425,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
       state: "verified",
       candidate,
       reverted,
+      ...(singletonReason === undefined ? {} : { singletonReason }),
       ...(derived === undefined ? {} : { derived }),
     },
   }

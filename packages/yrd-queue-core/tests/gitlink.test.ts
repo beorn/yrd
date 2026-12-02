@@ -1256,7 +1256,7 @@ it("publishes the exact checked event component before root main and merged stat
  * @level l3 — real root and component remotes, merge checks and child-first leased publication
  * @consumer queue operator and component authors
  */
-it("checks and publishes adjacent train slots that advance the same component", async () => {
+it("checks one combined tip and publishes adjacent train slots that advance the same component", async () => {
   const w = await world()
   await createWorldEventQueue(w)
   const base = await remoteTip(w.git, "refs/heads/main")
@@ -1268,7 +1268,7 @@ it("checks and publishes adjacent train slots that advance the same component", 
 
   const outcome = await queueRun({
     ...(await w.options({
-      run: `test "$(cat submodule/lib.txt)" = train-first && if test "$YRD_BASE_SHA" = '${base}'; then test ! -e submodule/sibling.txt; else test "$(cat submodule/sibling.txt)" = train-second; fi`,
+      run: `test "$YRD_BASE_SHA" = '${base}' && test "$(cat submodule/lib.txt)" = train-first && test "$(cat submodule/sibling.txt)" = train-second`,
       on: ["merge"],
     })),
     notify: [],
@@ -1287,6 +1287,7 @@ it("checks and publishes adjacent train slots that advance the same component", 
   )
   expect(first).toMatchObject({ status: "merged", commit: firstHead })
   expect(second).toMatchObject({ status: "merged", commit: secondHead, candidate: outcome.target })
+  expect(second.reason).toContain(`combined merge checks passed at ${outcome.target} from ${base}`)
   expect(await gitlinkAt(w, first.candidate!)).toBe(firstPin)
   const finalPin = await gitlinkAt(w, outcome.target)
   expect(await submoduleMain(w)).toBe(finalPin)
@@ -1323,12 +1324,12 @@ it("derives the final train successor against the checked predecessor", async ()
   const secondHead = await submitGitlink(w, second, await siblingOfSubmodule(w, "train-second"))
   const outcome = await queueRun({
     ...(await w.options({
-      run: 'if test -e submodule/sibling.txt; then test "$(cat submodule/generated.txt)" = train-second && test "$(tail -n 1 .yrd.yml)" = "# derived"; fi',
+      run: 'test "$(cat submodule/generated.txt)" = train-second && test "$(cat generated.marker)" = derived',
       on: ["merge"],
     })),
     derive:
-      "if test -e submodule/sibling.txt; then cp submodule/sibling.txt submodule/generated.txt && printf '{}\\n# derived\\n' > .yrd.yml && echo 'Record generated train inputs'; fi",
-    deriveRootPaths: [".yrd.yml"],
+      "if test -e submodule/sibling.txt; then cp submodule/sibling.txt submodule/generated.txt && printf 'derived\\n' > generated.marker; fi",
+    deriveRootPaths: ["generated.marker"],
     notify: [],
     populateReference: true,
     train: 4,
@@ -1343,7 +1344,7 @@ it("derives the final train successor against the checked predecessor", async ()
     firstStatus.candidate,
     secondHead,
   ])
-  expect((await w.git(["show", `${outcome.target}:.yrd.yml`])).trim()).toBe("{}\n# derived")
+  expect((await w.git(["show", `${outcome.target}:generated.marker`])).trim()).toBe("derived")
   const finalPin = await gitlinkAt(w, outcome.target)
   expect(await submoduleMain(w)).toBe(finalPin)
   const lease = await readFrozenPushIntent(createLocalGitProcess(), w.work, outcome.target)
