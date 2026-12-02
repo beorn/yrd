@@ -1467,9 +1467,9 @@ async function replayFrozenMerge(
   }
 }
 
-/** The existing recursive diff supplies both incoming pins and the final content comparison. */
-async function replayComparison(git: Git, from: string, to: string) {
-  // Diff's normal missing-object repair is disabled for this proof: it may only read local objects.
+/** One complete, read-only recursive diff for an exact pair of root objects. */
+export async function readCompleteGitSuperDiff(git: Git, from: string, to: string) {
+  // Diff's normal missing-object repair is disabled here: this proof uses local objects only.
   const difference: unknown = JSON.parse(
     await git([
       "-c",
@@ -1504,6 +1504,12 @@ async function replayComparison(git: Git, from: string, to: string) {
   if (!("consultedRepositories" in difference) || !Array.isArray(difference.consultedRepositories)) {
     throw new Error("git-super diff returned no compared repository inventory")
   }
+  return { paths: difference.paths as string[], consultedRepositories: difference.consultedRepositories as unknown[] }
+}
+
+/** The existing recursive diff supplies both incoming pins and the final content comparison. */
+async function replayComparison(git: Git, from: string, to: string) {
+  const difference = await readCompleteGitSuperDiff(git, from, to)
   const consultedRepositories = difference.consultedRepositories.map((entry: unknown) => {
     if (
       typeof entry !== "object" ||
@@ -1517,7 +1523,7 @@ async function replayComparison(git: Git, from: string, to: string) {
     }
     return { path: entry.path, ...("to" in entry ? { to: String(entry.to) } : {}) }
   })
-  return { paths: difference.paths as string[], consultedRepositories }
+  return { paths: difference.paths, consultedRepositories }
 }
 
 /**

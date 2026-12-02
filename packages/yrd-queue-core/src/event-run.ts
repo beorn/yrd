@@ -118,6 +118,7 @@ import { changeName } from "./refs.ts"
 import { setupStuckCode, setupStuckNext, transportFaultIn } from "./setup-transport.ts"
 import { incidentTrailers, type Incident } from "./incident.ts"
 import { readRootChanges } from "./root-changes.ts"
+import { publicationReviewRefusal } from "./publication-review.ts"
 import { mergedBy } from "./git.ts"
 import { settledBaseCommit } from "./settled-base.ts"
 import { narrowingOf } from "./narrowing.ts"
@@ -1946,6 +1947,24 @@ export async function eventQueueRun(
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
+    const reviewRefusal = await publicationReviewRefusal(git, options, {
+      head,
+      candidate,
+      targetParent: parent,
+      receipt: current.ctoVerdict,
+    })
+    if (reviewRefusal !== undefined) {
+      const refusal = `${branch}@${head}: @gate/yrd-cto-verdict ${reviewRefusal.replace(/\s+/gu, " ")}`
+      const ended = await appendOwnedChange("publicationReviewRefused", store, queue, branch, marker, {
+        type: "failed",
+        at: new Date(),
+        reason: refusal,
+      })
+      await tell(branch, "failed", ended)
+      log.write({ kind: "change", branch, head, decision: "failed", reason: refusal })
+      failed.push(branch)
+      return result(1, observedMerged, failed)
+    }
     const stopRejectedMerge = async (
       rejection: Readonly<{ reason: string; remoteReasons: readonly string[] }>,
     ): Promise<QueueRunOutcome> => {

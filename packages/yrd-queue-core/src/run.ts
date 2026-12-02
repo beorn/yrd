@@ -52,6 +52,12 @@ export type QueueRunOptions = Readonly<{
   train?: number
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
+  /** Target-declared paths whose publication requires a review by the host authority. */
+  publicationReviewPaths?: readonly string[]
+  readPublicationVerdict?: (
+    receipt: string,
+    head: string,
+  ) => Promise<{ kind: "go" } | { kind: "refuse"; reason: string }>
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
   setup?: string
   /** The target's `derive:`: run once in each composed merge before it is verified (derive.ts). */

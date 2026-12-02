@@ -170,6 +170,8 @@ export type QueueConfig = Readonly<{
   environments?: Readonly<{ omitCheckoutDirectories: readonly string[] }>
   /** Target-owned pre-submit policy command. Exit 1 refuses; failures to judge warn. */
   admission?: Readonly<{ run: string; timeoutMs: number }>
+  /** Root-relative Bun glob patterns protected by a review at publication. */
+  publicationReviewPaths?: readonly string[]
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
@@ -296,6 +298,7 @@ export function parseConfig(
   const deriveRootPaths = readDeriveRootPaths(declared["derive-root-paths"])
   const teardown = optionalString(declared, "teardown")
   const admission = readAdmission(declared.admission)
+  const publicationReviewPaths = readPublicationReviewPaths(declared["publication-review-paths"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
@@ -310,6 +313,7 @@ export function parseConfig(
     health: readHealth(declared.health),
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
+    ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
@@ -597,6 +601,7 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
 // instead of every check prefixing its own `run:` with the same install.
 const TOP_KEYS = [
   "admission",
+  "publication-review-paths",
   "archive-after",
   "checks",
   "derive",
@@ -613,6 +618,28 @@ const TOP_KEYS = [
   "revert-guard",
   "train",
 ] as const
+
+function readPublicationReviewPaths(value: unknown): QueueConfig["publicationReviewPaths"] {
+  if (value === undefined) return undefined
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every(
+      (path: unknown): path is string =>
+        typeof path === "string" &&
+        path !== "" &&
+        path === path.trim() &&
+        !path.startsWith("/") &&
+        !path.startsWith("!") &&
+        !path.includes("\\") &&
+        !path.includes("\0") &&
+        path.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
+    )
+  ) {
+    throw new Error(".yrd.yml publication-review-paths: expected a non-empty list of root-relative glob patterns")
+  }
+  return [...new Set(value)]
+}
 
 function readAdmission(value: unknown): QueueConfig["admission"] {
   if (value === undefined) return undefined

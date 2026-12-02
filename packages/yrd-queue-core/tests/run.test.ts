@@ -323,21 +323,108 @@ async function checkRunning(w: World): Promise<void> {
   throw new Error(`the check never started: ${w.startedLog} was never written`)
 }
 
-async function submitCommit(w: World, branch: string, file: string): Promise<string> {
+async function authorCommit(w: World, branch: string, file: string): Promise<string> {
   await w.git(["checkout", "--quiet", "-b", branch, "main"])
   writeFileSync(join(w.work, file), `${file}\n`)
   await w.git(["add", file])
   await w.git(["commit", "--quiet", "-m", file])
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   await w.git(["checkout", "--quiet", "main"])
+  return head
+}
+
+async function submitCommit(w: World, branch: string, file: string, ctoVerdict?: string): Promise<string> {
+  const head = await authorCommit(w, branch, file)
   await submit(w.git, "origin", {
     branch,
+    ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
     submitter: "@dev/2",
     target: { branch: "main", remote: "origin" },
     issue: "@i/10-yrd/1",
   })
   return head
 }
+
+/** @failure #40044: a scoped opening reaches target publication without its current exact-head review.
+ * @level l3 @consumer Dev queue publication and the author of a protected change.
+ */
+it.each([
+  { case: "exact GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
+  { case: "NO-GO", file: "protected.txt", receipt: true, refusal: "CTO NO-GO", reads: 1, merges: false },
+  {
+    case: "stale head",
+    file: "protected.txt",
+    receipt: true,
+    refusal: "stale submitted head",
+    reads: 1,
+    merges: false,
+  },
+  { case: "no flag", file: "protected.txt", receipt: false, refusal: "--cto-verdict", reads: 0, merges: false },
+  { case: "unrelated path", file: "ordinary.txt", receipt: false, refusal: undefined, reads: 0, merges: true },
+])("applies CTO publication review with $case", async (scenario) => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branch = "task/cto-publication-review"
+  const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
+  const head = await authorCommit(w, branch, scenario.file)
+  let stdout = ""
+  let stderr = ""
+  const exit = await runYrdProcess(
+    [
+      "bun",
+      "yrd",
+      "--workdir",
+      w.workdir,
+      "submit",
+      branch,
+      "--submitter",
+      "@dev/2",
+      "--issue",
+      "@i/10-yrd/1",
+      ...(scenario.receipt ? ["--cto-verdict", verdict] : []),
+      "--json",
+    ],
+    {
+      cwd: w.work,
+      color: false,
+      localBranchProtections: null,
+      stdout: (line) => void (stdout += line),
+      stderr: (line) => void (stderr += line),
+    },
+  )
+  expect(exit, stderr).toBe(0)
+  const receipt = JSON.parse(stdout) as { head: string; ctoVerdict?: string }
+  expect(receipt.head).toBe(head)
+  expect(receipt.ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
+  expect((await readStatus(store, "main", branch)).ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
+  const readPublicationVerdict = vi.fn(
+    async (_id: string, _head: string): Promise<{ kind: "go" } | { kind: "refuse"; reason: string }> =>
+      scenario.refusal === undefined ? { kind: "go" } : { kind: "refuse", reason: scenario.refusal },
+  )
+  const outcome = await queueRun({
+    ...(await w.options({})),
+    checks: [],
+    noCheck: scenario.case === "NO-GO",
+    notify: undefined,
+    publicationReviewPaths: ["protected.txt"],
+    readPublicationVerdict,
+  })
+  expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
+  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head)
+  if (scenario.merges) {
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [branch], failed: [] })
+    expect(await remoteTarget(w)).not.toBe(w.target)
+  } else {
+    expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
+    expect(await remoteTarget(w)).toBe(w.target)
+    expect(await readStatus(store, "main", branch)).toMatchObject({
+      status: "failed",
+      reason: expect.stringContaining(`@gate/yrd-cto-verdict protected.txt`),
+    })
+    expect((await readStatus(store, "main", branch)).reason).toContain(scenario.refusal)
+  }
+})
 
 /** @failure Local retirement loses protected work or deletes before remote custody.
  * @level l2 @consumer merge cleanup and explicit post-close issue drop
@@ -1801,8 +1888,9 @@ async function mergingUnderRound(
   store: ReturnType<typeof createEventStore>,
   branch: string,
   pid: number,
+  ctoVerdict?: string,
 ): Promise<Readonly<{ run: string; head: string; journal: string }>> {
-  const head = await submitCommit(w, branch, `${branch.replace("/", "-")}.txt`)
+  const head = await submitCommit(w, branch, `${branch.replace("/", "-")}.txt`, ctoVerdict)
   const queued = await readStatus(store, "main", branch)
   if (queued.tip === undefined) throw new Error("submitted event has no tip")
   const run = openLog(join(w.workdir, "logs"))
@@ -1836,6 +1924,31 @@ async function mergingUnderRound(
   })
   return { run: run.id, head, journal: run.path }
 }
+
+/** @failure A recovered merging marker publishes a protected change after its GO is revoked.
+ * @level l3 @consumer the recovering Yrd publication round.
+ */
+it("applies CTO publication review after recovery of an interrupted merging marker", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branch = "task/cto-recovery"
+  const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
+  const interrupted = await mergingUnderRound(w, store, branch, exitedPid(), verdict)
+  expect((await readStatus(store, "main", branch)).status).toBe("merging")
+  const readPublicationVerdict = vi.fn(async () => ({ kind: "refuse", reason: "later CTO NO-GO" }) as const)
+  const outcome = await queueRun({
+    ...(await w.options({})),
+    checks: [],
+    notify: undefined,
+    publicationReviewPaths: ["task-cto-recovery.txt"],
+    readPublicationVerdict,
+  })
+  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head)
+  expect(await remoteTarget(w)).toBe(w.target)
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
+  expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")
+})
 
 /** @failure A merging change whose round is alive is settled out from under that round.
  * @level l3 @consumer queue operator and the round still merging
