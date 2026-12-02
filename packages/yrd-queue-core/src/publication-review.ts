@@ -8,7 +8,57 @@ type ReviewInput = Readonly<{
   receipt: string | undefined
 }>
 
-type PublicationReview = { kind: "go"; receipt: string; journalPath: string } | { kind: "refuse"; reason: string }
+type PublicationReview =
+  | { kind: "go"; receipt: string; journalPath: string; approvedHead: string }
+  | { kind: "refuse"; reason: string }
+
+type ProveEquivalent = Parameters<NonNullable<QueueRunOptions["readPublicationVerdict"]>>[2]
+
+const localObjects = ["--no-lazy-fetch", "--no-replace-objects"] as const
+const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
+
+async function readCommitIdentity(git: Git, head: string): Promise<{ tree: string; parents: string[] } | undefined> {
+  if (!oid.test(head)) throw new Error(`invalid full commit ID ${head}`)
+  const raw = await git([...localObjects, "cat-file", "--batch"], `${head}\n`)
+  const [metadata, ...headers] = (raw.split("\n\n", 1)[0] ?? "").split("\n")
+  const [object, kind] = (metadata ?? "").split(" ")
+  if (object !== head || kind !== "commit") return undefined
+  const trees = headers.filter((line) => line.startsWith("tree ")).map((line) => line.slice(5))
+  const parents = headers.filter((line) => line.startsWith("parent ")).map((line) => line.slice(7))
+  const [tree] = trees
+  if (tree === undefined || trees.length !== 1 || [tree, ...parents].some((hash) => !oid.test(hash))) {
+    throw new Error(`could not read the stored tree and parents for commit ${head}`)
+  }
+  return { tree, parents }
+}
+
+function proveCommitEquivalence(git: Git, submitted: string): ProveEquivalent {
+  let submittedIdentity: ReturnType<typeof readCommitIdentity> | undefined
+  return async (name) => {
+    if (!/^[0-9a-f]{12,64}$/u.test(name)) return { kind: "refuse", reason: `invalid commit name ${name}` }
+    const matches = (await git([...localObjects, "rev-parse", `--disambiguate=${name}`]))
+      .trim()
+      .split(/\s+/u)
+      .filter(Boolean)
+    const [head] = matches
+    if (head === undefined) return { kind: "refuse", reason: `commit ${name} is unavailable in the queue repository` }
+    if (matches.length !== 1) {
+      return { kind: "refuse", reason: `commit prefix ${name} is ambiguous in the queue repository` }
+    }
+    const approved = await readCommitIdentity(git, head)
+    if (approved === undefined) return { kind: "refuse", reason: `object ${name} does not resolve to a commit` }
+    const candidate = await (submittedIdentity ??= readCommitIdentity(git, submitted))
+    if (candidate === undefined) return { kind: "refuse", reason: `submitted commit ${submitted} is unavailable` }
+    if (approved.tree !== candidate.tree) return { kind: "refuse", reason: `commit ${head} has a different tree` }
+    if (
+      approved.parents.length !== candidate.parents.length ||
+      approved.parents.some((parent, index) => parent !== candidate.parents[index])
+    ) {
+      return { kind: "refuse", reason: `commit ${head} has a different ordered parent list` }
+    }
+    return { kind: "equivalent", head }
+  }
+}
 
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
@@ -32,13 +82,17 @@ export async function reviewPublication(
     if (change.receipt === undefined) {
       return {
         kind: "refuse",
-        reason: `${match} requires an exact-head CTO GO; submit with --cto-verdict <message-id>`,
+        reason: `${match} requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>`,
       }
     }
     if (options.readPublicationVerdict === undefined) {
       return { kind: "refuse", reason: `${match}: the local Tribe verdict reader is unavailable` }
     }
-    const verdict = await options.readPublicationVerdict(change.receipt, change.head)
+    const verdict = await options.readPublicationVerdict(
+      change.receipt,
+      change.head,
+      proveCommitEquivalence(git, change.head),
+    )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     return { ...verdict, receipt: change.receipt }
   } catch (error) {

@@ -1966,12 +1966,16 @@ export async function eventQueueRun(
       return result(1, observedMerged, failed)
     }
     if (review?.kind === "go") {
+      const equivalence =
+        review.approvedHead === head ? "" : `; approved ${review.approvedHead} ≡ submitted ${head} (tree, parents)`
       log.write({
         kind: "observation",
         subject: "publication-cto-verdict",
         branch,
         head,
-        reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}`,
+        approvedHead: review.approvedHead,
+        verdictId: review.receipt,
+        reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
       })
     }
     const stopRejectedMerge = async (

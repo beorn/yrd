@@ -73,6 +73,7 @@ import { appendChangeEvent, appendPublishedMerge, QUEUE_RUN_WRITER, readChangeEv
 import { eventNoticeOwed } from "../src/event-run.ts"
 import { settledBaseCommit } from "../src/settled-base.ts"
 import { prepareWorktree, SetupFailed } from "../src/worktree.ts"
+import { reviewPublication } from "../src/publication-review.ts"
 import { gitSuperBin } from "../../../tests/support/git-super-bin.ts"
 import { runYrdProcess } from "../../yrd-cli/src/cli.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
@@ -350,6 +351,8 @@ async function submitCommit(w: World, branch: string, file: string, ctoVerdict?:
  */
 it.each([
   { case: "exact GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
+  { case: "equivalent GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
+  { case: "changed tree", file: "protected.txt", receipt: true, refusal: "different tree", reads: 1, merges: false },
   { case: "NO-GO", file: "protected.txt", receipt: true, refusal: "CTO NO-GO", reads: 1, merges: false },
   {
     case: "stale head",
@@ -399,12 +402,22 @@ it.each([
   expect(receipt.ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
   expect((await readStatus(store, "main", branch)).ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
   const journalPath = join(w.workdir, "tribe.db")
-  const readPublicationVerdict = vi.fn(
-    async (
-      _id: string,
-      _head: string,
-    ): Promise<{ kind: "go"; journalPath: string } | { kind: "refuse"; reason: string }> =>
-      scenario.refusal === undefined ? { kind: "go", journalPath } : { kind: "refuse", reason: scenario.refusal },
+  const proveCarrier = scenario.case === "equivalent GO" || scenario.case === "changed tree"
+  const treeish = scenario.case === "changed tree" ? w.target : head
+  const approvedHead = proveCarrier
+    ? (await w.git(["commit-tree", `${treeish}^{tree}`, "-p", w.target, "-m", "original approved carrier"])).trim()
+    : head
+  const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(
+    async (_id, _head, proveEquivalent) => {
+      if (proveCarrier) {
+        const proof = await proveEquivalent(approvedHead.slice(0, 12))
+        if (proof.kind === "refuse") return proof
+        return { kind: "go", journalPath, approvedHead: proof.head }
+      }
+      return scenario.refusal === undefined
+        ? { kind: "go", journalPath, approvedHead }
+        : { kind: "refuse", reason: scenario.refusal }
+    },
   )
   const outcome = await queueRun({
     ...(await w.options({})),
@@ -415,16 +428,21 @@ it.each([
     readPublicationVerdict,
   })
   expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
-  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head)
+  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function))
   const records = logRecords(outcome)
   const proof = records.findIndex((record) => record.subject === "publication-cto-verdict")
-  if (scenario.case === "exact GO") {
+  if (scenario.case === "exact GO" || scenario.case === "equivalent GO") {
     expect(records[proof]).toMatchObject({
       kind: "observation",
       branch,
       head,
+      approvedHead,
+      verdictId: verdict,
       reason: expect.stringContaining(`verified CTO verdict ${verdict} from ${journalPath}`),
     })
+    if (proveCarrier) {
+      expect(records[proof]?.reason).toContain(`approved ${approvedHead} ≡ submitted ${head} (tree, parents)`)
+    }
     expect(proof).toBeLessThan(records.findIndex((record) => record.kind === "merge"))
   } else {
     expect(proof).toBe(-1)
@@ -441,6 +459,38 @@ it.each([
     })
     expect((await readStatus(store, "main", branch)).reason).toContain(scenario.refusal)
   }
+})
+
+/** @failure Commit equivalence treats reordered parents or an ambiguous abbreviated name as approved.
+ * @level l2 @consumer The protected publication decision on the queue's Git objects.
+ */
+it.each(["reordered parents", "ambiguous prefix"] as const)("refuses a carrier with %s", async (scenario) => {
+  const w = await world()
+  const content = await authorCommit(w, "task/carrier-content", "protected.txt")
+  const otherParent = (await w.git(["commit-tree", `${w.target}^{tree}`, "-p", w.target, "-m", "other parent"])).trim()
+  const tree = `${content}^{tree}`
+  const head = (await w.git(["commit-tree", tree, "-p", w.target, "-p", otherParent, "-m", "submitted"])).trim()
+  const approved = (await w.git(["commit-tree", tree, "-p", otherParent, "-p", w.target, "-m", "approved"])).trim()
+  const name = approved.slice(0, 12)
+  const git: Git = (args, input) =>
+    scenario === "ambiguous prefix" && args.includes(`--disambiguate=${name}`)
+      ? Promise.resolve(`${approved}\n${head}\n`)
+      : w.git(args, input)
+  const decision = await reviewPublication(
+    git,
+    {
+      publicationReviewPaths: ["protected.txt"],
+      readPublicationVerdict: async (_receipt, _head, proveEquivalent) => {
+        const proof = await proveEquivalent(name)
+        return proof.kind === "refuse" ? proof : { kind: "go", journalPath: "test-journal", approvedHead: proof.head }
+      },
+    },
+    { head, candidate: head, targetParent: w.target, receipt: "verified-test-verdict" },
+  )
+  expect(decision).toMatchObject({
+    kind: "refuse",
+    reason: expect.stringContaining(scenario === "ambiguous prefix" ? "is ambiguous" : "different ordered parent list"),
+  })
 })
 
 /** @failure Local retirement loses protected work or deletes before remote custody.
@@ -1953,7 +2003,10 @@ it("applies CTO publication review after recovery of an interrupted merging mark
   const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
   const interrupted = await mergingUnderRound(w, store, branch, exitedPid(), verdict)
   expect((await readStatus(store, "main", branch)).status).toBe("merging")
-  const readPublicationVerdict = vi.fn(async () => ({ kind: "refuse", reason: "later CTO NO-GO" }) as const)
+  const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(async () => ({
+    kind: "refuse",
+    reason: "later CTO NO-GO",
+  }))
   const outcome = await queueRun({
     ...(await w.options({})),
     checks: [],
@@ -1961,7 +2014,7 @@ it("applies CTO publication review after recovery of an interrupted merging mark
     publicationReviewPaths: ["task-cto-recovery.txt"],
     readPublicationVerdict,
   })
-  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head)
+  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function))
   expect(await remoteTarget(w)).toBe(w.target)
   expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
   expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")
