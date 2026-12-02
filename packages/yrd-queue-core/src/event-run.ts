@@ -3604,6 +3604,14 @@ export async function eventQueueRun(
     submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
   ): Promise<QueueRunOutcome> => {
     let landedTarget = target
+    const finishSerial = (outcome: QueueRunOutcome, index: number): QueueRunOutcome => {
+      const suffix = prefix.slice(index + 1).map(({ selectedChange }) => selectedChange.branch)
+      return {
+        ...outcome,
+        target: outcome.target === target ? landedTarget : outcome.target,
+        deferred: [...new Set([...outcome.deferred, ...suffix])],
+      }
+    }
     for (const [index, prepared] of prefix.entries()) {
       const { selectedChange, tip } = prepared
       const sameBase = prepared.base === landedTarget
@@ -3612,7 +3620,7 @@ export async function eventQueueRun(
         ? prepared
         : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial-recheck")
       if (candidate === undefined) continue
-      if ("exitCode" in candidate) return candidate
+      if ("exitCode" in candidate) return finishSerial(candidate, index)
       const judged = await judgePreparedChange(candidate, {
         ...(submitted === undefined ? {} : { phase: "merge" }),
         ...(sameBase ? {} : { logPrefix: "serial-recheck-" }),
@@ -3628,7 +3636,7 @@ export async function eventQueueRun(
         }
         continue
       }
-      if ("exitCode" in judged) return judged
+      if ("exitCode" in judged) return finishSerial(judged, index)
       if ("combinedCheckFailure" in judged) throw new Error(judged.combinedCheckFailure)
       const landed = await land(
         submitted === undefined
@@ -3639,10 +3647,9 @@ export async function eventQueueRun(
             },
       )
       if (!landed?.merged.includes(selectedChange.branch)) {
-        const suffix = prefix.slice(index + 1).map(({ selectedChange }) => selectedChange.branch)
         const outcome =
           landed ?? result(0, observedMerged, failed, [], [selectedChange.branch], undefined, landedTarget)
-        return { ...outcome, deferred: [...new Set([...outcome.deferred, ...suffix])] }
+        return finishSerial(outcome, index)
       }
       observedMerged.push(selectedChange.branch)
       landedTarget = landed.target
