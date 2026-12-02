@@ -28,6 +28,7 @@ import * as gitomic from "gitomic"
 import { openEvents } from "gitomic/events"
 import type { RefUpdate } from "gitomic"
 import { gitEnvironment } from "../src/git.ts"
+import { readCheckTrailer } from "../src/check.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
@@ -3715,6 +3716,77 @@ it.each([0, 2])(
   },
   60_000,
 )
+
+it("retains the broader batch check scope during serial fallback", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const service = "task/train-service"
+  const web = "task/train-web"
+  await submitCommit(w, service, "service.txt")
+  await submitCommit(w, web, "web.txt")
+  const options = await w.options({})
+  const outcome = await queueRun({
+    ...options,
+    train: 4,
+    checks: [
+      {
+        name: "scoped",
+        on: ["merge"],
+        run: `if test "$YRD_BASE_SHA" = '${w.target}' && test -f service.txt && test -f web.txt; then exit 1; fi`,
+      },
+    ],
+  })
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [service], failed: [web] })
+  expect((await readStatus(store, "main", web)).reason).toContain("scoped failed")
+  expect((await w.git(["ls-tree", "--name-only", outcome.target, "web.txt"])).trim()).toBe("")
+})
+
+it("retains each submit check and shares only the batch merge check", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const outcome = await queueRun({ ...(await w.options({ on: ["submit", "merge"] })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(3)
+  const submitLogs = new Set<string>()
+  const mergeLogs = new Set<string>()
+  for (const branch of branches) {
+    const change = await readStatus(store, "main", branch)
+    const events = await readChangeEvents(store, "main", branch, change.tip!)
+    const receipt = events.find((event) => event.type === "merging")
+    const checks = receipt?.props.filter(([name]) => name === "Check").map(([, value]) => readCheckTrailer(value))
+    expect(checks).toMatchObject([
+      { phase: "submit", result: "pass", log: expect.any(String) },
+      { phase: "merge", result: "pass", log: expect.any(String) },
+    ])
+    submitLogs.add(checks![0]!.log!)
+    mergeLogs.add(checks![1]!.log!)
+  }
+  expect(submitLogs.size).toBe(2)
+  expect(mergeLogs.size).toBe(1)
+})
+
+it("lands the earlier checked prefix before a later submit check stops the line", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/train-first"
+  const stuck = "task/train-stuck"
+  const last = "task/train-last"
+  await submitCommit(w, first, "first.txt")
+  await submitCommit(w, stuck, "one.txt")
+  await submitCommit(w, last, "last.txt")
+  const outcome = await queueRun({ ...(await w.options({ exit: 2, on: ["submit", "merge"] })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 2, merged: [first], stuck: [stuck], deferred: [last] })
+  expect((await readStatus(store, "main", first)).status).toBe("merged")
+  expect((await readStatus(store, "main", stuck)).status).toBe("stuck")
+  expect((await readStatus(store, "main", last)).status).toBe("checking")
+  const stopped = await readEventOps(store, w.git, "main", outcome.target)
+  expect(stopped.stop).toMatchObject({ cause: "stuck", change: { branch: stuck } })
+}, 60_000)
 
 it("keeps an intervening root commit and rechecks the entire unlanded batch", async () => {
   const w = await world()

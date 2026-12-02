@@ -2479,6 +2479,13 @@ export async function eventQueueRun(
     singletonReason?: string
   }>
   type CombinedCheckFailure = Readonly<{ combinedCheckFailure: string }>
+  type CheckPhase = "submit" | "merge"
+  type PreparedChecks = Readonly<{
+    phase?: CheckPhase
+    mergeBase?: string
+    logPrefix?: string
+    combined?: true
+  }>
   type PassingChange = Readonly<{
     selectedChange: SelectedChange
     candidate: string
@@ -2488,8 +2495,17 @@ export async function eventQueueRun(
   }>
   const passing: PassingChange[] = []
   const pendingStop: { write?: () => Promise<void> } = {}
+  let earlierBatchCandidates = false
+  const judgeWithEarlierBatch = async <T>(hasEarlier: boolean, judge: () => Promise<T>): Promise<T> => {
+    earlierBatchCandidates = hasEarlier
+    try {
+      return await judge()
+    } finally {
+      earlierBatchCandidates = false
+    }
+  }
   const writeJudgementStuckStop = async (...args: Parameters<typeof writeStuckStop>): Promise<void> => {
-    if (passing.length === 0) await writeStuckStop(...args)
+    if (passing.length === 0 && !earlierBatchCandidates) await writeStuckStop(...args)
     // The stopped change already has its own durable ending. Recording its
     // line stop after publication lets the earlier passing prefix finish under
     // the same queue lease, and still lets a competing operator stop win.
@@ -2768,7 +2784,7 @@ export async function eventQueueRun(
   }
   const judgePreparedChange = async (
     { selectedChange, candidate, tip, base, raises }: PreparedChange,
-    mode: "serial" | "serial-recheck" | "submit" | "merge" | "combined" = "serial",
+    scope: PreparedChecks = {},
   ): Promise<PassingChange | QueueRunOutcome | CombinedCheckFailure | undefined> => {
     const { branch, commit: head } = selectedChange
     try {
@@ -2901,16 +2917,13 @@ export async function eventQueueRun(
       // then the round's whole work, and skipping it would quietly make the
       // declaration inert rather than merely cheap.
       const setupIsTheOnlyWork = options.setup !== undefined && options.checks.length === 0
-      const phases =
-        mode === "serial" || mode === "serial-recheck"
-          ? (["submit", "merge"] as const)
-          : ([mode === "submit" ? "submit" : "merge"] as const)
-      const attemptDir = (attempt: number): string =>
-        `${mode === "combined" || mode === "serial-recheck" ? `${mode}-` : ""}attempt-${String(attempt)}`
+      const phases: readonly CheckPhase[] = scope.phase === undefined ? ["submit", "merge"] : [scope.phase]
+      const attemptDir = (attempt: number): string => `${scope.logPrefix ?? ""}attempt-${String(attempt)}`
       for (let attempt = 1; attempt <= 1 + TRANSPORT_RETRY_LIMIT; attempt++) {
         const startOfAttempt = results.length
         skippedByOverride = new Set()
         for (const phase of phases) {
+          const checkBase = phase === "merge" ? (scope.mergeBase ?? base) : base
           if (options.noCheck === true) {
             continue
           }
@@ -2961,7 +2974,7 @@ export async function eventQueueRun(
               pool.borrow({
                 role: "candidate",
                 commit: candidate,
-                targetSha: base,
+                targetSha: checkBase,
                 note: (cause) => log.write({ kind: "warning", branch, head, reason: cause }),
                 ...(options.setup === undefined ? {} : { setup: { run: options.setup, logDir, tmpdir } }),
                 starting: ({ log: path, start }) => recordProgramStart({ log }, { ...setupAbout, start, log: path }),
@@ -2971,7 +2984,7 @@ export async function eventQueueRun(
             )
           } catch (error) {
             if (!(error instanceof SetupFailed)) throw error
-            if (mode === "combined") return { combinedCheckFailure: error.message }
+            if (scope.combined === true) return { combinedCheckFailure: error.message }
             setupDecision = await attributeCandidateSetup(error, phase, attempt, tmpdir)
             break
           }
@@ -3004,7 +3017,7 @@ export async function eventQueueRun(
                     queueRun: true,
                     git,
                     repo: options.repo,
-                    targetSha: base,
+                    targetSha: checkBase,
                     tree: worktree.tree,
                     spec: check,
                     branch,
@@ -3024,13 +3037,13 @@ export async function eventQueueRun(
                   })
                 } catch (error) {
                   if (!(error instanceof ProgramSubjectSetupFailed)) throw error
-                  if (mode === "combined") return { combinedCheckFailure: error.message }
+                  if (scope.combined === true) return { combinedCheckFailure: error.message }
                   setupDecision = await attributeCandidateSetup(error.setup, phase, attempt, tmpdir, check.name)
                   break
                 }
               } else {
                 await restoreScripts(
-                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
+                  { git, targetSha: checkBase, process: options.process, selection: options.selection, gitOptions },
                   check,
                   worktree.path,
                 )
@@ -3142,7 +3155,7 @@ export async function eventQueueRun(
       }
       const stopped = decisionResults.find(({ run }) => run.result !== "pass")
       const stoppedCheck = stopped?.run
-      if (mode === "combined" && stoppedCheck !== undefined) {
+      if (scope.combined === true && stoppedCheck !== undefined) {
         return {
           combinedCheckFailure: `${stoppedCheck.name}: ${stoppedCheck.why ?? stoppedCheck.result} (${stoppedCheck.log})`,
         }
@@ -3188,7 +3201,7 @@ export async function eventQueueRun(
       }
       const evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string } = {
         checks: attemptedRetry && stoppedCheck?.result === "stuck" ? results : decisionResults,
-        base,
+        base: stopped?.phase === "submit" ? base : (scope.mergeBase ?? base),
         config: options.configBlob,
         commit: candidate,
         run: log.id,
@@ -3541,6 +3554,7 @@ export async function eventQueueRun(
   const judgeSerialPrefix = async (
     prefix: readonly PreparedChange[],
     submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
+    failedBatchBase?: string,
   ): Promise<QueueRunOutcome> => {
     let landedTarget = target
     for (const [index, prepared] of prefix.entries()) {
@@ -3552,10 +3566,11 @@ export async function eventQueueRun(
         : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial-recheck")
       if (candidate === undefined) continue
       if ("exitCode" in candidate) return candidate
-      const judged = await judgePreparedChange(
-        candidate,
-        submitted === undefined ? (sameBase ? "serial" : "serial-recheck") : "merge",
-      )
+      const judged = await judgePreparedChange(candidate, {
+        ...(submitted === undefined ? {} : { phase: "merge" }),
+        ...(sameBase ? {} : { logPrefix: "serial-recheck-" }),
+        ...(failedBatchBase === undefined ? {} : { mergeBase: failedBatchBase }),
+      })
       if (judged === undefined) continue
       if ("exitCode" in judged) return judged
       if ("combinedCheckFailure" in judged) throw new Error(judged.combinedCheckFailure)
@@ -3578,6 +3593,25 @@ export async function eventQueueRun(
     }
     return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, landedTarget)
   }
+  const finishBeforeBatchStop = async (
+    prefix: readonly PreparedChange[],
+    submissions: ReadonlyMap<string, readonly EventCheck[]>,
+    terminal: QueueRunOutcome | undefined,
+  ): Promise<QueueRunOutcome> => {
+    if (terminal !== undefined && pendingStop.write === undefined) return terminal
+    const earlier = await judgeSerialPrefix(prefix, submissions)
+    await pendingStop.write?.()
+    if (terminal === undefined) return earlier
+    return result(
+      terminal.exitCode,
+      observedMerged,
+      failed,
+      [...earlier.stuck, ...terminal.stuck],
+      [...earlier.deferred, ...terminal.deferred],
+      terminal.stopped ?? earlier.stopped,
+      earlier.target,
+    )
+  }
   if (slots.length > 1 && trainWidth !== undefined) {
     const prepared: PreparedChange[] = []
     const childChanges: PreparedChange[] = []
@@ -3595,11 +3629,10 @@ export async function eventQueueRun(
         deferSuffix(branch, slots.slice(index), "submitted head is contained by the unpublished predecessor")
         break
       }
-      const current = await prepareChange(slot, base, "batch")
+      const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
       if (current === undefined || "exitCode" in current) {
         deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
-        if (current !== undefined) return current
-        return judgeSerialPrefix(prepared, new Map())
+        return finishBeforeBatchStop(prepared, new Map(), current)
       }
       if (current.singletonReason !== undefined) {
         log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
@@ -3615,20 +3648,24 @@ export async function eventQueueRun(
     if (last !== undefined) {
       if (prepared.length === 1) return judgeSerialPrefix(prepared, new Map())
       for (const [index, member] of prepared.entries()) {
-        const checked = await judgePreparedChange(member, "submit")
+        const checked = await judgeWithEarlierBatch(index > 0, () => judgePreparedChange(member, { phase: "submit" }))
         if (checked === undefined || "exitCode" in checked) {
           deferSuffix(
             member.selectedChange.branch,
             prepared.slice(index + 1).map((row) => row.selectedChange),
             "submit judgement ended the batch",
           )
-          if (checked !== undefined) return checked
-          return judgeSerialPrefix(prepared.slice(0, index), submissions)
+          return finishBeforeBatchStop(prepared.slice(0, index), submissions, checked)
         }
         if ("combinedCheckFailure" in checked) throw new Error(checked.combinedCheckFailure)
         submissions.set(member.selectedChange.branch, checked.evidence.checks)
       }
-      const combined = await judgePreparedChange({ ...last, base: target }, "combined")
+      const combined = await judgePreparedChange(last, {
+        phase: "merge",
+        mergeBase: target,
+        logPrefix: "combined-",
+        combined: true,
+      })
       if (combined === undefined || "exitCode" in combined) {
         return (
           combined ??
@@ -3651,7 +3688,8 @@ export async function eventQueueRun(
           candidate: last.candidate,
           reason: combined.combinedCheckFailure,
         })
-        return judgeSerialPrefix(prepared, submissions)
+        // Judge serial prefixes from the same scope that exposed the combined failure.
+        return judgeSerialPrefix(prepared, submissions, target)
       }
       for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
         const { branch, commit: head } = selectedChange
@@ -3702,6 +3740,17 @@ export async function eventQueueRun(
         config: options.configBlob,
       }))
       const { branch, commit: head } = last.selectedChange
+      const ranMergeChecks = combined.evidence.checks.some(({ run }) =>
+        options.checks.some((check) => check.name === run.name && check.run !== "true"),
+      )
+      const batchReason = [
+        ranMergeChecks
+          ? `combined merge checks passed at ${last.candidate} from ${target}`
+          : `combined tip ${last.candidate} from ${target} with no merge checks run`,
+        combined.reason,
+      ]
+        .filter(Boolean)
+        .join("; ")
       type BatchPublication = Awaited<ReturnType<typeof publishedBatchDecision>>
       let staged: BatchPublication | undefined
       const readBackBatch = async (expected: BatchPublication): Promise<BatchPublication | undefined> => {
@@ -3736,6 +3785,7 @@ export async function eventQueueRun(
                     checkedTip: last.candidate,
                     queueTip,
                     run: log.id,
+                    reason: batchReason,
                   },
                   (value) => {
                     staged = value

@@ -2845,6 +2845,7 @@ export async function publishedBatchDecision(
     checkedTip: Oid
     queueTip: Oid
     run: string
+    reason: string
     opsFences?: readonly RefUpdate[]
   }>,
   onPrepared?: (publication: Readonly<{ events: readonly Oid[]; queueTip: Oid }>) => void,
@@ -2858,7 +2859,7 @@ export async function publishedBatchDecision(
   const git = gitIn(store.repo, undefined, store.selection)
   const updates: RefUpdate[] = [...(request.opsFences ?? [])]
   const merges: { branch: string; merged: Oid; commit: Oid; at: Date }[] = []
-  const reason = `combined merge checks passed at ${request.checkedTip} from ${request.targetExpect}`
+  const { reason } = request
   let base = request.targetExpect
   for (const member of members) {
     const { branch, head, candidate, checkedTip, checks, config } = member
