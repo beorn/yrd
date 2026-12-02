@@ -3666,48 +3666,53 @@ it("checks the combined tip once and lands all four distinct merges atomically",
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 })
 
-/** @failure #39636: judgement after a failed slot can use a base that never lands.
- * @level l3 — real check receipt, change refs and next-round composition
- * @consumer the failed submitter and the waiting changes behind it
- */
-it.each([0, 2])("lands exactly the passing prefix before failure at slot %i", async (failedSlot) => {
-  const w = await world()
-  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
-  await createWorldEventQueue(w)
-  const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
-  for (const [index, branch] of branches.entries()) {
-    await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
-  }
-  const failedBranch = branches[failedSlot]!
-  const prefix = branches.slice(0, failedSlot)
-  const suffix = branches.slice(failedSlot + 1)
+it.each([0, 2])(
+  "a red combined check falls back to serial and names the failure at slot %i",
+  async (failedSlot) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
+    for (const [index, branch] of branches.entries()) {
+      await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
+    }
+    const failedBranch = branches[failedSlot]!
+    const passingBranches = branches.filter((branch) => branch !== failedBranch)
+    const publishedTips: string[] = []
+    using _publication = beforeGitomicPublish(async (_repo, updates) => {
+      const main = updates.find(({ ref }) => ref === "refs/heads/main")
+      if (main?.oid === undefined || main.oid === null) return
+      expect(readFileSync(w.checkLog, "utf8").trim().split("\n").length).toBeGreaterThan(1)
+      expect((await w.git(["ls-tree", "--name-only", main.oid, "one.txt"])).trim()).toBe("")
+      publishedTips.push(main.oid)
+    })
 
-  const first = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
+    const outcome = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
 
-  expect(first).toMatchObject({ exitCode: 1, merged: prefix, failed: [failedBranch], stuck: [], deferred: suffix })
-  expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
-  expect(logRecords(first)).toContainEqual(
-    expect.objectContaining({
-      kind: "observation",
-      subject: "train-suffix-deferred",
-      branch: failedBranch,
-      branches: suffix,
-    }),
-  )
-  for (const branch of suffix) {
-    const change = await readStatus(store, "main", branch)
-    expect(change.status).toBe("queued")
-    expect(change.notices ?? {}).toEqual({})
-  }
-  expect(await remoteTarget(w)).toBe(first.target)
-  expect(first.target === w.target).toBe(prefix.length === 0)
-
-  const second = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
-
-  expect(second).toMatchObject({ exitCode: 0, merged: suffix, failed: [], stuck: [], deferred: [] })
-  const resumed = await readStatus(store, "main", suffix[0]!)
-  expect((await w.git(["show", "-s", "--format=%P", resumed.candidate!])).trim().split(" ")[0]).toBe(first.target)
-})
+    expect(outcome).toMatchObject({
+      exitCode: 1,
+      merged: passingBranches,
+      failed: [failedBranch],
+      stuck: [],
+      deferred: [],
+    })
+    expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "observation", subject: "combined-check-failed", base: w.target }),
+    )
+    expect(publishedTips).toHaveLength(passingBranches.length)
+    let base = w.target
+    for (const branch of passingBranches) {
+      const change = await readStatus(store, "main", branch)
+      expect(change.status).toBe("merged")
+      expect((await w.git(["show", "-s", "--format=%P", change.candidate!])).trim().split(" ")[0]).toBe(base)
+      base = change.candidate!
+    }
+    expect(await remoteTarget(w)).toBe(base)
+    expect(outcome.target).toBe(base)
+  },
+  60_000,
+)
 
 /** @failure #39636: a later slot must not replace a root update made after the first slot landed.
  * @level l3 — real atomic publication against a bare remote
