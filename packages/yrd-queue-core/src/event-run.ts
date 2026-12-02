@@ -29,6 +29,7 @@ import {
   expireQueueOverrides,
   EVENT_TRAILERS,
   listChangeHistories,
+  publishedBatchDecision,
   publishedMergeDecision,
   readChangeEvents,
   queueEventsAbove,
@@ -61,6 +62,7 @@ import {
 } from "./check.ts"
 import { InvalidQueueConfig, UnknownConfigKey, queueName, readConfig } from "./config.ts"
 import {
+  gitlinkRows,
   isAncestor,
   offTheTarget,
   readRemoteCommit,
@@ -117,7 +119,7 @@ import {
 import { changeName } from "./refs.ts"
 import { setupStuckCode, setupStuckNext, transportFaultIn } from "./setup-transport.ts"
 import { incidentTrailers, type Incident } from "./incident.ts"
-import { readRootChanges } from "./root-changes.ts"
+import { readRootChanges, type RootChanges } from "./root-changes.ts"
 import { reviewPublication } from "./publication-review.ts"
 import { mergedBy } from "./git.ts"
 import { settledBaseCommit } from "./settled-base.ts"
@@ -1130,6 +1132,45 @@ export async function eventQueueRun(
       })
     }
   }
+  const finishPublishedMerge = async ({
+    branch: mergedBranch,
+    head,
+    candidate,
+    marker,
+    ending,
+    freshNotice,
+    recovered,
+    clearTransientHold,
+  }: Readonly<{
+    branch: string
+    head: string
+    candidate: string
+    marker: string
+    ending: string
+    freshNotice?: boolean
+    recovered?: boolean
+    clearTransientHold?: boolean
+  }>): Promise<void> => {
+    const change = { branch: mergedBranch, head }
+    const ref = changesRef(queue, mergedBranch)
+    await timedStep(log, { ...change, name: "notify", phase: "merge" }, () =>
+      tell(mergedBranch, "merged", ending, undefined, freshNotice),
+    )
+    if (clearTransientHold === true) {
+      log.write({
+        kind: "observation",
+        subject: "transient-push-hold-cleared",
+        ...change,
+        ref,
+        marker,
+        reason: "held 5xx publication landed",
+      })
+    }
+    const detail = recovered === true ? { reason: "landed after unknown publication response" } : {}
+    log.write({ kind: "merge", ...change, commit: candidate, ref, marker, ...detail })
+    log.write({ kind: "change", ...change, decision: "merged", ...detail })
+    await deleteMergedBranch(mergedBranch, head)
+  }
   /**
    * The `opened` event directly above `expected` on this change's chain, when a new submission is what moved it;
    * otherwise undefined, and the caller's conflict stands. A tip moved any other way is still the loud stop.
@@ -1926,6 +1967,102 @@ export async function eventQueueRun(
       }
     }
   }
+  const stopRejectedMerge = async (
+    branch: string,
+    head: string,
+    marker: string,
+    parent: string,
+    rejection: Readonly<{ reason: string; remoteReasons: readonly string[] }>,
+  ): Promise<QueueRunOutcome> => {
+    const ref = changesRef(queue, branch)
+    const description =
+      `${branch}: remote rejected merge publication for ${ref} at ${marker}, target parent ${parent}: ` +
+      `${rejection.reason}; reasons: ${rejection.remoteReasons.join("; ")}`
+    const oneLine = description.replace(/\s+/gu, " ").trim()
+    let ended: string
+    try {
+      ended = await appendOwnedChange("rejectedMergeWrite", store, queue, branch, marker, {
+        type: "stuck",
+        at: new Date(),
+        reason: oneLine,
+      })
+    } catch (stuckError) {
+      if (stuckError instanceof Conflict) {
+        log.write({
+          kind: "discarded",
+          branch,
+          head,
+          ref,
+          marker,
+          reason: `remote rejected the merge, then a rival moved ${ref} before its stuck event: ${stuckError.message}`,
+        })
+        return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+      }
+      if (!(stuckError instanceof PublicationRejected)) throw stuckError
+      log.write({
+        kind: "warning",
+        subject: "publication-rejected-stuck-refused",
+        branch,
+        head,
+        ref,
+        marker,
+        targetParent: parent,
+        reason: `merge refusal: ${rejection.reason}; stuck event refusal: ${stuckError.message}`,
+      })
+      return result(2, observedMerged, failed, [branch])
+    }
+    try {
+      await writeStuckStop(branch, head, ended, oneLine)
+    } catch (stuckError) {
+      if (!(stuckError instanceof PublicationRejected)) throw stuckError
+      log.write({
+        kind: "warning",
+        subject: "publication-rejected-stuck-refused",
+        branch,
+        head,
+        ref,
+        marker,
+        targetParent: parent,
+        reason: `merge refusal: ${rejection.reason}; pause event refusal: ${stuckError.message}`,
+      })
+      return result(2, observedMerged, failed, [branch])
+    }
+    await tell(branch, "stuck", ended)
+    writeStuck(branch, head, {
+      code: "yrd-publication-rejected",
+      subject: oneLine,
+      via: "merge publication",
+      next: "repair the remote rejection, then resume the queue",
+      saw: rejection.remoteReasons.join("; "),
+    })
+    return result(2, observedMerged, failed, [branch])
+  }
+  const rejectMergePublication = async (
+    branch: string,
+    head: string,
+    marker: string,
+    parent: string,
+    current: Readonly<{ status: string; reason?: string }>,
+    error: PublicationRejected,
+  ): Promise<QueueRunOutcome> => {
+    const ref = changesRef(queue, branch)
+    const hit = matchTransientPush5xx([error.message, error.detail, ...error.reasons].join("\n"))
+    if (hit !== undefined) {
+      return holdTransientPublication(branch, head, marker, hit, "merge publication", current)
+    }
+    log.write({
+      kind: "warning",
+      subject: "publication-rejected",
+      branch,
+      head,
+      ref,
+      marker,
+      targetParent: parent,
+      reason: error.message,
+      remoteReasons: error.reasons,
+    })
+    return stopRejectedMerge(branch, head, marker, parent, { reason: error.message, remoteReasons: error.reasons })
+  }
   const publish = async (
     branch: string,
     head: string,
@@ -1978,78 +2115,13 @@ export async function eventQueueRun(
         reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
       })
     }
-    const stopRejectedMerge = async (
-      rejection: Readonly<{ reason: string; remoteReasons: readonly string[] }>,
-    ): Promise<QueueRunOutcome> => {
-      const description =
-        `${branch}: remote rejected merge publication for ${ref} at ${marker}, target parent ${parent}: ` +
-        `${rejection.reason}; reasons: ${rejection.remoteReasons.join("; ")}`
-      const oneLine = description.replace(/\s+/gu, " ").trim()
-      let ended: string
-      try {
-        ended = await appendOwnedChange("rejectedMergeWrite", store, queue, branch, marker, {
-          type: "stuck",
-          at: new Date(),
-          reason: oneLine,
-        })
-      } catch (stuckError) {
-        if (stuckError instanceof Conflict) {
-          log.write({
-            kind: "discarded",
-            branch,
-            head,
-            ref,
-            marker,
-            reason: `remote rejected the merge, then a rival moved ${ref} before its stuck event: ${stuckError.message}`,
-          })
-          return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
-        }
-        if (!(stuckError instanceof PublicationRejected)) throw stuckError
-        log.write({
-          kind: "warning",
-          subject: "publication-rejected-stuck-refused",
-          branch,
-          head,
-          ref,
-          marker,
-          targetParent: parent,
-          reason: `merge refusal: ${rejection.reason}; stuck event refusal: ${stuckError.message}`,
-        })
-        return result(2, observedMerged, failed, [branch])
-      }
-      try {
-        await writeStuckStop(branch, head, ended, oneLine)
-      } catch (stuckError) {
-        if (!(stuckError instanceof PublicationRejected)) throw stuckError
-        log.write({
-          kind: "warning",
-          subject: "publication-rejected-stuck-refused",
-          branch,
-          head,
-          ref,
-          marker,
-          targetParent: parent,
-          reason: `merge refusal: ${rejection.reason}; pause event refusal: ${stuckError.message}`,
-        })
-        return result(2, observedMerged, failed, [branch])
-      }
-      await tell(branch, "stuck", ended)
-      writeStuck(branch, head, {
-        code: "yrd-publication-rejected",
-        subject: oneLine,
-        via: "merge publication",
-        next: "repair the remote rejection, then resume the queue",
-        saw: rejection.remoteReasons.join("; "),
-      })
-      return result(2, observedMerged, failed, [branch])
-    }
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
     const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
       priorRejection !== undefined &&
       matchTransientPush5xx([priorRejection.reason, ...priorRejection.remoteReasons].join("\n")) === undefined
     ) {
-      return stopRejectedMerge(priorRejection)
+      return stopRejectedMerge(branch, head, marker, parent, priorRejection)
     }
     const noteTransient = (attempt: TransientPushAttempt, probeError?: string): void => {
       log.write({
@@ -2211,22 +2283,7 @@ export async function eventQueueRun(
         })
       }
       if (error instanceof PublicationRejected) {
-        const hit = matchTransientPush5xx([error.message, error.detail, ...error.reasons].join("\n"))
-        if (hit !== undefined) {
-          return holdTransientPublication(branch, head, marker, hit, "merge publication", current)
-        }
-        log.write({
-          kind: "warning",
-          subject: "publication-rejected",
-          branch,
-          head,
-          ref,
-          marker,
-          targetParent: parent,
-          reason: error.message,
-          remoteReasons: error.reasons,
-        })
-        return stopRejectedMerge({ reason: error.message, remoteReasons: error.reasons })
+        return rejectMergePublication(branch, head, marker, parent, current, error)
       }
       // Stage/write failures have no candidate event to reconcile and must
       // keep their original error. Only a publication attempt can be unknown.
@@ -2329,26 +2386,7 @@ export async function eventQueueRun(
           owned.add(mergedSha)
           publishQueueTip = preparedMerge.queueTip
           if (runNumber === undefined && preparedMerge.number !== undefined) recordRunNumber(preparedMerge.number)
-          await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
-            tell(branch, "merged", mergedSha),
-          )
-          log.write({
-            kind: "merge",
-            branch,
-            head,
-            commit: candidate,
-            ref,
-            marker,
-            reason: "landed after unknown publication response",
-          })
-          log.write({
-            kind: "change",
-            branch,
-            head,
-            decision: "merged",
-            reason: "landed after unknown publication response",
-          })
-          await deleteMergedBranch(branch, head)
+          await finishPublishedMerge({ branch, head, candidate, marker, ending: mergedSha, recovered: true })
           return result(failed.length > 0 ? 1 : 0, [...observedMerged, branch], failed, [], [], undefined, candidate)
         }
         if (successor === undefined) {
@@ -2447,37 +2485,57 @@ export async function eventQueueRun(
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [branch], undefined, movedTarget)
     }
     if (ended === undefined) throw new Error(`${changesRef(queue, branch)}: merged publication returned no event`)
-    await timedStep(log, { branch, head, name: "notify", phase: "merge" }, () =>
-      tell(branch, "merged", ended, undefined, freshInRound),
-    )
-    if (transientProbe === branch) {
-      log.write({
-        kind: "observation",
-        subject: "transient-push-hold-cleared",
-        branch,
-        head,
-        ref,
-        marker,
-        reason: "held 5xx publication landed",
-      })
-    }
-    log.write({ kind: "merge", branch, head, commit: candidate, ref: changesRef(queue, branch), marker })
-    log.write({ kind: "change", branch, head, decision: "merged" })
-    await deleteMergedBranch(branch, head)
+    await finishPublishedMerge({
+      branch,
+      head,
+      candidate,
+      marker,
+      ending: ended,
+      freshNotice: freshInRound,
+      clearTransientHold: transientProbe === branch,
+    })
     return result(failed.length > 0 ? 1 : 0, [...observedMerged, branch], failed, [], [], undefined, candidate)
   }
   type SelectedChange = (typeof line)[number]
+  type PreparedChange = Readonly<{
+    selectedChange: SelectedChange
+    candidate: string
+    verifyingTip: string
+    tip: string
+    base: string
+    raises: RootChanges["changes"]
+    singletonReason?: string
+  }>
+  type CombinedCheckFailure = Readonly<{ combinedCheckFailure: string }>
+  type CheckPhase = "submit" | "merge"
+  type PreparedChecks = Readonly<{
+    phase?: CheckPhase
+    mergeBase?: string
+    installInputsMoved?: boolean
+    logPrefix?: string
+    combined?: true
+  }>
   type PassingChange = Readonly<{
     selectedChange: SelectedChange
     candidate: string
     tip: string
     evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string }
+    installInputsMoved: boolean
     reason?: string
   }>
   const passing: PassingChange[] = []
   const pendingStop: { write?: () => Promise<void> } = {}
+  let earlierBatchCandidates = false
+  const judgeWithEarlierBatch = async <T>(hasEarlier: boolean, judge: () => Promise<T>): Promise<T> => {
+    earlierBatchCandidates = hasEarlier
+    try {
+      return await judge()
+    } finally {
+      earlierBatchCandidates = false
+    }
+  }
   const writeJudgementStuckStop = async (...args: Parameters<typeof writeStuckStop>): Promise<void> => {
-    if (passing.length === 0) await writeStuckStop(...args)
+    if (passing.length === 0 && !earlierBatchCandidates) await writeStuckStop(...args)
     // The stopped change already has its own durable ending. Recording its
     // line stop after publication lets the earlier passing prefix finish under
     // the same queue lease, and still lets a competing operator stop win.
@@ -2520,10 +2578,11 @@ export async function eventQueueRun(
     })
     return undefined
   }
-  const judgeChange = async (
+  const prepareChange = async (
     selectedChange: SelectedChange,
     base: string,
-  ): Promise<PassingChange | QueueRunOutcome | undefined> => {
+    preparation: "serial" | "serial-recheck" | "batch" = "serial",
+  ): Promise<PreparedChange | QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
     if (unconfirmed.has(branch) && selectedChange.status !== "merging") {
       log.write({ kind: "observation", subject: "branch-confirmation-pending", branch, head })
@@ -2549,7 +2608,9 @@ export async function eventQueueRun(
       return publish(branch, head, candidate, tip, selectedChange.reason)
     }
     log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
-    const path = join(options.workdir, "worktrees", log.id, branch.replaceAll("/", "_"))
+    const recheck = preparation === "serial-recheck"
+    const worktreeName = branch.replaceAll("/", "_") + (recheck ? "-serial-recheck" : "")
+    const path = join(options.workdir, "worktrees", log.id, worktreeName)
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
     try {
@@ -2564,6 +2625,7 @@ export async function eventQueueRun(
           ...(base === target ? {} : { predecessor: base }),
           head,
           path,
+          ...(preparation === "batch" ? { batchReviewPaths: options.publicationReviewPaths ?? [] } : {}),
           // The target's `derive:` regenerates what the merged gitlinks decide, inside this compose (27176); a
           // derive that fails ends the change stuck below, the queue's, never the submitter's.
           ...(options.derive === undefined
@@ -2572,7 +2634,13 @@ export async function eventQueueRun(
                 derive: {
                   run: options.derive,
                   ...(options.deriveRootPaths === undefined ? {} : { rootPaths: options.deriveRootPaths }),
-                  logDir: join(options.workdir, "checks", `${branch}@${head}`, log.id, "compose"),
+                  logDir: join(
+                    options.workdir,
+                    "checks",
+                    `${branch}@${head}`,
+                    log.id,
+                    recheck ? "serial-compose" : "compose",
+                  ),
                   tmpdir: options.tempRoot,
                 },
               }),
@@ -2636,6 +2704,17 @@ export async function eventQueueRun(
           log.write({
             kind: "observation",
             subject: "train-predecessor-refused",
+            branch,
+            head,
+            base,
+            reason: verified.verifying.detail.message,
+          })
+          return result(0, observedMerged, failed, [], [branch])
+        }
+        if (preparation === "batch" && base !== target) {
+          log.write({
+            kind: "observation",
+            subject: "batch-compose-deferred",
             branch,
             head,
             base,
@@ -2722,6 +2801,7 @@ export async function eventQueueRun(
         at: new Date(),
         commit: candidate,
       })
+      const verifyingTip = tip
       // The run that checks it, named on the event: a branch-scoped show reads only event-linked journals (28615),
       // so a check still running is found through this trailer before any ending event names the run.
       tip = await appendOwnedChange("checkingWrite", store, queue, branch, tip, {
@@ -2729,6 +2809,26 @@ export async function eventQueueRun(
         at: new Date(),
         run: log.id,
       })
+      const { singletonReason } = verified.verifying
+      return {
+        selectedChange,
+        candidate,
+        verifyingTip,
+        tip,
+        base,
+        raises,
+        ...(singletonReason === undefined ? {} : { singletonReason }),
+      }
+    } catch (error) {
+      return reconcileJudgement(error, selectedChange, tip)
+    }
+  }
+  const judgePreparedChange = async (
+    { selectedChange, candidate, tip, base, raises }: PreparedChange,
+    scope: PreparedChecks = {},
+  ): Promise<PassingChange | QueueRunOutcome | CombinedCheckFailure | undefined> => {
+    const { branch, commit: head } = selectedChange
+    try {
       const results: EventCheck[] = []
       let attemptedRetry = false
       let decisionResults: EventCheck[] = []
@@ -2853,28 +2953,24 @@ export async function eventQueueRun(
       const installInputsMoved =
         options.noCheck === true || options.setup === undefined
           ? false
-          : await installInputsChanged(git, base, candidate)
+          : (scope.installInputsMoved ?? (await installInputsChanged(git, base, candidate)))
       // A declaration that names NO check at all is the exception: its setup is
       // then the round's whole work, and skipping it would quietly make the
       // declaration inert rather than merely cheap.
       const setupIsTheOnlyWork = options.setup !== undefined && options.checks.length === 0
+      const phases: readonly CheckPhase[] = scope.phase === undefined ? ["submit", "merge"] : [scope.phase]
+      const attemptDir = (attempt: number): string => `${scope.logPrefix ?? ""}attempt-${String(attempt)}`
       for (let attempt = 1; attempt <= 1 + TRANSPORT_RETRY_LIMIT; attempt++) {
         const startOfAttempt = results.length
         skippedByOverride = new Set()
-        for (const phase of ["submit", "merge"] as const) {
+        for (const phase of phases) {
+          const checkBase = phase === "merge" ? (scope.mergeBase ?? base) : base
           if (options.noCheck === true) {
             continue
           }
           if (allDeclaredChecksOff(options)) {
             if (phase === "merge") {
-              const logDir = join(
-                options.workdir,
-                "checks",
-                `${branch}@${head}`,
-                log.id,
-                `attempt-${String(attempt)}`,
-                phase,
-              )
+              const logDir = join(options.workdir, "checks", `${branch}@${head}`, log.id, attemptDir(attempt), phase)
               const synthesized = recordSynthesizedPassResults({
                 log,
                 branch,
@@ -2910,14 +3006,7 @@ export async function eventQueueRun(
           // nothing — unless the declaration names no check at all, where the
           // setup IS the work and skipping it would make the declaration inert.
           if (checks.length === 0 && !setupIsTheOnlyWork && !installInputsMoved) continue
-          const logDir = join(
-            options.workdir,
-            "checks",
-            `${branch}@${head}`,
-            log.id,
-            `attempt-${String(attempt)}`,
-            phase,
-          )
+          const logDir = join(options.workdir, "checks", `${branch}@${head}`, log.id, attemptDir(attempt), phase)
           const tmpdir = options.tempRoot
           const setupAbout = { branch, head, name: SETUP, phase }
           let worktree
@@ -2926,7 +3015,7 @@ export async function eventQueueRun(
               pool.borrow({
                 role: "candidate",
                 commit: candidate,
-                targetSha: base,
+                targetSha: checkBase,
                 note: (cause) => log.write({ kind: "warning", branch, head, reason: cause }),
                 ...(options.setup === undefined ? {} : { setup: { run: options.setup, logDir, tmpdir } }),
                 starting: ({ log: path, start }) => recordProgramStart({ log }, { ...setupAbout, start, log: path }),
@@ -2936,6 +3025,7 @@ export async function eventQueueRun(
             )
           } catch (error) {
             if (!(error instanceof SetupFailed)) throw error
+            if (scope.combined === true) return { combinedCheckFailure: error.message }
             setupDecision = await attributeCandidateSetup(error, phase, attempt, tmpdir)
             break
           }
@@ -2968,7 +3058,7 @@ export async function eventQueueRun(
                     queueRun: true,
                     git,
                     repo: options.repo,
-                    targetSha: base,
+                    targetSha: checkBase,
                     tree: worktree.tree,
                     spec: check,
                     branch,
@@ -2988,12 +3078,13 @@ export async function eventQueueRun(
                   })
                 } catch (error) {
                   if (!(error instanceof ProgramSubjectSetupFailed)) throw error
+                  if (scope.combined === true) return { combinedCheckFailure: error.message }
                   setupDecision = await attributeCandidateSetup(error.setup, phase, attempt, tmpdir, check.name)
                   break
                 }
               } else {
                 await restoreScripts(
-                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
+                  { git, targetSha: checkBase, process: options.process, selection: options.selection, gitOptions },
                   check,
                   worktree.path,
                 )
@@ -3105,6 +3196,11 @@ export async function eventQueueRun(
       }
       const stopped = decisionResults.find(({ run }) => run.result !== "pass")
       const stoppedCheck = stopped?.run
+      if (scope.combined === true && stoppedCheck !== undefined) {
+        return {
+          combinedCheckFailure: `${stoppedCheck.name}: ${stoppedCheck.why ?? stoppedCheck.result} (${stoppedCheck.log})`,
+        }
+      }
       /**
        * #38908: a check that ran BEFORE the stopped one, in the same phase, and
        * judged it — the phase's verdict already exists, so a bound kill on top
@@ -3146,7 +3242,7 @@ export async function eventQueueRun(
       }
       const evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string } = {
         checks: attemptedRetry && stoppedCheck?.result === "stuck" ? results : decisionResults,
-        base,
+        base: stopped?.phase === "submit" ? base : (scope.mergeBase ?? base),
         config: options.configBlob,
         commit: candidate,
         run: log.id,
@@ -3450,10 +3546,29 @@ export async function eventQueueRun(
             : [`merge checks passed (${passedChecks.join(", ")}); logs: ${passedLogs.join(", ")}`]),
           ...(skippedChecks.length === 0 ? [] : [`skipped checks: ${skippedChecks.join(", ")}`]),
         ].join("; ") || undefined
-      return { selectedChange, candidate, tip, evidence, ...(checkReason === undefined ? {} : { reason: checkReason }) }
+      return {
+        selectedChange,
+        candidate,
+        tip,
+        evidence,
+        installInputsMoved,
+        ...(checkReason === undefined ? {} : { reason: checkReason }),
+      }
     } catch (error) {
       return reconcileJudgement(error, selectedChange, tip)
     }
+  }
+  const judgeChange = async (
+    selectedChange: SelectedChange,
+    base: string,
+  ): Promise<PassingChange | QueueRunOutcome | undefined> => {
+    const prepared = await prepareChange(selectedChange, base)
+    if (prepared === undefined || "exitCode" in prepared) return prepared
+    const judged = await judgePreparedChange(prepared)
+    if (judged !== undefined && "combinedCheckFailure" in judged) {
+      throw new Error(`${selectedChange.branch}: serial check returned a combined result`)
+    }
+    return judged
   }
   const land = async ({
     selectedChange,
@@ -3477,12 +3592,359 @@ export async function eventQueueRun(
     }
   }
   const trainWidth = options.only === undefined ? options.train : 1
-  const slots = trainWidth === undefined ? line : line.slice(0, trainWidth)
+  let slots = trainWidth === undefined ? line : line.slice(0, Math.min(trainWidth, 4))
   const deferSuffix = (branch: string, suffix: readonly SelectedChange[], reason: string): void => {
     if (suffix.length === 0) return
     const branches = suffix.map((change) => change.branch)
     deferredChanges.push(...branches)
     log.write({ kind: "observation", subject: "train-suffix-deferred", branch, branches, reason })
+  }
+  const judgeSerialPrefix = async (
+    prefix: readonly PreparedChange[],
+    submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
+  ): Promise<QueueRunOutcome> => {
+    let landedTarget = target
+    const finishSerial = (outcome: QueueRunOutcome, index: number): QueueRunOutcome => {
+      const suffix = prefix.slice(index + 1).map(({ selectedChange }) => selectedChange.branch)
+      return {
+        ...outcome,
+        target: outcome.target === target ? landedTarget : outcome.target,
+        deferred: [...new Set([...outcome.deferred, ...suffix])],
+      }
+    }
+    for (const [index, prepared] of prefix.entries()) {
+      const { selectedChange, tip } = prepared
+      const sameBase = prepared.base === landedTarget
+      const submitted = sameBase ? submitChecks.get(selectedChange.branch) : undefined
+      const candidate = sameBase
+        ? prepared
+        : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial-recheck")
+      if (candidate === undefined) continue
+      if ("exitCode" in candidate) return finishSerial(candidate, index)
+      const judged = await judgePreparedChange(candidate, {
+        ...(submitted === undefined ? {} : { phase: "merge" }),
+        ...(sameBase ? {} : { logPrefix: "serial-recheck-" }),
+      })
+      if (judged === undefined) {
+        if (deferredChanges.includes(selectedChange.branch)) {
+          deferSuffix(
+            selectedChange.branch,
+            prefix.slice(index + 1).map((member) => member.selectedChange),
+            "judgement deferred the earliest remaining change",
+          )
+          break
+        }
+        continue
+      }
+      if ("exitCode" in judged) return finishSerial(judged, index)
+      if ("combinedCheckFailure" in judged) throw new Error(judged.combinedCheckFailure)
+      const landed = await land(
+        submitted === undefined
+          ? judged
+          : {
+              ...judged,
+              evidence: { ...judged.evidence, checks: [...submitted, ...judged.evidence.checks] },
+            },
+      )
+      if (!landed?.merged.includes(selectedChange.branch)) {
+        const outcome =
+          landed ?? result(0, observedMerged, failed, [], [selectedChange.branch], undefined, landedTarget)
+        return finishSerial(outcome, index)
+      }
+      observedMerged.push(selectedChange.branch)
+      landedTarget = landed.target
+    }
+    return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, landedTarget)
+  }
+  const finishBeforeBatchStop = async (
+    prefix: readonly PreparedChange[],
+    submissions: ReadonlyMap<string, readonly EventCheck[]>,
+    terminal: QueueRunOutcome | undefined,
+  ): Promise<QueueRunOutcome> => {
+    if (terminal !== undefined && pendingStop.write === undefined && (terminal.stuck.length > 0 || terminal.stopped)) {
+      const branches = prefix.map(({ selectedChange }) => selectedChange.branch)
+      if (branches.length > 0) {
+        log.write({
+          kind: "observation",
+          subject: "train-prefix-deferred",
+          branches,
+          reason: terminal.stopped?.says ?? `publication of ${terminal.stuck.join(", ")} is held`,
+        })
+      }
+      return { ...terminal, deferred: [...new Set([...branches, ...terminal.deferred, ...deferredChanges])] }
+    }
+    const earlier = await judgeSerialPrefix(prefix, submissions)
+    await pendingStop.write?.()
+    if (terminal === undefined) return earlier
+    return result(
+      terminal.exitCode > earlier.exitCode ? terminal.exitCode : earlier.exitCode,
+      observedMerged,
+      failed,
+      [...earlier.stuck, ...terminal.stuck],
+      [...earlier.deferred, ...terminal.deferred],
+      terminal.stopped ?? earlier.stopped,
+      earlier.target,
+    )
+  }
+  if (slots.length > 1 && trainWidth !== undefined) {
+    const prepared: PreparedChange[] = []
+    const childChanges: PreparedChange[] = []
+    const submissions = new Map<string, EventCheck[]>()
+    let base = target
+    for (const [index, slot] of slots.entries()) {
+      const { branch, commit: head } = slot
+      const verdict = changes.get(branch)?.ctoVerdict
+      if (slot.status === "merging" || verdict !== undefined) {
+        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), "candidate needs a singleton round")
+        if (index === 0) slots = slots.slice(0, 1)
+        break
+      }
+      if (base !== target && (await isAncestor(git, head, base))) {
+        deferSuffix(branch, slots.slice(index), "submitted head is contained by the unpublished predecessor")
+        break
+      }
+      const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
+      if (current === undefined || "exitCode" in current) {
+        deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
+        return finishBeforeBatchStop(prepared, new Map(), current)
+      }
+      if (current.singletonReason !== undefined) {
+        log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
+        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), current.singletonReason)
+        if (index === 0) return judgeSerialPrefix([current], new Map())
+        break
+      }
+      prepared.push(current)
+      if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
+      base = current.candidate
+    }
+    const first = prepared[0]
+    const last = prepared.at(-1)
+    if (first !== undefined && last !== undefined) {
+      if (prepared.length === 1) return judgeSerialPrefix(prepared, new Map())
+      let installInputsMoved = false
+      for (const [index, member] of prepared.entries()) {
+        const checked = await judgeWithEarlierBatch(index > 0, () => judgePreparedChange(member, { phase: "submit" }))
+        if (checked === undefined || "exitCode" in checked) {
+          deferSuffix(
+            member.selectedChange.branch,
+            prepared.slice(index + 1).map((row) => row.selectedChange),
+            "submit judgement ended the batch",
+          )
+          return finishBeforeBatchStop(prepared.slice(0, index), submissions, checked)
+        }
+        if ("combinedCheckFailure" in checked) throw new Error(checked.combinedCheckFailure)
+        submissions.set(member.selectedChange.branch, checked.evidence.checks)
+        installInputsMoved ||= checked.installInputsMoved
+      }
+      const combined = await judgePreparedChange(last, {
+        phase: "merge",
+        mergeBase: target,
+        installInputsMoved,
+        logPrefix: "combined-",
+        combined: true,
+      })
+      if (combined === undefined || "exitCode" in combined) {
+        return (
+          combined ??
+          result(
+            0,
+            observedMerged,
+            failed,
+            [],
+            prepared.map((row) => row.selectedChange.branch),
+          )
+        )
+      }
+      if ("combinedCheckFailure" in combined) {
+        log.write({
+          kind: "observation",
+          subject: "combined-check-failed",
+          branch: last.selectedChange.branch,
+          head: last.selectedChange.commit,
+          base: target,
+          candidate: last.candidate,
+          reason: combined.combinedCheckFailure,
+        })
+        return judgeSerialPrefix(prepared, submissions)
+      }
+      for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
+        const { branch, commit: head } = selectedChange
+        const ref = changesRef(queue, branch)
+        let child: ChildPublication
+        try {
+          child = await publishWithTransientRetry(
+            () =>
+              seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
+                publishCheckedChildren({
+                  git,
+                  cwd: options.repo,
+                  candidate,
+                  remote: options.target.remote,
+                  branch: queue,
+                  marker: { ref, tip, verifying: verifyingTip },
+                  process: options.process,
+                  env: options.env,
+                  hooksPath,
+                  gitOptions,
+                }),
+              ),
+            { repository: options.repo, ref, text: childPushRetryText },
+          )
+        } catch (error) {
+          const current = await readChange(branch, "batchChildStatus")
+          if (current.tip === tip) throw error
+          log.write({ kind: "discarded", branch, head, reason: discardedJudgementReason(current, error) })
+          return result(
+            0,
+            observedMerged,
+            failed,
+            [],
+            prepared.map((row) => row.selectedChange.branch),
+          )
+        }
+        if (child.state !== "published") {
+          log.write({ kind: "observation", subject: "batch-child-publication", branch, head, reason: child.evidence })
+          return judgeSerialPrefix(prepared, submissions)
+        }
+      }
+      const members = prepared.map(({ selectedChange, candidate, tip }) => ({
+        branch: selectedChange.branch,
+        head: selectedChange.commit,
+        candidate,
+        checkedTip: tip,
+        checks: [...(submissions.get(selectedChange.branch) ?? []), ...combined.evidence.checks],
+        config: options.configBlob,
+      }))
+      const { branch, commit: head } = last.selectedChange
+      const ranMergeChecks = combined.evidence.checks.some(({ run }) =>
+        options.checks.some((check) => check.name === run.name && check.run !== "true"),
+      )
+      const batchReason = [
+        ranMergeChecks
+          ? `combined merge checks passed at ${last.candidate} from ${target}`
+          : `combined tip ${last.candidate} from ${target} with no merge checks run`,
+        combined.reason,
+      ]
+        .filter(Boolean)
+        .join("; ")
+      type BatchPublication = Awaited<ReturnType<typeof publishedBatchDecision>>
+      let staged: BatchPublication | undefined
+      const readBackBatch = async (expected: BatchPublication): Promise<BatchPublication | undefined> => {
+        const seen = await Promise.all(
+          members.map(async ({ branch }, index) => {
+            const current = await readChange(branch, "batchPublicationStatus")
+            if (current.tip === undefined) return false
+            if (current.tip === expected.events[index]) return true
+            const history = await readHistory(branch, current.tip, "batchPublicationHistory")
+            return history.some((event) => event.id === expected.events[index] && event.type === "merged")
+          }),
+        )
+        if (seen.every((present) => !present)) return undefined
+        if (seen.some((present) => !present)) {
+          throw new Error(`${targetRef}: atomic batch ${last.candidate} has only some of its merge receipts`)
+        }
+        return expected
+      }
+      let landed: BatchPublication
+      try {
+        landed = await publishWithTransientRetry(
+          (prepared) =>
+            seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
+              publishOverNotifications(branch, head, (queueTip) =>
+                publishedBatchDecision(
+                  store,
+                  queue,
+                  members,
+                  {
+                    at: new Date(),
+                    targetExpect: target,
+                    checkedTip: last.candidate,
+                    queueTip,
+                    run: log.id,
+                    reason: batchReason,
+                  },
+                  (value) => {
+                    staged = value
+                    prepared(value)
+                  },
+                ),
+              ),
+            ),
+          { repository: options.target.remote, ref: targetRef, landed: readBackBatch },
+        )
+      } catch (error) {
+        const recovered = staged === undefined ? undefined : await readBackBatch(staged)
+        if (recovered !== undefined) {
+          log.write({
+            kind: "observation",
+            subject: "batch-publication-recovered",
+            branch,
+            head,
+            candidate: last.candidate,
+          })
+          landed = recovered
+        } else {
+          if (error instanceof PublicationRejected) {
+            const transient = transientPush5xxOf(error)
+            if (transient === undefined) {
+              log.write({
+                kind: "warning",
+                subject: "batch-publication-rejected",
+                branch,
+                head,
+                candidate: last.candidate,
+                reason: error.message,
+                remoteReasons: error.reasons,
+              })
+              return judgeSerialPrefix(prepared, submissions)
+            }
+            const { branch: firstBranch, commit: firstHead } = first.selectedChange
+            deferSuffix(
+              firstBranch,
+              prepared.slice(1).map((member) => member.selectedChange),
+              "batch publication did not land",
+            )
+            const current = await readChange(firstBranch, "batchRejectedStatus")
+            if (current.tip !== first.tip) {
+              log.write({ kind: "discarded", branch: firstBranch, head: firstHead, reason: error.message })
+              return result(0, observedMerged, failed, [], [firstBranch])
+            }
+            return holdTransientPublication(firstBranch, firstHead, first.tip, transient, "merge publication", current)
+          }
+          if (!(error instanceof Conflict) && !(error instanceof QueuePaused)) throw error
+          const [actualTarget, fresh] = await Promise.all([
+            withRemoteSeamGap("batchTargetReadback", () => readRemoteCommit(git, options.target.remote, targetRef)),
+            readOps("batchOpsReadback"),
+          ])
+          if (actualTarget === undefined) {
+            throw new Error(`${targetRef} disappeared during batch publication`, { cause: error })
+          }
+          log.write({ kind: "discarded", branch, head, reason: error.message })
+          const stop = fresh.stop
+          if (stop !== undefined) log.write({ kind: "pause", reason: stop.reason, by: stop.by, sha: stop.sha })
+          return result(
+            0,
+            observedMerged,
+            failed,
+            [],
+            members.map((member) => member.branch),
+            stop === undefined ? undefined : { ring: "pause", says: stop.reason, what: stop },
+            actualTarget,
+          )
+        }
+      }
+      publishQueueTip = landed.queueTip
+      for (const [index, member] of members.entries()) {
+        const ending = landed.events[index]
+        if (ending === undefined) throw new Error(`${member.branch}: batch publication omitted its merge event`)
+        owned.add(ending)
+        const { branch, head, candidate, checkedTip: marker } = member
+        await finishPublishedMerge({ branch, head, candidate, marker, ending, freshNotice: true })
+        observedMerged.push(branch)
+      }
+      return result(0, observedMerged, failed, [], [], undefined, last.candidate)
+    }
   }
   let terminal: QueueRunOutcome | undefined
   let composeBase = target

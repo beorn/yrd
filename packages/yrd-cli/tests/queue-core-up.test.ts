@@ -9833,7 +9833,7 @@ describe("one round at a time in a queue workdir (andon phase 2, the queue lock)
       ].join("\n"),
     )
     chmodSync(hold, 0o755)
-    await redeclare(w, `checks:\n  - hold:\n      run: ${hold}\n`)
+    await redeclare(w, `train: 1\nchecks:\n  - hold:\n      run: ${hold}\n`)
     for (const name of ["one", "two"]) {
       await w.git(["checkout", "--quiet", "-b", `task/${name}`, "main"])
       writeFileSync(join(w.work, `${name}.txt`), `${name}\n`)

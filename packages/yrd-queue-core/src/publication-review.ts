@@ -16,6 +16,20 @@ type ProveEquivalent = Parameters<NonNullable<QueueRunOptions["readPublicationVe
 
 const localObjects = ["--no-lazy-fetch", "--no-replace-objects"] as const
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
+const singletonPaths = [
+  "**/migrations/**",
+  "**/*migration*.{js,mjs,ts,sql}",
+  "**/.yrd.yml",
+  "**/.githooks/**",
+  "**/agent-rig/hooks/**",
+  ".claude/hooks/**",
+  ".agents/hooks/**",
+  "**/.claude/settings*.json",
+  "**/.agents/settings.json",
+  "**/packages/{habd,yrd-bay,yrd-cli,yrd-process,yrd-queue-core,yrd-scope}/src/**",
+  "**/*daemon*/src/**",
+  "**/*guard*.{js,mjs,ts}",
+]
 
 async function readCommitIdentity(git: Git, head: string): Promise<{ tree: string; parents: string[] } | undefined> {
   if (!oid.test(head)) throw new Error(`invalid full commit ID ${head}`)
@@ -60,6 +74,29 @@ function proveCommitEquivalence(git: Git, submitted: string): ProveEquivalent {
   }
 }
 
+export async function singletonPublicationPath(
+  git: Git,
+  paths: readonly string[],
+  change: Omit<ReviewInput, "receipt">,
+): Promise<string | undefined> {
+  return publicationPath(git, [...paths, ...singletonPaths], change)
+}
+
+async function publicationPath(
+  git: Git,
+  paths: readonly string[],
+  change: Omit<ReviewInput, "receipt">,
+): Promise<string | undefined> {
+  const globs = paths.map((pattern) => new Bun.Glob(pattern))
+  const bases = await mergeBases(git, change.head, change.targetParent)
+  if (bases.length === 0) throw new Error("the submitted head has no readable merge base for review scope")
+  const diffs = await Promise.all([
+    readCompleteGitSuperDiff(git, change.targetParent, change.candidate),
+    ...bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)),
+  ])
+  return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
+}
+
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
@@ -68,16 +105,7 @@ export async function reviewPublication(
 ): Promise<PublicationReview | undefined> {
   if (options.publicationReviewPaths === undefined) return undefined
   try {
-    const globs = options.publicationReviewPaths.map((pattern) => new Bun.Glob(pattern))
-    const bases = await mergeBases(git, change.head, change.targetParent)
-    if (bases.length === 0) {
-      return { kind: "refuse", reason: "the submitted head has no readable merge base for review scope" }
-    }
-    const diffs = await Promise.all([
-      readCompleteGitSuperDiff(git, change.targetParent, change.candidate),
-      ...bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)),
-    ])
-    const match = diffs.flatMap(({ paths }) => paths).find((path) => globs.some((glob) => glob.match(path)))
+    const match = await publicationPath(git, options.publicationReviewPaths, change)
     if (match === undefined) return undefined
     if (change.receipt === undefined) {
       return {

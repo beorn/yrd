@@ -6,7 +6,9 @@ How the queue behaves while it runs: rounds, stops, stalls, health, where it kee
 
 Every round in a queue's work directory takes that directory's round lock first, whether it comes from the service, `yrd queue run` or `yrd merge`.
 
-An automatic round selects up to the configured `train` width. It composes and checks each change on the previous candidate, then publishes the passing prefix under the same lock. Each merge has its own target lease, commit, receipt and notification. The first failing change gets its own result. Later changes keep their position for the next round.
+An automatic round selects up to the configured `train` width, capped at four. It composes changes in queue order, keeps individual submit checks, and runs merge checks once on the combined tip. A green batch advances the target and publishes all its change receipts in one leased write under the existing round lock. Each change keeps its own merge commit and notification.
+
+A red batch runs its members through the serial path. A later change is recomposed on the latest passing target after an earlier failure. A pause or a stale publication lease leaves the checked batch unlanded. Changes under the protected publication scope and changes carrying a CTO verdict run alone.
 
 - A second round waits for the first to end and names the process it waits on. Past ten minutes, a foreground command says so once more.
 - The service stays healthy while it waits; its health document names the holder and when the wait began.

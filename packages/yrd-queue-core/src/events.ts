@@ -8,7 +8,7 @@ import { readCommitSubmodules, type CommitGitlink } from "git-super/commit-graph
 import { listRefs, openEvents } from "./git.ts"
 import { publishWithTransientRetry } from "./transient-push.ts"
 import { readEventChain, readEventChains, readRetainedEvent, type RecentEventReadOptions } from "./event-read.ts"
-import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid } from "./git.ts"
+import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid, RefUpdate } from "./git.ts"
 
 import {
   assertBranch,
@@ -2799,25 +2799,8 @@ export async function publishedMergeDecision(
   if (request.commit === request.targetExpect) {
     throw new TypeError(`published merge needs the target to move from ${request.targetExpect}`)
   }
-  const selectedQueue = await readEventQueue(store, queue)
-  if (selectedQueue.tip !== request.queueTip) {
-    throw new Conflict(
-      `${queueRef(queue)} moved before published merge: expected ${request.queueTip}, read ${selectedQueue.tip}`,
-      {
-        refs: [queueRef(queue)],
-      },
-    )
-  }
-  if (selectedQueue.opsCutover !== undefined && request.opsFences?.length) {
-    throw new Error(`${queueRef(queue)}: legacy ops fences supplied after ops-cutover`)
-  }
-  if (selectedQueue.opsCutover === undefined && request.opsFences === undefined) {
-    throw new Error(`${queueRef(queue)}: published merge lacks legacy pause and override fences before ops-cutover`)
-  }
+  const selectedQueue = await readMergeFence(store, queue, request.queueTip, request.opsFences)
   const git = gitIn(store.repo, undefined, store.selection)
-  const landedGitlinks = (await readCommitSubmodules(seamProcess(git, store.repo), store.repo, request.commit)).map(
-    ({ path, target }) => ({ path, target }),
-  )
   let queueTip = request.queueTip
   const written = await appendDecision(
     store,
@@ -2825,37 +2808,13 @@ export async function publishedMergeDecision(
     branch,
     selectedTip,
     {
-      type: "merged",
-      at: request.at,
-      commit: request.commit,
-      landedGitlinks,
-      ...(request.reason === undefined ? {} : { reason: request.reason }),
-      ...(request.run === undefined ? {} : { run: request.run }),
-      writer: QUEUE_RUN_WRITER,
+      ...(await mergeWrite(store, git, request)),
       also: [
         { ref: `refs/heads/${queue}`, expect: request.targetExpect, oid: request.commit },
         ...(request.opsFences ?? []),
       ],
       prepareAlso: async (merged) => {
-        if (selectedQueue.opsCutover === undefined || selectedQueue.ops === undefined) {
-          return [{ ref: queueRef(queue), expect: request.queueTip, oid: request.queueTip }]
-        }
-        const input: EventInput = {
-          type: "merge-fenced",
-          keeps: [merged],
-          props: [
-            [EVENT_TRAILERS.queue, request.queueTip],
-            [EVENT_TRAILERS.time, request.at.toISOString()],
-            [EVENT_TRAILERS.for, merged],
-            [EVENT_TRAILERS.branch, branch],
-            [EVENT_TRAILERS.commit, request.commit],
-            ["Ops", encodeOps(selectedQueue.ops)],
-          ],
-        }
-        const staged = await (
-          await openEvents({ ...store, ref: queueRef(queue), writer: QUEUE_RUN_WRITER })
-        ).stage([input], { expect: request.queueTip })
-        queueTip = staged.head
+        queueTip = await stageMergeFences(store, queue, selectedQueue, [{ branch, merged, ...request }])
         return [{ ref: queueRef(queue), expect: request.queueTip, oid: queueTip }]
       },
     },
@@ -2865,20 +2824,166 @@ export async function publishedMergeDecision(
   return { ...written, queueTip }
 }
 
-async function appendDecision(
+type BatchMember = Readonly<{
+  branch: string
+  head: Oid
+  candidate: Oid
+  checkedTip: Oid
+  checks: readonly EventCheck[]
+  config: string
+}>
+
+/** Publish the checked final tip and each member's complete decision in one leased push. */
+export async function publishedBatchDecision(
   store: QueueLocation,
   queue: string,
-  branch: string,
-  selectedTip: string,
-  write: ChangeWrite,
-  onPrepared?: (oid: Oid, runNumber?: number) => void,
-  numbered?: RunIndexIdentity,
-  retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
-): Promise<Readonly<{ event: string; number?: number }>> {
-  const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
-  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
-  const input = changeInput(write.type, {
+  members: readonly BatchMember[],
+  request: Readonly<{
+    at: Date
+    targetExpect: Oid
+    checkedTip: Oid
+    queueTip: Oid
+    run: string
+    reason: string
+    opsFences?: readonly RefUpdate[]
+  }>,
+  onPrepared?: (publication: Readonly<{ events: readonly Oid[]; queueTip: Oid }>) => void,
+): Promise<Readonly<{ events: readonly Oid[]; queueTip: Oid }>> {
+  const publish = store.backend.publish
+  if (publish === undefined) throw new Error(`${queueRef(queue)}: Gitomic backend lacks atomic publication`)
+  if (members.length < 2 || members.at(-1)?.candidate !== request.checkedTip) {
+    throw new Error(`${queueRef(queue)}: the batch must end at its checked tip ${request.checkedTip}`)
+  }
+  const selected = await readMergeFence(store, queue, request.queueTip, request.opsFences)
+  const git = gitIn(store.repo, undefined, store.selection)
+  const updates: RefUpdate[] = [...(request.opsFences ?? [])]
+  const merges: { branch: string; merged: Oid; commit: Oid; at: Date }[] = []
+  const { reason } = request
+  let base = request.targetExpect
+  for (const member of members) {
+    const { branch, head, candidate, checkedTip, checks, config } = member
+    const [parent, source] = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)
+    if (parent !== base || source !== head) {
+      throw new Error(`${branch}: batch candidate ${candidate} does not merge ${head} onto ${base}`)
+    }
+    const { ref, events } = await readSelectedHistory(store, queue, branch, checkedTip)
+    const state = events.reduce(evolve, initial)
+    if (state.commit !== head) throw new Error(`${ref} at ${checkedTip}: expected submitted head ${head}`)
+    const merging = changeWriteInput(selected.tip, {
+      type: "merging",
+      at: request.at,
+      commit: candidate,
+      base,
+      config,
+      checks,
+      reason,
+      run: request.run,
+    })
+    const merged = changeWriteInput(
+      selected.tip,
+      await mergeWrite(store, git, {
+        at: request.at,
+        commit: candidate,
+        reason,
+        run: request.run,
+      }),
+    )
+    evolve(evolve(state, pending(merging)), pending(merged))
+    const chain = await openEvents({ ...store, ref, writer: QUEUE_RUN_WRITER })
+    const staged = await chain.stage([merging, merged], { expect: checkedTip })
+    updates.push({ ref, expect: checkedTip, oid: staged.head })
+    merges.push({ branch, merged: staged.head, commit: candidate, at: request.at })
+    base = candidate
+  }
+  const queueTip = await stageMergeFences(store, queue, selected, merges)
+  updates.push(
+    { ref: queueRef(queue), expect: request.queueTip, oid: queueTip },
+    { ref: `refs/heads/${queue}`, expect: request.targetExpect, oid: request.checkedTip },
+  )
+  const result = { events: merges.map(({ merged }) => merged), queueTip }
+  onPrepared?.(result)
+  await publish.call(store.backend, store.repo, updates, store.remote)
+  return result
+}
+
+async function readMergeFence(
+  store: QueueLocation,
+  queue: string,
+  expected: Oid,
+  opsFences: readonly AlsoRef[] | undefined,
+): Promise<Awaited<ReturnType<typeof readEventQueue>>> {
+  const selectedQueue = await readEventQueue(store, queue)
+  if (selectedQueue.tip !== expected) {
+    throw new Conflict(
+      `${queueRef(queue)} moved before published merge: expected ${expected}, read ${selectedQueue.tip}`,
+      {
+        refs: [queueRef(queue)],
+      },
+    )
+  }
+  if (selectedQueue.opsCutover !== undefined && opsFences?.length) {
+    throw new Error(`${queueRef(queue)}: legacy ops fences supplied after ops-cutover`)
+  }
+  if (selectedQueue.opsCutover === undefined && opsFences === undefined) {
+    throw new Error(`${queueRef(queue)}: published merge lacks legacy pause and override fences before ops-cutover`)
+  }
+  return selectedQueue
+}
+
+async function mergeWrite(
+  store: QueueLocation,
+  git: Git,
+  request: Readonly<{ at: Date; commit: Oid; reason?: string; run?: string }>,
+): Promise<ChangeWrite> {
+  const landedGitlinks = (await readCommitSubmodules(seamProcess(git, store.repo), store.repo, request.commit)).map(
+    ({ path, target }) => ({ path, target }),
+  )
+  return {
+    type: "merged",
+    at: request.at,
+    commit: request.commit,
+    landedGitlinks,
+    ...(request.reason === undefined ? {} : { reason: request.reason }),
+    ...(request.run === undefined ? {} : { run: request.run }),
+    writer: QUEUE_RUN_WRITER,
+  }
+}
+
+async function stageMergeFences(
+  store: QueueLocation,
+  queue: string,
+  selected: Awaited<ReturnType<typeof readEventQueue>>,
+  merges: readonly Readonly<{ branch: string; merged: Oid; commit: Oid; at: Date }>[],
+): Promise<Oid> {
+  if (selected.opsCutover === undefined || selected.ops === undefined) return selected.tip
+  const held = encodeOps(selected.ops)
+  const events = await openEvents({ ...store, ref: queueRef(queue), writer: QUEUE_RUN_WRITER })
+  let tip = selected.tip
+  for (const { branch, merged, commit, at } of merges) {
+    const staged = await events.stage(
+      [
+        {
+          type: "merge-fenced",
+          keeps: [merged],
+          props: [
+            [EVENT_TRAILERS.queue, tip],
+            [EVENT_TRAILERS.time, at.toISOString()],
+            [EVENT_TRAILERS.for, merged],
+            [EVENT_TRAILERS.branch, branch],
+            [EVENT_TRAILERS.commit, commit],
+            ["Ops", held],
+          ],
+        },
+      ],
+      { expect: tip },
+    )
+    tip = staged.head
+  }
+  return tip
+}
+
+function changeWriteInput(queueTip: Oid, write: ChangeWrite): EventInput {
+  return changeInput(write.type, {
     queueTip,
     at: write.at,
     ...(write.commit === undefined ? {} : { commit: write.commit }),
@@ -2896,7 +3001,22 @@ async function appendDecision(
     ...(write.notice === undefined ? {} : { notice: write.notice }),
     ...(write.run === undefined ? {} : { run: write.run }),
   })
-  const planned = decide(history, input)
+}
+
+async function appendDecision(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  write: ChangeWrite,
+  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  numbered?: RunIndexIdentity,
+  retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
+): Promise<Readonly<{ event: string; number?: number }>> {
+  const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
+  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
+  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
+  const planned = decide(history, changeWriteInput(queueTip, write))
   if (planned.length !== 1) {
     throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${planned.length} events`)
   }

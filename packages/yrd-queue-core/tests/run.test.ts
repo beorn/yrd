@@ -28,6 +28,7 @@ import * as gitomic from "gitomic"
 import { openEvents } from "gitomic/events"
 import type { RefUpdate } from "gitomic"
 import { gitEnvironment } from "../src/git.ts"
+import { readCheckTrailer } from "../src/check.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
@@ -326,7 +327,9 @@ async function checkRunning(w: World): Promise<void> {
 
 async function authorCommit(w: World, branch: string, file: string): Promise<string> {
   await w.git(["checkout", "--quiet", "-b", branch, "main"])
-  writeFileSync(join(w.work, file), `${file}\n`)
+  const path = join(w.work, file)
+  mkdirSync(dirname(path), { recursive: true })
+  writeFileSync(path, `${file}\n`)
   await w.git(["add", file])
   await w.git(["commit", "--quiet", "-m", file])
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
@@ -1763,10 +1766,12 @@ it("keeps a live event change when its ref is omitted from the broad listing", a
 /** @failure A failed exact remote read was mistaken for proof that a branch was deleted.
  * @level l3 @consumer event queue submitter
  */
-it("leaves an event change open when confirmation of its missing branch fails", async () => {
+it.each([false, true])("leaves an unconfirmed change open with a ready batch prefix: %s", async (batch) => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
+  const earlier = "task/confirmed-first"
+  if (batch) await submitCommit(w, earlier, "first.txt")
   const head = await submitCommit(w, "task/unconfirmed", "unconfirmed.txt")
   const wrapper = join(w.workdir, "git-fail-exact-head.sh")
   writeFileSync(
@@ -1789,9 +1794,10 @@ it("leaves an event change open when confirmation of its missing branch fails", 
     ...(await w.options({ exit: 0 })),
     checks: [],
     notify: undefined,
+    ...(batch ? { train: 4 } : {}),
     selection: { ...selectionFor(w.git), executable: wrapper },
   })
-  expect(outcome).toMatchObject({ exitCode: 0, merged: [] })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: batch ? [earlier] : [] })
   expect(await readStatus(store, "main", "task/unconfirmed")).toMatchObject({ status: "queued", commit: head })
   const journal = readdirSync(join(w.workdir, "logs")).find((name) => name.endsWith(".jsonl"))
   if (journal === undefined) throw new Error("queue run left no journal")
@@ -3586,12 +3592,8 @@ it("keeps a local post-notice error loud after the receipt lands", async () => {
   expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
 })
 
-/** @failure #39636: a round with four passing changes lands only the first, adding another
- * round of queue latency to every following change.
- * @level l3 — a real target ref, compose, checks, change event chains and notifications
- * @consumer the queue operator and all four submitters
- */
-it("checks and lands four passing changes as distinct commits in one round", async () => {
+/** The queue checks a four-change tip once and lands all four receipts with that exact tip. */
+it("checks the combined tip once and lands all four distinct merges atomically", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3601,7 +3603,16 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     heads.push(await submitCommit(w, branch, `train-${index}.txt`))
   }
 
-  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  const targetPublications: ReadonlyArray<RefUpdate>[] = []
+  const publication = beforeGitomicPublish(async (_repo, updates) => {
+    if (updates.some(({ ref }) => ref === "refs/heads/main")) targetPublications.push(updates)
+  })
+  let outcome: QueueRunOutcome
+  try {
+    outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  } finally {
+    publication.mockRestore()
+  }
 
   const warnings = logRecords(outcome).filter(
     (row) => row.kind === "warning" || row.subject === "train-suffix-deferred",
@@ -3621,7 +3632,15 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     ),
   ).toEqual([])
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
-  expect(checkLines).toHaveLength(branches.length)
+  expect(checkLines).toHaveLength(1)
+  expect(checkLines[0]).toContain(`candidate=${outcome.target} base=${w.target}`)
+  expect(targetPublications).toHaveLength(1)
+  expect(targetPublications[0]).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ ref: "refs/heads/main", expect: w.target, oid: outcome.target }),
+      ...branches.map((branch) => expect.objectContaining({ ref: changesRef("main", branch) })),
+    ]),
+  )
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
@@ -3631,7 +3650,6 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     if (candidate === undefined) throw new Error(`${branch} lost its checked candidate`)
     const parents = (await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")
     expect(parents).toEqual([parent, heads[index]])
-    expect(checkLines[index]).toContain(`candidate=${candidate} base=${parent}`)
     expect(journals.runs.get(journalKey(branch, heads[index]!))).toMatchObject([
       {
         branch,
@@ -3654,54 +3672,131 @@ it("checks and lands four passing changes as distinct commits in one round", asy
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 })
 
-/** @failure #39636: judgement after a failed slot can use a base that never lands.
- * @level l3 — real check receipt, change refs and next-round composition
- * @consumer the failed submitter and the waiting changes behind it
- */
-it.each([0, 2])("lands exactly the passing prefix before failure at slot %i", async (failedSlot) => {
+it.each([0, 2])(
+  "a red combined check falls back to serial and names the failure at slot %i",
+  async (failedSlot) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
+    for (const [index, branch] of branches.entries()) {
+      await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
+    }
+    const failedBranch = branches[failedSlot]!
+    const passingBranches = branches.filter((branch) => branch !== failedBranch)
+    const publishedTips: string[] = []
+    using _publication = beforeGitomicPublish(async (_repo, updates) => {
+      const main = updates.find(({ ref }) => ref === "refs/heads/main")
+      if (main?.oid === undefined || main.oid === null) return
+      expect(readFileSync(w.checkLog, "utf8").trim().split("\n").length).toBeGreaterThan(1)
+      expect((await w.git(["ls-tree", "--name-only", main.oid, "one.txt"])).trim()).toBe("")
+      publishedTips.push(main.oid)
+    })
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
+
+    expect(outcome).toMatchObject({
+      exitCode: 1,
+      merged: passingBranches,
+      failed: [failedBranch],
+      stuck: [],
+      deferred: [],
+    })
+    expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "observation", subject: "combined-check-failed", base: w.target }),
+    )
+    expect(publishedTips).toHaveLength(passingBranches.length)
+    let base = w.target
+    for (const branch of passingBranches) {
+      const change = await readStatus(store, "main", branch)
+      expect(change.status).toBe("merged")
+      expect((await w.git(["show", "-s", "--format=%P", change.candidate!])).trim().split(" ")[0]).toBe(base)
+      base = change.candidate!
+    }
+    expect(await remoteTarget(w)).toBe(base)
+    expect(outcome.target).toBe(base)
+  },
+  60_000,
+)
+
+it("uses the advancing landed target for every serial fallback check and receipt", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
-  const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
-  for (const [index, branch] of branches.entries()) {
-    await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
-  }
-  const failedBranch = branches[failedSlot]!
-  const prefix = branches.slice(0, failedSlot)
-  const suffix = branches.slice(failedSlot + 1)
-
-  const first = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
-
-  expect(first).toMatchObject({ exitCode: 1, merged: prefix, failed: [failedBranch], stuck: [], deferred: suffix })
-  expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
-  expect(logRecords(first)).toContainEqual(
-    expect.objectContaining({
-      kind: "observation",
-      subject: "train-suffix-deferred",
-      branch: failedBranch,
-      branches: suffix,
-    }),
-  )
-  for (const branch of suffix) {
-    const change = await readStatus(store, "main", branch)
-    expect(change.status).toBe("queued")
-    expect(change.notices ?? {}).toEqual({})
-  }
-  expect(await remoteTarget(w)).toBe(first.target)
-  expect(first.target === w.target).toBe(prefix.length === 0)
-
-  const second = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
-
-  expect(second).toMatchObject({ exitCode: 0, merged: suffix, failed: [], stuck: [], deferred: [] })
-  const resumed = await readStatus(store, "main", suffix[0]!)
-  expect((await w.git(["show", "-s", "--format=%P", resumed.candidate!])).trim().split(" ")[0]).toBe(first.target)
+  const service = "task/train-service"
+  const web = "task/train-web"
+  await submitCommit(w, service, "service.txt")
+  await submitCommit(w, web, "web.txt")
+  const options = await w.options({})
+  const bases = join(w.workdir, "check-bases")
+  const outcome = await queueRun({
+    ...options,
+    train: 4,
+    checks: [
+      {
+        name: "scoped",
+        on: ["merge"],
+        run: `printf '%s\n' "$YRD_BASE_SHA" >> ${JSON.stringify(bases)}; if test -f service.txt && test -f web.txt; then exit 1; fi`,
+      },
+    ],
+  })
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [service], failed: [web] })
+  expect(readFileSync(bases, "utf8").trim().split("\n")).toEqual([w.target, w.target, outcome.target])
+  const rejected = await readStatus(store, "main", web)
+  expect(rejected.reason).toContain("scoped failed")
+  const events = await readChangeEvents(store, "main", web, rejected.tip!)
+  expect(events.find((event) => event.type === "failed")?.props).toContainEqual(["Base", outcome.target])
+  expect((await w.git(["ls-tree", "--name-only", outcome.target, "web.txt"])).trim()).toBe("")
 })
 
-/** @failure #39636: a later slot must not replace a root update made after the first slot landed.
- * @level l3 — real atomic publication against a bare remote
- * @consumer the queue operator and submitters
- */
-it("keeps an intervening root commit and rechecks the unlanded train suffix", async () => {
+it("retains each submit check and shares only the batch merge check", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const outcome = await queueRun({ ...(await w.options({ on: ["submit", "merge"] })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(3)
+  const submitLogs = new Set<string>()
+  const mergeLogs = new Set<string>()
+  for (const branch of branches) {
+    const change = await readStatus(store, "main", branch)
+    const events = await readChangeEvents(store, "main", branch, change.tip!)
+    const receipt = events.find((event) => event.type === "merging")
+    const checks = receipt?.props.filter(([name]) => name === "Check").map(([, value]) => readCheckTrailer(value))
+    expect(checks).toMatchObject([
+      { phase: "submit", result: "pass", log: expect.any(String) },
+      { phase: "merge", result: "pass", log: expect.any(String) },
+    ])
+    submitLogs.add(checks![0]!.log!)
+    mergeLogs.add(checks![1]!.log!)
+  }
+  expect(submitLogs.size).toBe(2)
+  expect(mergeLogs.size).toBe(1)
+})
+
+it("lands the earlier checked prefix before a later submit check stops the line", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/train-first"
+  const stuck = "task/train-stuck"
+  const last = "task/train-last"
+  await submitCommit(w, first, "first.txt")
+  await submitCommit(w, stuck, "one.txt")
+  await submitCommit(w, last, "last.txt")
+  const outcome = await queueRun({ ...(await w.options({ exit: 2, on: ["submit", "merge"] })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 2, merged: [first], stuck: [stuck], deferred: [last] })
+  expect((await readStatus(store, "main", first)).status).toBe("merged")
+  expect((await readStatus(store, "main", stuck)).status).toBe("stuck")
+  expect((await readStatus(store, "main", last)).status).toBe("checking")
+  const stopped = await readEventOps(store, w.git, "main", outcome.target)
+  expect(stopped.stop).toMatchObject({ cause: "stuck", change: { branch: stuck } })
+}, 60_000)
+
+it("keeps an intervening root commit and rechecks the entire unlanded batch", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3726,50 +3821,41 @@ it("keeps an intervening root commit and rechecks the unlanded train suffix", as
 
   const outcome = await queueRun({ ...(await w.options({})), train: 4 })
 
-  if (intervening === undefined) throw new Error("second slot never attempted its publication")
+  if (intervening === undefined) throw new Error("batch never attempted its publication")
   expect(outcome).toMatchObject({
-    merged: [first],
+    merged: [],
     failed: [],
     stuck: [],
     target: intervening,
-    deferred: [second, third],
+    deferred: [first, second, third],
   })
   expect(await remoteTarget(w)).toBe(intervening)
-  const firstChange = await readStatus(store, "main", first)
-  expect(firstChange.status).toBe("merged")
-  expect((await readStatus(store, "main", second)).status).not.toBe("merged")
-  expect((await readStatus(store, "main", third)).status).not.toBe("merged")
-  expect(logRecords(outcome)).toContainEqual(
-    expect.objectContaining({
-      kind: "observation",
-      subject: "train-suffix-deferred",
-      branch: second,
-      branches: [third],
-    }),
-  )
+  for (const branch of [first, second, third]) {
+    expect((await readStatus(store, "main", branch)).status).toBe("checking")
+  }
 
   const resumed = await queueRun({ ...(await w.options({})), train: 4 })
 
-  expect(resumed).toMatchObject({ exitCode: 0, merged: [second, third], failed: [], stuck: [] })
-  const secondChange = await readStatus(store, "main", second)
-  expect((await w.git(["show", "-s", "--format=%P", secondChange.candidate!])).trim().split(" ")[0]).toBe(intervening)
+  expect(resumed).toMatchObject({ exitCode: 0, merged: [first, second, third], failed: [], stuck: [] })
+  const firstChange = await readStatus(store, "main", first)
+  expect((await w.git(["show", "-s", "--format=%P", firstChange.candidate!])).trim().split(" ")[0]).toBe(intervening)
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
+    expect.stringContaining(`base=${w.target}`),
+    expect.stringContaining(`candidate=${resumed.target} base=${intervening}`),
+  ])
   const notices = readFileSync(w.notifyLog, "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line))
   expect(notices).toMatchObject([
-    { record: "merged" },
     { record: "merged-direct" },
+    { record: "merged" },
     { record: "merged" },
     { record: "merged" },
   ])
 }, 60_000)
 
-/** @failure #39636: carrying the first slot's fence can miss a pause that wins the second slot's queue lease.
- * @level l3 — real queue and root refs, competing pause before the atomic push
- * @consumer the queue operator
- */
-it("stops a train when an operator pause wins the second slot's queue lease", async () => {
+it("leaves the whole batch unlanded when an operator pause wins the queue lease", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3789,18 +3875,230 @@ it("stops a train when an operator pause wins the second slot's queue lease", as
   const outcome = await queueRun({ ...(await w.options({})), train: 4 })
 
   expect(paused).toBeDefined()
-  const landed = await readStatus(store, "main", first)
-  expect(landed.status).toBe("merged")
   expect(outcome).toMatchObject({
     exitCode: 0,
-    merged: [first],
-    deferred: [second, third],
-    target: landed.candidate,
+    merged: [],
+    deferred: [first, second, third],
+    target: w.target,
     stopped: { ring: "pause" },
   })
-  expect(await remoteTarget(w)).toBe(landed.candidate)
-  expect((await readStatus(store, "main", second)).status).toBe("merging")
-  expect((await readStatus(store, "main", third)).status).toBe("checking")
+  expect(await remoteTarget(w)).toBe(w.target)
+  for (const branch of [first, second, third]) {
+    expect((await readStatus(store, "main", branch)).status).toBe("checking")
+  }
+}, 60_000)
+
+it.each([
+  ["a migration", "migrations/change.sql", undefined],
+  ["queue check selection code", "packages/yrd-scope/src/check.ts", undefined],
+  ["process control code", "packages/yrd-process/src/pid.ts", undefined],
+  ["bay code", "packages/yrd-bay/src/worktree.ts", undefined],
+  ["habd code", "ag/packages/habd/src/runtime.ts", undefined],
+  ["Claude hook registration", ".claude/settings.local.json", undefined],
+  ["agent hook code", ".agents/hooks/on-stop.sh", undefined],
+  ["nested hook code", "tools/agent-rig/hooks/on-stop.sh", undefined],
+  ["agent hook registration", ".agents/settings.json", undefined],
+  ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
+])(
+  "checks %s alone and keeps the queue order",
+  async (_label, path, verdict) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const prefix = ["task/train-a", "task/train-b"]
+    const protectedBranch = "task/train-c"
+    const tail = "task/train-d"
+    await submitCommit(w, prefix[0]!, "packages/web/src/hooks/use-room.ts")
+    await submitCommit(w, prefix[1]!, "normal.txt")
+    await submitCommit(w, protectedBranch, path, verdict)
+    await submitCommit(w, tail, "normal-tail.txt")
+
+    const first = await queueRun({ ...(await w.options({})), train: 4 })
+    expect(first).toMatchObject({ exitCode: 0, merged: prefix })
+    expect((await readStatus(store, "main", protectedBranch)).status).not.toBe("merged")
+    expect((await readStatus(store, "main", tail)).status).toBe("queued")
+
+    const second = await queueRun({ ...(await w.options({})), train: 4 })
+    expect(second).toMatchObject({ exitCode: 0, merged: [protectedBranch], deferred: [tail] })
+    expect(logRecords(second)).toContainEqual(
+      expect.objectContaining({ subject: "train-suffix-deferred", branch: protectedBranch, branches: [tail] }),
+    )
+    expect((await readStatus(store, "main", tail)).status).toBe("queued")
+    expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
+      expect.stringContaining(`candidate=${first.target} base=${w.target}`),
+      expect.stringContaining(`candidate=${second.target} base=${first.target}`),
+    ])
+  },
+  60_000,
+)
+
+it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/speculative-predecessor"
+  const later = "task/speculative-successor"
+  for (const branch of [first, later]) {
+    await w.git(["switch", "--quiet", "-c", branch, "main"])
+    writeFileSync(join(w.work, "shared.txt"), `${branch}\n`)
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", branch])
+    await w.git(["switch", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+  }
+  const options = {
+    ...(await w.options({})),
+    train: 4,
+    checks: [{ name: "reject-predecessor", run: `test "$(cat shared.txt)" != '${first}'` }],
+  }
+
+  const refused = await queueRun(options)
+  expect(refused).toMatchObject({ exitCode: 1, merged: [], failed: [first], deferred: [later], target: w.target })
+  expect((await readStatus(store, "main", later)).status).toBe("queued")
+  expect(await queueRun(options)).toMatchObject({ exitCode: 0, merged: [later], failed: [] })
+}, 60_000)
+
+it.each([
+  { transient: false, exitCode: 2, code: "yrd-publication-rejected" },
+  { transient: true, exitCode: 0, code: "yrd-publication-5xx" },
+])(
+  "records a stopped batch publication for $code",
+  async ({ transient, exitCode, code }) => {
+    const restoreSleep = stubTransientBackoff()
+    const restoreStderr = silenceStderr()
+    try {
+      const w = await world()
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      await createWorldEventQueue(w)
+      const first = "task/refused-batch-first"
+      const later = "task/refused-batch-later"
+      await submitCommit(w, first, "first.txt")
+      await submitCommit(w, later, "later.txt")
+      const refusal = transient ? GITHUB_5XX : "pre-receive hook declined"
+      using _publish = beforeGitomicPublish(async (_repo, updates) => {
+        if (updates.some(({ ref }) => ref === "refs/heads/main")) {
+          throw new gitomic.PublicationRejected(updates, [refusal], refusal)
+        }
+      })
+
+      const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+      expect(outcome).toMatchObject({ exitCode, merged: [], stuck: [first], deferred: [later], target: w.target })
+      expect(await remoteTarget(w)).toBe(w.target)
+      expect((await readStatus(store, "main", first)).status).toBe("stuck")
+      expect(logRecords(outcome)).toContainEqual(expect.objectContaining({ decision: "stuck", branch: first, code }))
+    } finally {
+      restoreStderr()
+      restoreSleep()
+    }
+  },
+  60_000,
+)
+
+it("lands the earlier changes before stopping on the actual remote publication refusal", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/allowed-first"
+  const second = "task/allowed-second"
+  const rejected = "task/refused-third"
+  await submitCommit(w, first, "first.txt")
+  await submitCommit(w, second, "second.txt")
+  const rejectedHead = await submitCommit(w, rejected, "rejected.txt")
+  const reason = "remote: policy declined the third submitted head"
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    const target = updates.find(({ ref }) => ref === "refs/heads/main")?.oid
+    if (target === undefined || target === null) return
+    const parents = (await w.git(["show", "-s", "--format=%P", target])).trim().split(" ")
+    if (parents[1] === rejectedHead) throw new gitomic.PublicationRejected(updates, [reason], reason)
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+  expect(outcome).toMatchObject({ exitCode: 2, merged: [first, second], stuck: [rejected], failed: [] })
+  expect(await remoteTarget(w)).toBe(outcome.target)
+  expect((await readStatus(store, "main", first)).status).toBe("merged")
+  expect((await readStatus(store, "main", second)).status).toBe("merged")
+  expect((await readStatus(store, "main", rejected)).reason).toContain(reason)
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ decision: "stuck", branch: rejected, code: "yrd-publication-rejected" }),
+  )
+}, 60_000)
+
+it("lists the prepared prefix as deferred when a later change-ref write is held", async () => {
+  const restoreSleep = stubTransientBackoff()
+  const restoreStderr = silenceStderr()
+  try {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const first = "task/prepared-before-hold"
+    const held = "task/held-change-ref"
+    await submitCommit(w, first, "first.txt")
+    await submitCommit(w, held, "held.txt")
+    using _publish = beforeGitomicPublish(async (_repo, updates) => {
+      if (updates.some(({ ref }) => ref === changesRef("main", held))) {
+        throw new gitomic.PublicationRejected(updates, [GITHUB_5XX], GITHUB_5XX)
+      }
+    })
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], stuck: [held], deferred: [first], target: w.target })
+    expect(await remoteTarget(w)).toBe(w.target)
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "train-prefix-deferred", branches: [first], reason: expect.any(String) }),
+    )
+  } finally {
+    restoreStderr()
+    restoreSleep()
+  }
+}, 60_000)
+
+it("does not land any batch member when a submitter withdraws another member before publication", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b", "task/train-c"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const withdrawn = branches[1]!
+  let acted = false
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    if (acted || !updates.some(({ ref }) => ref === "refs/heads/main")) return
+    acted = true
+    await withdraw(w.git, "origin", { branch: withdrawn, by: "@dev/2", target: { branch: "main", remote: "origin" } })
+  })
+
+  const first = await queueRun({ ...(await w.options({})), train: 4 })
+  expect(acted).toBe(true)
+  expect(first).toMatchObject({ exitCode: 0, merged: [], target: w.target })
+  expect(await remoteTarget(w)).toBe(w.target)
+  expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
+  const next = await queueRun({ ...(await w.options({})), train: 4 })
+  expect(next).toMatchObject({ exitCode: 0, merged: [branches[0], branches[2]] })
+  expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
+}, 60_000)
+
+it("recovers every batch receipt when the atomic push loses its acknowledgement", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b", "task/train-c"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  let targetPushes = 0
+  using _publish = beforeGitomicPublish(
+    async () => {},
+    undefined,
+    async (_repo, updates) => {
+      if (!updates.some(({ ref }) => ref === "refs/heads/main")) return
+      targetPushes++
+      throw new Error("injected lost acknowledgement after atomic batch push")
+    },
+  )
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  expect(targetPushes).toBe(1)
+  expect(await remoteTarget(w)).toBe(outcome.target)
+  for (const branch of branches) expect((await readStatus(store, "main", branch)).status).toBe("merged")
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 }, 60_000)
 
 /** @failure #39636: a named merge can judge waiting changes outside its selector.
@@ -3828,12 +4126,8 @@ it("keeps named and width-one rounds to a single selected change", async () => {
   expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(2)
 })
 
-/** @failure #39636: a killed round may lose or publish checked changes after its first landing.
- * @level l3 — real child termination, remote ref and next-round recovery
- * @consumer the queue operator and submitters
- */
 it.runIf(process.platform === "linux")(
-  "recovers the suffix after the train process dies following its first landing",
+  "recovers pending notices after a round dies following atomic batch publication",
   async () => {
     const w = await world()
     const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
@@ -3867,20 +4161,17 @@ it.runIf(process.platform === "linux")(
       child.once("close", (code, signal) => resolve({ code, signal }))
     })
     expect(stopped, stderr.join("")).toEqual({ code: null, signal: "SIGKILL" })
-    const active = await readStatus(store, "main", first)
-    expect(active.status).toBe("merged")
-    expect(await remoteTarget(w)).toBe(active.candidate)
-    expect((await readStatus(store, "main", second)).status).toBe("checking")
-    expect((await readStatus(store, "main", third)).status).toBe("checking")
+    for (const branch of [first, second, third]) {
+      expect((await readStatus(store, "main", branch)).status).toBe("merged")
+    }
+    const landedTip = (await readStatus(store, "main", third)).candidate
+    expect(await remoteTarget(w)).toBe(landedTip)
     expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
 
     const resumed = await queueRun({ ...(await w.options({})), train: 4 })
 
-    expect(resumed).toMatchObject({ exitCode: 0, merged: [second, third], failed: [], stuck: [] })
-    const secondChange = await readStatus(store, "main", second)
-    expect((await w.git(["show", "-s", "--format=%P", secondChange.candidate!])).trim().split(" ")[0]).toBe(
-      active.candidate,
-    )
+    expect(resumed).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [], target: landedTip })
+    expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
     expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(3)
   },
   60_000,
@@ -6659,6 +6950,22 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
     })
     expect(outcome.merged).toEqual(["task/manifest"])
     expect(setupPhases(outcome)).toEqual(["submit", "merge"])
+  })
+
+  it("prepares the combined merge tree when an earlier batch member moves install inputs", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/manifest", "package.json")
+    await submitCommit(w, "task/later", "later.txt")
+    const outcome = await queueRun({
+      ...(await w.options({ exit: 0, on: ["submit"], setup: w.setupCommand(0) })),
+      train: 4,
+      notify: undefined,
+    })
+    expect(outcome.merged).toEqual(["task/manifest", "task/later"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "step", name: "prepare", phase: "merge", branch: "task/later" }),
+    )
   })
 
   it("two rounds materialize one merge tree, not one per change", async () => {

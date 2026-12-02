@@ -3965,11 +3965,13 @@ export async function coreQueueCommand(
             throw new Error(`line observation has invalid Candidates: ${String(record.waiting)}`)
           }
           if (record.waiting > 0) {
-            const candidates = Math.min(record.waiting, activeTrain)
+            const candidates = Math.min(record.waiting, activeTrain, 4)
+            // A red combined check can still require the full serial allowance for every member.
+            const checkAllowance = candidates + (candidates > 1 ? 1 : 0)
             roundPlan = {
               round: openedAt,
               due: new Date(
-                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, candidates, upRoundTier),
+                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, checkAllowance, upRoundTier),
               ).toISOString(),
               candidates,
             }
