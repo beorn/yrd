@@ -2865,20 +2865,8 @@ export async function publishedMergeDecision(
   return { ...written, queueTip }
 }
 
-async function appendDecision(
-  store: QueueLocation,
-  queue: string,
-  branch: string,
-  selectedTip: string,
-  write: ChangeWrite,
-  onPrepared?: (oid: Oid, runNumber?: number) => void,
-  numbered?: RunIndexIdentity,
-  retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
-): Promise<Readonly<{ event: string; number?: number }>> {
-  const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
-  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
-  const input = changeInput(write.type, {
+function changeWriteInput(queueTip: Oid, write: ChangeWrite): EventInput {
+  return changeInput(write.type, {
     queueTip,
     at: write.at,
     ...(write.commit === undefined ? {} : { commit: write.commit }),
@@ -2896,7 +2884,22 @@ async function appendDecision(
     ...(write.notice === undefined ? {} : { notice: write.notice }),
     ...(write.run === undefined ? {} : { run: write.run }),
   })
-  const planned = decide(history, input)
+}
+
+async function appendDecision(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  write: ChangeWrite,
+  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  numbered?: RunIndexIdentity,
+  retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
+): Promise<Readonly<{ event: string; number?: number }>> {
+  const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
+  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
+  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
+  const planned = decide(history, changeWriteInput(queueTip, write))
   if (planned.length !== 1) {
     throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${planned.length} events`)
   }

@@ -3586,12 +3586,8 @@ it("keeps a local post-notice error loud after the receipt lands", async () => {
   expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
 })
 
-/** @failure #39636: a round with four passing changes lands only the first, adding another
- * round of queue latency to every following change.
- * @level l3 — a real target ref, compose, checks, change event chains and notifications
- * @consumer the queue operator and all four submitters
- */
-it("checks and lands four passing changes as distinct commits in one round", async () => {
+/** The queue checks a four-change tip once and lands all four receipts with that exact tip. */
+it("checks the combined tip once and lands all four distinct merges atomically", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3601,7 +3597,16 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     heads.push(await submitCommit(w, branch, `train-${index}.txt`))
   }
 
-  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  const targetPublications: ReadonlyArray<RefUpdate>[] = []
+  const publication = beforeGitomicPublish(async (_repo, updates) => {
+    if (updates.some(({ ref }) => ref === "refs/heads/main")) targetPublications.push(updates)
+  })
+  let outcome: QueueRunOutcome
+  try {
+    outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  } finally {
+    publication.mockRestore()
+  }
 
   const warnings = logRecords(outcome).filter(
     (row) => row.kind === "warning" || row.subject === "train-suffix-deferred",
@@ -3621,7 +3626,15 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     ),
   ).toEqual([])
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
-  expect(checkLines).toHaveLength(branches.length)
+  expect(checkLines).toHaveLength(1)
+  expect(checkLines[0]).toContain(`candidate=${outcome.target} base=${w.target}`)
+  expect(targetPublications).toHaveLength(1)
+  expect(targetPublications[0]).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ ref: "refs/heads/main", expect: w.target, oid: outcome.target }),
+      ...branches.map((branch) => expect.objectContaining({ ref: changesRef("main", branch) })),
+    ]),
+  )
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
@@ -3631,7 +3644,6 @@ it("checks and lands four passing changes as distinct commits in one round", asy
     if (candidate === undefined) throw new Error(`${branch} lost its checked candidate`)
     const parents = (await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")
     expect(parents).toEqual([parent, heads[index]])
-    expect(checkLines[index]).toContain(`candidate=${candidate} base=${parent}`)
     expect(journals.runs.get(journalKey(branch, heads[index]!))).toMatchObject([
       {
         branch,
