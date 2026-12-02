@@ -1766,10 +1766,12 @@ it("keeps a live event change when its ref is omitted from the broad listing", a
 /** @failure A failed exact remote read was mistaken for proof that a branch was deleted.
  * @level l3 @consumer event queue submitter
  */
-it("leaves an event change open when confirmation of its missing branch fails", async () => {
+it.each([false, true])("leaves an unconfirmed change open with a ready batch prefix: %s", async (batch) => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
+  const earlier = "task/confirmed-first"
+  if (batch) await submitCommit(w, earlier, "first.txt")
   const head = await submitCommit(w, "task/unconfirmed", "unconfirmed.txt")
   const wrapper = join(w.workdir, "git-fail-exact-head.sh")
   writeFileSync(
@@ -1792,9 +1794,10 @@ it("leaves an event change open when confirmation of its missing branch fails", 
     ...(await w.options({ exit: 0 })),
     checks: [],
     notify: undefined,
+    ...(batch ? { train: 4 } : {}),
     selection: { ...selectionFor(w.git), executable: wrapper },
   })
-  expect(outcome).toMatchObject({ exitCode: 0, merged: [] })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: batch ? [earlier] : [] })
   expect(await readStatus(store, "main", "task/unconfirmed")).toMatchObject({ status: "queued", commit: head })
   const journal = readdirSync(join(w.workdir, "logs")).find((name) => name.endsWith(".jsonl"))
   if (journal === undefined) throw new Error("queue run left no journal")
@@ -3717,7 +3720,7 @@ it.each([0, 2])(
   60_000,
 )
 
-it("retains the broader batch check scope during serial fallback", async () => {
+it("uses the advancing landed target for every serial fallback check and receipt", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3726,6 +3729,7 @@ it("retains the broader batch check scope during serial fallback", async () => {
   await submitCommit(w, service, "service.txt")
   await submitCommit(w, web, "web.txt")
   const options = await w.options({})
+  const bases = join(w.workdir, "check-bases")
   const outcome = await queueRun({
     ...options,
     train: 4,
@@ -3733,12 +3737,16 @@ it("retains the broader batch check scope during serial fallback", async () => {
       {
         name: "scoped",
         on: ["merge"],
-        run: `if test "$YRD_BASE_SHA" = '${w.target}' && test -f service.txt && test -f web.txt; then exit 1; fi`,
+        run: `printf '%s\n' "$YRD_BASE_SHA" >> ${JSON.stringify(bases)}; if test -f service.txt && test -f web.txt; then exit 1; fi`,
       },
     ],
   })
   expect(outcome).toMatchObject({ exitCode: 1, merged: [service], failed: [web] })
-  expect((await readStatus(store, "main", web)).reason).toContain("scoped failed")
+  expect(readFileSync(bases, "utf8").trim().split("\n")).toEqual([w.target, w.target, outcome.target])
+  const rejected = await readStatus(store, "main", web)
+  expect(rejected.reason).toContain("scoped failed")
+  const events = await readChangeEvents(store, "main", web, rejected.tip!)
+  expect(events.find((event) => event.type === "failed")?.props).toContainEqual(["Base", outcome.target])
   expect((await w.git(["ls-tree", "--name-only", outcome.target, "web.txt"])).trim()).toBe("")
 })
 
@@ -3883,6 +3891,12 @@ it("leaves the whole batch unlanded when an operator pause wins the queue lease"
 it.each([
   ["a migration", "migrations/change.sql", undefined],
   ["queue check selection code", "packages/yrd-scope/src/check.ts", undefined],
+  ["process control code", "packages/yrd-process/src/pid.ts", undefined],
+  ["bay code", "packages/yrd-bay/src/worktree.ts", undefined],
+  ["habd code", "ag/packages/habd/src/runtime.ts", undefined],
+  ["Claude hook registration", ".claude/settings.local.json", undefined],
+  ["agent hook code", ".agents/hooks/on-stop.sh", undefined],
+  ["agent hook registration", ".agents/settings.json", undefined],
   ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
 ])(
   "checks %s alone and keeps the queue order",
@@ -3904,12 +3918,75 @@ it.each([
     expect((await readStatus(store, "main", tail)).status).toBe("queued")
 
     const second = await queueRun({ ...(await w.options({})), train: 4 })
-    expect(second).toMatchObject({ exitCode: 0, merged: [protectedBranch] })
+    expect(second).toMatchObject({ exitCode: 0, merged: [protectedBranch], deferred: [tail] })
+    expect(logRecords(second)).toContainEqual(
+      expect.objectContaining({ subject: "train-suffix-deferred", branch: protectedBranch, branches: [tail] }),
+    )
     expect((await readStatus(store, "main", tail)).status).toBe("queued")
     expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
       expect.stringContaining(`candidate=${first.target} base=${w.target}`),
       expect.stringContaining(`candidate=${second.target} base=${first.target}`),
     ])
+  },
+  60_000,
+)
+
+it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const first = "task/speculative-predecessor"
+  const later = "task/speculative-successor"
+  for (const branch of [first, later]) {
+    await w.git(["switch", "--quiet", "-c", branch, "main"])
+    writeFileSync(join(w.work, "shared.txt"), `${branch}\n`)
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", branch])
+    await w.git(["switch", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+  }
+  const options = {
+    ...(await w.options({})),
+    train: 4,
+    checks: [{ name: "reject-predecessor", run: `test "$(cat shared.txt)" != '${first}'` }],
+  }
+
+  const refused = await queueRun(options)
+  expect(refused).toMatchObject({ exitCode: 1, merged: [], failed: [first], deferred: [later], target: w.target })
+  expect((await readStatus(store, "main", later)).status).toBe("queued")
+  expect(await queueRun(options)).toMatchObject({ exitCode: 0, merged: [later], failed: [] })
+}, 60_000)
+
+it.each([
+  { transient: false, exitCode: 2, code: "yrd-publication-rejected" },
+  { transient: true, exitCode: 0, code: "yrd-publication-5xx" },
+])(
+  "records a stopped batch publication for $code",
+  async ({ transient, exitCode, code }) => {
+    const restoreSleep = stubTransientBackoff()
+    try {
+      const w = await world()
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      await createWorldEventQueue(w)
+      const first = "task/refused-batch-first"
+      const later = "task/refused-batch-later"
+      await submitCommit(w, first, "first.txt")
+      await submitCommit(w, later, "later.txt")
+      const refusal = transient ? GITHUB_5XX : "pre-receive hook declined"
+      using _publish = beforeGitomicPublish(async (_repo, updates) => {
+        if (updates.some(({ ref }) => ref === "refs/heads/main")) {
+          throw new gitomic.PublicationRejected(updates, [refusal], refusal)
+        }
+      })
+
+      const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+      expect(outcome).toMatchObject({ exitCode, merged: [], stuck: [first], deferred: [later], target: w.target })
+      expect(await remoteTarget(w)).toBe(w.target)
+      expect((await readStatus(store, "main", first)).status).toBe("stuck")
+      expect(logRecords(outcome)).toContainEqual(expect.objectContaining({ decision: "stuck", branch: first, code }))
+    } finally {
+      restoreSleep()
+    }
   },
   60_000,
 )
@@ -6811,6 +6888,22 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
     })
     expect(outcome.merged).toEqual(["task/manifest"])
     expect(setupPhases(outcome)).toEqual(["submit", "merge"])
+  })
+
+  it("prepares the combined merge tree when an earlier batch member moves install inputs", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/manifest", "package.json")
+    await submitCommit(w, "task/later", "later.txt")
+    const outcome = await queueRun({
+      ...(await w.options({ exit: 0, on: ["submit"], setup: w.setupCommand(0) })),
+      train: 4,
+      notify: undefined,
+    })
+    expect(outcome.merged).toEqual(["task/manifest", "task/later"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "step", name: "prepare", phase: "merge", branch: "task/later" }),
+    )
   })
 
   it("two rounds materialize one merge tree, not one per change", async () => {

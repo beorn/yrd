@@ -22,7 +22,10 @@ const singletonPaths = [
   "**/.yrd.yml",
   "**/.githooks/**",
   "**/{tools,scripts}/hooks/**",
-  "**/packages/{yrd-cli,yrd-queue-core,yrd-scope}/src/**",
+  "**/.claude/settings*.json",
+  "**/.agents/hooks/**",
+  "**/.agents/settings.json",
+  "**/packages/{habd,yrd-bay,yrd-cli,yrd-process,yrd-queue-core,yrd-scope}/src/**",
   "**/*daemon*/src/**",
   "**/*guard*.{js,mjs,ts}",
 ]
