@@ -383,7 +383,12 @@ function checkRequest(
   }
   const { expectedOwner, requestedBy } = options
   if ((expectedOwner !== undefined || requestedBy !== undefined) && verb !== "assign" && verb !== "unassign") {
-    return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner and --requested-by apply only to assign and unassign")
+    return fail(
+      2,
+      ISSUES_CODES.badArguments,
+      verb,
+      "--expected-owner and --requested-by apply only to assign and unassign",
+    )
   }
   if (expectedOwner !== undefined) {
     if (!isExpectedOwner(expectedOwner)) return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_OWNER_JSON)

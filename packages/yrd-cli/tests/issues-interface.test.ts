@@ -222,37 +222,49 @@ describe("yrd issues", () => {
 
   // @failure A guarded assignment write drops the expectation or requester, or an unassign targets a different seat.
   // @level l2 @consumer Hightea records assign; existing write tests only carry the replay id.
-  it.each(["assign", "unassign"] as const)("forwards guarded %s only to a provider declaring both placeholders", async (verb) => {
-    const root = project({
-      "issues.yml": declare({ [verb]: provider("json", "<key>", "<seat>", "<expected-owner>", "<requester>", "<id>") }),
-    })
-    const requester = JSON.stringify({ authority: "hightea:workspace-a", subject: "member-a" })
-    const args = ["issues", verb, "key", "@dev/4", "--id", "intent"]
-    const expectedOwners = verb === "assign" ? ["null", JSON.stringify("@dev/3")] : [JSON.stringify("@dev/4")]
-    for (const expectedOwner of expectedOwners) {
-      const ran = await yrd(root, ...args, "--expected-owner", expectedOwner, "--requested-by", requester)
-      expect(ran.exitCode, ran.stderr).toBe(0)
-      expect(envelopeOf(ran).result).toEqual({ argv: ["key", "@dev/4", expectedOwner, requester, "intent"] })
-    }
-    const missing = await yrd(root, ...args)
-    expect(missing.exitCode).toBe(2)
-    expect(missing.stderr).toContain("<expected-owner>")
-    const malformed = await yrd(root, ...args, "--expected-owner", "false", "--requested-by", requester)
-    expect(malformed.exitCode).toBe(2)
-    expect(malformed.stderr).toContain("--expected-owner")
-    if (verb === "unassign") {
-      const differentSeat = await yrd(root, ...args, "--expected-owner", JSON.stringify("@dev/3"), "--requested-by", requester)
-      expect(differentSeat.exitCode).toBe(2)
-      expect(differentSeat.stderr).toContain("must name the seat being unassigned")
-    }
-    const legacy = project({ "issues.yml": declare({ [verb]: provider("json", "<key>", "<seat>", "<id>") }) })
-    const unused = await yrd(legacy, ...args, "--expected-owner", expectedOwners[0]!)
-    expect(unused.exitCode).toBe(1)
-    expect(unused.stderr).toContain("yrd-issues-verb-unsupported")
-    const unguarded = await yrd(legacy, ...args)
-    expect(unguarded.exitCode, unguarded.stderr).toBe(0)
-    expect(envelopeOf(unguarded).result).toEqual({ argv: ["key", "@dev/4", "intent"] })
-  })
+  it.each(["assign", "unassign"] as const)(
+    "forwards guarded %s only to a provider declaring both placeholders",
+    async (verb) => {
+      const root = project({
+        "issues.yml": declare({
+          [verb]: provider("json", "<key>", "<seat>", "<expected-owner>", "<requester>", "<id>"),
+        }),
+      })
+      const requester = JSON.stringify({ authority: "hightea:workspace-a", subject: "member-a" })
+      const args = ["issues", verb, "key", "@dev/4", "--id", "intent"]
+      const expectedOwners = verb === "assign" ? ["null", JSON.stringify("@dev/3")] : [JSON.stringify("@dev/4")]
+      for (const expectedOwner of expectedOwners) {
+        const ran = await yrd(root, ...args, "--expected-owner", expectedOwner, "--requested-by", requester)
+        expect(ran.exitCode, ran.stderr).toBe(0)
+        expect(envelopeOf(ran).result).toEqual({ argv: ["key", "@dev/4", expectedOwner, requester, "intent"] })
+      }
+      const missing = await yrd(root, ...args)
+      expect(missing.exitCode).toBe(2)
+      expect(missing.stderr).toContain("<expected-owner>")
+      const malformed = await yrd(root, ...args, "--expected-owner", "false", "--requested-by", requester)
+      expect(malformed.exitCode).toBe(2)
+      expect(malformed.stderr).toContain("--expected-owner")
+      if (verb === "unassign") {
+        const differentSeat = await yrd(
+          root,
+          ...args,
+          "--expected-owner",
+          JSON.stringify("@dev/3"),
+          "--requested-by",
+          requester,
+        )
+        expect(differentSeat.exitCode).toBe(2)
+        expect(differentSeat.stderr).toContain("must name the seat being unassigned")
+      }
+      const legacy = project({ "issues.yml": declare({ [verb]: provider("json", "<key>", "<seat>", "<id>") }) })
+      const unused = await yrd(legacy, ...args, "--expected-owner", expectedOwners[0]!)
+      expect(unused.exitCode).toBe(1)
+      expect(unused.stderr).toContain("yrd-issues-verb-unsupported")
+      const unguarded = await yrd(legacy, ...args)
+      expect(unguarded.exitCode, unguarded.stderr).toBe(0)
+      expect(envelopeOf(unguarded).result).toEqual({ argv: ["key", "@dev/4", "intent"] })
+    },
+  )
 
   // CTO 6ef56c77: the provider owns key grammar; both input and returned identities stay opaque here.
   it("resolve preserves the raw operand and opaque provider keys without a replay id", async () => {
