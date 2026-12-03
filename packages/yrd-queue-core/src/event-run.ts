@@ -3691,6 +3691,7 @@ export async function eventQueueRun(
     const childChanges: PreparedChange[] = []
     const submissions = new Map<string, EventCheck[]>()
     let base = target
+    let installInputsMoved = false
     for (const [index, slot] of slots.entries()) {
       const { branch, commit: head } = slot
       const verdict = changes.get(branch)?.ctoVerdict
@@ -3706,7 +3707,7 @@ export async function eventQueueRun(
       const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
       if (current === undefined || "exitCode" in current) {
         deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
-        return finishBeforeBatchStop(prepared, new Map(), current)
+        return finishBeforeBatchStop(prepared, submissions, current)
       }
       if (current.singletonReason !== undefined) {
         log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
@@ -3714,6 +3715,17 @@ export async function eventQueueRun(
         if (index === 0) return judgeSerialPrefix([current], new Map())
         break
       }
+      // Preparing the next slot writes its checking marker. Settle this submit phase first so a stop leaves the suffix untouched.
+      const checked = await judgeWithEarlierBatch(prepared.length > 0, () =>
+        judgePreparedChange(current, { phase: "submit" }),
+      )
+      if (checked === undefined || "exitCode" in checked) {
+        deferSuffix(branch, slots.slice(index + 1), "submit judgement ended the batch")
+        return finishBeforeBatchStop(prepared, submissions, checked)
+      }
+      if ("combinedCheckFailure" in checked) throw new Error(checked.combinedCheckFailure)
+      submissions.set(branch, checked.evidence.checks)
+      installInputsMoved ||= checked.installInputsMoved
       prepared.push(current)
       if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
       base = current.candidate
@@ -3721,22 +3733,7 @@ export async function eventQueueRun(
     const first = prepared[0]
     const last = prepared.at(-1)
     if (first !== undefined && last !== undefined) {
-      if (prepared.length === 1) return judgeSerialPrefix(prepared, new Map())
-      let installInputsMoved = false
-      for (const [index, member] of prepared.entries()) {
-        const checked = await judgeWithEarlierBatch(index > 0, () => judgePreparedChange(member, { phase: "submit" }))
-        if (checked === undefined || "exitCode" in checked) {
-          deferSuffix(
-            member.selectedChange.branch,
-            prepared.slice(index + 1).map((row) => row.selectedChange),
-            "submit judgement ended the batch",
-          )
-          return finishBeforeBatchStop(prepared.slice(0, index), submissions, checked)
-        }
-        if ("combinedCheckFailure" in checked) throw new Error(checked.combinedCheckFailure)
-        submissions.set(member.selectedChange.branch, checked.evidence.checks)
-        installInputsMoved ||= checked.installInputsMoved
-      }
+      if (prepared.length === 1) return judgeSerialPrefix(prepared, submissions)
       const combined = await judgePreparedChange(last, {
         phase: "merge",
         mergeBase: target,
