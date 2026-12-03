@@ -382,11 +382,14 @@ function checkRequest(
     values.submitter = submitter ?? "null"
   }
   const { expectedOwner, requestedBy } = options
-  if ((expectedOwner !== undefined || requestedBy !== undefined) && verb !== "assign") {
-    return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner and --requested-by apply only to assign")
+  if ((expectedOwner !== undefined || requestedBy !== undefined) && verb !== "assign" && verb !== "unassign") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner and --requested-by apply only to assign and unassign")
   }
   if (expectedOwner !== undefined) {
     if (!isExpectedOwner(expectedOwner)) return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_OWNER_JSON)
+    if (verb === "unassign" && expectedOwner !== values.seat) {
+      return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner must name the seat being unassigned")
+    }
     values["expected-owner"] = JSON.stringify(expectedOwner)
   }
   if (requestedBy !== undefined) {
@@ -919,7 +922,7 @@ export async function runIssuesVerb(
     return serveDeclared(substituteArgv(declared, request.values), options, env)
   }
 
-  if (verb === "assign") {
+  if (verb === "assign" || verb === "unassign") {
     for (const [key, flag] of [
       ["expected-owner", "--expected-owner"],
       ["requester", "--requested-by"],

@@ -2159,7 +2159,7 @@ function buildProgram(
         "read a finite page using the provider's JSON page request; traverse:true reads every page, one JSON line each; progress:true adds the sparse holds+activity frame on the terminal answer (alone, no page is read)",
       )
     }
-    if (verb === "assign") {
+    if (verb === "assign" || verb === "unassign") {
       command
         .option("--expected-owner <json>", "owner observed before assignment, as a JSON string or null")
         .option("--requested-by <json>", "requester audit identity as a JSON object with authority and subject")
