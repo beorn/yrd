@@ -12,6 +12,7 @@
  * guessed at its own configuration would judge every change by that guess.
  */
 
+import { isAbsolute } from "node:path"
 import { refAt, type Git } from "./git.ts"
 import { parseDuration } from "./duration.ts"
 import { DEFAULT_STALL_AFTER_MS, STALL_AFTER_FLOOR_MS } from "./service-health.ts"
@@ -88,6 +89,12 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // about a merged change too: its post-merge issue update failed on every
 // carried attempt, so its issue stays open with its code on the target until
 // a person reruns the close. Only an entry that names it hears it.
+// `outbox` (hh #40243, @cto 0fbb9b46) is a delivery occasion, not a change
+// ending: an entry that declares `outbox: <directory>` hears it, at most once
+// a minute, while that directory holds an entry. The entry runs under the
+// service's own live identity, so a page a detached worker could not send
+// (its inherited identity retired) is delivered within minutes, merge or no
+// merge. Only an entry that names it hears it.
 export const ENDINGS = [
   "admission-warning",
   "merged",
@@ -101,6 +108,7 @@ export const ENDINGS = [
   "env-retired",
   "post-merge-abandoned",
   "cancelled",
+  "outbox",
 ] as const
 const DEFAULT_ENDINGS = ["merged", "failed", "stuck", "merged-direct", "cancelled"] as const
 
@@ -123,6 +131,12 @@ export type Notifier = Readonly<{
   on: readonly Ending[]
   /** The command, run through the shell with the record as JSON on its stdin. */
   run: string
+  /**
+   * An absolute directory this entry delivers from (hh #40243). Declared only
+   * with `outbox` in `on:`, and `outbox` only with it: the service hands
+   * this entry an `outbox` record while the directory holds an entry.
+   */
+  outbox?: string
 }>
 
 export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boolean }>
@@ -502,7 +516,7 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     value,
     "notify",
     ENDINGS,
-    [],
+    ["outbox"],
     unknownEvents === undefined
       ? undefined
       : (_where, name, unknown) => {
@@ -511,11 +525,23 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
         },
   )
   if (heard.length > 0) unknownEvents?.([...heard])
-  return entries.map((entry) => ({
-    name: entry.name,
-    on: (entry.on ?? DEFAULT_ENDINGS) as readonly Ending[],
-    run: entry.run,
-  }))
+  return entries.map((entry) => {
+    const on = (entry.on ?? DEFAULT_ENDINGS) as readonly Ending[]
+    const outbox = entry.body.outbox
+    const where = `.yrd.yml notify ${entry.name}`
+    // hh #40243: the directory and the event come together or not at all, so an
+    // entry can neither wait on an outbox nobody reads nor hear an event with no
+    // directory to deliver from.
+    if (outbox === undefined) {
+      if (on.includes("outbox")) throw new Error(`${where}: on: outbox needs outbox: <absolute directory>`)
+      return { name: entry.name, on, run: entry.run }
+    }
+    if (typeof outbox !== "string" || !isAbsolute(outbox)) {
+      throw new Error(`${where}: outbox: must be an absolute directory`)
+    }
+    if (!on.includes("outbox")) throw new Error(`${where}: outbox: is declared only with outbox in on:`)
+    return { name: entry.name, on, run: entry.run, outbox }
+  })
 }
 
 /**

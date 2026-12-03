@@ -1267,6 +1267,72 @@ describe("yrd queue up, the service", () => {
   }, 120_000)
 
   /**
+   * @failure A page the release worker could not send waits in its outbox until the next merge: an idle service
+   *          never hands a holding outbox to its entry, or hands it every tick (hh #40243, @cto 0fbb9b46).
+   * @level l2
+   * @consumer a `notify:` entry declaring `outbox:` (Hightea's release-on-merge)
+   * @testonly none
+   */
+  it("hands a holding outbox to its entry with no change merged, once per minute however many rounds run (40243)", async () => {
+    // The queue is created from the declaration that names the entry, so its first notify-floors snapshot matches.
+    const w = await world(false)
+    await w.git(["config", "yrd.workdir", w.workdir])
+    const workdir = await workdirOf(w.git, { cwd: w.work })
+    const box = mkdtempSync(join(tmpdir(), "yrd-cli-up-outbox-"))
+    roots.push(box)
+    const outbox = join(box, "outbox")
+    const told = join(box, "told.jsonl")
+    fs.mkdirSync(outbox)
+    writeFileSync(join(outbox, "page.json"), JSON.stringify({ to: "@pusher", reason: "dummy undelivered page" }))
+    await redeclare(
+      w,
+      `setup: ':'\nnotify:\n  - pager:\n      on: [outbox]\n      outbox: ${outbox}\n      run: cat >> ${told}\n`,
+    )
+    const target = (await w.git(["rev-parse", "HEAD"])).trim()
+    const declared = await readConfig(w.git, target, { branch: "main", remote: "origin" })
+    if (declared === undefined) throw new Error("the fixture target lost its declaration")
+    await createEventQueue(
+      createEventStore(w.work, "origin", gitIn(w.work).selection),
+      "main",
+      target,
+      declared,
+      new Date(),
+    )
+    const stop = new AbortController()
+    const io = capture(w.work)
+    io.io.localBranchProtections = async () => ({ protections: [], evidence: [] })
+    io.io.liveEnvironmentUse = async () => []
+    let rounds = 0
+    let toldAfterFirst = false
+    const mergedPerRound: number[] = []
+    expect(
+      await queueCommand(
+        w.work,
+        io.io,
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async (outcome) => {
+            rounds += 1
+            mergedPerRound.push(outcome.merged.length)
+            if (rounds === 1) toldAfterFirst = existsSync(told)
+            if (rounds >= 3) stop.abort()
+          },
+        },
+        { json: true, workdir },
+      ),
+      `${io.stderr()}\n${io.stdout()}`,
+    ).toBe(0)
+    expect(mergedPerRound, "no change is merged in this world").toEqual([0, 0, 0])
+    expect(toldAfterFirst, "the first idle round hands the outbox over").toBe(true)
+    const lines = readFileSync(told, "utf8").trim().split("\n")
+    expect(lines, "three rounds inside a minute tell once").toHaveLength(1)
+    expect(JSON.parse(lines[0] ?? "")).toMatchObject({ record: "outbox", outbox })
+    expect(io.stderr()).toContain(`yrd: handed pager its outbox ${outbox}`)
+  }, 120_000)
+
+  /**
    * @failure An external declared use has no process cwd holder between
    *          commands, so automatic cleanup destroys its environment.
    * @level l2

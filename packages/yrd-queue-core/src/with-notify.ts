@@ -1,6 +1,6 @@
 /** Event queue notifications and their bounded delivery transport. */
 import { randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
@@ -73,8 +73,12 @@ export type NotifyRecord =
   | OverrideNotice
   | EnvRetiredNotice
   | PostMergeAbandonedNotice
+  | OutboxNotice
   | Readonly<{
-      record: Exclude<Ending, "observed" | "override" | "retired-root-written" | "env-retired" | "post-merge-abandoned">
+      record: Exclude<
+        Ending,
+        "observed" | "override" | "retired-root-written" | "env-retired" | "post-merge-abandoned" | "outbox"
+      >
       change: string
       endingId: string
       endedAt: string
@@ -163,6 +167,92 @@ export type PostMergeAbandonedNotice = Readonly<{
   log: string
   attempts: number
 }>
+
+/**
+ * The outbox occasion (hh #40243, @cto 0fbb9b46): the directory an entry
+ * declares as `outbox:` holds something to deliver. The service hands it over
+ * under its own live identity, at most once every {@link OUTBOX_EVERY_MS} per
+ * entry, so what a detached worker could not send (its inherited identity was
+ * retired under it) reaches its reader without waiting for the next merge.
+ * Not a change ending: there is no `change`; the entry reads its directory.
+ */
+export type OutboxNotice = Readonly<{
+  record: "outbox"
+  /** The declared directory, which held an entry when the service looked. */
+  outbox: string
+  endingId: string
+  endedAt: string
+}>
+
+/** The least time between two `outbox` notices to one entry: a page inside two minutes, never a flood. */
+export const OUTBOX_EVERY_MS = 60_000
+
+/**
+ * Whether an outbox directory holds an entry to deliver: any name that is not
+ * dot-named (a writer's temporary). A directory that does not exist holds
+ * nothing yet; any other read failure throws, for the caller to say.
+ */
+export function outboxHolds(directory: string): boolean {
+  let names: string[]
+  try {
+    names = readdirSync(directory)
+  } catch (error) {
+    // silent-fallback-allow: no outbox directory yet means nothing was ever left undelivered; every other error throws.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
+  }
+  return names.some((name) => !name.startsWith("."))
+}
+
+/** One entry's outbox the service looked at and could not read. */
+export type OutboxUnreadable = Readonly<{ entry: string; outbox: string; error: string }>
+
+/**
+ * The entries owed an `outbox` notice now: each declares an outbox that holds
+ * an entry and was last told at least {@link OUTBOX_EVERY_MS} ago. Each one
+ * chosen is recorded in `told` at `nowMs`; `told` is the service's own
+ * memory, and a relaunch forgets it and tells at once, erring toward the page.
+ * An outbox that cannot be read is returned by name, never taken as empty.
+ */
+export function outboxesDue(
+  notify: readonly Notifier[],
+  told: Map<string, number>,
+  nowMs: number,
+  holds: (directory: string) => boolean = outboxHolds,
+): Readonly<{ due: readonly (Notifier & { outbox: string })[]; unreadable: readonly OutboxUnreadable[] }> {
+  const due: (Notifier & { outbox: string })[] = []
+  const unreadable: OutboxUnreadable[] = []
+  for (const entry of notify) {
+    const outbox = entry.outbox
+    if (outbox === undefined || !entry.on.includes("outbox")) continue
+    const last = told.get(entry.name)
+    if (last !== undefined && nowMs - last < OUTBOX_EVERY_MS) continue
+    let holding: boolean
+    try {
+      holding = holds(outbox)
+    } catch (error) {
+      unreadable.push({ entry: entry.name, outbox, error: error instanceof Error ? error.message : String(error) })
+      continue
+    }
+    if (!holding) continue
+    told.set(entry.name, nowMs)
+    due.push({ ...entry, outbox })
+  }
+  return { due, unreadable }
+}
+
+/**
+ * Hand one entry its `outbox` notice outside any round, exactly as an
+ * override notice is handed over: same worktree, same setup. Only the entry
+ * named hears it, since the notice names that entry's directory.
+ */
+export async function notifyOutbox(
+  context: OutsideRound,
+  entry: Notifier,
+  notice: OutboxNotice,
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications({ ...context, notify: [entry] }, "outbox", [notice])
+}
 
 /**
  * A retired `%23` queue root that received a write after the cutover

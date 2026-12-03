@@ -174,6 +174,7 @@ import {
   type OverrideEntry,
   type EnvRetiredNotice,
   type PostMergeAbandonedNotice,
+  type OutboxNotice,
   type NotifyRecord,
   type OutsideRound,
   type RetiredRootNotice,
@@ -185,6 +186,9 @@ import {
   notifyRetiredRoot,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
+  notifyOutbox,
+  outboxesDue,
+  OUTBOX_EVERY_MS,
   dispatchNotifications,
   overrideNotice,
   HEARTBEAT_GRACE_MS,
@@ -3694,6 +3698,10 @@ export async function coreQueueCommand(
       // return path and stays terminal under the service's `restart: "on-codes"`
       // declaration.
       const interval = (request.intervalSeconds ?? 15) * 1000
+      // hh #40243: when each declared outbox was last handed over, so a full one is told once a minute, not every tick.
+      const outboxTold = new Map<string, number>()
+      // The declaration the last round read; the outbox look after it uses that round's `notify:`.
+      let roundConfig: QueueConfig | undefined
       // Read through a call each time: the signal flips while the loop runs.
       const stopped = (): boolean => request.stop?.aborted === true || postMergeStop.signal.aborted
       // The supervisor declares the tree its NEXT launch will load. An absent
@@ -4918,6 +4926,7 @@ export async function coreQueueCommand(
               // declaration carries, so an edit to health.stallAfter is the next
               // round's, like every other key.
               threshold = { declared: declared.config.health.declared, ms: declared.config.health.stallAfterMs }
+              roundConfig = declared.config
               activeChecks = declared.config.checks
               activeSetup = declared.config.setup
               activeTrain = declared.config.train ?? 1
@@ -5067,6 +5076,14 @@ export async function coreQueueCommand(
           flow = flowAfterRound(flow, outcome, new Date())
           const document = writeHealth(lineDocument(lastStop, sleepMs))
           await request.afterHealth?.(document)
+          if (stopped()) return 0
+          // hh #40243 (@cto 0fbb9b46): after every round, stopped line or not, an outbox holding an undelivered page
+          // goes to its entry under this service's own identity; a P0 never waits for the next merge.
+          await tellOutboxes(
+            { config: roundConfig ?? config, git, repo, targetSha: outcome.target, workdir, tempRoot, env },
+            outboxTold,
+            io,
+          )
           if (stopped()) return 0
 
           await request.afterRound?.(outcome)
@@ -6849,6 +6866,48 @@ async function tellRetiredRoot(
     }
   }
   return handed.every((each) => each.delivery !== "failed")
+}
+
+/**
+ * Hand each declared outbox that holds an entry to its notify entry, at most once every OUTBOX_EVERY_MS per entry,
+ * under this service's own identity (hh #40243, @cto 0fbb9b46). Never throws and never gates the line: an unreadable
+ * outbox or a failed delivery is said on stderr, and the directory keeps its entries for the next look.
+ */
+async function tellOutboxes(
+  context: OutsideRoundTellContext,
+  told: Map<string, number>,
+  io: YrdCliIO,
+  nowMs: number = Date.now(),
+): Promise<void> {
+  const { due, unreadable } = outboxesDue(context.config.notify, told, nowMs)
+  for (const each of unreadable) {
+    io.stderr(
+      `yrd: could not read ${each.entry}'s outbox ${each.outbox}, so nothing in it was handed over: ${each.error}\n`,
+    )
+  }
+  for (const entry of due) {
+    const at = new Date(nowMs).toISOString()
+    const notice: OutboxNotice = {
+      record: "outbox",
+      outbox: entry.outbox,
+      endingId: `outbox:${entry.name}:${at}`,
+      endedAt: at,
+    }
+    const handed = await handToEntries(
+      context,
+      (outside) => notifyOutbox(outside, entry, notice),
+      {
+        none: () =>
+          `yrd: ${entry.name}'s outbox ${entry.outbox} holds undelivered entries, but the entry does not want outbox\n`,
+        failed: (each) =>
+          `yrd: ${entry.name} did not deliver its outbox ${entry.outbox}; its entries stay for the next look in ${String(OUTBOX_EVERY_MS / 1000)}s: ${each.failure ?? "no reason given"}\n`,
+      },
+      io,
+    )
+    if (handed.every((each) => each.delivery === "sent")) {
+      io.stderr(`yrd: handed ${entry.name} its outbox ${entry.outbox}\n`)
+    }
+  }
 }
 
 /**
