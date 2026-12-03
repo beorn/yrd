@@ -14,6 +14,7 @@ import { cleanGitEnvironment, createProcess } from "@yrd/process"
 // Gitomic only through Yrd's one configured git seam (gitomic-boundary.test.ts): scrubbed env, bounded calls.
 import { createLegacyBackend, gitIn, isAncestor, openReader, resolveGitSelection } from "@yrd/queue-core"
 import {
+  CREATE_FIELDS,
   ISSUES_CLOSE_REASONS,
   ISSUES_CODES,
   ISSUES_EVENT_KINDS,
@@ -22,9 +23,11 @@ import {
   ISSUES_VERB_NAMES,
   ISSUES_WRITE_VERBS,
   IssuesDeclarationError,
+  isCreateField,
   isIssuesVerb,
   parseIssuesDeclaration,
   substituteArgv,
+  type CreateFields,
   type IssuesCode,
   type IssuesVerb,
 } from "./declaration.ts"
@@ -77,6 +80,8 @@ export type RunIssuesVerbOptions = Readonly<{
   args: readonly string[]
   /** The replay key; required by every write verb. */
   id?: string
+  /** Initial issue fields for providers that declare the corresponding create flags. */
+  createFields?: CreateFields
   /** Owner observed by the assign caller. Explicit null means no owner was present. */
   expectedOwner?: IssuesAssignmentAudit["expectedOwner"]
   /** Provider-neutral requester audit data. The provider validates its own authority policy. */
@@ -324,6 +329,20 @@ function checkRequest(
   operands.forEach((name, index) => {
     values[name] = options.args[index] as string
   })
+  if (options.createFields !== undefined) {
+    if (verb !== "create") return fail(2, ISSUES_CODES.badArguments, verb, "initial fields apply only to create")
+    for (const [field, value] of Object.entries(options.createFields)) {
+      if (
+        !isCreateField(field) ||
+        typeof value !== "string" ||
+        value.length > 512 ||
+        value !== value.trim() ||
+        !CREATE_FIELDS[field].test(value)
+      ) {
+        return fail(2, ISSUES_CODES.badArguments, verb, `invalid --${field} value`)
+      }
+    }
+  }
   if (verb === "list-page") {
     const detail = "<page> must be a JSON object describing a finite page request"
     let page: unknown
@@ -868,6 +887,19 @@ export async function runIssuesVerb(
   if (declared === undefined) {
     return fail(1, ISSUES_CODES.unsupported, verb, `${verb} is not declared in ${where} (unsupported)`)
   }
+  const createOptions: string[] = []
+  if (options.createFields !== undefined) {
+    const optional = declaration.createOptional ?? []
+    for (const field of Object.keys(options.createFields)) {
+      if (!isCreateField(field) || !optional.includes(field)) {
+        return fail(1, ISSUES_CODES.unsupported, verb, `${where} does not declare --${field} for create`)
+      }
+    }
+    for (const field of optional) {
+      const value = options.createFields[field]
+      if (value !== undefined) createOptions.push(`--${field}`, value)
+    }
+  }
 
   // 38182 (@cto 17:49Z, 77dd37ea): a declared long-lived reader. The declaration and its pin resolve exactly as for
   // `list-page`; then the provider gets THIS process as its parent for its lifetime. Yrd relays the client's frames
@@ -1062,7 +1094,9 @@ export async function runIssuesVerb(
     streamedPages = read.pages.map((page) => ({ ...page }))
     parsed = streamedPages[0]
   } else {
-    const ran = await runDeclared(substituteArgv(declared, providerValues), command)
+    const argv = substituteArgv(declared, providerValues)
+    if (createOptions.length > 0) argv.splice(declared.indexOf("--"), 0, ...createOptions)
+    const ran = await runDeclared(argv, command)
     if (!ran.ok) return ran
     // #38775 (@cto 0716effc, venue (a)): `list` is the read every caller makes, and a provider may answer it from km's
     // INDEXED store by reading its own `--page` request — the request is the provider's, baked into the declared argv,

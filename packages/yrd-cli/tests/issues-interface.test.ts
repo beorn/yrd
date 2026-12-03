@@ -57,7 +57,7 @@ function scratch(): string {
 }
 
 /** YAML for a declaration: each verb maps to `bun <fake provider> <mode> ...rest`. JSON flow is valid YAML. */
-function declare(verbs: Readonly<Record<string, readonly string[]>>): string {
+function declare(verbs: Readonly<Record<string, unknown>>): string {
   return Object.entries(verbs)
     .map(([verb, argv]) => `${verb}: ${JSON.stringify(argv)}`)
     .join("\n")
@@ -107,6 +107,88 @@ async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
 const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
+  // @failure Optional create values disappear or become provider options outside the declared pairs.
+  // @level l2 @consumer #40255 Board Create through a KM source.
+  it("inserts the declared create fields in declaration order before the literal title", async () => {
+    const argv = provider("json", "--operation-id", "<id>", "-d", "<body>", "--", "<title>")
+    const root = project({
+      "issues.yml": declare({
+        create: {
+          argv,
+          optional: {
+            parent: ["--parent", "{parent}"],
+            status: ["--status", "{status}"],
+            assignee: ["--assignee", "{assignee}"],
+          },
+        },
+      }),
+    })
+    const args = ["issues", "create", "--id", "write-1"]
+    const ran = await yrd(
+      root,
+      ...args,
+      "--status",
+      "wip",
+      "--assignee",
+      "@dev/21",
+      "--parent",
+      "@i/42-project",
+      "--",
+      "--title",
+      "--",
+    )
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(envelopeOf(ran).result).toEqual({
+      argv: [
+        "--operation-id",
+        "write-1",
+        "-d",
+        "--",
+        "--parent",
+        "@i/42-project",
+        "--status",
+        "wip",
+        "--assignee",
+        "@dev/21",
+        "--",
+        "--title",
+      ],
+    })
+    const omitted = await yrd(root, ...args, "--", "--title", "--")
+    expect(omitted.exitCode, omitted.stderr).toBe(0)
+    expect(envelopeOf(omitted).result).toEqual({ argv: ["--operation-id", "write-1", "-d", "--", "--", "--title"] })
+  })
+
+  it("refuses unsupported and invalid create fields before running a provider", async () => {
+    const argv = provider("json", "<id>", "<body>", "--", "<title>")
+    const legacy = project({ "issues.yml": declare({ create: argv }) })
+    const args = ["issues", "create", "--id", "write-1"]
+    const base = await yrd(legacy, ...args, "--", "title", "body")
+    expect(base.exitCode, base.stderr).toBe(0)
+    const unsupported = await yrd(legacy, ...args, "--status", "todo", "--", "title", "body")
+    expect(unsupported.exitCode, unsupported.stderr).toBe(1)
+    expect(unsupported.stderr).toContain("yrd-issues-verb-unsupported")
+    expect(unsupported.stderr).toContain("--status")
+    expect(unsupported.stderr).not.toContain("fake provider: applied")
+
+    const optedIn = project({
+      "issues.yml": declare({ create: { argv, optional: { parent: ["--parent", "{parent}"] } } }),
+    })
+    const invalid = await yrd(optedIn, ...args, "--parent=--outside", "--", "title", "body")
+    expect(invalid.exitCode).toBe(2)
+    expect(invalid.stderr).toContain("--parent")
+    expect(invalid.stderr).not.toContain("fake provider: applied")
+
+    const malformed = project({
+      "issues.yml": declare({ create: { argv, optional: { parent: ["--repo", "{parent}"] } } }),
+    })
+    const badDeclaration = await yrd(malformed, ...args, "--", "title", "body")
+    expect(badDeclaration.exitCode).toBe(1)
+    expect(badDeclaration.stderr).toContain("yrd-issues-declaration-invalid")
+    expect(badDeclaration.stderr).toContain("parent")
+    expect(badDeclaration.stderr).not.toContain("fake provider: applied")
+  })
+
   // @failure A page request is silently replaced by the flat list or dropped by the declaration.
   // @level l2 @consumer 35144 finite provider paging; existing flat list accepts no operands.
   it("runs one finite page through a declared read while preserving the flat list", async () => {

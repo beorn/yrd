@@ -2164,6 +2164,12 @@ function buildProgram(
         .option("--expected-owner <json>", "owner observed before assignment, as a JSON string or null")
         .option("--requested-by <json>", "requester audit identity as a JSON object with authority and subject")
     }
+    if (verb === "create") {
+      command
+        .option("--status <id>", "initial status when declared by the provider")
+        .option("--assignee <id>", "initial assignee when declared by the provider")
+        .option("--parent <address>", "initial parent when declared by the provider")
+    }
     if (verb === "event") {
       // hh #38766 (@cto 15f0394a): a caller that launches this write detached cannot see its outcome, so the failing
       // child says so itself, on the issue, by name.
@@ -2183,6 +2189,9 @@ function buildProgram(
         timeoutMs?: number
         expectedOwner?: string
         requestedBy?: string
+        status?: string
+        assignee?: string
+        parent?: string
         submitter?: string
         onFailureKind?: string
         onFailureText?: string
@@ -2217,6 +2226,15 @@ function buildProgram(
       const outcome = await runIssuesVerb({
         serve: true,
         ...assignmentAudit,
+        ...(verb === "create"
+          ? {
+              createFields: {
+                ...(options.status === undefined ? {} : { status: options.status }),
+                ...(options.assignee === undefined ? {} : { assignee: options.assignee }),
+                ...(options.parent === undefined ? {} : { parent: options.parent }),
+              },
+            }
+          : {}),
         verb,
         args,
         cwd: cwd(),

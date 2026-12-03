@@ -1,6 +1,6 @@
 /**
  * The issues declaration: `issues.yml` at a project's root, whose top-level keys ARE the verbs and whose values
- * are argv lists (design `issues-interface` rev 6 § 4, @cto ruling 0e9e794e). This module only reads the text
+ * are argv lists. Create can additionally declare its optional flag pairs (#40255). This module only reads the text
  * into a validated table; it never runs anything and never decides from issue state.
  *
  * The verb vocabulary and the argv rules are not owned here: they live in `@yrd/issues`, which Hightea's cloud
@@ -48,7 +48,25 @@ export type { IssuesVerb } from "@yrd/issues"
 
 export const ISSUES_DECLARATION_PATH = "issues.yml"
 
-export type IssuesDeclaration = Readonly<Partial<Record<IssuesVerb, readonly string[]>>>
+export const CREATE_FIELDS = {
+  status: /^[a-z][a-z0-9_-]{0,63}$/,
+  assignee: /^@?[a-zA-Z0-9][a-zA-Z0-9_.-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9_.-]*)*$/,
+  parent: /^@[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\/[a-zA-Z0-9@_][a-zA-Z0-9@_.-]*)+$/,
+} as const
+type CreateField = keyof typeof CREATE_FIELDS
+export type CreateFields = Readonly<Partial<Record<CreateField, string>>>
+
+export function isCreateField(field: string): field is CreateField {
+  return Object.hasOwn(CREATE_FIELDS, field)
+}
+
+export type IssuesDeclaration = Readonly<
+  Partial<Record<IssuesVerb, readonly string[]>> & { createOptional?: readonly CreateField[] }
+>
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
 
 /** A declaration that cannot be used, with the message naming what is wrong. */
 export class IssuesDeclarationError extends Error {
@@ -69,20 +87,41 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
   } catch (error) {
     throw refuse(`is not YAML: ${error instanceof Error ? error.message : String(error)}`)
   }
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isMapping(raw)) {
     throw refuse("the top level must be a mapping whose keys are verbs")
   }
-  const declaration: Partial<Record<IssuesVerb, readonly string[]>> = {}
+  const declaration: Partial<Record<IssuesVerb, readonly string[]>> & { createOptional?: CreateField[] } = {}
   for (const [key, value] of Object.entries(raw)) {
     if (!isIssuesVerb(key)) {
       throw refuse(`key ${JSON.stringify(key)} is not a verb; the verbs are ${ISSUES_VERB_NAMES.join(", ")}`)
     }
-    if (!Array.isArray(value) || value.length === 0 || !value.every((word) => typeof word === "string")) {
+    let args = value
+    if (key === "create" && isMapping(value)) {
+      if (Object.keys(value).some((name) => name !== "argv" && name !== "optional") || !isMapping(value.optional)) {
+        throw refuse("create must declare argv and an optional flag map")
+      }
+      declaration.createOptional = []
+      for (const [field, pair] of Object.entries(value.optional)) {
+        if (!isCreateField(field)) throw refuse(`create.optional does not support ${JSON.stringify(field)}`)
+        if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== `--${field}` || pair[1] !== `{${field}}`) {
+          throw refuse(`create.optional.${field} must be [--${field}, {${field}}]`)
+        }
+        declaration.createOptional.push(field)
+      }
+      args = value.argv
+    }
+    if (!Array.isArray(args) || args.length === 0 || !args.every((word) => typeof word === "string")) {
       throw refuse(`${key} must be a non-empty list of strings (an argv)`)
     }
-    const argv = value as string[]
+    const argv = args as string[]
     const refusal = checkIssuesArgv(key, argv)
     if (refusal !== null) throw refuse(refusal.message)
+    if (key === "create" && declaration.createOptional?.length) {
+      const delimiter = argv.indexOf("--")
+      if (delimiter === -1 || delimiter !== argv.lastIndexOf("--") || delimiter > argv.indexOf("<title>")) {
+        throw refuse("create with optional fields requires one -- delimiter before <title>")
+      }
+    }
     declaration[key] = argv
   }
   return declaration
