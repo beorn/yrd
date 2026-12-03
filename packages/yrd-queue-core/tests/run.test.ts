@@ -21,6 +21,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, isAbsolute, join, resolve } from "node:path"
+import { rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { createProcess, processStartIdentity, writeProcessGroupRecord } from "@yrd/process"
@@ -150,9 +151,11 @@ function beforeGitomicPublish(
   })
 }
 
-afterAll(() => {
-  for (const root of roots) rmSync(root, { force: true, recursive: true })
-})
+// Every case's world is a real repository set, so the file's cleanup removes hundreds of trees: in parallel, under
+// its own bound rather than vitest's 10 s hook default, which the GitHub runner exceeded once #40181 grew the file.
+afterAll(async () => {
+  await Promise.all(roots.splice(0).map((root) => rm(root, { force: true, recursive: true })))
+}, 120_000)
 
 type World = Readonly<{
   git: Git
