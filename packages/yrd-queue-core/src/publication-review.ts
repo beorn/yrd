@@ -107,8 +107,9 @@ function publicationAuthorship(git: Git, change: ReviewInput, repositories: read
         repository === null ||
         !("path" in repository) ||
         typeof repository.path !== "string"
-      )
+      ) {
         throw new Error("Git returned a malformed review repository")
+      }
       if (repository.path === ".") continue
       const from = "from" in repository ? repository.from : undefined
       const to = "to" in repository ? repository.to : undefined
@@ -142,8 +143,9 @@ function publicationAuthorship(git: Git, change: ReviewInput, repositories: read
       ])
       if (output === "") continue
       const fields = output.split("\0")
-      if (fields.pop() !== "" || fields.length % 3 !== 0)
+      if (fields.pop() !== "" || fields.length % 3 !== 0) {
         throw new Error(`Git authorship output is malformed in ${path}`)
+      }
       for (let i = 0; i < fields.length; i += 3) {
         const [commit, author, actorSessions] = fields.slice(i, i + 3)
         if (
