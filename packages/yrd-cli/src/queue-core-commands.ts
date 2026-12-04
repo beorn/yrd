@@ -1795,6 +1795,7 @@ export async function coreQueueCommand(
             base: string
             merged: readonly string[]
             mergedEvents?: readonly string[]
+            startupMergedEvents?: readonly string[]
             staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
             projectRoot?: string
             queueBranch: string
@@ -3916,6 +3917,11 @@ export async function coreQueueCommand(
         roundPlan = undefined
         return runnerClaim()
       }
+      const stopPostMerge = async (): Promise<void> => {
+        // Keep the runner claim until post-merge has stopped dispatch and its startup writer has exited.
+        postMergeStop.abort()
+        await postMerge?.[Symbol.asyncDispose]()
+      }
       const publisher = new RunnerPublisher(
         git,
         config.target.remote,
@@ -4585,6 +4591,7 @@ export async function coreQueueCommand(
           },
           movedMessage,
         )
+        await stopPostMerge()
         await publisher.publish(stoppedRunnerClaim())
         return 0
       }
@@ -4647,16 +4654,15 @@ export async function coreQueueCommand(
         }
         // The signal's exit must await the existing Process owner: detached
         // provider children would otherwise survive the supervisor's restart.
-        void Promise.all([
-          postMerge?.[Symbol.asyncDispose](),
-          publisher.owns ? publisher.publish(stoppedRunnerClaim()) : undefined,
-        ]).then(
-          () => terminate.reraise(signal),
-          (error) => {
-            io.stderr(`yrd: graceful post-merge disposal failed before ${signal}: ${String(error)}\n`)
-            terminate.reraise(signal)
-          },
-        )
+        void stopPostMerge()
+          .then(() => (publisher.owns ? publisher.publish(stoppedRunnerClaim()) : undefined))
+          .then(
+            () => terminate.reraise(signal),
+            (error) => {
+              io.stderr(`yrd: graceful post-merge disposal failed before ${signal}: ${String(error)}\n`)
+              terminate.reraise(signal)
+            },
+          )
       })
       try {
         writeHealth(lineDocument(lastStop, 0))
@@ -4834,6 +4840,7 @@ export async function coreQueueCommand(
                 ({ branch }) => branch,
               )
               const merged: string[] = []
+              const startupMergedEvents: string[] = []
               const retry: (typeof recovered)[number][] = []
               const recoveryWarning = (branch: string | undefined, cause: unknown): void => {
                 const reason = `startup terminal cleanup recovery unavailable: ${String(cause)}`
@@ -4872,7 +4879,10 @@ export async function coreQueueCommand(
                     if (history.state.commit === undefined || history.state.tip === undefined) {
                       throw new Error("merged history has no exact submitted head and event tip")
                     }
+                    const event = history.events.findLast(({ type }) => type === "merged")
+                    if (event === undefined) throw new Error("merged history has no merged event")
                     merged.push(branch)
+                    startupMergedEvents.push(event.id)
                   } catch (cause) {
                     // delete-fallback-allow: merged only loses unproved terminal candidates; worktrees is independently allocated and claimed in the exclusive check case, unreachable from this up loop.
                     for (const { mergedEvent } of stale) staleCloseWarning(branch, mergedEvent, String(cause))
@@ -4892,6 +4902,7 @@ export async function coreQueueCommand(
                 base: declared.oid,
                 merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
                 mergedEvents: merged,
+                startupMergedEvents,
                 staleCloses: retry,
                 eventActor: declared.config.eventActor ?? null,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
@@ -5143,10 +5154,11 @@ export async function coreQueueCommand(
       } finally {
         if (beat !== undefined) clearInterval(beat)
         offTerminate()
-        if (stopped() && publisher.owns && publisher.conflict === undefined) {
+        const stopping = stopped()
+        await stopPostMerge()
+        if (stopping && publisher.owns && publisher.conflict === undefined) {
           await publisher.publish(stoppedRunnerClaim())
         }
-        postMergeStop.abort()
       }
     }
     case "list": {

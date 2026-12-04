@@ -119,6 +119,7 @@ describe("the issue-event edge's launch", () => {
 
   it("starts the CLI's own issues event verb detached, with the bound, and leaves the outcome in the queue's log tree", () => {
     const workdir = tmp()
+    const exited = Promise.withResolvers<number>().promise
     const spawned: Array<{ argv: readonly string[]; options: Record<string, unknown> }> = []
     const submitter = { name: "@dev/author", source: "explicit", launchIdentity: "@dev/runner" } as const
     const outcome = launchIssueEvent({
@@ -135,10 +136,14 @@ describe("the issue-event edge's launch", () => {
       self: ["/usr/bin/bun", "/hh/dev/tools/yrd-runtime.mjs", "yrd"],
       spawn: (argv, options) => {
         spawned.push({ argv, options })
-        return {}
+        return { exited }
       },
     })
-    expect(outcome).toEqual({ launched: true, log: join(workdir, "logs", "issue-events", "yrd-submitted-abc.log") })
+    expect(outcome).toEqual({
+      launched: true,
+      log: join(workdir, "logs", "issue-events", "yrd-submitted-abc.log"),
+      exited,
+    })
     expect(spawned).toHaveLength(1)
     expect(spawned[0]?.argv).toEqual([
       "/usr/bin/bun",

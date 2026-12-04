@@ -1723,7 +1723,176 @@ const submitChange = async (
 const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input) => ({
   launched: true,
   log: `${String(input.workdir)}/logs/issue-events/${input.opId}.log`,
+  exited: Promise.resolve(0),
 })
+
+/** @failure Startup replay floods the issue writer, or waiting for one replay prevents a new merge. @level l2 @consumer Yrd queue service */
+it("waits for each startup issue event while a live merge goes through", async () => {
+  const fixture = await eventQueue(eventDeclared)
+  const { repo, workdir, git, store } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+  }
+  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const startupCommits = new Map<string, string>()
+  const environments = join(workdir, "environments")
+  mkdirSync(environments, { recursive: true })
+  const startupNames = ["first", "second"]
+  for (const name of startupNames) {
+    const branch = `task/replay-${name}`
+    await submitChange(fixture, branch, `issue-${name}`, name)
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+    const { merge } = await readStatus(store, "main", branch)
+    if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
+    startupCommits.set(`yrd-merged-${merge}`, merge)
+  }
+  for (const name of startupNames) {
+    await git(["worktree", "add", "--quiet", join(environments, name), `task/replay-${name}`])
+  }
+  const liveBranch = "task/live"
+  await submitChange(fixture, liveBranch, "issue-live", "live")
+  const stop = new AbortController()
+  const firstExit = Promise.withResolvers<number>()
+  const replay: Array<Pick<IssueEventLaunchInput, "opId" | "declaration">> = []
+  const ordinary: string[] = []
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          try {
+            await vi.waitFor(() => expect(replay.length).toBeGreaterThan(0), { timeout: 10000 })
+            expect(outcome.merged).toContain(liveBranch)
+            const live = await readStatus(store, "main", liveBranch)
+            expect(live.status).toBe("merged")
+            expect(replay).toHaveLength(1)
+            firstExit.resolve(0)
+            await vi.waitFor(
+              () => {
+                expect(replay.map(({ opId }) => opId)).toHaveLength(2)
+                expect(ordinary).toContain(`yrd-merged-${live.merge}`)
+              },
+              { timeout: 10000 },
+            )
+          } finally {
+            firstExit.resolve(0)
+            stop.abort()
+          }
+        },
+      },
+      {
+        ...options,
+        launchEvent: (input) => {
+          if (!startupCommits.has(input.opId)) {
+            ordinary.push(input.opId)
+            return testLauncher(input)
+          }
+          replay.push({ opId: input.opId, declaration: input.declaration })
+          const launched = testLauncher(input)
+          return launched.launched && replay.length === 1 ? { ...launched, exited: firstExit.promise } : launched
+        },
+      },
+    ),
+    diagnostics.join("\n"),
+  ).toBe(0)
+  expect(new Map(replay.map(({ opId, declaration }) => [opId, declaration?.commit]))).toEqual(startupCommits)
+}, 60000)
+
+/** @failure A restarted queue can dispatch the same replay while its prior writer is still in flight. @level l2 @consumer Yrd queue service */
+it("keeps a startup issue writer in custody through stop and restart", async () => {
+  const fixture = await eventQueue(eventDeclared)
+  const { repo, workdir, git, store } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+  }
+  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const branch = "task/replay-stopped"
+  await submitChange(fixture, branch, "issue-stopped", "stopped")
+  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+  const { merge } = await readStatus(store, "main", branch)
+  if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
+  const environments = join(workdir, "environments")
+  mkdirSync(environments, { recursive: true })
+  await git(["worktree", "add", "--quiet", join(environments, "stopped"), branch])
+
+  const stop = new AbortController()
+  const restartedStop = new AbortController()
+  const firstWriter = Promise.withResolvers<number>()
+  const firstStarted = Promise.withResolvers<void>()
+  const firstRoundStopped = Promise.withResolvers<void>()
+  const replayed: Array<{ id: string; previousWriterAlive: boolean }> = []
+  let previousWriterAlive = true
+  const run = coreQueueCommand(
+    repo,
+    io,
+    {
+      command: "up",
+      intervalSeconds: 0,
+      stop: stop.signal,
+      afterRound: async () => {
+        await firstStarted.promise
+        stop.abort()
+        firstRoundStopped.resolve()
+      },
+    },
+    {
+      ...options,
+      launchEvent: (input) => {
+        const launched = testLauncher(input)
+        firstStarted.resolve()
+        return launched.launched ? { ...launched, exited: firstWriter.promise } : launched
+      },
+    },
+  )
+  const restart = run.then(() =>
+    coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: restartedStop.signal,
+        afterRound: async () => {
+          try {
+            await vi.waitFor(() => expect(replayed).toHaveLength(1), { timeout: 10000 })
+          } finally {
+            restartedStop.abort()
+          }
+        },
+      },
+      {
+        ...options,
+        launchEvent: (input) => {
+          replayed.push({ id: input.opId, previousWriterAlive })
+          return testLauncher(input)
+        },
+      },
+    ),
+  )
+  try {
+    await firstRoundStopped.promise
+    const early = await Promise.race([run.then(() => true), Bun.sleep(500).then(() => false)])
+    if (early) await restart
+  } finally {
+    previousWriterAlive = false
+    firstWriter.resolve(0)
+  }
+  expect(await run, diagnostics.join("\n")).toBe(0)
+  expect(await restart, diagnostics.join("\n")).toBe(0)
+  expect(replayed).toEqual([{ id: `yrd-merged-${merge}`, previousWriterAlive: false }])
+}, 60000)
 
 /** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
 it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
