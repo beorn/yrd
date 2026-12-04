@@ -50,6 +50,7 @@ import {
   readEventQueue,
   readEventQueueWithChanges,
   readRemoteCalls,
+  refreshQueueStatusStore,
   readRunLog,
   readStatus,
   QUEUE_HEALTH_DOCUMENT,
@@ -82,6 +83,7 @@ import { eventHistoryEntries } from "../src/watch-change.ts"
 import type { LocalBranchProtectionResult, YrdCliIO } from "../src/types.ts"
 import type { WatchSource } from "../src/watch-pane.tsx"
 import { workdirOf } from "../src/workdir.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { CheckView, QueueConfig } from "@yrd/queue-core"
 
 vi.mock("node:fs", async (original) => {
@@ -390,6 +392,19 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
   const remote = join(root, "remote.git")
   const owned = join(root, "owned")
   await gitIn(root)(["clone", "--quiet", "--no-checkout", remote, owned])
+  // The store is filled by the queue's own tick, never by a read (@cto b9269c70); this fetch stands in for it.
+  const refspecs = [
+    "+refs/heads/main:refs/heads/main",
+    "+refs/yrd/main/*:refs/yrd/main/*",
+    "+refs/yrd-archive/main/*:refs/yrd-archive/main/*",
+    "+refs/heads/*:refs/yrd-mirror/heads/*",
+  ]
+  await gitIn(owned)(["fetch", "--quiet", "--prune", "--update-head-ok", "--no-tags", remote, ...refspecs])
+  const filledAt = new Date("2026-09-22T14:05:00.000Z").toISOString()
+  writeFileSync(
+    join(owned, MIRROR_REFRESHED_AT),
+    `${JSON.stringify({ at: filledAt, asOf: filledAt, remote, refspecs })}\n`,
+  )
   const options = {
     json: true,
     queue: "main",
@@ -410,7 +425,8 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
       asOf: expect.any(String),
       published: { changes: [{ branch, state: "merged", merge: target }] },
     })
-    expect(readRemoteCalls(firstTrace).verbs.fetch).toBe(1)
+    // A read never fetches: the store it reads was filled before it, by the tick this fixture stands in for.
+    expect(readRemoteCalls(firstTrace).verbs.fetch ?? 0).toBe(0)
 
     // A cached snapshot's acquisition time can precede refresh completion.
     // List and show must expose the former even when no fetch is needed.
@@ -458,17 +474,24 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
   )
   chmodSync(hungGit, 0o755)
   unlinkSync(join(owned, MIRROR_REFRESHED_AT))
-  const failedRead = coreQueueCommand(
-    repo,
-    capture(repo).io,
-    { command: "list" },
-    {
-      ...options,
-      selection: { executable: hungGit, contract: "native", scope: "local", origin: "fixture" },
-    },
-  )
+  // 30419 now belongs to the refresh route, not to a read (@cto b9269c70): the tick that keeps the
+  // queue-owned store true is the thing whose fetch must be bounded. Real Git, only its fetch hangs.
+  const refreshing = refreshQueueStatusStore({
+    storePath: owned,
+    url: remote,
+    queue: "main",
+    gitIn: (cwd) =>
+      gitIn(
+        cwd,
+        undefined,
+        { executable: hungGit, contract: "native", scope: "local", origin: "fixture" },
+        {
+          timeoutMs: 1_000,
+        },
+      ),
+  })
   // Observe rejection immediately, before waiting for the child to enter fetch.
-  const settled = failedRead.catch((error: unknown) => error)
+  const settled = refreshing.catch((error: unknown) => error)
   await vi.waitFor(() => expect(existsSync(fetchPid)).toBe(true), { timeout: 15_000 })
   const invalidating = invalidateMirrorStamp(owned, remote)
   expect(String(await settled)).toContain("timedOut=true")
@@ -492,9 +515,14 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
   )
   await gitIn(owned)(["checkout", "--quiet", "main"])
   unlinkSync(join(owned, MIRROR_REFRESHED_AT))
-  await expect(coreQueueCommand(repo, capture(repo).io, { command: "list" }, options)).rejects.toThrow(
-    "index with checked-out files",
-  )
+  // A read never inspects the store to update it: it answers from the refs it has and says the store is
+  // not current (the refusal moved to the refresh, @cto b9269c70).
+  const checkedOut = capture(repo)
+  expect(await coreQueueCommand(repo, checkedOut.io, { command: "list" }, options), checkedOut.stderr()).toBe(0)
+  expect(checkedOut.stdout()).toContain("queue state as of unknown (local; remote not refreshed)")
+  await expect(
+    refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) }),
+  ).rejects.toThrow("index with checked-out files")
 }, 100_000)
 
 // @failure 28925: list no longer asks the remote for the queue format when it reads a local status mirror, so the
@@ -510,6 +538,9 @@ it("refuses a legacy queue from the local status mirror, not the remote (28925)"
   const remote = join(root, "remote.git")
   const owned = join(root, "owned")
   await gitIn(root)(["clone", "--quiet", "--no-checkout", remote, owned])
+  // The tick's refresh is what carries the queue's own refs into the store (a plain clone takes heads only);
+  // a read then answers — or refuses — from that store, never by fetching.
+  await refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) })
   const options = {
     json: true,
     queue: "main",
@@ -532,6 +563,9 @@ it("refreshes local status after an event queue write in the same workdir (25626
   mkdirSync(workdir)
   await gitIn(workdir)(["clone", "--quiet", "--no-checkout", remote, owned])
   const options = { json: true, queue: "main", workdir, localStatusStore: { path: owned, transport: remote } } as const
+  // The queue's own tick is what fills the store every reader answers from (@cto b9269c70). This fixture drives
+  // commands directly, so it stands in for the tick exactly as the service does.
+  await refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) })
   const before = capture(repo)
   expect(await coreQueueCommand(repo, before.io, { command: "list" }, options), before.stderr()).toBe(0)
   expect(JSON.parse(before.stdout())).toMatchObject({ published: { stopped: null } })
@@ -551,6 +585,8 @@ it("refreshes local status after an event queue write in the same workdir (25626
   mkdirSync(trace)
   try {
     process.env.GIT_TRACE2_EVENT = trace
+    // The writer invalidated the stamp; the tick refreshes once, and the reads below fetch nothing.
+    await refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) })
     const after = capture(repo)
     expect(await coreQueueCommand(repo, after.io, { command: "list" }, options), after.stderr()).toBe(0)
     expect(JSON.parse(after.stdout())).toMatchObject({
@@ -614,6 +650,8 @@ it("refreshes a local status mirror without touching the branches an author owns
     workdir: join(root, "queue"),
     localStatusStore: { path: owned, transport: remote },
   } as const
+  // The refresh that keeps the store true is the queue's tick; the listing itself never fetches.
+  await refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) })
   const listed = capture(repo)
   expect(await coreQueueCommand(repo, listed.io, { command: "list", drafts: true }, options), listed.stderr()).toBe(0)
   expect(JSON.parse(listed.stdout())).toMatchObject({ source: "local" })
@@ -1275,6 +1313,8 @@ describe("a queue is the selected origin branch carrying config", () => {
         for (const value of Object.values(guidance)) expect(text).toContain(value)
         expect(text).toContain("The record has no explanation or inspection command")
       }
+      // The recipe is a READ: fill the store the way the queue's tick does, then it must answer locally.
+      await fillStatusStore(repo, queueBranch, "origin", queue)
       const inspected = spawnSync("/bin/sh", ["-c", inspections[0]!.recipe], { cwd: dirname(repo), encoding: "utf8" })
       expect(inspected.status, inspected.stderr).toBe(0)
       const inspectedData = JSON.parse(inspected.stdout) as {
@@ -1503,7 +1543,9 @@ describe("a queue is the selected origin branch carrying config", () => {
         expect(inspection).toMatchObject({ argv: ["queue", "show", branch, "--json", "--queue", queue], cwd: repo })
         expect(text).toContain(inspection.recipe)
       }
-      // Execute the displayed recipe, rather than reconstructing its argv at the assertion.
+      // Execute the displayed recipe, rather than reconstructing its argv at the assertion. The recipe is a
+      // READ, so the store it answers from is filled the way the queue's tick fills it (@cto b9269c70).
+      await fillStatusStore(repo, queueBranch, "origin", queue, env)
       const inspected = spawnSync("/bin/sh", ["-c", inspections[0]!.recipe], {
         cwd: dirname(repo),
         env,
@@ -2076,6 +2118,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(detail.note).toBe(`Raw events: ${recipe}`)
     const remoteGit = gitIn(remote)
     const beforeInspection = await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])
+    // The recipe is a READ: fill the store the way the queue's tick does before executing it.
+    await fillStatusStore(repo, queueBranch, "origin", queue)
     const inspected = spawnSync("/bin/sh", ["-c", recipe], { cwd: dirname(repo), encoding: "utf8" })
     expect(inspected.status, inspected.stderr).toBe(0)
     expect(inspected.stdout).toContain(brokenBranch)
@@ -7886,13 +7930,20 @@ describe("exact-tip origin retirement of a draft", () => {
       }
       return { protections: [], evidence: [] }
     }
-    // A real reader warms this cache; preview preserves it, while an applied drop invalidates it.
+    // The queue's tick warms this cache; preview preserves it, while an applied drop invalidates it. A read does
+    // not refresh (@cto b9269c70), so the warm step is the tick's own call.
     const statusStamp = join(await workdirOf(git), "repo", MIRROR_REFRESHED_AT)
     if (mode === "ancestor") {
-      await resolveQueueLocation(repo, undefined, process.env)
+      const location = await resolveQueueLocation(repo, undefined, process.env)
+      await refreshQueueStatusStore({
+        storePath: join(location.workdir, "repo"),
+        url: (await gitIn(repo)(["remote", "get-url", "origin"])).trim(),
+        queue: "main",
+        gitIn: (cwd) => gitIn(cwd),
+      })
       const warmed = capture(repo)
       expect(await runYrdProcess(["bun", "yrd", "list", "--json"], warmed.io), warmed.stderr()).toBe(0)
-      expect(existsSync(statusStamp), "the real list command created the warm status cache stamp").toBe(true)
+      expect(existsSync(statusStamp), "the tick's refresh created the warm status cache stamp").toBe(true)
     }
     const previewOrigin = preview ? await git(["ls-remote", "origin"]) : undefined
     const code = await runYrdProcess(

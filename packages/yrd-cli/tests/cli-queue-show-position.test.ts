@@ -20,6 +20,7 @@ import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { hostWorkdirHere } from "../src/queue-location.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -87,6 +88,7 @@ async function queueWithTwoChanges(): Promise<string> {
       target: { branch: "main", remote: "origin" },
     })
   }
+  await fillStatusStore(work)
   return work
 }
 

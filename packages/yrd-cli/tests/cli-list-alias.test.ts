@@ -15,9 +15,12 @@ import { isFlockHeld, tryAcquireFlock } from "@bearly/flock"
 import { submit } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
+import { workdirOf } from "../src/workdir.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -114,6 +117,8 @@ async function queueWithOneChange(hosted?: string): Promise<string> {
     target: { branch: "main", remote: "origin" },
   })
   mkdirSync(join(root, "queue"), { recursive: true })
+  // The read under test is the local one: fill the store the way the queue tick does (cto b9269c70).
+  await fillStatusStore(work)
   return work
 }
 
@@ -124,9 +129,9 @@ function timeless(json: string): unknown {
 }
 
 describe("`yrd list` is `yrd queue list`", () => {
-  // 30420: normal JSON assertions and terminal lock errors cannot witness a
-  // diagnostic emitted before a real held mirror lock is released.
-  it("reports the recorded mirror-lock holder before release and preserves JSON after release", async () => {
+  // 30420: a reader no longer waits on the mirror lock — it never fetches (@cto b9269c70). The one path that
+  // locks is the queue service's own tick, so an operator must learn who holds it THERE, before the wait.
+  it("names the recorded mirror-lock holder before release, on the tick that keeps the status store", async () => {
     try {
       const work = await queueWithOneChange("https://yrd-list.test/org/queue.git")
       const initial = await yrd(work, "queue", "list", "--json")
@@ -134,46 +139,60 @@ describe("`yrd list` is `yrd queue list`", () => {
       const location = await resolveQueueLocation(work, undefined, process.env, "reader")
       const stampPath = join(location.workdir, "repo", "yrd-refreshed-at")
       const stamp = JSON.parse(readFileSync(stampPath, "utf8")) as Record<string, unknown>
-      writeFileSync(stampPath, JSON.stringify({ ...stamp, at: "2000-01-01T00:00:00.000Z" }))
+      // Older than the tick's refresh window, so this round must actually refresh.
+      writeFileSync(
+        stampPath,
+        JSON.stringify({ ...stamp, at: "2000-01-01T00:00:00.000Z", asOf: "2000-01-01T00:00:00.000Z" }),
+      )
       const lock = join(location.workdir, "repo.lock")
       const command = "yrd fixture mirror refresh"
       const holder = tryAcquireFlock(lock, {
         body: JSON.stringify({ pid: process.pid, command, since: new Date().toISOString() }) + "\n",
       })
       if (holder === null) throw new Error("isolated mirror lock was already held")
-      let stdout = ""
       let stderr = ""
       let observedAt: number | undefined
       const started = performance.now()
-      const waiting = runYrdProcess([process.execPath, YRD_ENTRY, "queue", "list", "--json"], {
-        localBranchProtections: null,
-        cwd: work,
-        color: false,
-        stdout: (text) => {
-          stdout += text
+      const stop = new AbortController()
+      const waiting = coreQueueCommand(
+        work,
+        {
+          localBranchProtections: null,
+          color: false,
+          cwd: work,
+          stdout() {},
+          stderr(text) {
+            stderr += text
+            if (stderr.includes(command) && observedAt === undefined) observedAt = performance.now()
+          },
         },
-        stderr: (text) => {
-          stderr += text
-          if (stderr.includes(command) && observedAt === undefined) observedAt = performance.now()
-        },
-      })
-      let exit: YrdCliExitCode
+        { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+        { json: true, workdir: await workdirOf(gitIn(work), { cwd: work }) },
+      )
+      let code: YrdCliExitCode
       try {
         // The 5s bound is the accepted user contract, not a fixture readiness limit.
-        await expect.poll(() => stderr, { timeout: 5000 }).toContain(command)
+        await expect.poll(() => observedAt, { timeout: 5000 }).toBeDefined()
+        expect(stderr).toContain(command)
         expect(stderr).toContain(String(process.pid))
         expect(stderr).toContain(lock)
         expect(observedAt! - started).toBeLessThanOrEqual(5000)
         expect(isFlockHeld(lock)).toBe(true)
-        expect(stdout).toBe("")
       } finally {
         holder.release()
-        exit = await waiting
+        code = await waiting
       }
-      expect(exit!, stderr).toBe(0)
-      const result = parseDocument(stdout)
-      expect(result.source).toBe("local")
-      expect(result.published.changes).toEqual(parseDocument(initial.stdout).published.changes)
+      expect(code!, stderr).toBe(0)
+      // The round that followed publishes its own refs and so invalidates the store's stamp; the NEXT tick
+      // refreshes it. What this test owns is the lock report and that the read still answers locally.
+      const result = await yrd(work, "queue", "list", "--json")
+      expect(result.exitCode, result.report).toBe(0)
+      const document = parseDocument(result.stdout)
+      expect(document.source).toBe("local")
+      expect(
+        document.published.changes.map((change) => change.branch),
+        result.report,
+      ).toContain("task/one")
     } finally {
       vi.unstubAllEnvs()
     }

@@ -31,6 +31,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -154,6 +155,7 @@ async function queueWithOneChange(): Promise<string> {
     submitter: "@dev/10",
     target: { branch: "main", remote: "origin" },
   })
+  await fillStatusStore(work)
   mkdirSync(join(root, "queue"), { recursive: true })
   return work
 }
@@ -208,6 +210,7 @@ async function queueWithMergedCoincidence(): Promise<string> {
     submitter: "@dev/10",
     target: { branch: "main", remote: "origin" },
   })
+  await fillStatusStore(work)
   mkdirSync(join(root, "queue"), { recursive: true })
   return work
 }
@@ -367,6 +370,7 @@ describe("`yrd list` prints the watch's page, once", () => {
       "localRunner",
       "observation",
       "published",
+      "remote",
       "schemaVersion",
       "scope",
       "source",
@@ -507,6 +511,7 @@ describe("`--status` is a spelling of a filter term (@yrd/core/21096-cli-ux/2230
       "localRunner",
       "observation",
       "published",
+      "remote",
       "schemaVersion",
       "scope",
       "source",
@@ -592,6 +597,7 @@ describe("the JSON runner is independent of selected change rows (#24570)", () =
     const body = `yrd runner claim\n\nRunner: host/42\nStarted: ${at}\nAt: ${at}\nBeat: 60000ms\nState: checking\nHolding: task/one@${"a".repeat(40)}\nSince: ${at}\n`
     const claim = (await git(["commit-tree", tree, "-m", body])).trim()
     await git(["push", "--quiet", "origin", `${claim}:refs/yrd/main/runner`])
+    await fillStatusStore(work)
 
     const populated = await yrd(work, { color: false }, "list", "--json")
     const filtered = await yrd(work, { color: false }, "list", "--json", "__no_such_change__")
@@ -620,6 +626,7 @@ describe("the JSON runner is independent of selected change rows (#24570)", () =
     const body = `yrd runner claim\n\nRunner: host/42\nStarted: ${at}\nAt: ${at}\nBeat: 60000ms\nState: checking\nHolding: task/one@${"a".repeat(40)}\nSince: ${at}\n`
     const claim = (await git(["commit-tree", tree, "-m", body])).trim()
     await git(["push", "--quiet", "origin", `${claim}:refs/yrd/main/runner`])
+    await fillStatusStore(work)
 
     const page = await yrd(work, { color: false, columns: 120 }, "list")
     expect(page.exitCode, page.report).toBe(0)
@@ -756,6 +763,7 @@ describe("a filter matching nothing says so loudly, and stays exit 0 unless aske
     await git(["checkout", "--quiet", "main"])
     const store = createEventStore(work, "origin", git.selection)
     await drop(store, { queue: "main", branch: "task/draft", by: "@dev/2" })
+    await fillStatusStore(work)
 
     const result = await yrd(work, { color: false }, "list", "--json", "--require-match", "task/one")
     expect(result.exitCode, result.report).toBe(0)
@@ -893,6 +901,7 @@ describe("a filter matching nothing says so loudly, and stays exit 0 unless aske
         reason: "dropped",
       })
     }
+    await fillStatusStore(work)
     const json = await yrd(work, { color: false, columns }, "list", "--json", "task/one")
     expect(json.exitCode, json.report).toBe(0)
     const unresolvedDocument = parseDocument(json.stdout)
@@ -934,6 +943,7 @@ describe("a filter matching nothing says so loudly, and stays exit 0 unless aske
       at: new Date(),
       reason: "gitlink-compose-refused: component merge conflicts; no commit was written",
     })
+    await fillStatusStore(work)
     const listed = await yrd(work, { color: false }, "list", "--json", "task/one")
     expect(listed.exitCode, listed.report).toBe(0)
     const document = parseDocument(listed.stdout)
@@ -961,6 +971,7 @@ describe("a filter matching nothing says so loudly, and stays exit 0 unless aske
     await git(["config", "yrd.workdir", join(work, "..", "queue")])
     // The real writer, so the segment has the live shape: opened, then cancelled "withdrawn" at the submitted head.
     await withdraw(git, "origin", { branch: "task/one", target: { remote: "origin", branch: "main" }, by: "@dev/2" })
+    await fillStatusStore(work)
     const history = await readBranchHistory(createEventStore(work, "origin", git.selection), "main", "task/one")
     expect(history.history?.events.map((event) => event.type)).toEqual(["opened", "cancelled"])
     const listed = await yrd(work, { color: false }, "list", "--json")

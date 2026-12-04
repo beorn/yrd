@@ -155,7 +155,8 @@ import {
   freshnessLine,
   readRemoteCommit,
   readRemoteCommits,
-  refreshMirror,
+  mirrorReadInstant,
+  refreshQueueStatusStore,
   invalidateMirrorStamp,
   refAt,
   readDrafts,
@@ -981,34 +982,39 @@ export async function coreQueueCommand(
     if (actual !== localStatus.transport) {
       throw new Error(`queue status store ${repo} has ${remote} ${actual}, expected ${localStatus.transport}`)
     }
-    // Hot and cold event prefixes plus all heads include the target, every chain and every draft.
-    // Heads land in yrd's own namespace, NEVER in refs/heads/: the mirror is the shared queue repository, and the
-    // author worktrees share its ref namespace, so a forced refs/heads/* update deletes an author's unpushed commit
-    // (#38711, measured: a branch was reset twice mid-work).
-    // A 60 s window is below ADR-0022's 120 s age disclosure, matches watch's
-    // process cache, and is shorter than the measured queue round cadence.
-    const refspecs = [
-      `+refs/heads/${queue}:refs/heads/${queue}`,
-      `+${queueRefPrefix(queue)}/*:${queueRefPrefix(queue)}/*`,
-      `+${archivedChangesPrefix(queue)}*:${archivedChangesPrefix(queue)}*`,
-      `+refs/heads/*:${MIRROR_HEADS_PREFIX}*`,
-    ]
-    const refreshed = await refreshMirror({
-      path: repo,
-      url: actual,
-      gitIn: (cwd) => gitIn(cwd, undefined, selection, { env, timeoutMs: 60_000 }),
-      onWait: ({ lock, holder }) => {
-        io.stderr(`yrd: ${lock}: waiting for mirror refresh; recorded holder: ${holder}\n`)
-      },
-      refspecs,
-      maxAgeMs: 60_000,
-    })
-    statusAsOf = refreshed.asOf.toISOString()
+    // A READ NEVER FETCHES (@cto b9269c70): the queue's own records in this store are the authority for queue
+    // state, and only the service's own tick fetches, on its existing route. The read takes the last completed
+    // refresh's acquisition instant from the store's own refresh record, so an unreachable remote cannot fail a
+    // read and a store that was never refreshed reads as unknown rather than as if it were current. `--fresh` is
+    // the one path that asks the remote.
+    statusAsOf = mirrorReadInstant(repo)?.toISOString()
+    // "Unknown without refresh", said out loud: a store this machine has never read carries no record of this
+    // queue at all, so there is nothing to answer from. That is a refusal that names the fix, never an empty queue
+    // and never a fetch a read is not allowed to make (@cto b9269c70). Any ref under the queue's own prefix is a
+    // record — the event marker, a change chain, or a legacy per-change ref the refusal below still names — so a
+    // store this machine HAS read is never called cold.
+    const knownRefs = await listRefs(`${queueRefPrefix(queue)}/`, createLocalEventStore(repo, selection))
+    if (knownRefs.size === 0) {
+      throw new Error(
+        `this machine has never read ${remote}#${queue}: ${repo} holds no ${queueRef(queue)} and no change refs, ` +
+          "so queue state is unknown without refresh. Run " +
+          `\`${formatQueueCommand(io, actual, ["queue", request.command, "--fresh"])}\` ` +
+          "to ask the remote, or let the queue service's next tick refresh this store.",
+      )
+    }
   }
   const statusSource = localStatus === undefined ? "remote" : "local"
-  const statusFact = () => ({ source: statusSource, asOf: statusAsOf ?? new Date().toISOString() })
+  const statusFact = () =>
+    statusSource === "local"
+      ? { source: statusSource, remote: "not refreshed", ...(statusAsOf === undefined ? {} : { asOf: statusAsOf }) }
+      : { source: statusSource, asOf: statusAsOf ?? new Date().toISOString() }
   const statusLine = (): string => {
-    const { asOf } = statusFact()
+    if (statusSource === "local") {
+      return statusAsOf === undefined
+        ? "queue state as of unknown (local; remote not refreshed)"
+        : `queue state as of ${statusAsOf} (local; remote not refreshed)`
+    }
+    const asOf = statusAsOf ?? new Date().toISOString()
     const ageMs = Date.now() - Date.parse(asOf)
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
@@ -4930,9 +4936,35 @@ export async function coreQueueCommand(
           if (lastStop === undefined) {
             setRunnerState("provisioning", undefined, "prepare", new Date().toISOString(), STEP_BOUNDS_MS.prepare)
           }
+          // The queue-owned store is what every reader answers from (@cto b9269c70): the tick that already
+          // holds this queue's credential route keeps it true, through the same refresh, lock and stamp a
+          // reader used to take. A store inside the window costs no fetch; a refresh that cannot reach the
+          // remote is said out loud and never stops the line.
+          const refreshStatusStore = async (target: Readonly<{ remote: string; branch: string }>): Promise<void> => {
+            const storePath = join(workdir, "repo")
+            try {
+              await refreshQueueStatusStore({
+                storePath,
+                url: await remoteUrl(git, target.remote),
+                queue: target.branch,
+                gitIn: (cwd) => gitIn(cwd, undefined, selection, { env, timeoutMs: 60_000 }),
+                maxAgeMs: 60_000,
+                onWait: ({ lock, holder }) => {
+                  io.stderr(`yrd: ${lock}: waiting for mirror refresh; recorded holder: ${holder}\n`)
+                },
+              })
+            } catch (cause) {
+              io.stderr(
+                `yrd: queue status store ${storePath} not refreshed this round; readers answer from its last ` +
+                  `refresh: ${String(cause)}\n`,
+              )
+              log?.warn?.(`queue status store not refreshed: ${String(cause)}`)
+            }
+          }
           const ran = await lockedRound({
             tier: upRoundTier,
             before: async (declared) => {
+              await refreshStatusStore(declared.config.target)
               // The round opens now, judged against the threshold THIS round's
               // declaration carries, so an edit to health.stallAfter is the next
               // round's, like every other key.

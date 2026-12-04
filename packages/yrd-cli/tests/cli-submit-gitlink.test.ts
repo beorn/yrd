@@ -28,6 +28,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import { createLocalEventStore, freshWorktree, preparePinCarrier, readRunLog, readStatus } from "@yrd/queue-core"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
@@ -823,7 +824,9 @@ describe("yrd submit --gitlink builds a queue-owned carrier", () => {
     expect.soft(stderr).toContain(`pin set already has open change ${branch}`)
     expect(commands, stderr).toEqual([{ argv: ["queue", "show", branch, "--queue", queue], cwd: w.work }])
     expect(stderr).toContain(`inspect: ${recipe}`)
-    // Execute exactly the printed recipe from another directory, using the real CLI.
+    // Execute exactly the printed recipe from another directory, using the real CLI. The recipe is a READ, and
+    // a read answers from the queue-owned store: fill it the way the queue's tick does (@cto b9269c70).
+    await fillStatusStore(w.work, "release", "origin", queue)
     const inspected = spawnSync("/bin/sh", ["-c", recipe], {
       cwd: w.root,
       env: process.env,

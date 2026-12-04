@@ -27,6 +27,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
 import type { Git } from "./git.ts"
 import { declaredSubmodules, gitlinksAt, holdsCommit } from "./reference.ts"
+import { archivedChangesPrefix, queueRefPrefix } from "./refs.ts"
 import { transportFaultIn } from "./setup-transport.ts"
 
 /** The file inside a mirror holding the ISO instant its last refresh completed. */
@@ -145,6 +146,21 @@ function readMirrorStamp(path: string): MirrorStamp | undefined {
   }
 }
 
+/**
+ * The instant a READ may describe this mirror by (@cto b9269c70): the acquisition boundary of the last completed
+ * refresh when the record carries one, else its completion instant, else a legacy plain-date record's own value.
+ * Undefined means the mirror has never been refreshed — a reader says "unknown", never "just now".
+ */
+export function mirrorReadInstant(path: string): Date | undefined {
+  const stamp = join(path, MIRROR_REFRESHED_AT)
+  if (!existsSync(stamp)) return undefined
+  const raw = readFileSync(stamp, "utf8").trim()
+  const legacy = new Date(raw)
+  if (!Number.isNaN(legacy.getTime())) return legacy
+  const record = readMirrorStamp(path)
+  return record?.asOf ?? record?.at
+}
+
 /** The last completed refresh instant; kept as a Date for existing callers. */
 export function mirrorRefreshedAt(path: string): Date | undefined {
   const stamp = join(path, MIRROR_REFRESHED_AT)
@@ -252,6 +268,73 @@ export async function refreshMirror(options: RefreshMirrorOptions): Promise<Mirr
   )
   renameSync(`${stamp}.tmp`, stamp)
   return await result(outcome, refreshedAt, asOf)
+}
+
+/**
+ * The refs the queue-owned status store carries: the target, every event chain, archived chains, and the heads
+ * drafts are read from. One list, so a reader, a writer's invalidation and the tick that refreshes the store
+ * cannot disagree about what the store holds (@cto b9269c70).
+ */
+/** The heads namespace the status store keeps for drafts; the reader in the CLI reads the same name. */
+export const MIRROR_HEADS_PREFIX = "refs/yrd-mirror/heads/"
+
+export function queueStatusRefspecs(queue: string): readonly string[] {
+  return [
+    `+refs/heads/${queue}:refs/heads/${queue}`,
+    `+${queueRefPrefix(queue)}/*:${queueRefPrefix(queue)}/*`,
+    `+${archivedChangesPrefix(queue)}*:${archivedChangesPrefix(queue)}*`,
+    `+refs/heads/*:${MIRROR_HEADS_PREFIX}*`,
+  ]
+}
+
+/**
+ * Refresh one queue-owned status store on the queue's own tick (@cto b9269c70, @chief A).
+ *
+ * Readers answer from this store and never fetch; the service tick that already holds the queue's credential
+ * route is the one owner that keeps it true. A store younger than `maxAgeMs` costs no fetch, so a 10 s tick
+ * over a 60 s window refreshes once a minute. The refresh itself is the existing one: same lock, same stamp,
+ * same refspecs — this is a name for the call, not a second mechanism.
+ */
+export async function refreshQueueStatusStore(
+  options: Readonly<{
+    storePath: string
+    url: string
+    queue: string
+    gitIn: (cwd: string) => Git
+    maxAgeMs?: number
+    onWait?: (wait: Readonly<{ lock: string; holder: string }>) => void
+  }>,
+): Promise<MirrorRefresh> {
+  if (!existsSync(options.storePath)) {
+    // The same clone a reader's queue-owned store is born as (`ensureOwnedClone`): --no-checkout, origin
+    // named, no working tree to materialize. Creating it here keeps the tick the only bootstrapper.
+    mkdirSync(dirname(options.storePath), { recursive: true })
+    try {
+      await options.gitIn(dirname(options.storePath))([
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        "--origin",
+        "origin",
+        options.url,
+        options.storePath,
+      ])
+    } catch (error) {
+      throw new MirrorUnavailable(
+        options.url,
+        options.storePath,
+        `cloning: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+  return refreshMirror({
+    path: options.storePath,
+    url: options.url,
+    gitIn: options.gitIn,
+    refspecs: queueStatusRefspecs(options.queue),
+    ...(options.maxAgeMs === undefined ? {} : { maxAgeMs: options.maxAgeMs }),
+    ...(options.onWait === undefined ? {} : { onWait: options.onWait }),
+  })
 }
 
 /**

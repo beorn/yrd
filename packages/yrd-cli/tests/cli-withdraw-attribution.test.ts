@@ -19,6 +19,7 @@ import * as removely from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
@@ -139,14 +140,17 @@ async function cancelledRecord(
   work: string,
   branch: string,
 ): Promise<Readonly<{ by?: string; recipient?: string; reason?: string }>> {
+  await fillStatusStore(work)
   const shown = await yrd(work, "queue", "show", branch, "--json")
   expect(shown.exitCode, shown.report).toBe(0)
   // schemaVersion 2 answers with the published projection under published.
   const parsed = JSON.parse(shown.stdout) as {
-    published: { changes: readonly {
-      branch: string
-      events: readonly { type: string; props: readonly (readonly [string, string])[] }[]
-    }[] }
+    published: {
+      changes: readonly {
+        branch: string
+        events: readonly { type: string; props: readonly (readonly [string, string])[] }[]
+      }[]
+    }
   }
   const change = parsed.published.changes.find((row) => row.branch === branch)
   const cancelled = change?.events.findLast((event) => event.type === "cancelled")
