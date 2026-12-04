@@ -1,7 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { addAbortListener } from "node:events"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import {
   closingReferencesOf,
@@ -1265,13 +1264,8 @@ async function recordMergedEvents(
               `startup merged event ${providerId} launched without a child exit promise; see ${launched.log}`,
             )
           }
-          if (input.stop === undefined) {
-            await launched.exited
-          } else {
-            const stopping = Promise.withResolvers<void>()
-            using _listener = addAbortListener(input.stop, () => stopping.resolve())
-            await Promise.race([launched.exited, stopping.promise])
-          }
+          // Stop prevents the next launch. This writer already owns the operation and outlives an abort.
+          await launched.exited
         }
       } else {
         record({ ...identity, status: "failed", issue, diagnostic: launched.why }, launched.why)

@@ -3917,6 +3917,11 @@ export async function coreQueueCommand(
         roundPlan = undefined
         return runnerClaim()
       }
+      const stopPostMerge = async (): Promise<void> => {
+        // Keep the runner claim until post-merge has stopped dispatch and its startup writer has exited.
+        postMergeStop.abort()
+        await postMerge?.[Symbol.asyncDispose]()
+      }
       const publisher = new RunnerPublisher(
         git,
         config.target.remote,
@@ -4586,6 +4591,7 @@ export async function coreQueueCommand(
           },
           movedMessage,
         )
+        await stopPostMerge()
         await publisher.publish(stoppedRunnerClaim())
         return 0
       }
@@ -4648,16 +4654,15 @@ export async function coreQueueCommand(
         }
         // The signal's exit must await the existing Process owner: detached
         // provider children would otherwise survive the supervisor's restart.
-        void Promise.all([
-          postMerge?.[Symbol.asyncDispose](),
-          publisher.owns ? publisher.publish(stoppedRunnerClaim()) : undefined,
-        ]).then(
-          () => terminate.reraise(signal),
-          (error) => {
-            io.stderr(`yrd: graceful post-merge disposal failed before ${signal}: ${String(error)}\n`)
-            terminate.reraise(signal)
-          },
-        )
+        void stopPostMerge()
+          .then(() => (publisher.owns ? publisher.publish(stoppedRunnerClaim()) : undefined))
+          .then(
+            () => terminate.reraise(signal),
+            (error) => {
+              io.stderr(`yrd: graceful post-merge disposal failed before ${signal}: ${String(error)}\n`)
+              terminate.reraise(signal)
+            },
+          )
       })
       try {
         writeHealth(lineDocument(lastStop, 0))
@@ -5149,10 +5154,11 @@ export async function coreQueueCommand(
       } finally {
         if (beat !== undefined) clearInterval(beat)
         offTerminate()
-        if (stopped() && publisher.owns && publisher.conflict === undefined) {
+        const stopping = stopped()
+        await stopPostMerge()
+        if (stopping && publisher.owns && publisher.conflict === undefined) {
           await publisher.publish(stoppedRunnerClaim())
         }
-        postMergeStop.abort()
       }
     }
     case "list": {
