@@ -223,6 +223,11 @@ describe("the git runner", () => {
     }
     const historyReads = vi.spyOn(git.backend, "readHistory")
     const env = gitRunner.gitEnvironment(process.env)
+    // #40624-adjacent (D14): the queue authors its own commits. Leaving GIT_AUTHOR_* to the ambient
+    // identity named the host unit (ahpd-codex-trial-services) on every merge in production.
+    expect(env.GIT_AUTHOR_NAME).toBe("yrd")
+    expect(env.GIT_AUTHOR_EMAIL).toBe(env.GIT_COMMITTER_EMAIL)
+    expect(env.GIT_COMMITTER_NAME).toBe("yrd")
     const selection = await gitRunner.resolveGitSelection(root, { env })
     await using owner = createProcess({ cwd: root, env })
     const listed = await readEventChains([prefix, "refs/yrd-archive/main/"], store, {
@@ -540,6 +545,8 @@ describe("the git runner", () => {
     expect(observed).toEqual({
       PATH: process.env.PATH,
       KEEP: "literal-value",
+      GIT_AUTHOR_EMAIL: `yrd@${hostname()}`,
+      GIT_AUTHOR_NAME: "yrd",
       GIT_COMMITTER_EMAIL: `yrd@${hostname()}`,
       GIT_COMMITTER_NAME: "yrd",
       GIT_CONFIG_COUNT: "3",

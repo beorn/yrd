@@ -20,7 +20,7 @@ A red batch runs its members through the serial path. A later change is recompos
 - If the queue moved a gitlink while preparing the merge, it also runs that phase's checks on the queue branch with the same gitlink moves but without the change's own content. If that base passes, the failure is the change's. If it fails or cannot be judged, the change is stuck.
 - Crashes, missing scripts, timeouts, a check that exits 2, and unreachable submodule remotes also make a change stuck.
 - A stuck caused by the remote (a setup that could not fetch, a submodule remote that did not answer) is retried once inside the round before it is recorded. Its record then carries `Retried: 1`.
-- A merge commit carries `Change: <branch>@<sha>` and `Merged-By: yrd queue main [<run id>]`, and is committed as `yrd`.
+- A merge commit carries `Change: <branch>@<sha>`, `Merged-By: yrd queue main [<run id>]` and, when the change recorded one, `Submitter: <seat>`; it is authored and committed as `yrd` (never the host unit the queue process runs under).
 
 ## A stopped line
 

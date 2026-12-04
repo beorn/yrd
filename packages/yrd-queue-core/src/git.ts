@@ -840,13 +840,14 @@ const ROUTING_VARIABLES = new Set<string>([
 
 /**
  * The caller's environment without its routing variables, plus the queue's own
- * git configuration and its own committer identity.
+ * git configuration and its own author and committer identity.
  *
- * Every commit the queue makes is committed by `yrd@<host>`, so
- * `git log --format=%cn` tells the queue's merges from a person's without
- * reading a single one of its refs. The AUTHOR is untouched: whoever wrote the
- * change wrote it, and a merge commit's author is the run's git identity as it
- * always was.
+ * Every commit the queue makes is authored and committed by `yrd@<host>`, so
+ * `git log --format=%an` and `%cn` both tell the queue's merges from a person's
+ * without reading a single one of its refs. The author used to be left to the
+ * ambient identity; under the host unit that was `ahpd-codex-trial-services`,
+ * which named the process-compose unit rather than the writer of the commit.
+ * The submitting seat stays recorded in the merge commit's `Submitter:` trailer.
  */
 export function gitEnvironment(
   source: NodeJS.ProcessEnv,
@@ -859,6 +860,8 @@ export function gitEnvironment(
   const count = Number.isInteger(declared) && declared >= 0 ? declared : 0
   const composed: NodeJS.ProcessEnv = {
     ...env,
+    GIT_AUTHOR_EMAIL: `yrd@${hostname()}`,
+    GIT_AUTHOR_NAME: "yrd",
     GIT_COMMITTER_EMAIL: `yrd@${hostname()}`,
     GIT_COMMITTER_NAME: "yrd",
     GIT_CONFIG_COUNT: String(count + 2),
