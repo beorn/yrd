@@ -858,12 +858,22 @@ export function gitEnvironment(
   )
   const declared = Number(env.GIT_CONFIG_COUNT ?? "0")
   const count = Number.isInteger(declared) && declared >= 0 ? declared : 0
+  // An identity the CALLER deliberately chose wins, and yrd is the default for every other case: a caller
+  // that names an author — a fixture, or a tool asked to write as a person — keeps it, while the identity a
+  // queue command merely INHERITED never names the commit. Inherited is what the host unit (D14: 88 of the
+  // last 300 hh-dev merges authored as ahpd-codex-trial-services) and an agent's shell are; both name the
+  // launcher, not the writer. So a value equal to the ambient one is replaced, a different one is honoured.
+  const ambient = globalThis.process.env
+  const chosen = (key: "GIT_AUTHOR_EMAIL" | "GIT_AUTHOR_NAME" | "GIT_COMMITTER_EMAIL" | "GIT_COMMITTER_NAME") => {
+    const value = env[key]
+    return value !== undefined && value !== ambient[key] ? value : undefined
+  }
   const composed: NodeJS.ProcessEnv = {
     ...env,
-    GIT_AUTHOR_EMAIL: `yrd@${hostname()}`,
-    GIT_AUTHOR_NAME: "yrd",
-    GIT_COMMITTER_EMAIL: `yrd@${hostname()}`,
-    GIT_COMMITTER_NAME: "yrd",
+    GIT_AUTHOR_EMAIL: chosen("GIT_AUTHOR_EMAIL") ?? `yrd@${hostname()}`,
+    GIT_AUTHOR_NAME: chosen("GIT_AUTHOR_NAME") ?? "yrd",
+    GIT_COMMITTER_EMAIL: chosen("GIT_COMMITTER_EMAIL") ?? `yrd@${hostname()}`,
+    GIT_COMMITTER_NAME: chosen("GIT_COMMITTER_NAME") ?? "yrd",
     GIT_CONFIG_COUNT: String(count + 2),
     [`GIT_CONFIG_KEY_${count}`]: "fetch.recurseSubmodules",
     [`GIT_CONFIG_VALUE_${count}`]: "no",

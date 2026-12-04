@@ -148,8 +148,9 @@ async function renderedDetails(snapshot: WatchSnapshot): Promise<readonly Change
 const roots: string[] = []
 const gitSuperBin = resolve(Bun.resolveSync("git-super", import.meta.dirname), "../../bin")
 
-// Rows assert commit authors the fixtures set with `user.name`; a caller's exported git identity (every
-// seat exports one) outranks that config, so it is lifted for this file and put back after.
+// Rows assert commit authors. The queue names its OWN commits yrd and never inherits an ambient identity
+// (D14), so a fixture standing in for a person states that person to the caller's Git (see `elsewhere`); the
+// exported seat identity is still lifted so no unrelated row inherits a seat, and put back after.
 const GIT_IDENTITY = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] as const
 const liftedIdentity = new Map<string, string>()
 beforeAll(() => {
@@ -2116,7 +2117,17 @@ describe("the drafts a watch reads (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other)
+    const elsewhere = gitIn(other, undefined, undefined, {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "grace",
+        GIT_AUTHOR_EMAIL: "grace@yrd.test",
+        GIT_COMMITTER_NAME: "grace",
+        GIT_COMMITTER_EMAIL: "grace@yrd.test",
+      },
+    })
+    // A person's clone here. The queue authors its OWN commits as yrd and never inherits an ambient identity
+    // (D14), so a step that stands in for a person names that person to the caller's Git.
     await elsewhere(["config", "user.email", "grace@yrd.test"])
     await elsewhere(["config", "user.name", "grace"])
     const pushElsewhere = async (branch: string): Promise<string> => {
@@ -2415,7 +2426,15 @@ describe("a draft fetch that fails under a plain watch (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other)
+    const elsewhere = gitIn(other, undefined, undefined, {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "grace",
+        GIT_AUTHOR_EMAIL: "grace@yrd.test",
+        GIT_COMMITTER_NAME: "grace",
+        GIT_COMMITTER_EMAIL: "grace@yrd.test",
+      },
+    })
     await elsewhere(["config", "user.email", "grace@yrd.test"])
     await elsewhere(["config", "user.name", "grace"])
     const pushElsewhere = async (branch: string): Promise<string> => {

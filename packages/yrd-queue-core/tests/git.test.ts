@@ -249,6 +249,34 @@ describe("the git runner", () => {
     expect((await readEventChains([prefix, "refs/yrd-archive/main/"], store)).size).toBe(69)
   })
 
+  // @failure D14 named the launcher instead of the writer: forcing yrd over an author a caller deliberately
+  // named made fixtures and person-writing tools read back as yrd (drafts, watch and gitlink reds on dev main).
+  // @level l1 @consumer every caller of gitEnvironment
+  it("keeps an author the caller deliberately named and replaces the identity it only inherited", () => {
+    vi.stubEnv("GIT_AUTHOR_NAME", "ahpd-codex-trial-services")
+    vi.stubEnv("GIT_AUTHOR_EMAIL", "unit@host.invalid")
+    vi.stubEnv("GIT_COMMITTER_NAME", "ahpd-codex-trial-services")
+    vi.stubEnv("GIT_COMMITTER_EMAIL", "unit@host.invalid")
+    try {
+      const inherited = gitRunner.gitEnvironment(process.env)
+      expect(inherited.GIT_AUTHOR_NAME).toBe("yrd")
+      expect(inherited.GIT_COMMITTER_NAME).toBe("yrd")
+      const chosen = gitRunner.gitEnvironment({
+        ...process.env,
+        GIT_AUTHOR_NAME: "grace",
+        GIT_AUTHOR_EMAIL: "grace@test.invalid",
+        GIT_COMMITTER_NAME: "grace",
+        GIT_COMMITTER_EMAIL: "grace@test.invalid",
+      })
+      expect(chosen.GIT_AUTHOR_NAME).toBe("grace")
+      expect(chosen.GIT_AUTHOR_EMAIL).toBe("grace@test.invalid")
+      expect(chosen.GIT_COMMITTER_NAME).toBe("grace")
+      expect(chosen.GIT_COMMITTER_EMAIL).toBe("grace@test.invalid")
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   // @failure: event metadata bypasses the configured executable or captured environment.
   // @level l2; @consumer queue list acquisition; @testonly none
   it("reads raw event metadata with the selected executable and captured environment", async () => {
