@@ -46,13 +46,33 @@ async function readCommitIdentity(git: Git, head: string): Promise<{ tree: strin
   return { tree, parents }
 }
 
-/** Every submodule gitlink in one commit, read from the root repository alone. */
-async function readGitlinks(git: Git, commit: string): Promise<readonly { sha: string; path: string }[]> {
-  if (!oid.test(commit)) throw new Error(`invalid full commit ID ${commit}`)
-  const raw = await git([...localObjects, "ls-tree", "-r", commit])
+/** One entry of a raw `diff-tree` between a change's base and its head. */
+type RawDiffEntry = Readonly<{ oldMode: string; newMode: string; newSha: string; path: string }>
+
+/** What the change's own root diff is, read from the root repository alone. */
+async function readRootDiff(git: Git, submitted: string): Promise<readonly RawDiffEntry[]> {
+  if (!oid.test(submitted)) throw new Error(`invalid full commit ID ${submitted}`)
+  const parents = (await git([...localObjects, "rev-list", "--parents", "-n", "1", submitted]))
+    .trim()
+    .split(/\s+/u)
+    .slice(1)
+  const [base] = parents
+  if (base === undefined || parents.length !== 1) {
+    return [{ oldMode: "?", newMode: "?", newSha: submitted, path: `(a change with ${parents.length} parents)` }]
+  }
+  const raw = await git([...localObjects, "diff-tree", "-r", "--no-commit-id", "--raw", base, submitted])
   return raw.split("\n").flatMap((line) => {
-    const match = /^160000 commit ([0-9a-f]{40}|[0-9a-f]{64})\t(.+)$/u.exec(line)
-    return match === null || match[1] === undefined || match[2] === undefined ? [] : [{ sha: match[1], path: match[2] }]
+    const match = /^:([0-9]{6}) ([0-9]{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]\t(.+)$/u.exec(line)
+    return match === null
+      ? []
+      : [
+          {
+            oldMode: match[1] ?? "",
+            newMode: match[2] ?? "",
+            newSha: match[3] ?? "",
+            path: match[4] ?? "",
+          },
+        ]
   })
 }
 
@@ -67,23 +87,31 @@ export function proveCommitEquivalence(git: Git, submitted: string): ProveEquiva
       .filter(Boolean)
     const [head] = matches
     // A protected COMPONENT change is reviewed at its component commit, which the round's root git can
-    // never hold. The carrier is the submitted root head itself: when one of its gitlinks IS the reviewed
-    // sha, the reviewer read exactly what this change would land — the gitlink equality is the proof, so
-    // no tree/parent equivalence on a different object graph is asked for (@cto a4a80725).
+    // never hold. The carrier is the submitted root head's OWN diff from its base: exactly one moved
+    // gitlink, whose new value is the reviewed sha. Anything else — a stale pin left in place beside a
+    // root edit, a rider on a protected file, a second component — is not what that verdict covered, so
+    // it needs a root-carrier GO instead (@cto 221b7a57 revise of a4a80725).
     if (head === undefined) {
-      const gitlinks = await readGitlinks(git, submitted)
-      const carried = [...new Set(gitlinks.filter((entry) => entry.sha.startsWith(name)).map((entry) => entry.sha))]
-      const [componentHead] = carried
-      if (carried.length === 1 && componentHead !== undefined) return { kind: "equivalent", head: componentHead }
-      if (carried.length > 1) {
-        return {
-          kind: "refuse",
-          reason: `commit prefix ${name} names more than one gitlink of ${submitted} (${carried.join(", ")})`,
-        }
+      const diff = await readRootDiff(git, submitted)
+      const [only] = diff
+      if (
+        diff.length === 1 &&
+        only !== undefined &&
+        (only.oldMode === "160000" || only.oldMode === "000000") &&
+        only.newMode === "160000" &&
+        only.newSha.startsWith(name)
+      ) {
+        return { kind: "equivalent", head: only.newSha }
       }
+      const others = diff
+        .filter((entry) => !(entry.oldMode === "160000" && entry.newMode === "160000" && entry.newSha.startsWith(name)))
+        .map((entry) => entry.path)
       return {
         kind: "refuse",
-        reason: `commit ${name} is not in the root repository, and no gitlink of submitted ${submitted} names it`,
+        reason:
+          `commit ${name} is not in the root repository, and the change is not one gitlink moved to it: ` +
+          `component verdict covers only a change that moves one gitlink to it; this change also touches ` +
+          `${others.length === 0 ? "(no path)" : others.join(", ")}: needs a root-carrier GO`,
       }
     }
     if (matches.length !== 1) {
