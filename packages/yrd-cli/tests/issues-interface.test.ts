@@ -662,7 +662,7 @@ describe("yrd issues", () => {
   })
 
   // #31194, @cto 721b42d7: Yrd's merged item event. The provider resolves <raw>; `closed` stays the close path's.
-  it("passes event's four operands and <id> whole, and refuses a kind outside submitted|merged|failed|withdrawn (rule: event kinds)", async () => {
+  it("passes event's four operands and <id> whole, and refuses a kind outside submitted|merged|failed|withdrawn|maintenance (rule: event kinds)", async () => {
     const root = project({
       "issues.yml": declare({ event: provider("json", "<raw>", "<kind>", "<source>", "<text>", "<id>") }),
     })
@@ -673,7 +673,7 @@ describe("yrd issues", () => {
     for (const kind of ["closed", "opened", ""]) {
       const refused = await yrd(root, "issues", "event", "--id", "i", "raw", kind, source, "text")
       expect(refused.exitCode, kind).toBe(2)
-      expect(refused.stderr).toContain("kind must be submitted, merged, failed, withdrawn")
+      expect(refused.stderr).toContain("kind must be submitted, merged, failed, withdrawn, maintenance")
     }
     // hh #38766 (@cto e0638180): `submitted` is the timeline's other end of a change and is accepted as its own kind.
     const submitted = await yrd(
@@ -799,6 +799,40 @@ describe("yrd issues", () => {
     )
     expect(badKind.exitCode).toBe(2)
     expect(badKind.stderr).toContain("--on-failure-kind must be one of")
+  })
+
+  // hh #40485 (@cto e51bd987): the merge-close refusal is the machine's own note, so post-merge asks for the reserved
+  // `maintenance` kind; the child must accept it and write it under the same text and `-failed` replay key.
+  it("writes a maintenance fallback event under the failed write's own -failed replay key", async () => {
+    const calls = join(scratch(), "event-calls.txt")
+    const script =
+      'log=$1; kind=$3; printf "%s\\t%s\\t%s\\t%s\\n" "$2" "$3" "$4" "$5" >> "$log"; ' +
+      'if [ "$kind" = merged ]; then echo "km lane held" >&2; exit 3; fi; printf \'{"applied":true}\\n\''
+    const root = project({
+      "issues.yml": declare({ event: ["sh", "-c", script, "sh", calls, "<raw>", "<kind>", "<text>", "<id>"] }),
+    })
+    const source = "github.com/beorn/hh-dev@0123456789abcdef0123456789abcdef01234567"
+    const held = await yrd(
+      root,
+      "issues",
+      "event",
+      "--id",
+      "yrd-merged-abc",
+      "raw",
+      "merged",
+      source,
+      "task/x merged",
+      "--on-failure-kind",
+      "maintenance",
+      "--on-failure-text",
+      "task/x merged event did not land",
+    )
+    expect(held.exitCode, held.stderr).toBe(1)
+    expect(held.stderr).toContain("wrote the maintenance fallback event")
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual([
+      "raw\tmerged\ttask/x merged\tyrd-merged-abc",
+      "raw\tmaintenance\ttask/x merged event did not land\tyrd-merged-abc-failed",
+    ])
   })
 
   // hh #38766 (@cto e72bc1a0 REVISE 1): a merge before the declaration exists is a skip, not a failure. The

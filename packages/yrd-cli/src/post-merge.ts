@@ -1234,8 +1234,10 @@ async function recordMergedEvents(
       }
       // hh #38766 (@cto 15f0394a, e72bc1a0): the write is launched, never awaited. One provider write costs ~35 s
       // against a healthy km and is unbounded while km holds its write lane; a merge round is serial, so waiting on it
-      // slowed every merge. The child owns the outcome and says so itself: on failure it writes this branch's `failed`
-      // event, by name, under `<id>-failed`, so the abandoned-issue rail hears it without the round holding still.
+      // slowed every merge. The child owns the outcome and says so itself: on failure it writes this branch's note,
+      // by name, under `<id>-failed`, so the abandoned-issue rail hears it without the round holding still. hh #40485
+      // (@cto e51bd987): that note is the machine's own, so it carries the reserved `maintenance` kind, which an
+      // issue's last-change reader skips; the merged event itself keeps its kind.
       const launched = input.launchEvent({
         kind: "merged",
         issue,
@@ -1248,7 +1250,7 @@ async function recordMergedEvents(
         workdir: input.workdir,
         env: input.env ?? process.env,
         ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
-        fallback: { kind: "failed", text: `${branch} merged event for ${mergeSha} did not land` },
+        fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
       })
       if (launched.launched) {
         recorded++

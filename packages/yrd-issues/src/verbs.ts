@@ -61,8 +61,11 @@ export const ISSUES_CLOSE_REASONS = ["completed", "not-planned"] as const
  * The change transitions an `event` records; never `closed`, whose one writer is the close path (#29630).
  * `submitted` joined them for hh #38766 (@cto e0638180): the timeline needs both ends of a change's life, and an
  * untyped `comment` is not queryable by kind.
+ * `maintenance` joined them for hh #40485 (@cto e51bd987): the one reserved kind a machine producer writes for its own
+ * note (post-merge's merge-close refusal), which an issue's last-change reader skips. It is km's `MAINTENANCE_EVENT_KIND`
+ * (km-markdown `src/item-event.ts`), spelled here because Yrd does not depend on km.
  */
-export const ISSUES_EVENT_KINDS = ["submitted", "merged", "failed", "withdrawn"] as const
+export const ISSUES_EVENT_KINDS = ["submitted", "merged", "failed", "withdrawn", "maintenance"] as const
 
 export function isIssuesVerb(value: string): value is IssuesVerb {
   return Object.hasOwn(ISSUES_VERBS, value)

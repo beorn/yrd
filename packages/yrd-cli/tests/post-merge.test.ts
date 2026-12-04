@@ -1945,8 +1945,14 @@ it("launches one merged item event per delivered change and returns without wait
     log: expect.stringContaining("logs/issue-events/yrd-merged-"),
   })
   // The child carries the branch's own failure notify, so a write that does not land never reads as an abandoned branch.
-  expect(launched[0]?.fallback).toMatchObject({ kind: "failed" })
-  expect(launched[0]?.fallback?.text).toContain("did not land")
+  // hh #40485 (@cto e51bd987): that note is the machine's own, so it is the reserved `maintenance` kind, which a
+  // reader of the issue's last change skips; its text is unchanged, and the real merged event keeps its own kind.
+  const mergeSha = launched[0]?.text.match(/ merged at ([0-9a-f]{40})$/)?.[1]
+  expect(mergeSha, launched[0]?.text).toBeDefined()
+  expect(launched[0]?.fallback).toEqual({
+    kind: "maintenance",
+    text: `${TWICE} merged event for ${mergeSha} did not land`,
+  })
 }, 60000)
 
 /**
