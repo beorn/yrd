@@ -16,6 +16,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -93,6 +94,7 @@ async function queueWithOneChangeAndOnePush(options: Readonly<{ journals?: boole
   if (options.journals !== false) {
     mkdirSync(join(await workdirOf(git, { cwd: work }), "logs"), { recursive: true })
   }
+  await fillStatusStore(work)
   return work
 }
 

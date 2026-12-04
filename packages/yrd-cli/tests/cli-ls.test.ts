@@ -16,6 +16,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -109,6 +110,7 @@ async function queueWithGroupedChanges(): Promise<string> {
   await git(["push", "--quiet", "origin", "task/27099-draft-work"])
   await git(["checkout", "--quiet", "main"])
 
+  await fillStatusStore(work)
   mkdirSync(join(root, "queue"), { recursive: true })
   return work
 }
@@ -225,6 +227,7 @@ describe("yrd ls", () => {
     await git(["commit", "--quiet", "-m", "main declares the queue"])
     await git(["push", "--quiet", "origin", "main"])
     await birthEventQueue(work)
+    await fillStatusStore(work)
 
     const result = await yrd(work, "ls")
     expect(result.exitCode, result.report).toBe(0)

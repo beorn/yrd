@@ -104,6 +104,7 @@ import { transientPushRetry } from "../../yrd-queue-core/src/transient-push.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import type { WatchSource } from "../src/watch-pane.tsx"
 import { installSelectedGit } from "./support/selected-git.ts"
+import { fillStatusStore } from "./support/status-store.ts"
 
 // A mutable facade, so a test can catch each health document at the rename
 // that publishes it. Every call passes through to the real filesystem.
@@ -4445,6 +4446,9 @@ describe("yrd queue up, the service", () => {
             : `Inspect the submission before retrying: ${recipe}`,
         )
         outage = false
+        // The inspection is a READ on a host whose store the queue tick has not refreshed (this fixture drives
+        // rounds directly); fill it the way that tick does, then the recipe must answer locally (@cto b9269c70).
+        await fillStatusStore(w.work, queue, "origin", `${remote}#${queue}`)
         const inspected = execFileSync("bash", ["-c", recipe], {
           cwd: dirname(w.work),
           encoding: "utf8",
