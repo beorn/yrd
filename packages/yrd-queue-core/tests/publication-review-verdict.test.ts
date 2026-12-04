@@ -37,7 +37,8 @@ async function carrierRepo(pins: Readonly<{ path: string; sha: string }[]>) {
   await git(["add", "init.txt"])
   for (const pin of pins) await git(["update-index", "--add", "--cacheinfo", `160000,${pin.sha},${pin.path}`])
   await git(["commit", "--quiet", "-m", "base with pins"])
-  return { git, root }
+  const base = (await git(["rev-parse", "HEAD"])).trim()
+  return { git, root, base }
 }
 
 async function commit(git: ReturnType<typeof gitIn>, root: string, message: string): Promise<string> {
@@ -59,18 +60,18 @@ async function commitStaged(git: ReturnType<typeof gitIn>, message: string): Pro
 
 describe("proveCommitEquivalence", () => {
   it("accepts a change whose whole diff is one gitlink moved to the reviewed sha", async () => {
-    const { git } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    const { git, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
     await movePin(git, "vendor/fake", COMPONENT)
     const head = await commitStaged(git, "move the pin")
-    const prove = proveCommitEquivalence(git, head)
+    const prove = proveCommitEquivalence(git, head, base)
     expect(await prove(COMPONENT)).toEqual({ kind: "equivalent", head: COMPONENT })
     expect(await prove(COMPONENT.slice(0, 12))).toEqual({ kind: "equivalent", head: COMPONENT })
   })
 
   it("refuses a stale pin still in the tree beside a root edit", async () => {
-    const { git, root } = await carrierRepo([{ path: "vendor/fake", sha: COMPONENT }])
+    const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: COMPONENT }])
     const head = await commit(git, root, "edit a protected root file")
-    const refused = await proveCommitEquivalence(git, head)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
     expect(refused).toMatchObject({
       kind: "refuse",
       reason: expect.stringMatching(/component verdict covers only a change that moves one gitlink to it/u),
@@ -79,23 +80,23 @@ describe("proveCommitEquivalence", () => {
   })
 
   it("refuses a carrier that moves the gitlink and also touches a root file", async () => {
-    const { git, root } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
     await movePin(git, "vendor/fake", COMPONENT)
     const head = await commit(git, root, "rider on a root file")
-    const refused = await proveCommitEquivalence(git, head)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
     expect(refused).toMatchObject({ kind: "refuse" })
     expect(refused).toMatchObject({ reason: expect.stringMatching(/rider-on-a-root-file\.txt/u) })
   })
 
   it("refuses a carrier that moves two gitlinks", async () => {
-    const { git } = await carrierRepo([
+    const { git, base } = await carrierRepo([
       { path: "vendor/fake", sha: OLD_PIN },
       { path: "vendor/other", sha: OTHER_PIN },
     ])
     await movePin(git, "vendor/fake", COMPONENT)
     await movePin(git, "vendor/other", OLD_PIN)
     const head = await commitStaged(git, "two components")
-    const refused = await proveCommitEquivalence(git, head)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
     expect(refused).toMatchObject({ kind: "refuse" })
     expect(refused).toMatchObject({
       reason: expect.stringMatching(/component verdict covers only a change that moves one gitlink/u),
@@ -103,12 +104,21 @@ describe("proveCommitEquivalence", () => {
   })
 
   it("keeps the root-commit form: a real commit with a different tree is still refused", async () => {
-    const { git, root } = await carrierRepo([])
-    const base = (await git(["rev-parse", "HEAD"])).trim()
+    const { git, root, base } = await carrierRepo([])
     const head = await commit(git, root, "later")
-    expect(await proveCommitEquivalence(git, head)(base)).toMatchObject({
+    expect(await proveCommitEquivalence(git, head, base)(base)).toMatchObject({
       kind: "refuse",
       reason: expect.stringMatching(/different tree/u),
     })
+  })
+
+  it("refuses a two-commit change whose first commit edits a root file and whose second moves the gitlink", async () => {
+    const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    await commit(git, root, "first commit edits a root file")
+    await movePin(git, "vendor/fake", COMPONENT)
+    const head = await commitStaged(git, "second commit moves the pin")
+    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
+    expect(refused).toMatchObject({ kind: "refuse" })
+    expect(refused).toMatchObject({ reason: expect.stringMatching(/first-commit-edits-a-root-file\.txt/u) })
   })
 })

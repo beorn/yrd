@@ -50,16 +50,8 @@ async function readCommitIdentity(git: Git, head: string): Promise<{ tree: strin
 type RawDiffEntry = Readonly<{ oldMode: string; newMode: string; newSha: string; path: string }>
 
 /** What the change's own root diff is, read from the root repository alone. */
-async function readRootDiff(git: Git, submitted: string): Promise<readonly RawDiffEntry[]> {
-  if (!oid.test(submitted)) throw new Error(`invalid full commit ID ${submitted}`)
-  const parents = (await git([...localObjects, "rev-list", "--parents", "-n", "1", submitted]))
-    .trim()
-    .split(/\s+/u)
-    .slice(1)
-  const [base] = parents
-  if (base === undefined || parents.length !== 1) {
-    return [{ oldMode: "?", newMode: "?", newSha: submitted, path: `(a change with ${parents.length} parents)` }]
-  }
+async function readRootDiff(git: Git, base: string, submitted: string): Promise<readonly RawDiffEntry[]> {
+  if (!oid.test(submitted) || !oid.test(base)) throw new Error(`invalid full commit ID ${submitted} or ${base}`)
   const raw = await git([...localObjects, "diff-tree", "-r", "--no-commit-id", "--raw", base, submitted])
   return raw.split("\n").flatMap((line) => {
     const match = /^:([0-9]{6}) ([0-9]{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]\t(.+)$/u.exec(line)
@@ -77,7 +69,7 @@ async function readRootDiff(git: Git, submitted: string): Promise<readonly RawDi
 }
 
 /** The equivalence prover `readPublicationVerdict` calls for every commit a verdict names. */
-export function proveCommitEquivalence(git: Git, submitted: string): ProveEquivalent {
+export function proveCommitEquivalence(git: Git, submitted: string, base: string): ProveEquivalent {
   let submittedIdentity: ReturnType<typeof readCommitIdentity> | undefined
   return async (name) => {
     if (!/^[0-9a-f]{12,64}$/u.test(name)) return { kind: "refuse", reason: `invalid commit name ${name}` }
@@ -92,7 +84,20 @@ export function proveCommitEquivalence(git: Git, submitted: string): ProveEquiva
     // root edit, a rider on a protected file, a second component — is not what that verdict covered, so
     // it needs a root-carrier GO instead (@cto 221b7a57 revise of a4a80725).
     if (head === undefined) {
-      const diff = await readRootDiff(git, submitted)
+      // The base is the commit the queue merges onto (the round's captured target parent), never the head's
+      // parent: a change of several commits must have its WHOLE diff judged, or a rider hides in commit one
+      // (@cto 74bdbbb0).
+      const ancestor = await git([...localObjects, "merge-base", "--is-ancestor", base, submitted]).then(
+        () => true,
+        () => false,
+      )
+      if (!ancestor) {
+        return {
+          kind: "refuse",
+          reason: `${base} is not an ancestor of ${submitted}; cannot judge a component verdict over this change`,
+        }
+      }
+      const diff = await readRootDiff(git, base, submitted)
       const [only] = diff
       if (
         diff.length === 1 &&
@@ -177,7 +182,7 @@ export async function reviewPublication(
     const verdict = await options.readPublicationVerdict(
       change.receipt,
       change.head,
-      proveCommitEquivalence(git, change.head),
+      proveCommitEquivalence(git, change.head, change.targetParent),
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     return { ...verdict, receipt: change.receipt }
