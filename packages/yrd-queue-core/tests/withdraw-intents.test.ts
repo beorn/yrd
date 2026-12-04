@@ -1,0 +1,114 @@
+/**
+ * @failure  A caller that cannot reach the remote has no way to ask for a withdrawal, so a
+ *           branch it wants gone outlives the request and the queue never learns it; and an
+ *           intent that IS filed must never be dropped silently when its merge already landed.
+ * @level    l2 (hermetic queue workdir, real files)
+ * @consumer queue operator, the round's withdraw seam, dark-work watchdog
+ * @testonly none
+ */
+
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterAll, describe, expect, it } from "vitest"
+import {
+  listStagedWithdrawIntents,
+  listWithdrawIntents,
+  readWithdrawIntent,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  unstageWithdrawIntent,
+  WithdrawIntentConflictError,
+  withdrawIntentFile,
+  withdrawIntentFor,
+  writeWithdrawIntent,
+  type WithdrawIntent,
+} from "../src/withdraw-intents.ts"
+
+const roots: string[] = []
+afterAll(() => {
+  for (const root of roots) rmSync(root, { force: true, recursive: true })
+})
+
+function workdir(): string {
+  const root = mkdtempSync(join(tmpdir(), "yrd-withdraw-intent-"))
+  roots.push(root)
+  return root
+}
+
+function intent(overrides: Partial<WithdrawIntent> = {}): WithdrawIntent {
+  return {
+    intent: "withdraw",
+    queue: "main",
+    branch: "task/40637-diagnostics",
+    head: "eab778f9990f",
+    requester: "@dev/11",
+    uid: 3001,
+    at: "2026-12-04T23:00:00.000Z",
+    reason: "superseded",
+    ...overrides,
+  }
+}
+
+describe("withdraw intents", () => {
+  it("files an intent, matches a re-file, and refuses a different head by name", () => {
+    const dir = workdir()
+    const first = writeWithdrawIntent(dir, intent())
+    expect(first.alreadyStood).toBe(false)
+    expect(readWithdrawIntent(first.file)).toMatchObject({ branch: "task/40637-diagnostics", head: "eab778f9990f" })
+    expect(withdrawIntentFor(dir, "main", "task/40637-diagnostics")).toBe(first.file)
+
+    const again = writeWithdrawIntent(dir, intent({ requester: "@dev/2", at: "2026-12-04T23:05:00.000Z" }))
+    expect(again).toEqual({ file: first.file, alreadyStood: true })
+    expect(readWithdrawIntent(first.file)?.requester).toBe("@dev/11")
+
+    let conflict: unknown
+    try {
+      writeWithdrawIntent(dir, intent({ head: "0123456789ab" }))
+    } catch (error) {
+      conflict = error
+    }
+    expect(conflict).toBeInstanceOf(WithdrawIntentConflictError)
+    expect((conflict as WithdrawIntentConflictError).file).toBe(first.file)
+    expect(readWithdrawIntent(first.file)?.head).toBe("eab778f9990f")
+  })
+
+  it("refuses a file another uid wrote instead of overwriting it", () => {
+    const dir = workdir()
+    const first = writeWithdrawIntent(dir, intent())
+    expect(() => writeWithdrawIntent(dir, intent({ uid: 4242 }))).toThrow(/written by uid 3001/)
+    expect(readWithdrawIntent(first.file)?.uid).toBe(3001)
+  })
+
+  it("stages before acting so a crash leaves the intent findable, and a newer intent wins the slot", () => {
+    const dir = workdir()
+    const first = writeWithdrawIntent(dir, intent())
+    const staged = stageWithdrawIntent(first.file)
+    expect(listWithdrawIntents(dir)).toEqual([])
+    expect(listStagedWithdrawIntents(dir)).toEqual([staged])
+    expect(readWithdrawIntent(staged)?.branch).toBe("task/40637-diagnostics")
+
+    const newer = writeWithdrawIntent(dir, intent({ requester: "@dev/2", reason: "still superseded" }))
+    expect(unstageWithdrawIntent(staged, newer.file)).toBe(false)
+    expect(readWithdrawIntent(newer.file)?.requester).toBe("@dev/2")
+    expect(listStagedWithdrawIntents(dir)).toEqual([staged])
+  })
+
+  it("settles a staged intent with its outcome and never deletes it", () => {
+    const dir = workdir()
+    const first = writeWithdrawIntent(dir, intent())
+    const staged = stageWithdrawIntent(first.file)
+    const settled = settleWithdrawIntent(staged, {
+      kind: "too-late",
+      mergedAs: "79acd0cd50bd6f3021e9eebeef7e29216a64b0d4",
+      at: "2026-12-04T23:10:00.000Z",
+    })
+    expect(listStagedWithdrawIntents(dir)).toEqual([])
+    expect(listWithdrawIntents(dir)).toEqual([])
+    expect(JSON.parse(readFileSync(settled, "utf8"))).toMatchObject({
+      branch: "task/40637-diagnostics",
+      outcome: { kind: "too-late", mergedAs: "79acd0cd50bd6f3021e9eebeef7e29216a64b0d4" },
+    })
+    expect(withdrawIntentFile(dir, "main", "task/40637-diagnostics")).toBe(first.file)
+  })
+})
