@@ -47,7 +47,9 @@ export function issueEventSource(url: string, sha: string): string {
   return `${normalizedRemote(url)}@${sha}`
 }
 
-export type IssueEventLaunch = Readonly<{ launched: true; log: string }> | Readonly<{ launched: false; why: string }>
+export type IssueEventLaunch =
+  | Readonly<{ launched: true; log: string; exited?: Promise<number> }>
+  | Readonly<{ launched: false; why: string }>
 
 export type IssueEventLaunchInput = Readonly<{
   readonly kind: IssueEventEdgeKind
@@ -136,6 +138,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
   const spawn =
     input.spawn ??
     ((command: readonly string[], options: Record<string, unknown>) => Bun.spawn([...command], options as never))
+  let exited: Promise<number> | undefined
   try {
     const executable = resolveExecutable(argv[0] ?? "", env)
     // `detached` and `unref` are the whole point (@cto e72bc1a0): a live Subprocess keeps the parent's event loop
@@ -146,7 +149,8 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
       env,
       stdio: ["ignore", descriptor, descriptor],
       detached: true,
-    }) as { unref?: () => void }
+    }) as { unref?: () => void; exited?: Promise<number> }
+    exited = started.exited
     started.unref?.()
   } catch (error) {
     closeSync(descriptor)
@@ -154,7 +158,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
   }
   // The child holds its own copy of the descriptor; this process's copy closes now.
   closeSync(descriptor)
-  return { launched: true, log }
+  return { launched: true, log, ...(exited === undefined ? {} : { exited }) }
 }
 
 /** How this CLI was started, rebuilt as argv that re-enters it: a runtime script keeps its program name, a binary is one. */
