@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
+import { addAbortListener } from "node:events"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import {
   closingReferencesOf,
@@ -162,6 +163,8 @@ type Context = Readonly<{
   merged: readonly string[]
   /** Startup can recover closes for landings whose merged events belong to an earlier attempt. */
   mergedEvents?: readonly string[]
+  /** Exact merged event IDs selected by startup recovery, even when a branch merges again during replay. */
+  startupMergedEvents?: readonly string[]
   staleCloses?: readonly StaleClose[]
   projectRoot?: string
   queueBranch?: string
@@ -1103,6 +1106,7 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 async function recordMergedEvents(
   input: Readonly<{
     branches: readonly string[]
+    startupMergedEvents: ReadonlySet<string>
     queue: string
     store: QueueLocation
     git: GitRunner
@@ -1255,6 +1259,20 @@ async function recordMergedEvents(
       if (launched.launched) {
         recorded++
         record({ ...identity, status: "launched", issue, log: launched.log })
+        if (input.startupMergedEvents.has(mergedEvent.id)) {
+          if (launched.exited === undefined) {
+            throw new Error(
+              `startup merged event ${providerId} launched without a child exit promise; see ${launched.log}`,
+            )
+          }
+          if (input.stop === undefined) {
+            await launched.exited
+          } else {
+            const stopping = Promise.withResolvers<void>()
+            using _listener = addAbortListener(input.stop, () => stopping.resolve())
+            await Promise.race([launched.exited, stopping.promise])
+          }
+        }
       } else {
         record({ ...identity, status: "failed", issue, diagnostic: launched.why }, launched.why)
       }
@@ -1377,6 +1395,9 @@ export function createPostMerge<C extends Context>(
           ...context,
           merged: [...new Set([...previous.merged, ...context.merged])],
           mergedEvents: [...new Set([...eventBranches(previous), ...eventBranches(context)])],
+          startupMergedEvents: [
+            ...new Set([...(previous.startupMergedEvents ?? []), ...(context.startupMergedEvents ?? [])]),
+          ],
           staleCloses: [
             ...(previous.staleCloses ?? []).filter(({ branch }) => previous.merged.includes(branch)),
             ...(context.staleCloses ?? []).filter(({ branch }) => context.merged.includes(branch)),
@@ -1468,6 +1489,7 @@ export function createPostMerge<C extends Context>(
       const eventActor = actorOf(context)
       const actions = await recordMergedEvents({
         branches,
+        startupMergedEvents: new Set(context.startupMergedEvents),
         queue: queueBranch,
         store,
         git,
