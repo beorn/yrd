@@ -1,5 +1,6 @@
 import { mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
 import type { QueueRunOptions } from "./run.ts"
+import { isAbsolute } from "node:path"
 
 type ReviewInput = Readonly<{
   head: string
@@ -8,11 +9,11 @@ type ReviewInput = Readonly<{
   receipt: string | undefined
 }>
 
-type PublicationReview =
-  | { kind: "go"; receipt: string; journalPath: string; approvedHead: string }
-  | { kind: "refuse"; reason: string }
-
-type ProveEquivalent = Parameters<NonNullable<QueueRunOptions["readPublicationVerdict"]>>[2]
+type VerdictReader = NonNullable<QueueRunOptions["readPublicationVerdict"]>
+type Verdict = Awaited<ReturnType<VerdictReader>>
+type PublicationReview = (Extract<Verdict, { kind: "go" }> & { receipt: string }) | Extract<Verdict, { kind: "refuse" }>
+type ProveEquivalent = Parameters<VerdictReader>[2]
+type ReadAuthorship = Parameters<VerdictReader>[3]
 
 const localObjects = ["--no-lazy-fetch", "--no-replace-objects"] as const
 const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
@@ -79,14 +80,10 @@ export async function singletonPublicationPath(
   paths: readonly string[],
   change: Omit<ReviewInput, "receipt">,
 ): Promise<string | undefined> {
-  return publicationPath(git, [...paths, ...singletonPaths], change)
+  return (await publicationScope(git, [...paths, ...singletonPaths], change)).path
 }
 
-async function publicationPath(
-  git: Git,
-  paths: readonly string[],
-  change: Omit<ReviewInput, "receipt">,
-): Promise<string | undefined> {
+async function publicationScope(git: Git, paths: readonly string[], change: Omit<ReviewInput, "receipt">) {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
   const bases = await mergeBases(git, change.head, change.targetParent)
   if (bases.length === 0) throw new Error("the submitted head has no readable merge base for review scope")
@@ -94,7 +91,80 @@ async function publicationPath(
     readCompleteGitSuperDiff(git, change.targetParent, change.candidate),
     ...bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)),
   ])
-  return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
+  return {
+    path: diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path))),
+    submittedRepositories: diffs.slice(1).flatMap((diff) => diff.consultedRepositories),
+  }
+}
+
+function publicationAuthorship(git: Git, change: ReviewInput, repositories: readonly unknown[]): ReadAuthorship {
+  return async () => {
+    const ranges = new Map<string, { path: string; root?: string; from?: string; to: string }>()
+    ranges.set(".", { path: ".", from: change.targetParent, to: change.head })
+    for (const repository of repositories) {
+      if (
+        typeof repository !== "object" ||
+        repository === null ||
+        !("path" in repository) ||
+        typeof repository.path !== "string"
+      )
+        throw new Error("Git returned a malformed review repository")
+      if (repository.path === ".") continue
+      const from = "from" in repository ? repository.from : undefined
+      const to = "to" in repository ? repository.to : undefined
+      if (from === to && typeof from === "string" && oid.test(from)) continue
+      // Removed repositories contribute no commits to the submitted head.
+      if (to === undefined && typeof from === "string" && oid.test(from)) continue
+      if (
+        !("root" in repository) ||
+        typeof repository.root !== "string" ||
+        !isAbsolute(repository.root) ||
+        typeof to !== "string" ||
+        !oid.test(to) ||
+        (from !== undefined && (typeof from !== "string" || !oid.test(from)))
+      ) {
+        throw new Error(`Git returned a malformed authorship range for ${repository.path}`)
+      }
+      const range = { path: repository.path, root: repository.root, from, to }
+      ranges.set(JSON.stringify(range), range)
+    }
+    const commits: Array<{ repository: string; commit: string; author: string; actorSessions: string[] }> = []
+    for (const { path, root, from, to } of ranges.values()) {
+      const output = await git([
+        ...(root === undefined ? [] : ["-C", root]),
+        ...localObjects,
+        "log",
+        "-z",
+        "--format=%H%x00%an%x00%(trailers:key=Actor-Session,valueonly,separator=%x1f)",
+        to,
+        ...(from === undefined ? [] : [`^${from}`]),
+        "--",
+      ])
+      if (output === "") continue
+      const fields = output.split("\0")
+      if (fields.pop() !== "" || fields.length % 3 !== 0)
+        throw new Error(`Git authorship output is malformed in ${path}`)
+      for (let i = 0; i < fields.length; i += 3) {
+        const [commit, author, actorSessions] = fields.slice(i, i + 3)
+        if (
+          commit === undefined ||
+          !oid.test(commit) ||
+          author === undefined ||
+          author.trim() === "" ||
+          actorSessions === undefined
+        ) {
+          throw new Error(`Git authorship output lacks a commit or author in ${path}`)
+        }
+        commits.push({
+          repository: path,
+          commit,
+          author,
+          actorSessions: actorSessions === "" ? [] : actorSessions.split("\x1f").map((session) => session.trim()),
+        })
+      }
+    }
+    return commits
+  }
 }
 
 /** Judge a protected publication and retain the authority used to approve it. */
@@ -105,7 +175,7 @@ export async function reviewPublication(
 ): Promise<PublicationReview | undefined> {
   if (options.publicationReviewPaths === undefined) return undefined
   try {
-    const match = await publicationPath(git, options.publicationReviewPaths, change)
+    const { path: match, submittedRepositories } = await publicationScope(git, options.publicationReviewPaths, change)
     if (match === undefined) return undefined
     if (change.receipt === undefined) {
       return {
@@ -120,6 +190,7 @@ export async function reviewPublication(
       change.receipt,
       change.head,
       proveCommitEquivalence(git, change.head),
+      publicationAuthorship(git, change, submittedRepositories),
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     return { ...verdict, receipt: change.receipt }

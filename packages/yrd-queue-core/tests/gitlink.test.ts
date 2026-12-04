@@ -314,6 +314,31 @@ it("refuses an unreadable component diff without looking up the CTO receipt", as
   expect(readPublicationVerdict).not.toHaveBeenCalled()
 })
 
+/** @failure The host can mistake a component author's change for an independent review. */
+it("provides the original root and component commit authors to publication review", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const child = await aheadOfSubmodule(w, "review-authorship")
+  const head = await submitGitlink(w, "task/review-authorship", child)
+  const target = await remoteTip(w.git, "refs/heads/main")
+  const result = await reviewPublication(
+    w.git,
+    {
+      publicationReviewPaths: ["submodule/lib.txt"],
+      readPublicationVerdict: async (_receipt, approvedHead, _equivalence, readAuthorship) => {
+        const commits = await readAuthorship()
+        expect(commits).toEqual([
+          expect.objectContaining({ repository: ".", commit: head }),
+          expect.objectContaining({ repository: "submodule", commit: child, actorSessions: [] }),
+        ])
+        return { kind: "go", approvedHead, journalPath: "fixture" }
+      },
+    },
+    { head, candidate: head, targetParent: target, receipt: "fixture" },
+  )
+  expect(result).toMatchObject({ kind: "go", approvedHead: head })
+})
+
 /** @failure A component main moves after the candidate is checked but before the leased child push.
  * @level l3 @consumer queue operator and component author
  * Earlier races cover movement before compose or a root lease after the child push.

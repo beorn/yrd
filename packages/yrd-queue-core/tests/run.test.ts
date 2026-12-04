@@ -357,6 +357,7 @@ async function submitCommit(w: World, branch: string, file: string, ctoVerdict?:
  */
 it.each([
   { case: "exact GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
+  { case: "delegated GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
   { case: "equivalent GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
   { case: "changed tree", file: "protected.txt", receipt: true, refusal: "different tree", reads: 1, merges: false },
   { case: "NO-GO", file: "protected.txt", receipt: true, refusal: "CTO NO-GO", reads: 1, merges: false },
@@ -414,7 +415,16 @@ it.each([
     ? (await w.git(["commit-tree", `${treeish}^{tree}`, "-p", w.target, "-m", "original approved carrier"])).trim()
     : head
   const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(
-    async (_id, _head, proveEquivalent) => {
+    async (_id, _head, proveEquivalent, readAuthorship) => {
+      if (scenario.case === "delegated GO") {
+        expect(await readAuthorship()).toEqual([expect.objectContaining({ repository: ".", commit: head })])
+        return {
+          kind: "go",
+          journalPath,
+          approvedHead,
+          delegation: { reviewer: "@cpo/plat", verdictId: "fixture-delegation" },
+        }
+      }
       if (proveCarrier) {
         const proof = await proveEquivalent(approvedHead.slice(0, 12))
         if (proof.kind === "refuse") return proof
@@ -434,17 +444,23 @@ it.each([
     readPublicationVerdict,
   })
   expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
-  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function))
+  if (scenario.reads > 0) {
+    expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function), expect.any(Function))
+  }
   const records = logRecords(outcome)
   const proof = records.findIndex((record) => record.subject === "publication-cto-verdict")
-  if (scenario.case === "exact GO" || scenario.case === "equivalent GO") {
+  if (scenario.case === "exact GO" || scenario.case === "equivalent GO" || scenario.case === "delegated GO") {
+    const authority =
+      scenario.case === "delegated GO"
+        ? "verified delegated CTO verdict by @cpo/plat under fixture-delegation"
+        : "verified CTO verdict"
     expect(records[proof]).toMatchObject({
       kind: "observation",
       branch,
       head,
       approvedHead,
       verdictId: verdict,
-      reason: expect.stringContaining(`verified CTO verdict ${verdict} from ${journalPath}`),
+      reason: expect.stringContaining(`${authority} ${verdict} from ${journalPath}`),
     })
     if (proveCarrier) {
       expect(records[proof]?.reason).toContain(`approved ${approvedHead} ≡ submitted ${head} (tree, parents)`)
@@ -2023,7 +2039,12 @@ it("applies CTO publication review after recovery of an interrupted merging mark
     publicationReviewPaths: ["task-cto-recovery.txt"],
     readPublicationVerdict,
   })
-  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function))
+  expect(readPublicationVerdict).toHaveBeenCalledWith(
+    verdict,
+    interrupted.head,
+    expect.any(Function),
+    expect.any(Function),
+  )
   expect(await remoteTarget(w)).toBe(w.target)
   expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
   expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")

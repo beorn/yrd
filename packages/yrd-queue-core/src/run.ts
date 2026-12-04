@@ -60,7 +60,18 @@ export type QueueRunOptions = Readonly<{
     proveEquivalent: (
       name: string,
     ) => Promise<{ kind: "equivalent"; head: string } | { kind: "refuse"; reason: string }>,
-  ) => Promise<{ kind: "go"; journalPath: string; approvedHead: string } | { kind: "refuse"; reason: string }>
+    readAuthorship: () => Promise<
+      readonly {
+        repository: string
+        commit: string
+        author: string
+        actorSessions: readonly string[]
+      }[]
+    >,
+  ) => Promise<
+    | { kind: "go"; journalPath: string; approvedHead: string; delegation?: { reviewer: string; verdictId: string } }
+    | { kind: "refuse"; reason: string }
+  >
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
   setup?: string
   /** The target's `derive:`: run once in each composed merge before it is verified (derive.ts). */

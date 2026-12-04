@@ -2105,6 +2105,10 @@ export async function eventQueueRun(
     if (review?.kind === "go") {
       const equivalence =
         review.approvedHead === head ? "" : `; approved ${review.approvedHead} ≡ submitted ${head} (tree, parents)`
+      const authority =
+        review.delegation === undefined
+          ? "verified CTO verdict"
+          : `verified delegated CTO verdict by ${review.delegation.reviewer} under ${review.delegation.verdictId}`
       log.write({
         kind: "observation",
         subject: "publication-cto-verdict",
@@ -2112,7 +2116,7 @@ export async function eventQueueRun(
         head,
         approvedHead: review.approvedHead,
         verdictId: review.receipt,
-        reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
+        reason: `${authority} ${review.receipt} from ${review.journalPath}${equivalence}`,
       })
     }
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
