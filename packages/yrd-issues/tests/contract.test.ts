@@ -18,13 +18,21 @@ import {
 } from "../src/index.ts"
 
 describe("@yrd/issues contract", () => {
-  it("carries the twelve original verbs plus state, and no watch without a caller", () => {
+  it("carries the declared operations and no watch without a caller", () => {
     expect(ISSUES_VERB_NAMES).toContain("state")
     expect(ISSUES_VERB_NAMES).not.toContain("watch")
-    expect(ISSUES_VERB_NAMES).toHaveLength(14)
+    expect(ISSUES_VERB_NAMES).toHaveLength(15)
     expect(isIssuesVerb("state")).toBe(true)
     expect(isIssuesVerb("watch")).toBe(false)
     expect(isIssuesVerb("states")).toBe(false)
+  })
+
+  it("requires exactly one original key for a read-only receipt", () => {
+    expect(ISSUES_WRITE_VERBS.has("receipt")).toBe(false)
+    expect(allowedPlaceholders("receipt")).toEqual(["key"])
+    expect(checkIssuesArgv("receipt", ["provider", "<key>"])).toBeNull()
+    expect(checkIssuesArgv("receipt", ["provider"])?.message).toContain("requires one <key>")
+    expect(checkIssuesArgv("receipt", ["provider", "<key>", "<key>"])?.message).toContain("requires one <key>")
   })
 
   it("makes state a write verb that carries its replay key", () => {

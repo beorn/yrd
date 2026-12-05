@@ -50,6 +50,9 @@ export function checkIssuesArgv(verb: IssuesVerb, argv: readonly string[]): Issu
   if (verb === "list-page" && !argv.includes("<page>")) {
     return { message: "list-page lacks <page>; add <page> where the provider takes its finite page request" }
   }
+  if (verb === "receipt" && argv.filter((word) => word === "<key>").length !== 1) {
+    return { message: "receipt requires one <key> where the provider takes the original event key" }
+  }
   return null
 }
 

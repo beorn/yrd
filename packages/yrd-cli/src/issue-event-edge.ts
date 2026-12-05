@@ -11,12 +11,15 @@
  */
 import { closeSync, mkdirSync, openSync, writeSync } from "node:fs"
 import { basename, isAbsolute, join } from "node:path"
+import { adoptInheritedFlock, tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { normalizedRemote } from "@yrd/queue-core"
 import type { ISSUES_EVENT_KINDS } from "@yrd/issues"
 import { resolveExecutable } from "@yrd/process"
+import { runIssuesVerb } from "./issues/run.ts"
 
 /** The bound the detached child hands its provider: generous, because the submit never waits for it. */
 export const ISSUE_EVENT_EDGE_TIMEOUT_MS = 60_000
+export const ISSUE_EVENT_WRITER_ENV = "YRD_ISSUE_EVENT_WRITER"
 
 /** The change transitions this edge writes. Both replay under a key named after the head they were observed at. */
 export type IssueEventEdgeKind = "submitted" | "merged"
@@ -83,6 +86,60 @@ export type IssueEventLaunchInput = Readonly<{
   readonly spawn?: (argv: readonly string[], options: Record<string, unknown>) => unknown
 }>
 
+type IssueEventReceipt = Readonly<{ status: "applied" | "absent" }> | Readonly<{ status: "held"; reason: string }>
+
+/** Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay. */
+export async function readIssueEventReceipt(
+  input: Pick<IssueEventLaunchInput, "opId" | "projectRoot" | "declaration" | "cwd" | "env">,
+  observedAt: Date,
+  signal?: AbortSignal,
+): Promise<IssueEventReceipt> {
+  const held = (reason: string): IssueEventReceipt => ({ status: "held", reason: `${input.opId}: ${reason}` })
+  const outcome = await runIssuesVerb({
+    verb: "receipt",
+    args: [input.opId],
+    projectRoot: input.projectRoot,
+    cwd: input.cwd,
+    env: input.env,
+    ...(input.declaration === undefined
+      ? {}
+      : {
+          declarationRepository: input.declaration.repository,
+          declarationCommit: input.declaration.commit,
+          targetCommit: input.declaration.target,
+        }),
+    timeoutMs: ISSUE_EVENT_EDGE_TIMEOUT_MS,
+    signal,
+  })
+  if (!outcome.ok) return held(outcome.message)
+  const result = outcome.envelope.result
+  if (typeof result !== "object" || result === null || Array.isArray(result)) {
+    return held("expected one receipt object")
+  }
+  const { status, key, at, asOf, reason } = result as Record<string, unknown>
+  if (key !== input.opId) return held("provider receipt did not match the original event key")
+  if (status === "refused" && typeof reason === "string" && reason.trim() !== "") {
+    return held(`provider refused the receipt: ${reason.slice(0, 300)}`)
+  }
+  if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status }
+  const through = receiptTime(asOf)
+  if (status === "absent" && at === undefined && Number.isFinite(through) && through >= observedAt.getTime()) {
+    return { status }
+  }
+  return held("provider did not establish an applied or current absent receipt")
+}
+
+function receiptTime(value: unknown): number {
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/u.test(value) ? Date.parse(value) : Number.NaN
+}
+
+/** The detached child owns this descriptor until its write and failure note have both returned. */
+export function adoptIssueEventWriter(path: string): FlockHandle {
+  const writer = adoptInheritedFlock(path, 3)
+  if (writer === null) throw new Error(`issue event writer could not adopt ${path}`)
+  return writer
+}
+
 /**
  * Start the write and return at once. `launched: false` names why nothing will ever land and is the caller's to report;
  * `launched: true` means the child owns the outcome and writes it, with its own exit status, into `log`.
@@ -90,6 +147,20 @@ export type IssueEventLaunchInput = Readonly<{
 export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch {
   const logDir = join(input.workdir, "logs", "issue-events")
   const log = join(logDir, `${input.opId}.log`)
+  const writerPath = join(logDir, `${input.opId}.lock`)
+  const inherited = definedEnv(input.env)
+  const identity = input.actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, input.actor)
+  if ("why" in identity) return { launched: false, why: identity.why }
+
+  let writer: FlockHandle | null
+  try {
+    writer = tryAcquireFlock(writerPath, { noFollow: true })
+  } catch (error) {
+    return { launched: false, why: `the writer lock ${writerPath} could not be opened: ${messageOf(error)}` }
+  }
+  if (writer === null) return { launched: false, why: `the writer lock ${writerPath} is held` }
+  using _writer = writer
+
   let descriptor: number
   try {
     mkdirSync(logDir, { recursive: true })
@@ -131,10 +202,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
           input.declaration.target,
         ]),
   ]
-  const inherited = definedEnv(input.env)
-  const identity = input.actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, input.actor)
-  if ("why" in identity) return { launched: false, why: identity.why }
-  const env = identity.env
+  const env = { ...identity.env, [ISSUE_EVENT_WRITER_ENV]: writer.path }
   const spawn =
     input.spawn ??
     ((command: readonly string[], options: Record<string, unknown>) => Bun.spawn([...command], options as never))
@@ -147,7 +215,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
     const started = spawn([executable, ...argv.slice(1)], {
       cwd: input.cwd,
       env,
-      stdio: ["ignore", descriptor, descriptor],
+      stdio: ["ignore", descriptor, descriptor, writer.fd],
       detached: true,
     }) as { unref?: () => void; exited?: Promise<number> }
     exited = started.exited

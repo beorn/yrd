@@ -9,6 +9,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it, vi } from "vitest"
+import { isFlockHeld } from "@bearly/flock"
 import {
   ISSUE_EVENT_EDGE_TIMEOUT_MS,
   issueEventOperationId,
@@ -268,7 +269,7 @@ if (process.argv[2] !== undefined) {
     })
   })
 
-  it("a launched write never keeps the caller's process alive", () => {
+  it("a launched write keeps its operation locked after its caller exits", async () => {
     // The real spawn, not the injected one (@cto e72bc1a0): a live Subprocess keeps the parent's event loop alive, so
     // without `detached`+`unref` the caller would wait for a km write it never looks at. A 5 s child makes that visible.
     const dir = tmp()
@@ -295,5 +296,8 @@ if (process.argv[2] !== undefined) {
     expect(readFileSync(join(dir, "logs", "issue-events", "yrd-submitted-detachprobe.log"), "utf8")).toContain(
       "yrd-submitted-detachprobe launched",
     )
-  })
+    const writer = join(dir, "logs", "issue-events", "yrd-submitted-detachprobe.lock")
+    expect(isFlockHeld(writer)).toBe(true)
+    await vi.waitFor(() => expect(isFlockHeld(writer)).toBe(false), { timeout: 7000 })
+  }, 10000)
 })

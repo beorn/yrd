@@ -17,6 +17,7 @@ import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { readIssueEventReceipt } from "../src/issue-event-edge.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
@@ -107,6 +108,45 @@ async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
 const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
+  /**
+   * @failure An unavailable or mismatched receipt can be treated as proof that replay is safe.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it.each([
+    ["applied", { status: "applied", at: "2026-12-04T16:05:05Z" }, "applied"],
+    ["absent", { status: "absent", asOf: "2026-12-04T16:05:06Z" }, "absent"],
+    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:05:06Z" }, "held"],
+    ["stale absence", { status: "absent", asOf: "2026-12-04T16:05:03Z" }, "held"],
+    ["missing timestamp", { status: "absent" }, "held"],
+    ["conflict", { status: "refused", reason: "conflicting answers" }, "held"],
+    ["busy", { status: "refused", reason: "provider busy" }, "held"],
+  ] as const)("checks the original operation's receipt when the provider answers %s", async (_name, reply, status) => {
+    const key = `yrd-submitted-${"a".repeat(40)}`
+    const root = project({
+      "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, ...reply }), "<key>") }),
+    })
+    const observedAt = new Date("2026-12-04T16:05:04Z")
+    const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, observedAt)
+    expect(receipt.status).toBe(status)
+    if (receipt.status === "held") {
+      expect(receipt.reason).toContain(key)
+      if ("reason" in reply) expect(receipt.reason).toContain(reply.reason)
+    }
+  })
+
+  it("holds issue-event recovery when the optional receipt command is undeclared or its output is unreadable", async () => {
+    const key = `yrd-merged-${"b".repeat(40)}`
+    for (const [declaration, expected] of [
+      [ALL_READS, "receipt is not declared"],
+      [{ receipt: provider("text", "<key>") }, "stdout is not JSON"],
+    ] as const) {
+      const root = project({ "issues.yml": declare(declaration) })
+      const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, new Date())
+      expect(receipt).toMatchObject({ status: "held", reason: expect.stringContaining(expected) })
+    }
+  })
+
   // @failure Optional create values disappear or become provider options outside the declared pairs.
   // @level l2 @consumer #40255 Board Create through a KM source.
   it("inserts the declared create fields in declaration order before the literal title", async () => {

@@ -2131,6 +2131,8 @@ function buildProgram(
       "1 refused or failed with a named cause, 2 bad arguments.",
   )
   for (const verb of ISSUES_VERB_NAMES) {
+    // The queue reads a receipt as part of automatic recovery, using the pinned event provider declaration.
+    if (verb === "receipt") continue
     const operands: readonly string[] = ISSUES_VERBS[verb]
     const write = ISSUES_WRITE_VERBS.has(verb)
     const command = issues
@@ -2212,7 +2214,11 @@ function buildProgram(
       if (options.projectRoot === undefined) unaddressedRepository(cwd())
       const { parseIssuesAssignmentAudit, runIssuesVerb } = await import("./issues/run.ts")
       // @cto e72bc1a0 nit: the bound a timeout message names is the one the edge declares, never a second literal.
-      const { ISSUE_EVENT_EDGE_TIMEOUT_MS } = await import("./issue-event-edge.ts")
+      const { adoptIssueEventWriter, ISSUE_EVENT_EDGE_TIMEOUT_MS, ISSUE_EVENT_WRITER_ENV } =
+        await import("./issue-event-edge.ts")
+      const writerPath = verb === "event" ? env[ISSUE_EVENT_WRITER_ENV] : undefined
+      using _writer = writerPath === undefined ? undefined : adoptIssueEventWriter(writerPath)
+      const providerEnv = writerPath === undefined ? env : { ...env, [ISSUE_EVENT_WRITER_ENV]: undefined }
       let assignmentAudit: ReturnType<typeof parseIssuesAssignmentAudit>
       try {
         assignmentAudit = parseIssuesAssignmentAudit(options.expectedOwner, options.requestedBy)
@@ -2238,7 +2244,7 @@ function buildProgram(
         verb,
         args,
         cwd: cwd(),
-        env,
+        env: providerEnv,
         stderr: (text) => io.stderr(text),
         // #37838: the computed in_progress columns come from this repository's own open environments.
         environments: ({ root, cwd: at }) => openIssueEnvironments({ root, cwd: at, env }),
@@ -2285,7 +2291,7 @@ function buildProgram(
             verb: "event",
             args: [args[0] as string, options.onFailureKind, args[2] as string, fallbackText],
             cwd: cwd(),
-            env,
+            env: providerEnv,
             stderr: (text) => io.stderr(text),
             id: `${options.id ?? "unkeyed"}-failed`,
             ...(options.declarationRepository === undefined
