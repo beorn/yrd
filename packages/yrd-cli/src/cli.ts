@@ -650,8 +650,9 @@ function buildProgram(
     const authorPath = realpathSync(location.repo)
     const git = gitIn(authorPath, undefined, location.selection, { env: localEnv })
     const queue = location.queue
-    if (queue === undefined)
+    if (queue === undefined) {
       throw new Error(`submit at ${authorPath} has no target branch; pass --queue <branch> or <repo>@<branch>`)
+    }
     await git(["check-ref-format", `refs/heads/${queue}`])
     let requestedBranch = branch
     if (requestedBranch === undefined) {
@@ -672,8 +673,9 @@ function buildProgram(
         `local branch ${requestedBranch} in ${authorPath} has no full commit head; commit it before submitting`,
       )
     }
-    if (typeof process.getuid !== "function")
+    if (typeof process.getuid !== "function") {
       throw new Error("local submit cannot read the caller's uid on this platform")
+    }
     const intent = {
       intent: "submit" as const,
       queue,

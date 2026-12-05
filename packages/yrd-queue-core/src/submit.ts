@@ -508,8 +508,9 @@ export async function collectMovedGitlinks(
         // next line goes and fetches it. Nothing is swallowed: if the fetch ALSO
         // fails, the inner catch below rethrows with `{ cause }` and the message
         // names the checkout, the remote and the sha.
-        if (localOnly)
+        if (localOnly) {
           throw new Error(`${path}: head ${row.sha} not found at ${checkout}; no remote fallback for a local submit`)
+        }
         try {
           await child([
             "fetch",
@@ -1282,11 +1283,14 @@ export async function importSubmitIntent(
     `${intent.head}:refs/yrd-intake/${intent.head}`,
   ])
   const bases = await mergeBases(git, targetHead, intent.head)
-  if (bases.length === 0) throw new Error(`${intent.branch}: head ${intent.head} has no common base with ${targetHead}`)
+  const base = bases[0]
+  if (base === undefined) {
+    throw new Error(`${intent.branch}: head ${intent.head} has no common base with ${targetHead}`)
+  }
   // Existing pin discovery also validates nested author stores. Its local mode refuses
   // drift or absence instead of asking a remote for an object the author did not hand over.
   const pins = await collectMovedGitlinks(author, intent.authorPath, bases, intent.head, "", true)
-  await refuseMovedPrivateGitlinks(git, repo, intent.branch, bases[0]!, intent.head)
+  await refuseMovedPrivateGitlinks(git, repo, intent.branch, base, intent.head)
   await populateReferenceStores({
     env,
     reportGitAuthCure: options.reportGitAuthCure,
