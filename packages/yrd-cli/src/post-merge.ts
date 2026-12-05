@@ -26,12 +26,18 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import { HOST_IDENTITY_STALE_DIAGNOSTIC, runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
+import {
+  HOST_IDENTITY_STALE_DIAGNOSTIC,
+  readIssueEventSubmitter,
+  runIssuesVerb,
+  type IssuesCommandOutcome,
+} from "./issues/run.ts"
 import {
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
   recoverIssueEvent,
+  submittedIssueEvent,
   type IssueEventLaunch,
   type IssueEventLaunchInput,
   type IssueEventLauncher,
@@ -190,6 +196,7 @@ type IssueDiagnostic = Readonly<{
   mergedEvent: string
   mergeSha: string
   providerId: string
+  submitted?: Readonly<{ event: string; head: string }>
   diagnostic: string
 }>
 
@@ -211,7 +218,7 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
   )
 
 const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
-  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
+  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId, item.submitted])
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -246,6 +253,14 @@ function readPostMergeAttempt(
       throw new Error(
         `post-merge attempt evidence malformed at ${path}: issue action lacks status, branch, mergedEvent, mergeSha or providerId`,
       )
+    }
+    if (item.submitted !== undefined) {
+      const submitted = item.submitted as Partial<NonNullable<IssueDiagnostic["submitted"]>> | null
+      if (submitted === null || typeof submitted.event !== "string" || typeof submitted.head !== "string") {
+        throw new Error(
+          `post-merge attempt evidence malformed at ${path}: submitted issue action lacks the opening or head`,
+        )
+      }
     }
     if (item.status === "skipped" || item.status === "fulfilled") continue
     // The closer's launched writes (hh #38766) are read back here before the per-change view is built; a launched row
@@ -338,6 +353,7 @@ export function readPostMergeIssueDiagnostics(
         mergedEvent: item.mergedEvent,
         mergeSha: item.mergeSha,
         providerId: item.providerId,
+        ...(item.submitted === undefined ? {} : { submitted: item.submitted }),
         diagnostic:
           providerOutput === undefined || item.diagnostic.includes(`full provider output: ${providerOutput}`)
             ? item.diagnostic
@@ -1143,9 +1159,9 @@ async function recordMergedEvents(
   // A branch-level outcome keeps its own id, so the close path's branch rows (providerId "") never clear it.
   const branchLevel = { mergedEvent: "", mergeSha: "", providerId: "yrd-merged", status: "unavailable" } as const
   // A change history is read only for a write it can feed. The declaration at each merge still decides that merge.
-  let declared: boolean
+  let declared = false
   try {
-    declared = await declaresEvent(input.git, input.target)
+    if (input.branches.length > 0) declared = await declaresEvent(input.git, input.target)
   } catch (error) {
     const diagnostic = `merged events not recorded: issues.yml at target ${input.target} is unreadable: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
@@ -1206,12 +1222,14 @@ async function recordMergedEvents(
       input.report(`startup issue events held: cannot read retained history for ${input.queue}: ${String(error)}`)
     }
   }
+  const submittedConflicts = conflictingSubmittedHeads(retained)
   let recorded = 0
   for (const branch of new Set([...retained.keys(), ...liveBranches])) {
     if (input.stop?.aborted) break
+    const retainedSegments = retained.get(branch)
+    const retainedOpenings = new Set(retainedSegments?.map(({ opened }) => opened))
     let segments: ReturnType<typeof enumerateChangeSegments>
     try {
-      const retainedSegments = retained.get(branch)
       if (retainedSegments === undefined || liveBranches.has(branch)) {
         const reading = await readBranchHistory(input.store, input.queue, branch)
         if (reading.history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
@@ -1223,12 +1241,14 @@ async function recordMergedEvents(
       record({ ...branchLevel, branch, diagnostic: String(error) }, "history unavailable")
       continue
     }
-    const delivered = segments.filter(
-      (segment) => segment.state.status === "merged" && segment.state.ending?.kind === "merged",
-    )
-    const latest = delivered.at(-1)
-    for (const segment of delivered) {
+    const latest = segments.findLast(({ state }) => state.status === "merged" && state.ending?.kind === "merged")
+    for (const segment of segments) {
       if (input.stop?.aborted) break
+      if (startup !== undefined && retainedOpenings.has(segment.opened)) {
+        const action = await recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts)
+        if (action !== undefined) record(action, action.status === "fulfilled" ? undefined : action.diagnostic)
+      }
+      if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
       const mergedEvent = segment.events.findLast((event) => event.type === "merged")
       const mergeSha = segment.state.merge
       if (mergedEvent === undefined || mergeSha === undefined) {
@@ -1241,7 +1261,7 @@ async function recordMergedEvents(
       const observedAt = new Date(trailer(mergedEvent, "Time") ?? "")
       const recovering =
         startup !== undefined &&
-        retained.has(branch) &&
+        retainedOpenings.has(segment.opened) &&
         observedAt.getTime() >= startup.observedAt - READ_HORIZON_MS &&
         observedAt.getTime() <= startup.observedAt
       if (!recovering && (!liveBranches.has(branch) || !declared)) continue
@@ -1333,6 +1353,92 @@ async function recordMergedEvents(
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
   return outcomes
+}
+
+/** A legacy per-head key cannot distinguish two retained openings carrying different requests. */
+function conflictingSubmittedHeads(
+  retained: ReadonlyMap<string, ReturnType<typeof enumerateChangeSegments>>,
+): Set<string> {
+  const signatures = new Map<string, string>()
+  const conflicts = new Set<string>()
+  for (const [branch, segments] of retained) {
+    for (const segment of segments) {
+      const opening = segment.events.find((event) => event.type === "opened")
+      if (opening === undefined || trailer(opening, "Issue") === undefined) continue
+      const head = trailer(opening, "Commit") ?? segment.head
+      const signature = JSON.stringify([
+        branch,
+        ...["Issue", "Base", "By", "Submitter-Provenance"].map((field) => trailer(opening, field)),
+      ])
+      const previous = signatures.get(head)
+      if (previous === undefined) signatures.set(head, signature)
+      else if (previous !== signature) conflicts.add(head)
+    }
+  }
+  return conflicts
+}
+
+async function recoverSubmittedEvent(
+  input: Parameters<typeof recordMergedEvents>[0],
+  startup: NonNullable<Context["startupEvents"]>,
+  branch: string,
+  segment: ReturnType<typeof enumerateChangeSegments>[number],
+  url: string,
+  conflicts: ReadonlySet<string>,
+): Promise<
+  (Omit<IssueDiagnostic, "diagnostic"> & { recovery: true } & Awaited<ReturnType<typeof recoverIssueEvent>>) | undefined
+> {
+  const opening = segment.events.find((event) => event.id === segment.opened && event.type === "opened")
+  if (opening === undefined) return undefined
+  const observedAt = new Date(trailer(opening, "Time") ?? "")
+  if (observedAt.getTime() < startup.observedAt - READ_HORIZON_MS || observedAt.getTime() > startup.observedAt)
+    return undefined
+  const issue = trailer(opening, "Issue")
+  if (issue === undefined) return undefined
+  const head = trailer(opening, "Commit") ?? segment.head
+  const payload = submittedIssueEvent(branch, head, issue, url)
+  const identity = {
+    branch,
+    mergedEvent: "",
+    mergeSha: "",
+    providerId: payload.opId,
+    submitted: { event: opening.id, head },
+    recovery: true as const,
+  }
+  const held = (diagnostic: string) => ({
+    ...identity,
+    status: "unavailable" as const,
+    diagnostic: `${payload.opId}: ${diagnostic}`,
+  })
+  if (conflicts.has(head)) return held("retained openings describe different requests for this original operation key")
+  const base = trailer(opening, "Base")
+  if (base === undefined) return held("opening did not retain the provider's target pin")
+  try {
+    if (!(await declaresEvent(input.git, base))) return undefined
+  } catch (error) {
+    return held(`cannot read the original provider declaration at ${base}: ${String(error)}`)
+  }
+  const rawSubmitter = trailer(opening, "Submitter-Provenance")
+  const submitter = rawSubmitter === undefined ? undefined : readIssueEventSubmitter(rawSubmitter)
+  if (rawSubmitter !== undefined && (submitter === undefined || submitter.name !== trailer(opening, "By"))) {
+    return held("opening's submitter provenance does not match its author")
+  }
+  const outcome = await recoverIssueEvent(
+    {
+      ...payload,
+      projectRoot: input.projectRoot ?? input.cwd,
+      declaration: { repository: input.store.repo, commit: base, target: startup.target },
+      cwd: input.cwd,
+      workdir: input.workdir,
+      env: input.env ?? process.env,
+      ...(submitter === undefined ? {} : { submitter }),
+      ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
+    },
+    observedAt,
+    input.launchEvent,
+    input.stop,
+  )
+  return { ...identity, ...outcome }
 }
 
 /** Serial provider writes and serial cleanup have independent lifetimes; attempt evidence is never replay authority. */
@@ -1596,7 +1702,9 @@ export function createPostMerge<C extends Context>(
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
         events.failed &&
-        !events.actions.some(({ status, branch }) => failingStatus(status) && typeof branch === "string")
+        !events.actions.some(
+          ({ recovery, status, branch }) => recovery !== true && failingStatus(status) && typeof branch === "string",
+        )
       ) {
         failedWhole = true
       }
@@ -1627,11 +1735,7 @@ export function createPostMerge<C extends Context>(
           launchEvent: options.launchEvent ?? launchIssueEvent,
         })
         issueActions = [...issueActions, ...closed.outcomes]
-        if (
-          issueActions.some(
-            ({ status }) => status === "failed" || status === "unavailable" || status === "record-failed",
-          )
-        ) {
+        if (issueActions.some(({ recovery, status }) => recovery !== true && failingStatus(status))) {
           settled = { ...settled, status: "failed" }
         }
         if (closed.queue !== undefined) completedQueue = { branch: context.queueBranch, value: closed.queue }
@@ -1669,7 +1773,8 @@ export function createPostMerge<C extends Context>(
     if (settled.status !== "failed" && settled.status !== "unavailable") {
       return { failed: [], reason: "", evidence: path }
     }
-    const diagnostic = issueActions.find((action) => failingStatus(action.status) && "diagnostic" in action)
+    const roundActions = issueActions.filter(({ recovery }) => recovery !== true)
+    const diagnostic = roundActions.find((action) => failingStatus(action.status) && "diagnostic" in action)
     const reason = [
       String(settled.status),
       ...(typeof settled.exitCode === "number" ? ["exit " + String(settled.exitCode)] : []),
@@ -1678,7 +1783,7 @@ export function createPostMerge<C extends Context>(
       ...(typeof settled.reason === "string" ? [settled.reason] : []),
       ...(diagnostic !== undefined && "diagnostic" in diagnostic ? [String(diagnostic.diagnostic)] : []),
     ].join(", ")
-    return { failed: chargedBranches(context.merged, issueActions, failedWhole), reason, evidence: path }
+    return { failed: chargedBranches(context.merged, roundActions, failedWhole), reason, evidence: path }
   }
   /** Fold the carried branches into `pending`, whose newer context wins every field but `merged`. */
   const foldCarried = (): void => {

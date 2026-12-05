@@ -376,7 +376,7 @@ function checkRequest(
   }
   if (verb === "event") {
     const submitter = options.eventSubmitter
-    if (submitter !== undefined && !validEventSubmitter(submitter)) {
+    if (submitter !== undefined && readIssueEventSubmitter(submitter) === undefined) {
       return fail(2, ISSUES_CODES.badArguments, verb, "--submitter requires submitter provenance as JSON")
     }
     values.submitter = submitter ?? "null"
@@ -426,22 +426,24 @@ function checkRequest(
   return { ok: true, values }
 }
 
-function validEventSubmitter(json: string): boolean {
+export function readIssueEventSubmitter(
+  json: string,
+): import("../issue-event-edge.ts").IssueEventSubmitter | undefined {
   let input: unknown
   try {
     input = JSON.parse(json)
   } catch {
-    return false
+    return undefined
   }
-  if (input === null || typeof input !== "object") return false
+  if (input === null || typeof input !== "object") return undefined
   const { name, source, launchIdentity } = input as Record<string, unknown>
-  return (
-    typeof name === "string" &&
-    name.trim().length > 0 &&
-    ((source === "default" && launchIdentity === undefined) ||
-      (source === "explicit" &&
-        (launchIdentity === undefined || (typeof launchIdentity === "string" && launchIdentity.trim().length > 0))))
-  )
+  if (typeof name !== "string" || name.trim().length === 0) return undefined
+  if (source === "default" && launchIdentity === undefined) return { name, source }
+  if (source !== "explicit") return undefined
+  if (launchIdentity === undefined) return { name, source }
+  return typeof launchIdentity === "string" && launchIdentity.trim().length > 0
+    ? { name, source, launchIdentity }
+    : undefined
 }
 
 async function git(

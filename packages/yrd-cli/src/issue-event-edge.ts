@@ -50,6 +50,16 @@ export function issueEventSource(url: string, sha: string): string {
   return `${normalizedRemote(url)}@${sha}`
 }
 
+export function submittedIssueEvent(branch: string, head: string, issue: string, url: string) {
+  return {
+    kind: "submitted" as const,
+    issue,
+    source: issueEventSource(url, head),
+    text: `${branch} submitted at ${head}`,
+    opId: issueEventOperationId("submitted", head),
+  }
+}
+
 export type IssueEventLaunch =
   | Readonly<{ launched: true; log: string; exited?: Promise<number> }>
   | Readonly<{ launched: false; why: string }>

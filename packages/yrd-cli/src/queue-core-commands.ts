@@ -317,11 +317,9 @@ import {
   formatUnknownTopLevelKeyWarning,
 } from "./version.ts"
 import {
-  issueEventOperationId,
-  issueEventSource,
   launchIssueEvent,
-  type IssueEventLaunch,
-  type IssueEventLaunchInput,
+  submittedIssueEvent,
+  type IssueEventLauncher,
   type IssueEventSubmitter,
 } from "./issue-event-edge.ts"
 
@@ -350,9 +348,13 @@ async function launchSubmitEvent(input: {
   readonly workdir: string
   readonly env: NodeJS.ProcessEnv | undefined
   readonly targetRemote: string
+  readonly targetBranch: string
   readonly submitted: Readonly<{
     branch: string
     head: string
+    targetHead: string
+    opened: string
+    retry: boolean
     issue?: IssueResolution
     submitterProvenance?: IssueEventSubmitter
   }>
@@ -362,26 +364,35 @@ async function launchSubmitEvent(input: {
     input.io.stderr(`yrd: ${submitted.branch} names no issue, so no submitted event was written for it\n`)
     return
   }
-  const issue = submitted.issue.issue
+  let issue = submitted.issue.issue
+  let declarationCommit = submitted.targetHead
   let url: string
   try {
     url = await remoteUrl(input.git, input.targetRemote)
+    if (submitted.retry) {
+      const store = createEventStore(input.repo, input.targetRemote, input.git.selection)
+      const retained = await readBranchHistory(store, input.targetBranch, submitted.branch)
+      const opening = retained.history?.events.find((event) => event.id === submitted.opened && event.type === "opened")
+      const base = opening === undefined ? undefined : trailer(opening, "Base")
+      const originalIssue = opening === undefined ? undefined : trailer(opening, "Issue")
+      if (base === undefined || originalIssue === undefined)
+        throw new Error(`opening ${submitted.opened} has no original issue or provider pin`)
+      declarationCommit = base
+      issue = originalIssue
+    }
   } catch (error) {
     input.io.stderr(
-      `yrd: submitted event for ${issue} not launched: remote ${input.targetRemote} has no readable URL: ${
+      `yrd: submitted event for ${issue} not launched: original operation could not be resolved: ${
         error instanceof Error ? error.message : String(error)
       }\n`,
     )
     return
   }
   const outcome = launchIssueEvent({
-    kind: "submitted",
-    issue,
-    source: issueEventSource(url, submitted.head),
-    text: `${submitted.branch} submitted at ${submitted.head}`,
+    ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
     ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
-    opId: issueEventOperationId("submitted", submitted.head),
     projectRoot: input.repo,
+    declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
     cwd: input.repo,
     workdir: input.workdir,
     env: input.env ?? process.env,
@@ -827,7 +838,7 @@ export async function coreQueueCommand(
      * How a merged item event starts (hh #38766): production leaves this absent and the detached child is launched.
      * A test names its own launcher so a merge round is proven without spawning a CLI.
      */
-    launchEvent?: (input: IssueEventLaunchInput) => IssueEventLaunch
+    launchEvent?: IssueEventLauncher
     /**
      * Whether `repo` is the queue's own clone (`QueueLocation.owned`). Only
      * then may a compose populate the submodule stores it borrows from;
@@ -3424,6 +3435,7 @@ export async function coreQueueCommand(
           workdir,
           env,
           targetRemote: config.target.remote,
+          targetBranch: config.target.branch,
           submitted,
         })
         emit(
@@ -3521,6 +3533,7 @@ export async function coreQueueCommand(
         workdir,
         env,
         targetRemote: config.target.remote,
+        targetBranch: config.target.branch,
         submitted,
       })
       const { stop: acceptedUnder, ...accepted } = submitted
@@ -9033,6 +9046,21 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
     diagnosticsNotBefore === undefined ? {} : { notBefore: diagnosticsNotBefore },
   )
   if (failures.length === 0) return reading
+  type Failure = (typeof failures)[number]
+  const matches = (failure: Failure, row: Row, events: readonly { id: string }[]) => {
+    const fact = failure.submitted
+    return fact === undefined
+      ? row.merge === failure.mergeSha && events.some((event) => event.id === failure.mergedEvent)
+      : row.head === fact.head && events.some((event) => event.id === fact.event)
+  }
+  const issueDiagnostic = (failure: Failure, historical = "") => {
+    const fact = failure.submitted
+    const event =
+      fact === undefined
+        ? `merged event ${failure.mergedEvent} at ${failure.mergeSha}`
+        : `submitted event ${fact.event} at ${fact.head}`
+    return `issuesProvider call failed for ${historical}${event} (${failure.providerId}): ${failure.diagnostic}`
+  }
   const byBranch = new Map<string, typeof failures>()
   for (const failure of failures) byBranch.set(failure.branch, [...(byBranch.get(failure.branch) ?? []), failure])
   const history = new Map(
@@ -9041,14 +9069,9 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
       return [
         branch,
         entries.map(({ row, events }) => {
-          const matched = branchFailures.filter(
-            (failure) => row.merge === failure.mergeSha && events.some((event) => event.id === failure.mergedEvent),
-          )
+          const matched = branchFailures.filter((failure) => matches(failure, row, events))
           if (matched.length === 0) return { row, events }
-          const added = matched.map(
-            (failure) =>
-              `issuesProvider call failed for merged event ${failure.mergedEvent} at ${failure.mergeSha} (${failure.providerId}): ${failure.diagnostic}`,
-          )
+          const added = matched.map((failure) => issueDiagnostic(failure))
           return { row: { ...row, diagnostic: [row.diagnostic, ...added].filter(Boolean).join("; ") }, events }
         }),
       ] as const
@@ -9057,18 +9080,10 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
   const decorate = (rows: readonly Row[]): readonly Row[] =>
     rows.map((row) => {
       const matched = (byBranch.get(row.branch) ?? []).filter((failure) =>
-        history
-          .get(row.branch)
-          ?.some(
-            (entry) =>
-              entry.row.merge === failure.mergeSha && entry.events.some((event) => event.id === failure.mergedEvent),
-          ),
+        history.get(row.branch)?.some((entry) => matches(failure, entry.row, entry.events)),
       )
       if (matched.length === 0) return row
-      const added = matched.map(
-        (failure) =>
-          `issuesProvider call failed for historical merged event ${failure.mergedEvent} at ${failure.mergeSha} (${failure.providerId}): ${failure.diagnostic}`,
-      )
+      const added = matched.map((failure) => issueDiagnostic(failure, "historical "))
       return { ...row, diagnostic: [row.diagnostic, ...added].filter(Boolean).join("; ") }
     })
   return { ...reading, history, all: decorate(reading.all), document: decorate(reading.document) }
