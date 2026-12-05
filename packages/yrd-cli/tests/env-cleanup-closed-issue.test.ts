@@ -191,6 +191,32 @@ async function sweep(
   return { rows, closes }
 }
 
+/** Stage 1: the existing native orphan-store reader must not reach a remote before per-read preflight exists. */
+it("keeps orphan-store cleanup without allowing any protocol and counts the refusal", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  const admin = (await w.envGit(["rev-parse", "--absolute-git-dir"])).trim()
+  const orphan = join(admin, "modules", "orphan")
+  mkdirSync(join(admin, "modules"), { recursive: true })
+  await w.git(["clone", "--quiet", "--bare", (await w.git(["remote", "get-url", "origin"])).trim(), orphan])
+  const orphanGit = gitIn(orphan)
+  await orphanGit(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-only"])
+  const configBefore = readFileSync(join(orphan, "config"), "utf8")
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "orphan-transport-denied", { reportGitAuthCure: () => {} })
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(rows.find((row) => row.result === "kept")?.why).toBe(
+    `remote proof from orphan store ${orphan} unavailable until #40878 per-read preflight`,
+  )
+  expect(existsSync(w.env)).toBe(true)
+  expect(readFileSync(join(orphan, "config"), "utf8")).toBe(configBefore)
+  const summary = readFileSync(join(w.workdir, "journal.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .findLast((row) => row.scope === "environment-cleanup" && row.path === undefined)
+  expect(summary).toMatchObject({ kept: 1, orphanRemoteProofUnavailable: 1 })
+})
+
 /** Author config may authorize transport that cleanup does not own; refusal must preserve that author's work. */
 it.each([
   {

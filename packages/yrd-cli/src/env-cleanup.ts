@@ -97,6 +97,13 @@ const CLOSE_ATTEMPTS_PER_ROUTE = 1
 // A delegated release unblocks a seat now; it has its own budget, ahead of the close backlog (29772).
 const RELEASE_ATTEMPTS_PER_ROUND = 1
 
+/** Temporary #40878 boundary until custody uses the caller's per-read preflight. */
+class OrphanRemoteProofUnavailable extends Error {
+  constructor(store: string) {
+    super(`remote proof from orphan store ${store} unavailable until #40878 per-read preflight`)
+  }
+}
+
 /** One row of a release receipt, as `releaseRetainedCheckouts` reports it. */
 type ReleaseRoundRow = Readonly<{ repo: string; branch: string; reason: string; detail?: string }>
 
@@ -1215,10 +1222,28 @@ async function proveEnvironmentRemovable(input: {
   await assertNoPrivateStore(createLocalGitProcess(), { adminDir, repository: input.path, head: input.head })
   const env = input.env ?? globalThis.process.env
   await preflightQueueGitConfig(input.path, env, input.reportGitAuthCure, "author")
-  const inspection = await createLocalGitWorktreeStore({
-    repo: input.repo,
-    env: gitTransportEnvironment({ ...env, GIT_NO_LAZY_FETCH: "1" }),
-  }).inspectRemoval(input.path)
+  const protectedInspection = env.YRD_GITHUB_CREDENTIAL_HELPER !== undefined
+  const inspectionEnv = {
+    ...gitTransportEnvironment(env),
+    GIT_NO_LAZY_FETCH: "1",
+    // Native custody still has synchronous orphan-store reads outside the
+    // preflighting process. Deny every protocol on this one inspection until
+    // those reads use the supplied process (CTO ad6c3c1e, #40878 stage 1).
+    ...(protectedInspection ? { GIT_ALLOW_PROTOCOL: "" } : {}),
+  }
+  let inspection
+  try {
+    inspection = await createLocalGitWorktreeStore({ repo: input.repo, env: inspectionEnv }).inspectRemoval(input.path)
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    const orphan = /^module store (.*?) could not be read: its remote /u.exec(detail)?.[1]
+    if (protectedInspection && orphan !== undefined && /transport '[^']+' not allowed/u.test(detail)) {
+      // Do not retain the native error: it can contain a credential-bearing
+      // remote URL from the author store whose auth has not been preflighted.
+      throw new OrphanRemoteProofUnavailable(orphan)
+    }
+    throw cause
+  }
   if (inspection.records.length > 0) throw new Error(`dirty root/components: ${inspection.records.join("; ")}`)
   if (inspection.notCompared.length > 0) {
     throw new Error(`repository coverage unproven: ${JSON.stringify(inspection.notCompared)}`)
@@ -1391,6 +1416,7 @@ async function cleanupEnvironments(
   }
   let closed = 0
   let kept = 0
+  let orphanRemoteProofUnavailable = 0
   const record = (
     path: string,
     result: string,
@@ -2017,6 +2043,7 @@ async function cleanupEnvironments(
         preserve(row.path, output.trim(), timing)
       } else throw new Error(`unproven close result ${output}`)
     } catch (cause) {
+      if (cause instanceof OrphanRemoteProofUnavailable) orphanRemoteProofUnavailable++
       preserve(row.path, namedPrivateStoreRefusal(cause, row.path) ?? reasonText(cause), closeTiming)
     }
   }
@@ -2034,6 +2061,7 @@ async function cleanupEnvironments(
       registry,
       closed,
       kept,
+      orphanRemoteProofUnavailable,
       consumer: { attempted: requests.attempted, closed: requests.closed },
       sweep: { attempted: sweepAttempted, closed: closed - requests.closed },
       charged,
