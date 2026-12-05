@@ -16,7 +16,7 @@ import { BUSY_PREFIX } from "git-super/exclusive"
 import { inspectProcessCensus, type ProcessCensus } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { closeEnvironment, isWriterLockWaitFailure } from "../src/env-commands.ts"
+import { closeEnvironment, gitSuperRefusalDetail, isWriterLockWaitFailure } from "../src/env-commands.ts"
 import type { YrdCliIO } from "../src/types.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
@@ -264,4 +264,92 @@ it("keeps failing a close whose waiter only printed the contention line (37624)"
   )
   expect(existsSync(path)).toBe(true)
   expect(run.stderr()).not.toContain("another writer held the repository mutation lock")
+})
+
+/**
+ * #40777, the 40743 receipt's shape: git-super --json exits 2 with its retention proof on stderr and its
+ * worktree-remove-failed result on stdout. The refusal must name the stdout message and phase, not only the proof.
+ */
+function refusingGit(root: string): string {
+  const wrapper = join(root, "git-refusing.sh")
+  const proof = join(root, "refusing-proof.txt")
+  const result = join(root, "refusing-result.json")
+  writeFileSync(proof, 'worktree removal proof {"path":"/env","head":"0000000","repositories":["/env"]}\n')
+  writeFileSync(
+    result,
+    `${JSON.stringify({
+      state: "unknown",
+      partial: false,
+      detail: {
+        code: "worktree-remove-failed",
+        phase: "remove",
+        message: "worktree /env could not be removed: writer.lock was recreated during the close",
+        remedy: "Resolve the reported condition and inspect git worktree list before retrying.",
+      },
+      repositories: [],
+    })}\n`,
+  )
+  writeFileSync(
+    wrapper,
+    [
+      "#!/bin/sh",
+      'case " $* " in',
+      '  *" super "*" worktree remove "*)',
+      `    cat ${JSON.stringify(proof)} >&2`,
+      `    cat ${JSON.stringify(result)}`,
+      "    exit 2 ;;",
+      "esac",
+      'exec git "$@"',
+      "",
+    ].join("\n"),
+  )
+  chmodSync(wrapper, 0o755)
+  return wrapper
+}
+
+it("names git-super's stdout refusal, not only the retention proof on stderr (40777)", async () => {
+  const w = await world()
+  await addMaterializedDependency(w)
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  const { path } = await openEnvironment(w.work, head)
+  await w.git([
+    "config",
+    "--local",
+    "yrd.git",
+    JSON.stringify({ executable: refusingGit(dirname(w.work)), contract: "native" }),
+  ])
+  const run = capture(w.work)
+  // Census seam as above (28120): this row is about the refusal text, not host process churn.
+  const failure = await closeEnvironment(path, { json: true }, run.io, idleCensus).then(
+    () => undefined,
+    (error: unknown) => (error instanceof Error ? error.message : String(error)),
+  )
+  expect(failure, run.stdout() + run.stderr()).toContain("could not close through git super worktree remove")
+  expect(failure).toContain("worktree removal proof")
+  expect(failure).toContain(
+    "git super worktree-remove-failed in phase remove: worktree /env could not be removed: writer.lock was recreated during the close",
+  )
+  expect(failure).toContain("remedy: Resolve the reported condition")
+  expect(existsSync(path)).toBe(true)
+})
+
+it.each([
+  { shape: "no evidence", error: new Error("plain"), expected: "" },
+  {
+    shape: "empty stdout",
+    error: Object.assign(new Error("x"), { evidence: { result: { stdout: "" } } }),
+    expected: "",
+  },
+  {
+    shape: "non-JSON stdout",
+    error: Object.assign(new Error("x"), { evidence: { result: { stdout: "fatal: not json\n" } } }),
+    expected: "; git super printed no JSON result on stdout: fatal: not json",
+  },
+  {
+    shape: "a result without detail",
+    error: Object.assign(new Error("x"), { evidence: { result: { stdout: '{"state":"failed"}' } } }),
+    expected: `; git super's result names no detail: {"state":"failed"}`,
+  },
+] as const)("reads git-super's stdout result loudly: $shape (40777)", ({ error, expected }) => {
+  expect(gitSuperRefusalDetail(error)).toBe(expected)
 })
