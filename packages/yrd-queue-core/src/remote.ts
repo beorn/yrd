@@ -50,6 +50,7 @@ export async function preflightQueueGitConfig(
       `queue-health: auth-config-${event.outcome} repo=${JSON.stringify(event.repo)} key=${event.key}${event.reason === undefined ? "" : ` reason=${event.reason}`}; value withheld`,
     ),
   custody: "owned" | "author" = "owned",
+  executable = "git",
 ): Promise<void> {
   if (source.YRD_GITHUB_CREDENTIAL_HELPER === undefined) return
   const env = { ...gitTransportEnvironment(source), GIT_NO_LAZY_FETCH: "1" }
@@ -71,7 +72,7 @@ export async function preflightQueueGitConfig(
   const run = async (args: readonly string[], detail: string, key = "config"): Promise<string> => {
     let result: ProcessResult
     try {
-      result = await process.run({ argv: ["git", ...args], cwd: repo, env, timeoutMs: 10_000 })
+      result = await process.run({ argv: [executable, ...args], cwd: repo, env, timeoutMs: 10_000 })
     } catch {
       return refuse(detail, key)
     }
@@ -87,11 +88,18 @@ export async function preflightQueueGitConfig(
     }
     return result.stdout
   }
-  const common = (
-    await run(["rev-parse", "--path-format=absolute", "--git-common-dir"], "repository config lookup")
-  ).trim()
-  const gitdir = (await run(["rev-parse", "--absolute-git-dir"], "worktree config lookup")).trim()
-  const owned = new Set([join(common, "config"), join(gitdir, "config.worktree")])
+  const owned = new Set<string>()
+  if (custody === "owned") {
+    const common = (
+      await run(["rev-parse", "--path-format=absolute", "--git-common-dir"], "repository config lookup")
+    ).trim()
+    const gitdir = (await run(["rev-parse", "--absolute-git-dir"], "worktree config lookup")).trim()
+    owned.add(join(common, "config"))
+    owned.add(join(gitdir, "config.worktree"))
+  }
+  // Read-only admission also applies before the first clone, where no local
+  // repository exists yet. Effective config is still readable there; only a
+  // cure needs repository-owned config paths.
   const read = async (): Promise<ConfigRow[]> => {
     const output = await run(
       ["config", "--null", "--show-scope", "--show-origin", "--includes", "--list"],

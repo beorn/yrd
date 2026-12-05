@@ -383,6 +383,7 @@ export type {
 } from "./with-notify.ts"
 
 export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
+export { preflightGitProcess } from "./preflight-git-process.ts"
 
 export {
   absentHealthDocument,

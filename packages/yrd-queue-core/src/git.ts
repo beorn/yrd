@@ -51,7 +51,8 @@ import {
   applyGitObjectContext,
   type GitObjectContext,
 } from "git-super/process"
-import type { QueueObservation } from "./remote.ts"
+import type { GitAuthCure, QueueObservation } from "./remote.ts"
+import { preflightGitProcess, preflightGitRequest } from "./preflight-git-process.ts"
 import { remoteSeam } from "./remote-calls.ts"
 import { projectPrivateGitWorktree } from "git-super"
 import { readFrozenPushIntent, type FrozenPushIntent } from "git-super/push-intent"
@@ -144,6 +145,7 @@ export type GitOutputSink = Readonly<{
 
 export type GitInvocationOptions = Readonly<{
   env?: NodeJS.ProcessEnv
+  reportGitAuthCure?: (event: GitAuthCure) => void
   /**
    * The identity a caller DELIBERATELY authors as (fixtures, a tool asked to write as a person). Omitted
    * always means yrd: an identity the process merely inherited never names a commit (@cto 0b3f0f06).
@@ -346,7 +348,13 @@ export function gitIn(
           alternates: [...(options.objects.alternates ?? [])],
         }
   const env = gitEnvironment(source, objects, options.author)
-  const runner = process ?? createProcess({ cwd, env })
+  const baseRunner = process ?? createProcess({ cwd, env })
+  const runner = preflightGitProcess(baseRunner, {
+    cwd,
+    env,
+    executable: selection.executable,
+    reportGitAuthCure: options.reportGitAuthCure,
+  })
   let backend: GitomicBackend | undefined
   let lastInvocation: GitInvocation | undefined
   const invoke = async (originalArgs: readonly string[], input?: string, observation = false) => {
@@ -445,7 +453,7 @@ export function gitIn(
           ? undefined
           : Object.freeze({ directory: objects.directory, alternates: Object.freeze([...(objects.alternates ?? [])]) }),
     },
-    at: { value: (path: string) => gitIn(path, runner, selection, { ...options, env: source, objects }) },
+    at: { value: (path: string) => gitIn(path, baseRunner, selection, { ...options, env: source, objects }) },
     backend: { get: () => (backend ??= createLegacyBackend(selection.executable, source, objects, options)) },
     lastInvocation: { get: () => lastInvocation },
     observe: {
@@ -901,7 +909,7 @@ export function createLegacyBackend(
   gitExecutable = "git",
   source: NodeJS.ProcessEnv = globalThis.process.env,
   objects?: GitInvocationOptions["objects"],
-  options: Pick<GitInvocationOptions, "onReadRetry" | "signal"> = {},
+  options: Pick<GitInvocationOptions, "onReadRetry" | "signal" | "reportGitAuthCure"> = {},
 ): GitomicBackend {
   const baseEnv = gitEnvironment(source, objects)
   const makeReader = (env: NodeJS.ProcessEnv) => {
@@ -921,14 +929,39 @@ export function createLegacyBackend(
     ) {
       throw new Error("yrd: the selected Gitomic shell backend lacks a required remote operation")
     }
+    const preflightRemoteOperation =
+      <Args extends readonly unknown[], Result>(
+        verb: "fetch" | "ls-remote" | "push",
+        operation: (repo: string, ...args: Args) => Promise<Result>,
+        isRemote: (...args: NoInfer<Args>) => boolean = () => true,
+      ) =>
+      async (repo: string, ...args: Args): Promise<Result> => {
+        if (isRemote(...args)) {
+          // Gitomic owns its spawn; its typed remote entry uses the same per-call
+          // parser/check as native Process calls, including every retry.
+          await preflightGitRequest(
+            { argv: [gitExecutable, verb], cwd: repo, env },
+            { cwd: repo, env, executable: gitExecutable, reportGitAuthCure: options.reportGitAuthCure },
+          )
+        }
+        return operation(repo, ...args)
+      }
     return {
       backend,
-      fetchRefs: fetchRefs.bind(backend),
+      fetchRefs: preflightRemoteOperation("fetch", fetchRefs.bind(backend)),
       fetchedTip: fetchedTip.bind(backend),
-      listRefs: listRefs.bind(backend),
-      fetchRemote: fetchRemote.bind(backend),
-      compareAndSwapRemote: compareAndSwapRemote.bind(backend),
-      publish: publish.bind(backend),
+      listRefs: preflightRemoteOperation(
+        "ls-remote",
+        listRefs.bind(backend),
+        (_prefix, remote?: string) => remote !== undefined,
+      ),
+      fetchRemote: preflightRemoteOperation("fetch", fetchRemote.bind(backend)),
+      compareAndSwapRemote: preflightRemoteOperation("push", compareAndSwapRemote.bind(backend)),
+      publish: preflightRemoteOperation(
+        "push",
+        publish.bind(backend),
+        (_updates, remote?: string) => remote !== undefined,
+      ),
     }
   }
   const first = makeReader(baseEnv)
