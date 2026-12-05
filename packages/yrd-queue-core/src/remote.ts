@@ -82,8 +82,9 @@ export async function preflightQueueGitConfig(
       result.stalled ||
       result.sweepFailure !== undefined ||
       result.outputTruncation !== undefined
-    )
+    ) {
       return refuse(detail, key)
+    }
     return result.stdout
   }
   const common = (
@@ -100,9 +101,10 @@ export async function preflightQueueGitConfig(
     if (fields.pop() !== "" || fields.length % 3 !== 0) return refuse("incomplete config inspection")
     const rows: ConfigRow[] = []
     for (let index = 0; index < fields.length; index += 3) {
-      const scope = fields[index]!
-      const origin = fields[index + 1]!
-      const entry = fields[index + 2]!
+      const [scope, origin, entry] = fields.slice(index, index + 3)
+      if (scope === undefined || origin === undefined || entry === undefined) {
+        return refuse("incomplete config inspection")
+      }
       const split = entry.indexOf("\n")
       rows.push({
         scope,
@@ -115,11 +117,14 @@ export async function preflightQueueGitConfig(
   }
   const repaired = (row: ConfigRow): Readonly<{ key: string; value: string }> | undefined => {
     if (/^credential\./iu.test(row.key) || /^http(?:\..*)?\.extraheader$/iu.test(row.key)) return undefined
-    const rewrite = /^url\.(.*)\.(pushinsteadof|insteadof)$/iu.exec(row.key)
+    const rewrite = /^url\.(.*)\.(pushinsteadof|insteadof)$/iu
     return {
-      key: rewrite === null ? row.key : `url.${queueTransportUrl(rewrite[1]!, env)}.${rewrite[2]!}`,
+      key: row.key.replace(
+        rewrite,
+        (_key: string, url: string, operation: string) => `url.${queueTransportUrl(url, env)}.${operation}`,
+      ),
       value:
-        rewrite !== null || /^remote\..*\.(?:pushurl|url)$/iu.test(row.key)
+        rewrite.test(row.key) || /^remote\..*\.(?:pushurl|url)$/iu.test(row.key)
           ? queueTransportUrl(row.value, env)
           : row.value,
     }
@@ -153,16 +158,18 @@ export async function preflightQueueGitConfig(
     await run(["config", "--file", change.file, "--unset-all", change.key], `cure of ${key}`, key)
     for (const row of change.rows) {
       const clean = repaired(row)
-      if (clean !== undefined)
+      if (clean !== undefined) {
         await run(["config", "--file", change.file, "--add", clean.key, clean.value], `cure of ${key}`, key)
+      }
     }
     report({ repo, key, outcome: "cured" })
   }
   for (const row of await read()) {
     if (row.scope !== "local" && row.scope !== "worktree") continue
     const clean = repaired(row)
-    if (clean === undefined || clean.key !== row.key || clean.value !== row.value)
+    if (clean === undefined || clean.key !== row.key || clean.value !== row.value) {
       return refuse(`verification of ${safeConfigKey(row.key)}`, row.key)
+    }
   }
 }
 
