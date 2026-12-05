@@ -1391,8 +1391,9 @@ async function recoverSubmittedEvent(
   const opening = segment.events.find((event) => event.id === segment.opened && event.type === "opened")
   if (opening === undefined) return undefined
   const observedAt = new Date(trailer(opening, "Time") ?? "")
-  if (observedAt.getTime() < startup.observedAt - READ_HORIZON_MS || observedAt.getTime() > startup.observedAt)
+  if (observedAt.getTime() < startup.observedAt - READ_HORIZON_MS || observedAt.getTime() > startup.observedAt) {
     return undefined
+  }
   const issue = trailer(opening, "Issue")
   if (issue === undefined) return undefined
   const head = trailer(opening, "Commit") ?? segment.head

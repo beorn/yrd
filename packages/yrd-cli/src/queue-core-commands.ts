@@ -375,8 +375,9 @@ async function launchSubmitEvent(input: {
       const opening = retained.history?.events.find((event) => event.id === submitted.opened && event.type === "opened")
       const base = opening === undefined ? undefined : trailer(opening, "Base")
       const originalIssue = opening === undefined ? undefined : trailer(opening, "Issue")
-      if (base === undefined || originalIssue === undefined)
+      if (base === undefined || originalIssue === undefined) {
         throw new Error(`opening ${submitted.opened} has no original issue or provider pin`)
+      }
       declarationCommit = base
       issue = originalIssue
     }
