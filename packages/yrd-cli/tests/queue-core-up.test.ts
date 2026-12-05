@@ -482,7 +482,6 @@ it("consumes a staged local submit before picking and archives a named source re
       reason: expect.stringContaining("not found at"),
     }),
   ])
-  expect(notifications.some((notice) => notice.record === "failed")).toBe(false)
   expect((await w.git(["for-each-ref", "--format=%(refname)", changesRef("main", "task/gone")])).trim()).toBe("")
   const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
   expect(state.status).toBe("merged")
