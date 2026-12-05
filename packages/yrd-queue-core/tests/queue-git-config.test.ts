@@ -2,6 +2,7 @@
  * @failure Repository HTTP headers and URL userinfo bypass the queue's only credential helper.
  * @level l2
  * @consumer queue-owned root and component Git transports
+ * @testonly none
  * Existing adapter tests reset command-scoped config but never cure repository config.
  */
 import { execFileSync } from "node:child_process"
