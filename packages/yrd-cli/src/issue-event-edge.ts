@@ -53,6 +53,7 @@ export function issueEventSource(url: string, sha: string): string {
 export type IssueEventLaunch =
   | Readonly<{ launched: true; log: string; exited?: Promise<number> }>
   | Readonly<{ launched: false; why: string }>
+export type IssueEventLauncher = (input: IssueEventLaunchInput, writer?: FlockHandle) => IssueEventLaunch
 
 export type IssueEventLaunchInput = Readonly<{
   readonly kind: IssueEventEdgeKind
@@ -140,26 +141,79 @@ export function adoptIssueEventWriter(path: string): FlockHandle {
   return writer
 }
 
+function issueEventEvidencePath(
+  input: Pick<IssueEventLaunchInput, "workdir" | "opId">,
+  extension: "log" | "lock",
+): string {
+  return join(input.workdir, "logs", "issue-events", `${input.opId}.${extension}`)
+}
+
+/** The same exclusive descriptor fences the receipt observation and the subsequent detached write. */
+export async function recoverIssueEvent(
+  input: IssueEventLaunchInput,
+  observedAt: Date,
+  launch: IssueEventLauncher,
+  signal?: AbortSignal,
+): Promise<Readonly<{ status: "fulfilled" } | { status: "unavailable" | "failed"; diagnostic: string }>> {
+  const writerPath = issueEventEvidencePath(input, "lock")
+  const log = issueEventEvidencePath(input, "log")
+  const held = (reason: string) => ({
+    status: "unavailable" as const,
+    diagnostic: `${input.opId}: ${reason}; evidence ${log}`,
+  })
+  let owned: FlockHandle | null = null
+  let custody = `a writer still holds ${writerPath}`
+  try {
+    owned = tryAcquireFlock(writerPath, { create: false, noFollow: true })
+  } catch (error) {
+    custody = `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
+  }
+  using writer = owned
+  const receipt = await readIssueEventReceipt(input, observedAt, signal)
+  if (receipt.status === "applied") return { status: "fulfilled" }
+  if (receipt.status === "held") return { status: "unavailable", diagnostic: `${receipt.reason}; evidence ${log}` }
+  if (writer === null) return held(custody)
+  if (signal?.aborted) return held("startup stopped before redispatch")
+  const result = launch(input, writer)
+  const failed = (reason: string) => ({
+    status: "failed" as const,
+    diagnostic: `${input.opId}: ${reason}; evidence ${log}`,
+  })
+  if (!result.launched) return failed(result.why)
+  try {
+    if (result.exited === undefined) return failed(`writer exit status unavailable at ${result.log}`)
+    const exitCode = await result.exited
+    return exitCode === 0
+      ? { status: "fulfilled" }
+      : failed(`detached event writer exited ${exitCode}; see ${result.log}`)
+  } catch (error) {
+    return failed(`cannot read detached writer exit: ${messageOf(error)}`)
+  }
+}
+
 /**
  * Start the write and return at once. `launched: false` names why nothing will ever land and is the caller's to report;
  * `launched: true` means the child owns the outcome and writes it, with its own exit status, into `log`.
  */
-export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch {
+export function launchIssueEvent(input: IssueEventLaunchInput, priorWriter?: FlockHandle): IssueEventLaunch {
   const logDir = join(input.workdir, "logs", "issue-events")
-  const log = join(logDir, `${input.opId}.log`)
-  const writerPath = join(logDir, `${input.opId}.lock`)
+  const log = issueEventEvidencePath(input, "log")
+  const writerPath = issueEventEvidencePath(input, "lock")
   const inherited = definedEnv(input.env)
   const identity = input.actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, input.actor)
   if ("why" in identity) return { launched: false, why: identity.why }
 
   let writer: FlockHandle | null
   try {
-    writer = tryAcquireFlock(writerPath, { noFollow: true })
+    writer = priorWriter ?? tryAcquireFlock(writerPath, { noFollow: true })
   } catch (error) {
     return { launched: false, why: `the writer lock ${writerPath} could not be opened: ${messageOf(error)}` }
   }
   if (writer === null) return { launched: false, why: `the writer lock ${writerPath} is held` }
-  using _writer = writer
+  using _writer = priorWriter === undefined ? writer : undefined
+  if (writer.path !== writerPath || !writer.held) {
+    return { launched: false, why: `cannot reuse an unheld or different writer lock for ${input.opId}` }
+  }
 
   let descriptor: number
   try {

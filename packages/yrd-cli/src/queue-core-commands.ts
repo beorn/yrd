@@ -1801,7 +1801,7 @@ export async function coreQueueCommand(
             base: string
             merged: readonly string[]
             mergedEvents?: readonly string[]
-            startupMergedEvents?: readonly string[]
+            startupEvents?: Readonly<{ target: string; observedAt: number }>
             staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
             projectRoot?: string
             queueBranch: string
@@ -4846,7 +4846,6 @@ export async function coreQueueCommand(
                 ({ branch }) => branch,
               )
               const merged: string[] = []
-              const startupMergedEvents: string[] = []
               const retry: (typeof recovered)[number][] = []
               const recoveryWarning = (branch: string | undefined, cause: unknown): void => {
                 const reason = `startup terminal cleanup recovery unavailable: ${String(cause)}`
@@ -4888,7 +4887,6 @@ export async function coreQueueCommand(
                     const event = history.events.findLast(({ type }) => type === "merged")
                     if (event === undefined) throw new Error("merged history has no merged event")
                     merged.push(branch)
-                    startupMergedEvents.push(event.id)
                   } catch (cause) {
                     // delete-fallback-allow: merged only loses unproved terminal candidates; worktrees is independently allocated and claimed in the exclusive check case, unreachable from this up loop.
                     for (const { mergedEvent } of stale) staleCloseWarning(branch, mergedEvent, String(cause))
@@ -4907,8 +4905,8 @@ export async function coreQueueCommand(
                 target: declared.oid,
                 base: declared.oid,
                 merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
-                mergedEvents: merged,
-                startupMergedEvents,
+                mergedEvents: [],
+                startupEvents: { target: declared.oid, observedAt: Date.now() },
                 staleCloses: retry,
                 eventActor: declared.config.eventActor ?? null,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),

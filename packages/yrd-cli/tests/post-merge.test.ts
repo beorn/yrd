@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, exist
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
+import { tryAcquireFlock } from "@bearly/flock"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   chargedBranches,
@@ -1707,6 +1708,22 @@ const eventDeclared = (calls: string, reply = "printf '{\"applied\":true}\\n'") 
   event: ["sh", "-c", EVENT_WRITE + reply, "event", "<raw>", "<kind>", "<source>", "<text>", "<id>", calls],
 })
 
+const recoverableEvents = (calls: string) => ({
+  ...eventDeclared(calls),
+  receipt: [
+    process.execPath,
+    "-e",
+    'console.log(JSON.stringify({status: "absent", key: process.argv.at(-1), asOf: new Date().toISOString()}))',
+    "<key>",
+  ],
+})
+
+function recordStoppedEventWriter(workdir: string, opId: string): void {
+  const writer = tryAcquireFlock(join(workdir, "logs", "issue-events", `${opId}.lock`))
+  if (writer === null) throw new Error(`fixture writer ${opId} is already held`)
+  writer.release()
+}
+
 /**
  * A queue on a bare remote whose issues.yml is `issues(calls)` and whose .yrd.yml is `declaration`; every provider
  * call lands in `calls`.
@@ -1780,13 +1797,14 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
  * @consumer Yrd queue service recovering issue events after downtime
  */
 it("recovers original submitted and merged issue events from retired and reopened branches", async () => {
-  const fixture = await eventQueue(eventDeclared)
+  const fixture = await eventQueue(recoverableEvents)
   const { repo, workdir, store, git } = fixture
   const diagnostics: string[] = []
   const io = {
     cwd: repo,
     stdout: () => {},
     stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: null,
   }
   const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
   const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
@@ -1805,6 +1823,8 @@ it("recovers original submitted and merged issue events from retired and reopene
     expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
     const { merge } = await readStatus(store, "main", branch)
     if (merge === undefined) throw new Error(`fixture did not land ${label}`)
+    recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
+    recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
     expected.push(
       { kind: "submitted", opId: `yrd-submitted-${head}`, issue, text: `${branch} submitted at ${head}`, submitter },
       { kind: "merged", opId: `yrd-merged-${merge}`, issue },
@@ -1863,7 +1883,7 @@ it("recovers original submitted and merged issue events from retired and reopene
 
 /** @failure Startup replay floods the issue writer, or waiting for one replay prevents a new merge. @level l2 @consumer Yrd queue service */
 it("waits for each startup issue event while a live merge goes through", async () => {
-  const fixture = await eventQueue(eventDeclared)
+  const fixture = await eventQueue(recoverableEvents)
   const { repo, workdir, git, store } = fixture
   const diagnostics: string[] = []
   const io = {
@@ -1883,6 +1903,7 @@ it("waits for each startup issue event while a live merge goes through", async (
     expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
     const { merge } = await readStatus(store, "main", branch)
     if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
+    recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
     startupCommits.set(`yrd-merged-${merge}`, merge)
   }
   for (const name of startupNames) {
@@ -1943,7 +1964,7 @@ it("waits for each startup issue event while a live merge goes through", async (
 
 /** @failure A restarted queue can dispatch the same replay while its prior writer is still in flight. @level l2 @consumer Yrd queue service */
 it("keeps a startup issue writer in custody through stop and restart", async () => {
-  const fixture = await eventQueue(eventDeclared)
+  const fixture = await eventQueue(recoverableEvents)
   const { repo, workdir, git, store } = fixture
   const diagnostics: string[] = []
   const io = {
@@ -1958,6 +1979,7 @@ it("keeps a startup issue writer in custody through stop and restart", async () 
   expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
   const { merge } = await readStatus(store, "main", branch)
   if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
+  recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
   const environments = join(workdir, "environments")
   mkdirSync(environments, { recursive: true })
   await git(["worktree", "add", "--quiet", join(environments, "stopped"), branch])

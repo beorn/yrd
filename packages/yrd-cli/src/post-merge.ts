@@ -2,13 +2,17 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { atomicWriteFileSync } from "@bearly/durable-file"
+import { createProcess } from "@yrd/process"
 import {
+  changesRef,
   closingReferencesOf,
   enumerateChangeSegments,
   gitlinkRows,
   isRepositoryAt,
   readBranchHistory,
   readEventQueue,
+  readEventQueueWithChanges,
+  READ_HORIZON_MS,
   readIssueEffect,
   issueProviderId,
   trailerEffectId,
@@ -27,8 +31,10 @@ import {
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
+  recoverIssueEvent,
   type IssueEventLaunch,
   type IssueEventLaunchInput,
+  type IssueEventLauncher,
 } from "./issue-event-edge.ts"
 
 // Real public Km CLI trial (2026-10-16, km-cli-trial.json): 1.246s for one
@@ -162,8 +168,8 @@ type Context = Readonly<{
   merged: readonly string[]
   /** Startup can recover closes for landings whose merged events belong to an earlier attempt. */
   mergedEvents?: readonly string[]
-  /** Exact merged event IDs selected by startup recovery, even when a branch merges again during replay. */
-  startupMergedEvents?: readonly string[]
+  /** The startup target and its observation fence, independent of later live rounds and their author environments. */
+  startupEvents?: Readonly<{ target: string; observedAt: number }>
   staleCloses?: readonly StaleClose[]
   projectRoot?: string
   queueBranch?: string
@@ -1105,7 +1111,7 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 async function recordMergedEvents(
   input: Readonly<{
     branches: readonly string[]
-    startupMergedEvents: ReadonlySet<string>
+    startupEvents?: Context["startupEvents"]
     queue: string
     store: QueueLocation
     git: GitRunner
@@ -1121,7 +1127,7 @@ async function recordMergedEvents(
     env?: NodeJS.ProcessEnv
     /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
     eventActor?: string
-    launchEvent: (input: IssueEventLaunchInput) => IssueEventLaunch
+    launchEvent: IssueEventLauncher
     report: (message: string) => void
     stop?: AbortSignal
   }>,
@@ -1146,7 +1152,7 @@ async function recordMergedEvents(
     input.report(diagnostic)
     return outcomes
   }
-  if (!declared) {
+  if (!declared && input.startupEvents === undefined) {
     const reason = `issues.yml declares no event at target ${input.target}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, status: "skipped", reason })
     return outcomes
@@ -1176,14 +1182,43 @@ async function recordMergedEvents(
     input.report(diagnostic)
     return outcomes
   }
+  const liveBranches = new Set(input.branches)
+  const retained = new Map<string, ReturnType<typeof enumerateChangeSegments>>()
+  const startup = input.startupEvents
+  if (startup !== undefined) {
+    try {
+      await using metadataProcess = createProcess({ cwd: input.store.repo, env: input.env })
+      const reading = await readEventQueueWithChanges(input.store, input.queue, {
+        process: metadataProcess,
+        selection: input.git.selection,
+        env: input.env ?? process.env,
+        since: startup.observedAt - READ_HORIZON_MS,
+        maxBytes: 64 * 1024 * 1024,
+        timeoutMs: 30_000,
+      })
+      for (const [branch, defect] of reading.invalid) {
+        input.report(`startup issue events held for ${branch}: ${defect.ref}@${defect.tip}: ${defect.error}`)
+      }
+      for (const [branch, history] of reading.histories) {
+        retained.set(branch, enumerateChangeSegments(history.events, changesRef(input.queue, branch), input.store.repo))
+      }
+    } catch (error) {
+      input.report(`startup issue events held: cannot read retained history for ${input.queue}: ${String(error)}`)
+    }
+  }
   let recorded = 0
-  for (const branch of new Set(input.branches)) {
+  for (const branch of new Set([...retained.keys(), ...liveBranches])) {
     if (input.stop?.aborted) break
     let segments: ReturnType<typeof enumerateChangeSegments>
     try {
-      const reading = await readBranchHistory(input.store, input.queue, branch)
-      if (reading.history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
-      segments = enumerateChangeSegments(reading.history.events, reading.ref, input.store.repo)
+      const retainedSegments = retained.get(branch)
+      if (retainedSegments === undefined || liveBranches.has(branch)) {
+        const reading = await readBranchHistory(input.store, input.queue, branch)
+        if (reading.history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
+        segments = enumerateChangeSegments(reading.history.events, reading.ref, input.store.repo)
+      } else {
+        segments = retainedSegments
+      }
     } catch (error) {
       record({ ...branchLevel, branch, diagnostic: String(error) }, "history unavailable")
       continue
@@ -1203,7 +1238,23 @@ async function recordMergedEvents(
       }
       const providerId = mergedEventOperationId(mergeSha)
       const identity = { branch, mergedEvent: mergedEvent.id, mergeSha, providerId }
-      if (segment !== latest) {
+      const observedAt = new Date(trailer(mergedEvent, "Time") ?? "")
+      const recovering =
+        startup !== undefined &&
+        retained.has(branch) &&
+        observedAt.getTime() >= startup.observedAt - READ_HORIZON_MS &&
+        observedAt.getTime() <= startup.observedAt
+      if (!recovering && (!liveBranches.has(branch) || !declared)) continue
+      if (recovering) {
+        try {
+          if (!(await declaresEvent(input.git, mergeSha))) continue
+        } catch (error) {
+          const diagnostic = `${providerId}: cannot read the original provider declaration at ${mergeSha}: ${String(error)}`
+          record({ ...identity, status: "unavailable", recovery: true, diagnostic }, diagnostic)
+          continue
+        }
+      }
+      if (!recovering && segment !== latest) {
         let before: boolean
         try {
           before = await isAncestor(input.git, mergeSha, base)
@@ -1241,32 +1292,38 @@ async function recordMergedEvents(
       // by name, under `<id>-failed`, so the abandoned-issue rail hears it without the round holding still. hh #40485
       // (@cto e51bd987): that note is the machine's own, so it carries the reserved `maintenance` kind, which an
       // issue's last-change reader skips; the merged event itself keeps its kind.
-      const launched = input.launchEvent({
+      const event: IssueEventLaunchInput = {
         kind: "merged",
         issue,
         source: mergedEventSource(url, mergeSha),
         text: `${branch} merged at ${mergeSha}`,
         opId: providerId,
         projectRoot: input.projectRoot ?? input.cwd,
-        declaration: { repository: input.store.repo, commit: mergeSha, target: input.target },
+        declaration: {
+          repository: input.store.repo,
+          commit: mergeSha,
+          target: recovering ? startup.target : input.target,
+        },
         cwd: input.cwd,
         workdir: input.workdir,
         env: input.env ?? process.env,
         ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
         fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
-      })
+      }
+      if (recovering) {
+        const outcome = await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop)
+        if (outcome.status === "fulfilled") {
+          recorded++
+          record({ ...identity, issue, recovery: true, ...outcome })
+        } else {
+          record({ ...identity, issue, recovery: true, ...outcome }, outcome.diagnostic)
+        }
+        continue
+      }
+      const launched = input.launchEvent(event)
       if (launched.launched) {
         recorded++
         record({ ...identity, status: "launched", issue, log: launched.log })
-        if (input.startupMergedEvents.has(mergedEvent.id)) {
-          if (launched.exited === undefined) {
-            throw new Error(
-              `startup merged event ${providerId} launched without a child exit promise; see ${launched.log}`,
-            )
-          }
-          // Stop prevents the next launch. This writer already owns the operation and outlives an abort.
-          await launched.exited
-        }
       } else {
         record({ ...identity, status: "failed", issue, diagnostic: launched.why }, launched.why)
       }
@@ -1295,7 +1352,7 @@ export function createPostMerge<C extends Context>(
      * How a merged item event is started (hh #38766): production launches a detached child, and the fixtures inject a
      * recorder so a unit test proves the launch without spawning one.
      */
-    launchEvent?: (input: IssueEventLaunchInput) => IssueEventLaunch
+    launchEvent?: IssueEventLauncher
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
   }>,
@@ -1389,9 +1446,7 @@ export function createPostMerge<C extends Context>(
           ...context,
           merged: [...new Set([...previous.merged, ...context.merged])],
           mergedEvents: [...new Set([...eventBranches(previous), ...eventBranches(context)])],
-          startupMergedEvents: [
-            ...new Set([...(previous.startupMergedEvents ?? []), ...(context.startupMergedEvents ?? [])]),
-          ],
+          startupEvents: previous.startupEvents ?? context.startupEvents,
           staleCloses: [
             ...(previous.staleCloses ?? []).filter(({ branch }) => previous.merged.includes(branch)),
             ...(context.staleCloses ?? []).filter(({ branch }) => context.merged.includes(branch)),
@@ -1454,7 +1509,7 @@ export function createPostMerge<C extends Context>(
     rounds: ReadonlyArray<string | undefined>,
   ): Promise<Readonly<{ actions: Array<Record<string, unknown>>; failed: boolean }>> => {
     const branches = eventBranches(context)
-    if (branches.length === 0) return { actions: [], failed: false }
+    if (branches.length === 0 && context.startupEvents === undefined) return { actions: [], failed: false }
     const { git, store } = options
     const { queueBranch, remote } = context
     const bases = rounds.filter((base): base is string => base !== undefined)
@@ -1483,7 +1538,7 @@ export function createPostMerge<C extends Context>(
       const eventActor = actorOf(context)
       const actions = await recordMergedEvents({
         branches,
-        startupMergedEvents: new Set(context.startupMergedEvents),
+        startupEvents: context.startupEvents,
         queue: queueBranch,
         store,
         git,
@@ -1499,7 +1554,12 @@ export function createPostMerge<C extends Context>(
         report: options.report,
         stop: options.stop,
       })
-      return { actions, failed: actions.some(({ status }) => status === "failed" || status === "unavailable") }
+      return {
+        actions,
+        failed: actions.some(
+          ({ recovery, status }) => recovery !== true && (status === "failed" || status === "unavailable"),
+        ),
+      }
     } catch (error) {
       options.report("merged events not recorded: " + String(error))
       return { actions: [], failed: true }
@@ -1653,7 +1713,7 @@ export function createPostMerge<C extends Context>(
     }
     if (again.length > 0) {
       const bases = [...new Set(again.map((branch) => baseOf.get(branch)))]
-      const owed = { context: { ...next.context, merged: again }, bases }
+      const owed = { context: { ...next.context, merged: again, startupEvents: undefined }, bases }
       carried =
         carried === undefined
           ? owed
