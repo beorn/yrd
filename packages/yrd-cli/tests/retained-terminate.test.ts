@@ -7,11 +7,22 @@
  * @testonly none
  */
 import { spawn, type ChildProcess } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterAll, expect, it } from "vitest"
+import { runCli as runGitSuper } from "git-super/cli"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url))
@@ -26,6 +37,7 @@ afterAll(() => {
       // silent-fallback-allow: ESRCH means cleanup already reached the asserted dead state.
     }
   }
+  // raw-delete-allow: only this file's mkdtemp fixture roots, after all spawned children were settled.
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
 
@@ -48,7 +60,7 @@ async function until(what: string, ok: () => boolean, ms: number): Promise<void>
 }
 
 async function fixture(): Promise<
-  Readonly<{ work: string; retain: string; proof: string; pids: string; beat: string }>
+  Readonly<{ work: string; retain: string; entry: string; proof: string; pids: string; beat: string }>
 > {
   const root = mkdtempSync(join(tmpdir(), "yrd-retained-terminate-"))
   roots.push(root)
@@ -59,22 +71,54 @@ async function fixture(): Promise<
   await inWork(["config", "user.email", "terminate@yrd.test"])
   await inWork(["config", "user.name", "yrd"])
   await inWork(["commit", "--quiet", "--allow-empty", "-m", "initial"])
+  const dependency = join(root, "dependency")
+  await git(["init", "--quiet", "--initial-branch=main", dependency])
+  await gitIn(dependency)([
+    "-c",
+    "user.name=fixture",
+    "-c",
+    "user.email=fixture@yrd.test",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "dependency",
+  ])
+  await inWork(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", dependency, "vendor/dep"])
+  await inWork(["commit", "--quiet", "-am", "component"])
   const retain = join(root, "retained-modules")
-  mkdirSync(join(retain, "old"), { recursive: true })
-  writeFileSync(
-    join(retain, "old", "manifest.json"),
-    JSON.stringify({ retainUntil: "2020-01-01T00:00:00Z", writerLocks: [], notCompared: [] }),
-  )
+  const linked = join(root, "linked")
+  let diagnostics = ""
+  const output = {
+    write: (value: string) => {
+      diagnostics += value
+    },
+  }
+  expect(await runGitSuper(["--repo", work, "worktree", "add", linked, "HEAD"], output, output), diagnostics).toBe(0)
+  expect(
+    await runGitSuper(["--repo", work, "worktree", "remove", linked, "--retain", retain], output, output),
+    diagnostics,
+  ).toBe(0)
+  const entries = readdirSync(retain)
+  expect(entries).toHaveLength(1)
+  const entry = entries[0] as string
+  const manifestPath = join(retain, entry, "manifest.json")
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+  writeFileSync(manifestPath, JSON.stringify({ ...manifest, retainUntil: "2020-01-01T00:00:00Z" }))
+  for (const store of [join(work, ".git"), join(work, ".git", "modules", "vendor", "dep"), join(dependency, ".git")]) {
+    mkdirSync(join(store, "yrd-worktree-mutations"), { recursive: true })
+    writeFileSync(join(store, "yrd-worktree-mutations", "writer.lock"), "")
+  }
   const pids = join(root, "pids")
   const beat = join(root, "beat")
-  // Stands in for GitSuper's retire-batch: a child that writes evidence and a grandchild that ignores TERM, so only
-  // the Process owner's group settlement (TERM, then KILL after its grace) can end the tree. Every other call is git.
+  // The retained CLI now invokes GitSuper in-process. Its selected Git child reads a real retained store and starts
+  // a TERM-ignoring grandchild; only the same Process owner's group settlement can end the whole tree.
   const wrapper = join(root, "git-wrapper.sh")
   writeFileSync(
     wrapper,
     [
       "#!/bin/sh",
-      'case " $* " in *" super "*" retire-batch "*)',
+      `case " $* " in *${JSON.stringify(retain)}/*)`,
       `  echo "child $$" >> ${JSON.stringify(pids)}`,
       `  sh -c 'trap "" TERM; echo "grandchild $$" >> ${pids}; while :; do echo g >> ${beat}; sleep 0.1; done' &`,
       `  while :; do echo c >> ${JSON.stringify(beat)}; sleep 0.1; done ;;`,
@@ -85,9 +129,9 @@ async function fixture(): Promise<
   )
   chmodSync(wrapper, 0o755)
   await inWork(["config", "--local", "yrd.git", JSON.stringify({ executable: wrapper, contract: "native" })])
-  const entry = join(root, "yrd-entry.ts")
-  writeFileSync(entry, `import { runYrdExecutable } from ${JSON.stringify(CLI)}\nawait runYrdExecutable({})\n`)
-  return { work, retain, proof: join(root, "proof"), pids, beat }
+  const cliEntry = join(root, "yrd-entry.ts")
+  writeFileSync(cliEntry, `import { runYrdExecutable } from ${JSON.stringify(CLI)}\nawait runYrdExecutable({})\n`)
+  return { work, retain, entry, proof: join(root, "proof"), pids, beat }
 }
 
 function startRetained(w: Awaited<ReturnType<typeof fixture>>): ChildProcess {
@@ -106,7 +150,7 @@ function startRetained(w: Awaited<ReturnType<typeof fixture>>): ChildProcess {
       "--artifact-dir",
       w.proof,
       "--entry",
-      "old",
+      w.entry,
       "--json",
     ],
     { cwd: w.work, stdio: ["ignore", "pipe", "pipe"] },

@@ -19,7 +19,7 @@
 
 import { shellQuote } from "git-super/shell-command"
 import { statusWithGit } from "git-super/status"
-import { authorGitProcess } from "./author-git-process.ts"
+import { runCli as runGitSuper } from "git-super/cli"
 import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -41,6 +41,7 @@ import {
   readRemoteCommit,
   readRemoteCommits,
   preflightQueueGitConfig,
+  preflightGitProcess,
   isAncestor,
   reconstructibleFromMain,
   refAt,
@@ -72,6 +73,7 @@ import {
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
   createGit,
+  selectedCustodyAdapters,
   PrivateStoreRefusalError,
   type PrivateStoreRefusal,
 } from "git-super/worktree"
@@ -1409,6 +1411,33 @@ const RETAINED_BATCH_TIMEOUT_MS = 1_200_000
  */
 const RETAINED_CHUNK_SIZE = 50
 
+/** Keep retention on GitSuper's parser and renderer with this command's supervised Git owner. */
+function retainedRunner(root: string, owner: Process, env: NodeJS.ProcessEnv, executable: string): SuperRun {
+  const process = preflightGitProcess(owner, { cwd: root, env, executable })
+  const gitProcess = adaptProcessGit(process, { env, executable })
+  return async (args) => {
+    const adapters = selectedCustodyAdapters(gitProcess, root, env, undefined, Date.now() + RETAINED_BATCH_TIMEOUT_MS)
+    let stdout = ""
+    let stderr = ""
+    const code = await runGitSuper(
+      ["--repo", root, ...args.slice(1)],
+      {
+        write: (text) => {
+          stdout += text
+        },
+      },
+      {
+        write: (text) => {
+          stderr += text
+        },
+      },
+      false,
+      { gitRun: adapters.run, gitStream: adapters.stream, env },
+    )
+    return { code, stdout, stderr }
+  }
+}
+
 /** 34787: `env retained --discard <entry>`; the batch selectors never mix with it. */
 async function discardRetained(options: EnvRetainedOptions, io: EnvironmentCommandIO): Promise<YrdCliExitCode> {
   if (options.retireExpired === true || (options.entry?.length ?? 0) > 0 || options.limit !== undefined) {
@@ -1417,27 +1446,14 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
     )
   }
   const root = requireRepository(io)
-  const selection = await resolveGitSelection(root)
-  await using process = createProcess({ cwd: root })
-  const git = gitIn(root, process, selection)
+  const env = io.commandEnv ?? globalThis.process.env
+  const selection = await resolveGitSelection(root, { env })
+  await using process = createProcess({ cwd: root, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = await workdirOf(git, { cwd: root, env: io.commandEnv })
   const retentionRoot =
     options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
-  const superGit = gitIn(root, process, selection, {
-    timeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-    rootInvocationTimeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-  })
-  const runSuper: SuperRun = async (args) => {
-    try {
-      const stdout = await superGit(args)
-      return { code: 0, stdout, stderr: superGit.lastInvocation?.result?.stderr ?? "" }
-    } catch (error) {
-      const result = superGit.lastInvocation?.result
-      // Only an ordinary nonzero exit carries GitSuper's own answer; a timeout or spawn defect stays loud.
-      if (result === undefined || result.signal !== null || result.exitCode === 0) throw error
-      return { code: result.exitCode, stdout: result.stdout, stderr: result.stderr }
-    }
-  }
+  const runSuper = retainedRunner(root, process, env, selection.executable)
   return await discardRetainedEntry(
     {
       entry: options.discard as string,
@@ -1449,7 +1465,7 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
       namespace: (options.namespace ?? []).map((path) => resolve(io.cwd, path)),
       artifactDir: options.artifactDir === undefined ? "" : resolve(io.cwd, options.artifactDir),
       logDirectory: join(resolve(root, workdir), "logs"),
-      actor: requesterOf(globalThis.process.env),
+      actor: requesterOf(env),
     },
     io,
     runSuper,
@@ -1489,7 +1505,7 @@ function isRankingReply(value: unknown): value is RetainedRankingReply {
  * plan. A rank that fails, times out or returns nothing plans nothing: there is no lexical fallback.
  */
 async function planLargestExpired(
-  batch: ReturnType<typeof gitIn>,
+  batch: SuperRun,
   scope: readonly string[],
   retentionRoot: string,
   expired: readonly string[],
@@ -1498,8 +1514,9 @@ async function planLargestExpired(
 ): Promise<string[] | undefined> {
   const deadlineSeconds = (RETAINED_BATCH_TIMEOUT_MS - RETAINED_RANK_HEADROOM_MS) / 1000
   let reply: unknown
+  let result: Awaited<ReturnType<SuperRun>> | undefined
   try {
-    const stdout = await batch([
+    result = await batch([
       "super",
       "--json",
       "worktree",
@@ -1511,15 +1528,13 @@ async function planLargestExpired(
       ...scope,
       ...[...expired].sort().map((name) => join(retentionRoot, name)),
     ])
-    reply = JSON.parse(stdout)
+    if (result.code !== 0) throw new Error(`GitSuper ranking exited ${result.code}`)
+    reply = JSON.parse(result.stdout)
   } catch (error) {
-    const result = batch.lastInvocation?.result
     if (result?.stdout) io.stdout(result.stdout)
     if (result?.stderr) io.stderr(result.stderr)
     io.stderr(
-      result?.timedOut === true
-        ? `retained rank under ${retentionRoot}: ranking exceeded ${RETAINED_BATCH_TIMEOUT_MS / 1000} s; child killed; no batch planned\n`
-        : `retained rank under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}; no batch planned\n`,
+      `retained rank under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}; no batch planned\n`,
     )
     // silent-fallback-allow: the failure and the child's own output are named on stderr above, and the caller exits 2
     // with no batch planned; there is no lexical fallback.
@@ -1595,9 +1610,10 @@ export async function retainedEnvironments(
     )
   }
   const root = requireRepository(io)
-  const selection = await resolveGitSelection(root)
-  await using process = createProcess({ cwd: root })
-  const git = gitIn(root, process, selection)
+  const env = io.commandEnv ?? globalThis.process.env
+  const selection = await resolveGitSelection(root, { env })
+  await using process = createProcess({ cwd: root, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = await workdirOf(git, { cwd: root, env: io.commandEnv })
   const retentionRoot =
     options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
@@ -1631,10 +1647,7 @@ export async function retainedEnvironments(
     }
   }
   async function retireExpiredBatch(): Promise<YrdCliExitCode> {
-    const batch = gitIn(root, process, selection, {
-      timeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-      rootInvocationTimeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-    })
+    const batch = retainedRunner(root, process, env, selection.executable)
     const scope = [
       "--root",
       retentionRoot,
@@ -1687,20 +1700,15 @@ export async function retainedEnvironments(
       ...(chunkSize === 0 ? [] : ["--chunk-size", String(chunkSize)]),
       ...entries,
     ]
+    let result: Awaited<ReturnType<SuperRun>> | undefined
     try {
-      io.stdout(await batch(args))
-      const stderr = batch.lastInvocation?.result?.stderr
-      if (stderr) io.stderr(stderr)
+      result = await batch(args)
+      io.stdout(result.stdout)
+      if (result.stderr) io.stderr(result.stderr)
+      if (result.code !== 0) throw new Error(`GitSuper retained batch exited ${result.code}`)
       return 0
     } catch (error) {
-      const result = batch.lastInvocation?.result
-      if (result?.stdout) io.stdout(result.stdout)
-      if (result?.stderr) io.stderr(result.stderr)
-      io.stderr(
-        result?.timedOut === true
-          ? `retained batch under ${retentionRoot}: batch exceeded 1200 s; child killed; inspect its evidence before retrying\n`
-          : `retained batch under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}\n`,
-      )
+      io.stderr(`retained batch under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}\n`)
       return 2
     }
   }
@@ -2728,7 +2736,7 @@ export async function closeEnvironment(
       )
     }
   }
-  const authorProcess = authorGitProcess(owner, { cwd: root, env, reportGitAuthCure })
+  const authorProcess = preflightGitProcess(owner, { cwd: root, env, reportGitAuthCure })
   // One owner, with its existing run capability forwarding the shared lifetime to every child.
   const process: Process =
     context === undefined

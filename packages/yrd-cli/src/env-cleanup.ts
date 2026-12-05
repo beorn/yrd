@@ -3,12 +3,12 @@ import { lstat, readdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { adaptProcessGit, createProcess, gitTransportEnvironment } from "@yrd/process"
-import { authorGitProcess } from "./author-git-process.ts"
 import {
   createEventStore,
   gitIn,
   isAncestor,
   preflightQueueGitConfig,
+  preflightGitProcess,
   readBranchHistory,
   readRemoteCommit,
   refAt,
@@ -1221,7 +1221,7 @@ async function proveEnvironmentRemovable(input: {
   const env = input.env ?? globalThis.process.env
   await preflightQueueGitConfig(input.path, env, input.reportGitAuthCure, "author")
   await using owner = createProcess({ cwd: input.path, env })
-  const process = authorGitProcess(owner, { cwd: input.path, env, reportGitAuthCure: input.reportGitAuthCure })
+  const process = preflightGitProcess(owner, { cwd: input.path, env, reportGitAuthCure: input.reportGitAuthCure })
   const inspection = await createGitWorktreeStore({
     repo: input.repo,
     gitProcess: adaptProcessGit(process, { env }),
