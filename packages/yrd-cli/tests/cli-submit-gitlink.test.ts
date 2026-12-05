@@ -12,11 +12,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { shellQuote } from "git-super/shell-command"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it, vi } from "vitest"
 import { safeRemoveSync } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import {
@@ -35,6 +35,11 @@ import {
   type SubmitIntent,
 } from "@yrd/queue-core"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 const gitConfigKeys = [
@@ -203,7 +208,7 @@ type LocalReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file:
 const settlement = (receipt: LocalReceipt) =>
   readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))
 
-async function requestLocal(w: World, branch: string, authorPath = w.work): Promise<LocalReceipt> {
+async function requestLocal(w: World, branch: string, authorPath = w.work, review?: string): Promise<LocalReceipt> {
   const before = await Promise.all(
     [w.remote, ...w.components.map((row) => join(w.root, `${basename(row.path)}.git`))].map((repo) => refs(repo, [])),
   )
@@ -217,6 +222,7 @@ async function requestLocal(w: World, branch: string, authorPath = w.work): Prom
     "25804",
     "--submitter",
     "fixture",
+    ...(review === undefined ? [] : ["--cto-verdict", review]),
     "--json",
   )
   expect(requested.exitCode, requested.report).toBe(0)
@@ -698,13 +704,17 @@ describe("local gitlink submission and queue publication", () => {
     const branch = "task/local-only-pin"
     const head = await authorPins(w, branch)
     const pin = `refs/git-super/pins/${one.unheld}`
-    const requested = await requestLocal(w, branch)
-    const retry = await requestLocal(w, branch)
+    const review = "aa555e0c-1111-2222-3333-444444444444"
+    const requested = await requestLocal(w, branch, w.work, review)
+    expect(requested.review).toBe(review)
+    const retry = await requestLocal(w, branch, w.work, review)
     expect(retry.file).toBe(requested.file)
     expect(await refs(join(w.root, "one.git"), [pin])).toBe("")
     const consumed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
     expect(consumed.exitCode, consumed.report).toBe(0)
     expect(settlement(requested)).toMatchObject({ outcome: { kind: "submitted", head } })
+    const state = await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", branch)
+    expect(state.ctoVerdict).toBe(review)
     expect(JSON.parse(consumed.stdout)).toMatchObject({ merged: [branch] })
     expect((await gitIn(join(w.root, "one.git"))(["rev-parse", pin])).trim()).toBe(one.unheld)
     const landed = await remoteHead(w.remote, "main")

@@ -11,13 +11,18 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { changesRef, listQueueIntents, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it, vi } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { resolveQueueWorkdir } from "../src/queue-location.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>

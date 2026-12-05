@@ -379,36 +379,7 @@ it.each([
   await createWorldEventQueue(w)
   const branch = "task/cto-publication-review"
   const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
-  const head = await authorCommit(w, branch, scenario.file)
-  let stdout = ""
-  let stderr = ""
-  const exit = await runYrdProcess(
-    [
-      "bun",
-      "yrd",
-      "--workdir",
-      w.workdir,
-      "submit",
-      branch,
-      "--submitter",
-      "@dev/2",
-      "--issue",
-      "@i/10-yrd/1",
-      ...(scenario.receipt ? ["--cto-verdict", verdict] : []),
-      "--json",
-    ],
-    {
-      cwd: w.work,
-      color: false,
-      localBranchProtections: null,
-      stdout: (line) => void (stdout += line),
-      stderr: (line) => void (stderr += line),
-    },
-  )
-  expect(exit, stderr).toBe(0)
-  const receipt = JSON.parse(stdout) as { head: string; ctoVerdict?: string }
-  expect(receipt.head).toBe(head)
-  expect(receipt.ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
+  const head = await submitCommit(w, branch, scenario.file, scenario.receipt ? verdict : undefined)
   expect((await readStatus(store, "main", branch)).ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
   const journalPath = join(w.workdir, "tribe.db")
   const proveCarrier = scenario.case === "equivalent GO" || scenario.case === "changed tree"

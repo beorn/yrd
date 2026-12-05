@@ -21,7 +21,7 @@ import { outsideRepositoryRoot } from "../../../tests/support/outside-repository
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { fillStatusStore } from "./support/status-store.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import { workdirOf } from "../src/workdir.ts"
@@ -36,6 +36,11 @@ const emptyCwds: Awaited<ReturnType<typeof removely.inspectProcessCwds>> = {
   mechanism: "proc",
   rows: [],
 }
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 

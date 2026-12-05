@@ -44,6 +44,7 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { gitSuperExecution } from "../../yrd-queue-core/src/verifying.ts"
 import { reconstructibleFromMain } from "../../yrd-queue-core/src/git.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
 import { closeEnvironment } from "../src/env-commands.ts"
@@ -126,6 +127,11 @@ vi.mock("@yrd/queue-core", async (importOriginal) => {
     },
   }
 })
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 const realProcessCensus = (await vi.importActual<typeof import("removely")>("removely")).inspectProcessCensus
@@ -609,6 +615,7 @@ async function world(setup: string, teardown?: string): Promise<World> {
   const git = gitIn(work)
   await git(["config", "user.email", "env-open@yrd.test"])
   await git(["config", "user.name", "yrd"])
+  await git(["config", "worktree.poolRoot", join(root, "worktrees")])
   await git(["checkout", "--quiet", "-b", "main"])
   writeFileSync(
     join(work, ".yrd.yml"),
@@ -761,7 +768,10 @@ it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", 
     await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/29340-release"])
     const head = (await authorGit(["rev-parse", "HEAD"])).trim()
     const submitted = capture(author)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+      submitted.stderr(),
+    ).toBe(0)
     const landed = capture(w.work)
     expect(
       await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], landed.io),
@@ -989,7 +999,10 @@ it.each(["snapshot", "shared", "advanced", "unsealed", "unreadable"] as const)(
     const rootTip = (await authorGit(["rev-parse", "HEAD"])).trim()
     await w.git(["worktree", "lock", "--reason", "component custody fixture awaiting explicit close", author])
     const submitted = capture(author)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+      submitted.stderr(),
+    ).toBe(0)
     const landed = capture(w.work)
     expect(
       await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], landed.io),
@@ -1154,7 +1167,10 @@ it.each(["released", "unreleased", "rebound", "reused", "disposed", "unreadable"
     const head = (await authorGit(["rev-parse", "HEAD"])).trim()
     if (mode !== "none") {
       const submitted = capture(author)
-      expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+      expect(
+        await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+        submitted.stderr(),
+      ).toBe(0)
       const landed = capture(w.work)
       expect(
         await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], landed.io),
@@ -2309,7 +2325,10 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     const branch = "task/moved-tip"
     await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/33557-moved-tip"])
     const submitted = capture(author)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+      submitted.stderr(),
+    ).toBe(0)
     const landed = capture(w.work)
     expect(
       await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], landed.io),

@@ -12,6 +12,7 @@
  * @reach fs-walk <fixture-only: mkdtempSync pool roots, and the held trees this file moves aside and reads>
  */
 
+import { execFileSync } from "node:child_process"
 import {
   accessSync,
   chmodSync,
@@ -146,7 +147,18 @@ async function withLocalSubmodule(repo: string, git: Git): Promise<string> {
   await subGit(["config", "user.name", "pool-fixture"])
   await subGit(["add", "lib.ts"])
   await subGit(["commit", "--quiet", "-m", "sub"])
-  await git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", sub, "vendor/pkg"])
+  // Build the local fixture before the pool exercises its checked transport.
+  execFileSync("git", [
+    "-C",
+    repo,
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    "--quiet",
+    sub,
+    "vendor/pkg",
+  ])
   await git(["commit", "--quiet", "-m", "add submodule"])
   return (await git(["rev-parse", "HEAD"])).trim()
 }

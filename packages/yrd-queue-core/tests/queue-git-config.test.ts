@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process"
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { afterAll, expect, it } from "vitest"
+import { afterAll, expect, it, vi } from "vitest"
 import { safeRemoveSync } from "removely"
 import { createProcess, gitTransportEnvironment } from "@yrd/process"
 import { shellQuote } from "git-super/shell-command"
@@ -78,6 +78,7 @@ it("preflights remote update and rechecks config changed after the runner was cr
 })
 
 it.each(["gitIn", "Gitomic"] as const)("%s cannot read a remote after repository auth config changes", async (port) => {
+  using diagnostics = vi.spyOn(console, "error").mockImplementation(() => {})
   const { root, git } = fixture()
   const remote = join(root, "remote.git")
   git("init", "--bare", "--quiet", remote)
@@ -94,6 +95,9 @@ it.each(["gitIn", "Gitomic"] as const)("%s cannot read a remote after repository
   await read()
   git("config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret")
   await expect(read()).rejects.toThrow(/author-config.*http\.<url>\.extraheader/iu)
+  expect(diagnostics).toHaveBeenCalledExactlyOnceWith(
+    `queue-health: auth-config-refused repo=${JSON.stringify(root)} key=http.<url>.extraheader reason=author-config; value withheld`,
+  )
 })
 
 it.each(["Process", "gitIn", "Gitomic"] as const)(

@@ -383,7 +383,7 @@ describe("the queue declaration grammar", () => {
 
     it("refuses in a strict read, as the queue's round reads it", () => {
       expect(() => parseConfig(mixed, SOURCE)).toThrow(
-        /on: must be admission-warning or merged or failed or stuck or merged-direct/u,
+        /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
       )
     })
 
@@ -481,7 +481,7 @@ describe("the queue declaration grammar", () => {
     [
       "unknown ending",
       "notify:\n  - everyone:\n      on: landed\n      run: bun x\n",
-      /on: must be admission-warning or merged or failed or stuck or merged-direct/u,
+      /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
     ],
     [
       "check-only notify key",

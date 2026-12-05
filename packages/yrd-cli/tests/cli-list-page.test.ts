@@ -28,11 +28,16 @@ import {
 } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 

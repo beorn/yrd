@@ -73,6 +73,8 @@ import {
   readEventListing,
 } from "../src/queue-core-commands.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
+import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { advancedDrop, releaseRetainedCheckouts } from "../src/branch-retirement.ts"
 import { archiveRefFor } from "git-super/archive-ref"
@@ -94,6 +96,11 @@ vi.mock("node:fs", async (original) => {
 })
 
 vi.mock("removely", async (original) => ({ ...(await original<typeof import("removely")>()) }))
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
@@ -260,15 +267,16 @@ async function world(config?: string, name = "repo"): Promise<string> {
   return repo
 }
 
-/** Queue-owned config must be cured before transport; a seat's store is never ours to cure. */
-it.each([true, false])("preflights auth config only for queue-owned commands (owned=%s)", async (owned) => {
+/** Queue-owned config is cured before transport; author config is refused and preserved. */
+it.each([true, false])("cures owned auth config and refuses author config (owned=%s)", async (owned) => {
   const repo = await world("checks: []\n")
   const git = gitIn(repo)
   await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
   await git(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
   const output = capture(repo)
   const reports: unknown[] = []
-  const code = await coreQueueCommand(
+  using diagnostic = vi.spyOn(console, "error").mockImplementation(() => {})
+  const command = coreQueueCommand(
     repo,
     { ...output.io, reportGitAuthCure: (event) => reports.push(event) },
     { command: "list" },
@@ -278,7 +286,12 @@ it.each([true, false])("preflights auth config only for queue-owned commands (ow
       env: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
     },
   )
-  expect(code, output.stderr()).toBe(0)
+  if (owned) expect(await command, output.stderr()).toBe(0)
+  else {
+    await expect(command).rejects.toThrow("auth-config-refused")
+    expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining("reason=author-config"))
+    expect(diagnostic.mock.calls.flat().join("\n")).not.toContain("fixture-secret")
+  }
   const config = await git(["config", "--local", "--list"])
   expect(config.includes("fixture-secret")).toBe(!owned)
   expect(reports).toEqual(owned ? [{ repo, key: "http.<url>.extraheader", outcome: "cured" }] : [])
@@ -731,6 +744,13 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["commit", "--quiet", "-m", "declare issue provider"])
       await git(["push", "--quiet", "origin", "main"])
       await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
+      let entry: string | undefined
+      if (command === "up") {
+        const service = join(dirname(repo), "installed-service")
+        await gitIn(dirname(repo))(["init", "--quiet", "--initial-branch=main", service])
+        await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
+        entry = await installDeclaredYrdEntry(service)
+      }
       for (const enabled of [false, true]) {
         const branch = `task/${command}-${enabled}`
         const key = `issue-${command}-${enabled}`
@@ -753,7 +773,7 @@ describe("a queue is the selected origin branch carrying config", () => {
           let errors = ""
           await using child = createProcess({ cwd: repo })
           const running = child.run({
-            argv: [process.execPath, join(import.meta.dirname, "../../../bin/yrd.ts"), ...args],
+            argv: [process.execPath, entry!, ...args],
             cwd: repo,
             signal: stop.signal,
             timeoutMs: 30_000,
@@ -5688,6 +5708,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     await git(["config", "yrd.workdir", join(dirname(repo), "retirement-state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "retirement-state"))
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
     const branch = "task/merge-retirement"
     let author: string
@@ -6145,6 +6166,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["clone", "--quiet", (await git(["remote", "get-url", "origin"])).trim(), author])
     const authorGit = gitIn(author)
     await authorGit(["branch", "task/kept", "origin/task/kept"])
+    const service = join(dirname(repo), "installed-service")
+    await gitIn(dirname(repo))(["init", "--quiet", "--initial-branch=main", service])
+    await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
+    const entry = await installDeclaredYrdEntry(service)
     const watched = capture(author)
     const sources: WatchSource[] = []
     expect(
@@ -6153,7 +6178,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         {
           ...watched.io,
           formatYrdCommand: (argv, cwd) =>
-            `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dirname, "../../../bin/yrd.ts"))} ${argv.map(shellQuote).join(" ")}`,
+            `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(entry)} ${argv.map(shellQuote).join(" ")}`,
         },
         { command: "list", drafts: true, watch: true },
         {
@@ -7086,6 +7111,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const nested = join(repo, "nested")
     mkdirSync(nested)
     await git(["config", "yrd.workdir", join(dirname(repo), "state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
     for (const selector of ["release/1.x", `${join(dirname(repo), "remote.git")}#release/1.x`]) {
       for (const command of [
         ["queue", "list", "topic"],
@@ -7130,6 +7156,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const remote = (await git(["remote", "get-url", "origin"])).trim()
     await git(["push", "--quiet", "origin", "HEAD:refs/heads/release/uri"])
     await git(["config", "yrd.workdir", join(dirname(repo), "state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
     await git(["remote", "set-url", "origin", join(dirname(repo), "missing.git")])
     const service = capture(repo)
     expect(

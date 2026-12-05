@@ -10,16 +10,21 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { shellQuote } from "git-super/shell-command"
 import { openEvents } from "gitomic/events"
 import { changesRef, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
@@ -120,7 +125,10 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
 
     const executable = join(w.root, "root-v1")
     symlinkSync(process.execPath, executable)
-    const entry = fileURLToPath(new URL("../../../bin/yrd.ts", import.meta.url))
+    const service = join(w.root, "installed-service")
+    await gitIn(w.root)(["init", "--quiet", "--initial-branch=main", service])
+    await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
+    const entry = await installDeclaredYrdEntry(service)
     const format = vi.fn(
       (args: readonly string[], cwd: string) =>
         `cd ${shellQuote(cwd)} && ${[executable, entry, ...args].map(shellQuote).join(" ")}`,

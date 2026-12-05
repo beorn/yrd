@@ -22,6 +22,7 @@ import { readJournals, type Git, type LogRecord } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { parseQueueAddress, queueRoot } from "../src/address.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import type { YrdCliIO } from "../src/types.ts"
@@ -32,6 +33,11 @@ import { installSelectedGit } from "./support/selected-git.ts"
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
 process.env.GIT_CONFIG_VALUE_0 = "always"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 afterAll(() => {
@@ -130,7 +136,7 @@ describe("the queue workdir is git configuration, never a declaration key", () =
   })
 })
 
-describe("yrd queue run workdir precedence", () => {
+describe("yrd queue run service workdir reporting", () => {
   afterEach(() => vi.unstubAllEnvs())
 
   // A successful round has a queue-owned clone. At the notice that directory
@@ -138,7 +144,7 @@ describe("yrd queue run workdir precedence", () => {
   // The default arm is not a CLI row: below `yrd.workdir` the root yrd's own repository declares answers first,
   // and from a host checkout that is the live queue root. Its row passes a fixture own repository below (38659).
   it.each(["--workdir", "YRD_WORKDIR", "yrd.workdir"] as const)(
-    "reports the workdir selected by %s before preparing the queue",
+    "reports the installed service workdir with a matching %s before preparing the queue",
     async (source) => {
       const w = await world()
       const root = dirname(w.work)
@@ -149,14 +155,16 @@ describe("yrd queue run workdir precedence", () => {
         "yrd.workdir": join(root, "configured"),
         default: join(stateHome, "yrd"),
       }
-      await w.git(["config", "yrd.workdir", hosts["yrd.workdir"]])
+      await w.git(["config", "yrd.workdir", hosts[source]])
       vi.stubEnv("GIT_CONFIG_GLOBAL", join(root, "no-global-config"))
       vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1")
       vi.stubEnv("XDG_STATE_HOME", stateHome)
-      vi.stubEnv("YRD_WORKDIR", source === "--workdir" || source === "YRD_WORKDIR" ? hosts.YRD_WORKDIR : undefined)
+      vi.stubEnv("YRD_WORKDIR", source === "--workdir" || source === "YRD_WORKDIR" ? hosts[source] : undefined)
       const args = source === "--workdir" ? ["--workdir", hosts["--workdir"]] : []
       const expected = queueRoot(hosts[source], parseQueueAddress(`${join(root, "remote.git")}#main`))
-      const notice = `yrd queue run: workdir ${expected} (from ${source})`
+      const reportedSource =
+        source === "--workdir" ? source : `local yrd.workdir (installed service repository ${w.work})`
+      const notice = `yrd queue run: workdir ${expected} (from ${reportedSource})`
       let existedAtNotice: boolean | undefined
       const run = capture(w.work)
       let stderr = ""

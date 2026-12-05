@@ -89,7 +89,7 @@ import * as queueCore from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { createLogger, type ConditionalLogger, type Event } from "loggily"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { coreQueueCommand, endingCode } from "../src/queue-core-commands.ts"
 import { environmentInventory } from "../src/env-commands.ts"
 import {
@@ -125,6 +125,11 @@ vi.mock("@yrd/queue-core", async (original) => ({ ...(await original<typeof impo
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
 process.env.GIT_CONFIG_VALUE_0 = "always"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 
@@ -1636,9 +1641,9 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
+    const native = gitSuperWorktree.createGitWorktreeStore
     let inspections = 0
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -2526,8 +2531,8 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const native = gitSuperWorktree.createGitWorktreeStore
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -2817,15 +2822,15 @@ describe("yrd queue up, the service", () => {
       await gitIn(environment.path)(["checkout", "--quiet", branch])
       const environmentHead = (await gitIn(environment.path)(["rev-parse", "HEAD"])).trim()
       const inspections: Awaited<
-        ReturnType<ReturnType<typeof gitSuperWorktree.createLocalGitWorktreeStore>["inspectRemoval"]>
+        ReturnType<ReturnType<typeof gitSuperWorktree.createGitWorktreeStore>["inspectRemoval"]>
       >[] = []
-      const native = gitSuperWorktree.createLocalGitWorktreeStore
-      const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+      const native = gitSuperWorktree.createGitWorktreeStore
+      const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
         const store = native(options)
         return {
           ...store,
           async inspectRemoval(
-            ...args: Parameters<ReturnType<typeof gitSuperWorktree.createLocalGitWorktreeStore>["inspectRemoval"]>
+            ...args: Parameters<ReturnType<typeof gitSuperWorktree.createGitWorktreeStore>["inspectRemoval"]>
           ) {
             const inspection = await store.inspectRemoval(...args)
             if (args[0] === environment.path) inspections.push(inspection)
@@ -3106,8 +3111,8 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const native = gitSuperWorktree.createGitWorktreeStore
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -9688,6 +9693,8 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
   async function verbWorld(eventQueue = true): Promise<World> {
     const w = await world(eventQueue)
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
+    await w.git(["remote", "set-head", "origin", "main"])
     return w
   }
 
@@ -9702,7 +9709,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     return head
   }
 
-  it("merges an unsubmitted branch with the same explicit opaque issue binding", async () => {
+  it("merges a submitted branch with the same explicit opaque issue binding", async () => {
     const w = await verbWorld()
     await branchWith(w, "task/26050", "change.txt")
     await w.git(["checkout", "--quiet", "task/26050"])
@@ -9710,6 +9717,11 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     await w.git(["commit", "--quiet", "--allow-empty", "-m", "repeat binding\n\nRefs: @km/storage/26050-full"])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", {
+      branch: "task/26050",
+      submitter: "fixture",
+      target: { branch: "main", remote: "origin" },
+    })
     const merged = await yrd(w, "merge", "task/26050")
     expect(merged.exitCode, merged.report).toBe(0)
     expect(await onMain(w, head)).toBe(true)
@@ -9808,9 +9820,9 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
       w,
       `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n      long: {timeoutMs: 5400000}\n`,
     )
-    const head = await branchWith(w, "task/judged", file)
+    const head = await submitted(w, "task/judged", file)
 
-    // Never submitted: merge opens the change itself, then judges it.
+    // The queue has admitted the head; merge judges that existing change.
     const merged = await yrd(w, "merge", "task/judged")
 
     const judged = await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", "task/judged")
@@ -9848,7 +9860,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
           { workdir: w.workdir },
         ),
       ).toBe(2)
-      expect.soft(unavailable.stderr()).toContain("a clone that contains task/not-submitted")
+      expect.soft(unavailable.stderr()).toContain("run yrd submit 'task/not-submitted' --queue")
       expect.soft(unavailable.stderr()).not.toContain("run yrd merge")
     }
   })
@@ -9867,6 +9879,11 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     expect(await stopOf(w)).toMatchObject({ by: "yrd", cause: "stuck", change: `task/stuck@${stuckHead}` })
     expect(check.judgements("stuck"), readFileSync(join(dirname(w.workdir), "gate-judgements.log"), "utf8")).toBe(1)
 
+    await submit(w.git, "origin", {
+      branch: "task/fix",
+      submitter: "fixture",
+      target: { branch: "main", remote: "origin" },
+    })
     const merged = await yrd(w, "merge", "task/fix")
 
     expect(await onMain(w, fixHead), merged.report).toBe(true)
@@ -9951,7 +9968,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     )
     chmodSync(script, 0o755)
     await redeclare(w, `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n`)
-    const head = await branchWith(w, "task/event-stuck", "cannot-judge.txt")
+    const head = await submitted(w, "task/event-stuck", "cannot-judge.txt")
     const merged = await yrd(w, "merge", "--json", "task/event-stuck")
 
     expect(merged.exitCode, merged.report).toBe(2)
@@ -10114,6 +10131,7 @@ describe("one round at a time in a queue workdir (andon phase 2, the queue lock)
   it("a yrd merge beside the service waits out the service's round, and lands before the service's next one", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
     const root = dirname(w.workdir)
     const holding = join(root, "the-service-round-holds")
     const entered = join(root, "the-slow-check-entered")
@@ -10193,10 +10211,17 @@ describe("one round at a time in a queue workdir (andon phase 2, the queue lock)
 
     // The service's round is inside its slow merge check, holding the lock.
     await vi.waitFor(() => expect(existsSync(entered), service.stderr()).toBe(true), { timeout: 20_000 })
-    let settled = false
-    merging = runYrdProcess([process.execPath, YRD_ENTRY, "merge", "task/second"], merge.io).finally(() => {
-      settled = true
+    await submit(w.git, "origin", {
+      branch: "task/second",
+      submitter: "@dev/4",
+      target: { branch: "main", remote: "origin" },
     })
+    let settled = false
+    merging = runYrdProcess([process.execPath, YRD_ENTRY, "merge", "task/second", "--queue", "main"], merge.io).finally(
+      () => {
+        settled = true
+      },
+    )
     await vi.waitFor(
       () => expect(settled || merge.stderr().includes("waiting for the round lock"), merge.stderr()).toBe(true),
       { timeout: 20_000 },
@@ -10885,6 +10910,7 @@ describe("a service that cannot read its own queue clone pages instead of leavin
   it("writes an unhealthy document naming the Git failure, and the declared probe answers 2", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
     // The CLI's own resolution creates the queue-owned clone the service serves;
     // the corruption is applied to the clone, never to the remote.
     const location = await resolveQueueLocation(w.work, "main", process.env)

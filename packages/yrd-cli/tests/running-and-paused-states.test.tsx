@@ -7,22 +7,23 @@
  * @consumer the operator and developers managing the queue
  */
 
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { readFile } from "node:fs/promises"
 import { render } from "silvery/test"
 import type { PauseRecord, Row } from "@yrd/queue-core"
-import { pauseLine } from "@yrd/queue-core"
+import { pauseLine, submit } from "@yrd/queue-core"
+import { testGitIn } from "../../../tests/support/test-git-in.ts"
 import { ListingPage } from "../src/watch-print.tsx"
 import { queueLineStatus, type WatchSnapshot } from "../src/watch-pane.tsx"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import type { YrdCliIO } from "../src/types.ts"
-import {
-  boundaryRepository,
-  checkAttempts,
-  removeTemporaryRoots,
-  runYrd,
-  submitOneCommit,
-} from "../../../tests/boundary/fixture.ts"
+import { boundaryRepository, checkAttempts, removeTemporaryRoots, runYrd } from "../../../tests/boundary/fixture.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const NOW = new Date("2026-09-23T18:00:00Z")
 
@@ -323,10 +324,14 @@ describe("25367 fix-forward: yrd PAUSED state and pause/resume verbs", () => {
       // Setup repo with check that exits 1 (fails if executed)
       const { repo, checkLog } = await boundaryRepository({ exit: 1 })
       try {
-        const submitted = await submitOneCommit(repo, "task-no-check")
+        const branch = "task/task-no-check"
+        const git = testGitIn(repo)
+        await git(["checkout", "--quiet", "-b", branch])
+        await git(["commit", "--quiet", "--allow-empty", "-m", "change requiring no-check"])
+        await submit(git, "origin", { branch, target: { branch: "main", remote: "origin" }, submitter: "fixture" })
 
         // Run yrd merge --no-check
-        const mergeResult = await runYrd(repo, "merge", "--no-check", submitted.branch)
+        const mergeResult = await runYrd(repo, "merge", "--no-check", branch, "--queue", "main")
         expect(mergeResult.exitCode, mergeResult.report).toBe(0)
 
         // Verify check was skipped

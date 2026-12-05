@@ -16,12 +16,17 @@ import { submit } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import { workdirOf } from "../src/workdir.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { fillStatusStore } from "./support/status-store.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 
@@ -97,6 +102,7 @@ async function queueWithOneChange(hosted?: string): Promise<string> {
   await git(["add", ".yrd.yml"])
   await git(["commit", "--quiet", "-m", "main declares the queue"])
   await git(["push", "--quiet", "origin", "main"])
+  await git(["remote", "set-head", "origin", "main"])
   if (hosted !== undefined) {
     const transport = join(root, "transport.gitconfig")
     await git(["config", "--file", transport, `url.${remote}.insteadOf`, hosted])
@@ -277,17 +283,15 @@ describe("`yrd list` is `yrd queue list`", () => {
         submitted.stdout.indexOf("On submit:"),
         submitted.stdout.indexOf("Before submitting:"),
       )
-      expect([...steps.matchAll(/^\s+([1-5])\.\s+/gmu)].map((match) => match[1])).toEqual(["1", "2", "3", "4", "5"])
+      expect([...steps.matchAll(/^\s+([1-5])\.\s+/gmu)].map((match) => match[1])).toEqual(["1", "2", "3"])
       const explanation = steps.replace(/\s+/gu, " ")
       for (const meaning of [
-        "without pulling or integrating",
-        "verify the submitted commit against the current target",
-        "git-super merges the submitted commit",
-        "settles gitlinks",
-        "keep the submitted commit unchanged",
-        "atomically push",
-        "leases",
-        "queued; checks and the merge run later",
+        "local branch and exact committed head",
+        "no remote is contacted",
+        "record a local submit request",
+        "keep the author checkout and its commits available",
+        "submit requested locally",
+        "the queue later imports, validates and publishes",
       ]) {
         expect(explanation, submitted.report).toContain(meaning)
       }
@@ -302,18 +306,18 @@ describe("`yrd list` is `yrd queue list`", () => {
     const work = await queueWithOneChange()
     const canonical = await yrd(work, "submit", "task/one", "--dry-run", "--json", "--submitter", "@dev/7")
     expect(canonical.exitCode, canonical.report).toBe(0)
-    expect(JSON.parse(canonical.stdout)).toMatchObject({ submitter: "@dev/7", verifying: { state: "verified" } })
+    expect(JSON.parse(canonical.stdout)).toMatchObject({ submitter: "@dev/7", requested: false, dryRun: true })
     expect(canonical.stdout).not.toContain("rebaseRequired")
 
     const alias = await yrd(work, "submit", "task/one", "--dry-run", "--json", "--notify", "@dev/7")
     expect(alias.exitCode, alias.report).toBe(0)
     expect(alias.stderr).toContain("`--notify` is now `--submitter`")
-    expect(JSON.parse(alias.stdout)).toMatchObject({ submitter: "@dev/7", verifying: { state: "verified" } })
+    expect(JSON.parse(alias.stdout)).toMatchObject({ submitter: "@dev/7", requested: false, dryRun: true })
 
     const help = await yrd(work, "submit", "--help")
     expect(help.stdout).toContain("--submitter <agent>")
     expect(help.stdout).toContain("deprecated alias for --submitter")
-    expect(help.stdout.replace(/\s+/gu, " ")).toContain("yrd queue show <branch>")
+    expect(help.stdout.replace(/\s+/gu, " ")).toContain("--dry-run checks the local head and writes no request")
     expect(help.stdout).not.toContain("--rebase")
 
     const conflicting = await yrd(
