@@ -1,5 +1,5 @@
 /**
- * The durable WITHDRAW intent (@cto ad1865f6).
+ * Durable queue intents: withdraw and local submit share one store and lifecycle.
  *
  * A caller that cannot reach the remote — or that must not hold the round's
  * credential — still needs a withdrawal to happen. It files its INTENT under
@@ -17,7 +17,7 @@
 
 import { createHash } from "node:crypto"
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 
 export const WITHDRAW_INTENT_DIRNAME = "withdraw-requests"
@@ -35,6 +35,26 @@ export type WithdrawIntent = Readonly<{
   reason?: string
 }>
 
+/** A local request, not admission: only the queue imports and publishes its exact Git objects. */
+export type SubmitIntent = Readonly<{
+  intent: "submit"
+  queue: string
+  branch: string
+  head: string
+  authorPath: string
+  submitter: string
+  issue?: string
+  review?: string
+  uid: number
+  at: string
+}>
+
+export type QueueIntent = WithdrawIntent | SubmitIntent
+
+export type SubmitOutcome =
+  | Readonly<{ kind: "submitted"; head: string; at: string }>
+  | Readonly<{ kind: "refused"; reason: string; at: string }>
+
 /** What a consumer settles an intent as. A settled file is kept, never deleted silently. */
 export type WithdrawOutcome =
   | Readonly<{ kind: "withdrawn"; head: string; remoteRemoved: boolean; at: string }>
@@ -48,18 +68,21 @@ export type WithdrawOutcome =
   | Readonly<{ kind: "superseded"; intentHead: string; queueHead: string; at: string }>
 
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
+export type StoredQueueIntent = StoredWithdrawIntent | (SubmitIntent & Readonly<{ outcome?: SubmitOutcome }>)
 
 /** A different intent already stands in this slot. Nothing was written; the standing file is named. */
-export class WithdrawIntentConflictError extends Error {
+export class QueueIntentConflictError extends Error {
   constructor(
     readonly file: string,
-    readonly standing: StoredWithdrawIntent,
+    readonly standing: StoredQueueIntent,
     message: string,
   ) {
     super(message)
-    this.name = "WithdrawIntentConflictError"
+    this.name = "QueueIntentConflictError"
   }
 }
+
+export { QueueIntentConflictError as WithdrawIntentConflictError }
 
 export function withdrawIntentDirectory(workdir: string): string {
   return join(workdir, "state", "yrd", WITHDRAW_INTENT_DIRNAME)
@@ -71,6 +94,11 @@ export function withdrawIntentFile(workdir: string, queue: string, branch: strin
   return join(withdrawIntentDirectory(workdir), `${basename(branch)}-${digest}.json`)
 }
 
+export function queueIntentFile(workdir: string, intent: QueueIntent): string {
+  const withdrawal = withdrawIntentFile(workdir, intent.queue, intent.branch)
+  return intent.intent === "withdraw" ? withdrawal : join(dirname(withdrawal), `submit-${basename(withdrawal)}`)
+}
+
 /**
  * Write the intent, or match the one that already stands.
  *
@@ -80,33 +108,40 @@ export function withdrawIntentFile(workdir: string, queue: string, branch: strin
  * A file written by another uid is refused by name: silent overwrite would hide
  * a foreign writer (NO SILENT ERRORS).
  */
-export function writeWithdrawIntent(
+export function writeQueueIntent(
   workdir: string,
-  intent: WithdrawIntent,
+  intent: QueueIntent,
 ): Readonly<{ file: string; alreadyStood: boolean }> {
-  const file = withdrawIntentFile(workdir, intent.queue, intent.branch)
-  const standing = readWithdrawIntent(file)
+  const file = queueIntentFile(workdir, intent)
+  validateQueueIntent(intent, file)
+  const standing = readQueueIntent(file)
   if (standing !== undefined) {
     if (standing.uid !== intent.uid) {
       throw new Error(
-        `withdraw intent ${file} was written by uid ${standing.uid}, not this caller's ${intent.uid}; ` +
+        `${intent.intent} intent ${file} was written by uid ${standing.uid}, not this caller's ${intent.uid}; ` +
           `refusing to reuse a file this process does not own; inspect it before retrying`,
       )
     }
     if (
-      standing.intent !== "withdraw" ||
+      standing.intent !== intent.intent ||
       standing.queue !== intent.queue ||
       standing.branch !== intent.branch ||
       standing.head !== intent.head ||
-      standing.reason !== intent.reason
+      (standing.intent === "withdraw" && intent.intent === "withdraw" && standing.reason !== intent.reason) ||
+      (standing.intent === "submit" &&
+        intent.intent === "submit" &&
+        (standing.authorPath !== intent.authorPath ||
+          standing.submitter !== intent.submitter ||
+          standing.issue !== intent.issue ||
+          standing.review !== intent.review))
     ) {
-      throw new WithdrawIntentConflictError(
+      throw new QueueIntentConflictError(
         file,
         standing,
-        `a withdraw intent for ${standing.branch} on ${standing.queue} already stands at ${file} ` +
-          `from ${standing.requester} (${standing.at}); it asks for head ${standing.head ?? "(any)"} ` +
-          `and reason ${standing.reason ?? "(none)"}, this request asks for ${intent.head ?? "(any)"} ` +
-          `and ${intent.reason ?? "(none)"}; resolve the standing intent before filing another`,
+        `a ${standing.intent} intent for ${standing.branch} on ${standing.queue} already stands at ${file} ` +
+          `(${standing.at}); it asks for head ${standing.head ?? "(any)"}, ` +
+          `this request asks for ${intent.head ?? "(any)"} with different request details; ` +
+          `resolve the standing intent before filing another`,
       )
     }
     return { file, alreadyStood: true }
@@ -116,8 +151,8 @@ export function writeWithdrawIntent(
     atomicWriteFileSync(file, `${JSON.stringify(intent, null, 2)}\n`)
   } catch (cause) {
     throw new Error(
-      `withdraw intent for ${intent.branch} on ${intent.queue} could not be written to ${file}: ` +
-        `${cause instanceof Error ? cause.message : String(cause)}; nothing was withdrawn; ` +
+      `${intent.intent} intent for ${intent.branch} on ${intent.queue} could not be written to ${file}: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}; no request was recorded; ` +
         `make ${dirname(file)} writable to file the intent`,
       { cause },
     )
@@ -125,36 +160,75 @@ export function writeWithdrawIntent(
   return { file, alreadyStood: false }
 }
 
+export function writeWithdrawIntent(workdir: string, intent: WithdrawIntent): ReturnType<typeof writeQueueIntent> {
+  return writeQueueIntent(workdir, intent)
+}
+
+function validateQueueIntent(value: unknown, file: string): asserts value is StoredQueueIntent {
+  if (typeof value !== "object" || value === null) {
+    throw new Error(`queue intent ${file} is not an object; inspect it before retrying`)
+  }
+  const row = value as Record<string, unknown>
+  if (
+    (row.intent !== "withdraw" && row.intent !== "submit") ||
+    typeof row.queue !== "string" ||
+    row.queue.length === 0 ||
+    typeof row.branch !== "string" ||
+    row.branch.length === 0
+  ) {
+    throw new Error(`queue intent ${file} is missing intent/queue/branch; inspect it before retrying`)
+  }
+  if (!Number.isInteger(row.uid) || typeof row.at !== "string") {
+    throw new Error(`queue intent ${file} is missing uid/at; inspect it before retrying`)
+  }
+  if (row.intent === "withdraw") {
+    if (typeof row.requester !== "string") {
+      throw new Error(`withdraw intent ${file} is missing requester; inspect it before retrying`)
+    }
+  } else {
+    if (typeof row.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row.head)) {
+      throw new Error(`submit intent ${file} needs a full commit SHA; inspect it before retrying`)
+    }
+    if (typeof row.authorPath !== "string" || !isAbsolute(row.authorPath)) {
+      throw new Error(`submit intent ${file} needs an absolute local author path; inspect it before retrying`)
+    }
+    if (
+      typeof row.submitter !== "string" ||
+      row.submitter.trim().length === 0 ||
+      (row.issue !== undefined && typeof row.issue !== "string") ||
+      (row.review !== undefined && typeof row.review !== "string")
+    ) {
+      throw new Error(`submit intent ${file} has invalid submitter/issue/review; inspect it before retrying`)
+    }
+  }
+}
+
 /** Read one intent file. A malformed file is refused loudly; an absent one is `undefined`. */
-export function readWithdrawIntent(file: string): StoredWithdrawIntent | undefined {
+export function readQueueIntent(file: string): StoredQueueIntent | undefined {
   let text: string
   try {
     text = readFileSync(file, "utf8")
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined
-    throw new Error(`withdraw intent ${file} could not be read: ${String(cause)}`, { cause })
+    throw new Error(`queue intent ${file} could not be read: ${String(cause)}`, { cause })
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
   } catch (cause) {
-    throw new Error(`withdraw intent ${file} is not JSON: ${String(cause)}; inspect it before retrying`, { cause })
+    throw new Error(`queue intent ${file} is not JSON: ${String(cause)}; inspect it before retrying`, { cause })
   }
-  if (typeof parsed !== "object" || parsed === null) {
-    throw new Error(`withdraw intent ${file} is not an object; inspect it before retrying`)
-  }
-  const row = parsed as Record<string, unknown>
-  if (row.intent !== "withdraw" || typeof row.queue !== "string" || typeof row.branch !== "string") {
-    throw new Error(`withdraw intent ${file} is missing intent/queue/branch; inspect it before retrying`)
-  }
-  if (typeof row.requester !== "string" || typeof row.uid !== "number" || typeof row.at !== "string") {
-    throw new Error(`withdraw intent ${file} is missing requester/uid/at; inspect it before retrying`)
-  }
-  return row as StoredWithdrawIntent
+  validateQueueIntent(parsed, file)
+  return parsed
+}
+
+export function readWithdrawIntent(file: string): StoredWithdrawIntent | undefined {
+  const intent = readQueueIntent(file)
+  return intent?.intent === "withdraw" ? intent : undefined
 }
 
 /** Every standing intent, in a stable order, ignoring the consumer's own `.processing` staging. */
-export function listWithdrawIntents(workdir: string): readonly string[] {
+export function listQueueIntents(workdir: string): readonly string[] {
   const directory = withdrawIntentDirectory(workdir)
   let names: string[]
   try {
@@ -167,6 +241,10 @@ export function listWithdrawIntents(workdir: string): readonly string[] {
     .filter((name) => name.endsWith(".json"))
     .sort()
     .map((name) => join(directory, name))
+}
+
+export function listWithdrawIntents(workdir: string): readonly string[] {
+  return listQueueIntents(workdir).filter((file) => readQueueIntent(file)?.intent === "withdraw")
 }
 
 /** The standing intent for one branch, if any: the round's check before it publishes that merge. */
@@ -226,7 +304,7 @@ export function supersededWithdrawals(
  * withdraw the same branch and a crash mid-withdraw leaves the file in a named
  * place. Returns the staged path.
  */
-export function stageWithdrawIntent(file: string): string {
+export function stageQueueIntent(file: string): string {
   const staged = join(dirname(file), ".processing", basename(file))
   try {
     mkdirSync(dirname(staged), { recursive: true, mode: 0o700 })
@@ -238,7 +316,7 @@ export function stageWithdrawIntent(file: string): string {
 }
 
 /** Every intent a dead round left staged, in a stable order: nothing stages silently. */
-export function listStagedWithdrawIntents(workdir: string): readonly string[] {
+export function listStagedQueueIntents(workdir: string): readonly string[] {
   const directory = join(withdrawIntentDirectory(workdir), ".processing")
   let names: string[]
   try {
@@ -254,7 +332,7 @@ export function listStagedWithdrawIntents(workdir: string): readonly string[] {
 }
 
 /** Move a staged intent back to its own name; false when a newer intent already occupies the slot. */
-export function unstageWithdrawIntent(staged: string, file: string): boolean {
+export function unstageQueueIntent(staged: string, file: string): boolean {
   try {
     linkSync(staged, file)
   } catch (cause) {
@@ -271,11 +349,11 @@ export function unstageWithdrawIntent(staged: string, file: string): boolean {
  * silent drop is exactly what the ruling forbids. The settled file lives under
  * `.settled/` so it is never consumed again.
  */
-export function settleWithdrawIntent(staged: string, outcome: WithdrawOutcome): string {
+export function settleQueueIntent(staged: string, outcome: WithdrawOutcome | SubmitOutcome): string {
   const settled = join(dirname(dirname(staged)), ".settled", basename(staged))
   try {
     mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
-    const intent = readWithdrawIntent(staged)
+    const intent = readQueueIntent(staged)
     if (intent === undefined) throw new Error(`staged intent ${staged} disappeared before it could be settled`)
     atomicWriteFileSync(settled, `${JSON.stringify({ ...intent, outcome }, null, 2)}\n`)
     unlinkSync(staged)
@@ -283,4 +361,15 @@ export function settleWithdrawIntent(staged: string, outcome: WithdrawOutcome): 
     throw new Error(`withdraw intent ${staged} could not be settled at ${settled}: ${String(cause)}`, { cause })
   }
   return settled
+}
+
+// Existing withdrawal callers keep their API; both kinds use the same file lifecycle.
+export {
+  stageQueueIntent as stageWithdrawIntent,
+  unstageQueueIntent as unstageWithdrawIntent,
+  settleQueueIntent as settleWithdrawIntent,
+}
+
+export function listStagedWithdrawIntents(workdir: string): readonly string[] {
+  return listStagedQueueIntents(workdir).filter((file) => readQueueIntent(file)?.intent === "withdraw")
 }

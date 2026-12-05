@@ -7,11 +7,17 @@
  * @testonly none
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
+  listQueueIntents,
+  readQueueIntent,
+  settleQueueIntent,
+  stageQueueIntent,
+  unstageQueueIntent,
+  writeQueueIntent,
   listStagedWithdrawIntents,
   listWithdrawIntents,
   pendingWithdrawBranches,
@@ -25,6 +31,7 @@ import {
   withdrawIntentFor,
   writeWithdrawIntent,
   type WithdrawIntent,
+  type SubmitIntent,
 } from "../src/withdraw-intents.ts"
 
 const roots: string[] = []
@@ -53,6 +60,75 @@ function intent(overrides: Partial<WithdrawIntent> = {}): WithdrawIntent {
 }
 
 describe("withdraw intents", () => {
+  /** @failure Local submissions must share recovery and archive with withdrawals without cancelling the branch.
+   * @level l2 @consumer queue intake; the old withdrawal-only tests cannot exercise mixed kinds.
+   */
+  it("keeps submit and withdraw separate through the shared request lifecycle", () => {
+    const dir = workdir()
+    const submit: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      branch: "task/40878",
+      head: "a".repeat(40),
+      authorPath: "/author/checkout",
+      submitter: "@dev/2",
+      issue: "40878",
+      uid: 3001,
+      at: "2026-12-05T12:00:00.000Z",
+    }
+    const first = writeQueueIntent(dir, submit)
+    expect(writeQueueIntent(dir, { ...submit, at: "2026-12-05T12:01:00.000Z" })).toEqual({
+      file: first.file,
+      alreadyStood: true,
+    })
+    expect(() => writeQueueIntent(dir, { ...submit, head: "b".repeat(40) })).toThrow(/already stands/)
+    expect(() => writeQueueIntent(dir, { ...submit, authorPath: "/other/checkout" })).toThrow(/already stands/)
+    expect(pendingWithdrawBranches(dir, "main").size).toBe(0)
+    expect(withdrawIntentFor(dir, "main", submit.branch)).toBeUndefined()
+    const withdrawal = writeWithdrawIntent(dir, intent({ branch: submit.branch }))
+    expect(new Set(listQueueIntents(dir))).toEqual(new Set([first.file, withdrawal.file]))
+    expect(listWithdrawIntents(dir)).toEqual([withdrawal.file])
+    const staged = stageQueueIntent(first.file)
+    expect(readQueueIntent(staged)).toEqual(submit)
+    expect(unstageQueueIntent(staged, first.file)).toBe(true)
+    const settled = settleQueueIntent(stageQueueIntent(first.file), {
+      kind: "submitted",
+      head: submit.head,
+      at: "2026-12-05T12:02:00.000Z",
+    })
+    expect(readQueueIntent(settled)).toMatchObject({
+      intent: "submit",
+      outcome: { kind: "submitted", head: submit.head },
+    })
+    expect(listQueueIntents(dir)).toEqual([withdrawal.file])
+    expect(supersededWithdrawals(dir, "main").size).toBe(0)
+  })
+
+  /** @failure A malformed local submission must be named, never treated as an absent or valid request.
+   * @level l2 @consumer queue intake reading files written by a different process
+   */
+  it("refuses a short SHA or non-local author path before writing and when reading", () => {
+    const dir = workdir()
+    const submit: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      branch: "task/40878",
+      head: "abc123",
+      authorPath: "/author/checkout",
+      submitter: "@dev/2",
+      uid: 3001,
+      at: "2026-12-05T12:00:00.000Z",
+    }
+    expect(() => writeQueueIntent(dir, submit)).toThrow(/full.*SHA/)
+    expect(() =>
+      writeQueueIntent(dir, { ...submit, head: "a".repeat(40), authorPath: "https://example.com/repo" }),
+    ).toThrow(/absolute.*path/)
+    expect(listQueueIntents(dir)).toEqual([])
+    const file = join(dir, "bad-request.json")
+    writeFileSync(file, JSON.stringify(submit))
+    expect(() => readQueueIntent(file)).toThrow(/bad-request.json.*full.*SHA/)
+  })
+
   it("files an intent, matches a re-file, and refuses a different head by name", () => {
     const dir = workdir()
     const first = writeWithdrawIntent(dir, intent())
