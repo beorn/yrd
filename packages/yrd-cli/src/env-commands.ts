@@ -18,7 +18,8 @@
  */
 
 import { shellQuote } from "git-super/shell-command"
-import { superStatus } from "git-super/status"
+import { statusWithGit } from "git-super/status"
+import { authorGitProcess } from "./author-git-process.ts"
 import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
 import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -39,6 +40,7 @@ import {
   readConfig,
   readRemoteCommit,
   readRemoteCommits,
+  preflightQueueGitConfig,
   isAncestor,
   reconstructibleFromMain,
   refAt,
@@ -50,6 +52,7 @@ import {
   SetupFailed,
   worktreeWithoutSubmodules,
   type Git,
+  type GitAuthCure,
   type SameIssue,
   type GitRunner,
   type ReconstructedCommit,
@@ -68,6 +71,7 @@ import {
   assertNoPrivateStore,
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
+  createGit,
   PrivateStoreRefusalError,
   type PrivateStoreRefusal,
 } from "git-super/worktree"
@@ -1854,8 +1858,13 @@ async function inspectEnvironmentCloseState(
   detached: boolean,
   /** 34787: an owner's close (no automatic component-custody proof requested) retains instead of refusing. */
   retainComponents: boolean,
+  env: NodeJS.ProcessEnv,
 ): Promise<EnvironmentCloseState> {
-  const status = superStatus({ repo: path })
+  const status = await statusWithGit(
+    { repo: path },
+    createGit(adaptProcessGit(process, { env }), gitTransportEnvironment(env), 30_000),
+    30_000,
+  )
   const dirty: string[] = []
   let rootAheadContent = 0
   const unbornComponents: { path: string; reason: string }[] = []
@@ -1867,7 +1876,7 @@ async function inspectEnvironmentCloseState(
   const repoByPath = new Map<string, (typeof status.consultedRepositories)[number]>()
   for (const repo of status.consultedRepositories) {
     repoByPath.set(repo.path, repo)
-    const repoGit = repo.path === "." ? treeGit : gitIn(repo.root, process, selection)
+    const repoGit = repo.path === "." ? treeGit : gitIn(repo.root, process, selection, { env })
     const ownStatus = (
       await repoGit(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"])
     ).trim()
@@ -1911,7 +1920,7 @@ async function inspectEnvironmentCloseState(
     if (repo === undefined || repo.path === "." || !isSubmoduleClean(repoPath)) {
       return { clean: false }
     }
-    const subGit = gitIn(repo.root, process, selection)
+    const subGit = gitIn(repo.root, process, selection, { env })
     const remoteMain = await refAt(subGit, "refs/remotes/origin/main")
     if (remoteMain === undefined) {
       return { clean: true, discardable: false, reason: "refs/remotes/origin/main is absent", subGit, root: repo.root }
@@ -1957,7 +1966,8 @@ async function inspectEnvironmentCloseState(
         (candidate) =>
           candidate.path !== "." && candidate.path !== repo.path && repo.path.startsWith(`${candidate.path}/`),
       ) ?? status.consultedRepositories.find((candidate) => candidate.path === ".")
-    const parentGit = parent === undefined || parent.path === "." ? treeGit : gitIn(parent.root, process, selection)
+    const parentGit =
+      parent === undefined || parent.path === "." ? treeGit : gitIn(parent.root, process, selection, { env })
     const relInParent =
       parent === undefined || parent.path === "." ? repo.path : repo.path.slice(parent.path.length + 1)
     let headPin: string | undefined
@@ -1968,7 +1978,7 @@ async function inspectEnvironmentCloseState(
       headPin = undefined
     }
     if (headPin === undefined) continue
-    const subGit = gitIn(repo.root, process, selection)
+    const subGit = gitIn(repo.root, process, selection, { env })
     const subHead = (await subGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
     if (subHead === headPin) continue
     // 34787 (@cto 34787-component-retention-ruling): on an owner's close a clean component moved past its gitlink is
@@ -2083,7 +2093,7 @@ async function inspectEnvironmentCloseState(
                 allAdmissibleGitlinks = false
                 continue
               }
-              const componentGit = gitIn(repo.root, process, selection)
+              const componentGit = gitIn(repo.root, process, selection, { env })
               const componentHead = (await componentGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
               const gitDir = componentHead === newOid ? await survivingStore(componentGit) : undefined
               if (gitDir !== undefined) {
@@ -2706,16 +2716,28 @@ export async function closeEnvironment(
 ): Promise<YrdCliExitCode> {
   if (context !== undefined) closeWorkRemaining(context.budget)
   const root = requireRepository(io)
-  await using owner = createProcess({ cwd: root })
+  const env: NodeJS.ProcessEnv = { ...(io.commandEnv ?? globalThis.process.env), GIT_NO_LAZY_FETCH: "1" }
+  await using owner = createProcess({ cwd: root, env })
+  let authRefusal: GitAuthCure | undefined
+  const reportGitAuthCure = (event: GitAuthCure): void => {
+    if (event.outcome === "refused") authRefusal ??= event
+    if (io.reportGitAuthCure !== undefined) io.reportGitAuthCure(event)
+    else {
+      io.stderr(
+        `queue-health: auth-config-${event.outcome} repo=${JSON.stringify(event.repo)} key=${event.key}${event.reason === undefined ? "" : ` reason=${event.reason}`}; value withheld\n`,
+      )
+    }
+  }
+  const authorProcess = authorGitProcess(owner, { cwd: root, env, reportGitAuthCure })
   // One owner, with its existing run capability forwarding the shared lifetime to every child.
   const process: Process =
     context === undefined
-      ? owner
+      ? authorProcess
       : {
-          ...owner,
+          ...authorProcess,
           run: (request) => {
             const remaining = closeWorkRemaining(context.budget)
-            return owner.run({
+            return authorProcess.run({
               ...request,
               signal:
                 request.signal === undefined
@@ -2725,8 +2747,8 @@ export async function closeEnvironment(
             })
           },
         }
-  const selection = await resolveGitSelection(root, { process })
-  const git = gitIn(root, process, selection)
+  const selection = await resolveGitSelection(root, { process, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = io.workdir ?? resolve(root, await workdirOf(git, { cwd: root, env: io.commandEnv }))
   const roots = [baysRootOf(root), legacyBaysRoot(root), join(workdir, "environments")]
   // 28991: a relative `--retain` — a mistyped flag like `--retain --json` is the
@@ -2740,7 +2762,7 @@ export async function closeEnvironment(
     )
   }
   const { path, registered } = await resolveEnvironmentOperand(operand, io, git, root, roots, "close")
-  const treeGit = gitIn(path, process, selection)
+  const treeGit = git.at(path)
   if (registered.locked !== undefined) {
     const lockPath = join((await treeGit(["rev-parse", "--absolute-git-dir"])).trim(), "locked")
     throw new Error(
@@ -2839,7 +2861,15 @@ export async function closeEnvironment(
   // 34787: the automatic sweep and a queued delivery ending ask for component custody proof at removal (21122) and keep
   // the refusal; an owner's close retains a clean component instead.
   const retainComponents = options.componentCustody === undefined
-  let closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents)
+  let closeState = await inspectEnvironmentCloseState(
+    path,
+    treeGit,
+    process,
+    selection,
+    detached,
+    retainComponents,
+    env,
+  )
   // 34787 (@cto 34787-component-retention-ruling correction 3): what this retention is for, recorded opaquely in
   // git-super's manifest before git deletes the opening record with the worktree, read here while the
   // environment certainly exists (before any concurrent-removal checkpoint). The actor is the caller as yrd
@@ -2853,7 +2883,7 @@ export async function closeEnvironment(
   if (opening.status === "recorded") {
     try {
       const bay = opening.record.bay ?? basename(path)
-      const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
+      const gitAt: GitAt = (cwd) => git.at(cwd)
       const owner = custodyOwner(
         (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
       )
@@ -2875,7 +2905,7 @@ export async function closeEnvironment(
   const retireOpenedCustody = async (): Promise<void> => {
     if (openedCustody.length === 0) return
     // After removal the environment's own path is gone: every command here runs from the surviving root.
-    const survivors: GitAt = (cwd) => gitIn(cwd, process, selection)
+    const survivors: GitAt = (cwd) => git.at(cwd)
     try {
       const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: openedCustody })
       for (const entry of outcomes) {
@@ -2953,7 +2983,7 @@ export async function closeEnvironment(
       const owner = entry.path === "" ? root : join(path, entry.path)
       let remote: string
       try {
-        remote = (await gitIn(owner, process, selection)(["remote", "get-url", "--push", "origin"])).trim()
+        remote = (await git.at(owner)(["remote", "get-url", "--push", "origin"])).trim()
       } catch (error) {
         throw new Error(
           `environment ${path} preservation ${phase} wrote ${entry.ref} but cannot capture ${owner} origin push URL; completed custody refs: ${preservedRefs.join(", ")}; environment kept: ${String(error)}`,
@@ -3192,7 +3222,7 @@ export async function closeEnvironment(
         `environment teardown ${result.result} in preserved environment ${path}; completed custody refs: ${preservedRefs.length === 0 ? "none" : preservedRefs.join(", ")}: exit ${String(result.exit)}${result.why === undefined ? "" : ` (${result.why})`}\ncommand: ${config.teardown}\n${output}\nlog ${result.log}`,
       )
     }
-    closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents)
+    closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents, env)
     if (options.preserve !== true) {
       await requireCleanState(closeState, path, detached, dropped)
     } else {
@@ -3220,7 +3250,7 @@ export async function closeEnvironment(
   if (subject !== undefined && subject !== "") {
     await retirePreviewSubject({
       git,
-      gitIn: (cwd) => gitIn(cwd, process, selection),
+      gitIn: (cwd) => git.at(cwd),
       leftover: (why) => io.stderr(`yrd: env close left a preview anchor; the next submit sweeps it: ${why}\n`),
       subject,
     })
@@ -3253,12 +3283,13 @@ export async function closeEnvironment(
     // A child may have no primary checkout; its environment store still owns
     // the fetched objects until git-super transfers or retains that store.
     const owner = entry.path === "" ? root : join(path, entry.path)
-    const ownerGit = gitIn(owner, process, selection)
+    const ownerGit = git.at(owner)
     const ref = entry.ref.startsWith("refs/heads/") ? entry.ref : `refs/heads/${entry.ref}`
     const local = await refAt(ownerGit, ref)
     if (local === undefined || !(await isAncestor(ownerGit, entry.sha, local))) {
       throw new Error(`environment ${path} kept: ${owner} ${ref} no longer contains preserved ${entry.sha} locally`)
     }
+    await preflightQueueGitConfig(owner, env, io.reportGitAuthCure, "author")
     const remote = (await readRemoteCommits(ownerGit, entry.remote, [ref])).get(ref)
     if (remote === undefined || !(await isAncestor(ownerGit, entry.sha, remote))) {
       throw new Error(
@@ -3279,6 +3310,7 @@ export async function closeEnvironment(
     options.noRehome === true ||
     options.preserve === true ||
     options.componentCustody !== undefined ||
+    env.YRD_GITHUB_CREDENTIAL_HELPER !== undefined ||
     context !== undefined
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
@@ -3287,7 +3319,7 @@ export async function closeEnvironment(
     const alignedGitlinks: AdmissibleGitlink[] = []
     const restoreAlignedGitlinks = async (): Promise<void> => {
       for (const entry of [...alignedGitlinks].reverse()) {
-        const subGit = gitIn(entry.root, process, selection)
+        const subGit = git.at(entry.root)
         if (entry.previousBranch !== undefined) {
           await subGit(["checkout", "--quiet", entry.previousBranch])
         } else {
@@ -3298,7 +3330,7 @@ export async function closeEnvironment(
     }
     if (preservedRefs.length === 0) {
       for (const entry of closeState.admissibleGitlinks) {
-        const subGit = gitIn(entry.root, process, selection)
+        const subGit = git.at(entry.root)
         if ((await refAt(subGit, entry.headPin)) !== undefined) {
           await subGit(["checkout", "--quiet", "--detach", entry.headPin])
           alignedGitlinks.push(entry)
@@ -3306,15 +3338,16 @@ export async function closeEnvironment(
       }
     }
     try {
-      if (context !== undefined) {
-        closeWorkRemaining(context.budget)
+      if (context !== undefined || env.YRD_GITHUB_CREDENTIAL_HELPER !== undefined) {
+        if (context !== undefined) closeWorkRemaining(context.budget)
         let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({
           repo: root,
-          gitProcess: adaptProcessGit(process),
-          env: gitTransportEnvironment(io.commandEnv ?? globalThis.process.env),
-          signal: context.budget.signal,
-          remainingMs: () => context.budget.remainingMs(),
+          gitProcess: adaptProcessGit(process, { env }),
+          env: gitTransportEnvironment(env),
+          ...(context === undefined
+            ? {}
+            : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
           report: (line) => io.stderr(line),
         })
         const outcome = await native.remove(path, {
@@ -3329,6 +3362,14 @@ export async function closeEnvironment(
           ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
           preserved: preservedRefs,
           beforeRemove: async (target) => {
+            // A refused refresh may become an unknown publication verdict inside
+            // GitSuper. Retaining a copy does not authorize this caller's close.
+            if (authRefusal !== undefined) {
+              throw new Error(
+                `environment ${target.path} preserved: auth-config-refused repo=${JSON.stringify(authRefusal.repo)} key=${authRefusal.key}; value withheld`,
+              )
+            }
+            if (context === undefined) return
             closeWorkRemaining(context.budget)
             await context.beforeRemove?.(
               {
@@ -3538,7 +3579,7 @@ export async function closeEnvironment(
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
   await retireOpenedCustody()
-  await sweepCustodyRegistry((cwd) => gitIn(cwd, process, selection), root, io, `environment ${path}`)
+  await sweepCustodyRegistry((cwd) => git.at(cwd), root, io, `environment ${path}`)
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded
