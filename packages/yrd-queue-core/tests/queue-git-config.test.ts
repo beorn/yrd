@@ -6,16 +6,17 @@
  * Existing adapter tests reset command-scoped config but never cure repository config.
  */
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, expect, it } from "vitest"
+import { safeRemoveSync } from "removely"
 import { gitTransportEnvironment } from "@yrd/process"
 import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "../src/remote.ts"
 
 const roots: string[] = []
 afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true })
+  for (const root of roots) safeRemoveSync(root, { within: tmpdir(), allowMissing: true })
 })
 const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" }
 function fixture() {

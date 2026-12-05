@@ -23,6 +23,7 @@ import { join } from "node:path"
 import { spawnSync } from "node:child_process"
 import { shellQuote } from "git-super/shell-command"
 import { afterAll, describe, expect, it } from "vitest"
+import { safeRemoveSync } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
@@ -228,7 +229,7 @@ it.each(["present", "missing", "drifted"] as const)(
     }
     if (source === "missing") {
       // Remove only the fixture's source checkout; its objects remain elsewhere but are not the requested source.
-      rmSync(authorChild, { recursive: true })
+      safeRemoveSync(authorChild, { within: w.root })
     } else if (source === "drifted") {
       await child(["checkout", "--quiet", "--detach", component.old])
     }
