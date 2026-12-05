@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { composeGitlinkCarrier, type GitlinkCarrierPin } from "git-super/gitlink-carrier"
 import { createLocalGitProcess } from "git-super/process"
+import { gitTransportEnvironment } from "@yrd/process"
 import type { Target } from "./config.ts"
 import {
   createEventStore,
@@ -193,7 +194,7 @@ export async function preparePinCarrier(
     base: targetHead,
     pins: carrierPins,
     message,
-    git: createLocalGitProcess(env),
+    git: createLocalGitProcess(gitTransportEnvironment(env)),
   })
   return { branch, head: carrier.commit, targetHead }
 }

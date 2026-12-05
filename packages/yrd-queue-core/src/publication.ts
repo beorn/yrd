@@ -1,5 +1,5 @@
 /** Child-first publication of a checked merge, shared by legacy and event markers. */
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { createLocalGitProcess } from "git-super/process"
 import { readFrozenPushIntent, type FrozenPushIntent } from "git-super/push-intent"
 import { gitlinkRows, isAncestor, readRemoteCommit, runnerFor, type Git, type GitInvocationOptions } from "./git.ts"
@@ -222,7 +222,7 @@ async function readFrozenPublicationPlan(
   options: Readonly<{ git: Git; cwd: string; candidate: string; env?: NodeJS.ProcessEnv }>,
 ): Promise<Readonly<{ disagreement?: string; expected: readonly ExpectedChildRef[] }>> {
   const intent = await readFrozenPushIntent(
-    createLocalGitProcess(options.env ?? globalThis.process.env),
+    createLocalGitProcess(gitTransportEnvironment(options.env ?? globalThis.process.env)),
     options.cwd,
     options.candidate,
   )

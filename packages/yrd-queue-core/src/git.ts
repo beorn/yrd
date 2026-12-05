@@ -24,6 +24,7 @@ import {
   createProcess,
   adaptProcessGit,
   gitCaptureOptions,
+  gitTransportEnvironment,
   resolveExecutable,
   type Process,
   type ProcessRequest,
@@ -860,7 +861,9 @@ export function gitEnvironment(
   author?: GitInvocationOptions["author"],
 ): NodeJS.ProcessEnv {
   const env = Object.fromEntries(
-    Object.entries(source).filter(([key, value]) => value !== undefined && !ROUTING_VARIABLES.has(key)),
+    Object.entries(gitTransportEnvironment(source)).filter(
+      ([key, value]) => value !== undefined && !ROUTING_VARIABLES.has(key),
+    ),
   )
   const declared = Number(env.GIT_CONFIG_COUNT ?? "0")
   const count = Number.isInteger(declared) && declared >= 0 ? declared : 0

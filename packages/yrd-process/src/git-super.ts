@@ -17,14 +17,83 @@ export function cleanGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEn
   )
 }
 
-function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
-  return {
-    ...cleanGitEnvironment(source),
-    ...overlay,
-    GIT_TERMINAL_PROMPT: "0",
-    LC_ALL: "C",
-    TZ: "UTC",
+/**
+ * A queue launcher may select one standard Git credential helper. Its command
+ * owns exact-repository credential dispatch; Yrd never reads or stores tokens.
+ * Rebuild this policy at every Git boundary, after ambient configuration was
+ * removed. Passing arbitrary GIT_CONFIG_* through the scrubber would also keep
+ * an operator helper or header the queue did not select.
+ */
+export function gitTransportEnvironment(
+  source: NodeJS.ProcessEnv,
+  helper: string | undefined = source.YRD_GITHUB_CREDENTIAL_HELPER,
+): NodeJS.ProcessEnv {
+  if (helper === undefined) return source
+  if (helper.trim() === "" || /[\r\n\0]/u.test(helper)) {
+    throw new Error("yrd: YRD_GITHUB_CREDENTIAL_HELPER must name one non-empty, single-line Git credential helper")
   }
+  const env = Object.fromEntries(
+    Object.entries(source).filter(
+      ([key, value]) =>
+        value !== undefined &&
+        !/^(?:GIT_|GH_|GITHUB_)/u.test(key) &&
+        !["SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"].includes(key),
+    ),
+  )
+  const config = [
+    ["credential.helper", ""],
+    ["credential.helper", helper],
+    ["credential.useHttpPath", "true"],
+    ["url.https://github.com/.insteadOf", "git@github.com:"],
+    ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
+    ["protocol.ssh.allow", "never"],
+    ["http.extraHeader", ""],
+  ] as const
+  return {
+    ...env,
+    YRD_GITHUB_CREDENTIAL_HELPER: helper,
+    GIT_SSH_COMMAND: "false",
+    GIT_ASKPASS: "false",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_COUNT: String(config.length),
+    ...Object.fromEntries(
+      config.flatMap(([key, value], index) => [
+        [`GIT_CONFIG_KEY_${index}`, key],
+        [`GIT_CONFIG_VALUE_${index}`, value],
+      ]),
+    ),
+  }
+}
+
+function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  const env = gitTransportEnvironment(
+    {
+      ...cleanGitEnvironment(source),
+      ...overlay,
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
+      TZ: "UTC",
+    },
+    source.YRD_GITHUB_CREDENTIAL_HELPER,
+  )
+  // GitSuper supplies these for its selected private index/object store and
+  // bounded, read-only proofs. They are explicit call context, never ambient
+  // repository pointers or credential settings.
+  if (source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined) {
+    for (const key of [
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "GIT_NO_LAZY_FETCH",
+      "GIT_NO_REPLACE_OBJECTS",
+      "GIT_OPTIONAL_LOCKS",
+    ]) {
+      if (overlay?.[key] !== undefined) env[key] = overlay[key]
+    }
+  }
+  return env
 }
 
 /** Complete index and tree reads used to materialize or retire worktree pins. */

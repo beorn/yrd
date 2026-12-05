@@ -125,3 +125,22 @@ $ yrd queue archive --queue main --min-age 30 --state merged --limit 200 --json
 ## Repository hooks
 
 The queue's own Git operations never run repository hooks; put checks in `.yrd.yml`. The reason is in [development.md](development.md#why-the-queue-skips-repository-hooks).
+
+## GitHub queue credentials
+
+A queue launcher can set `YRD_GITHUB_CREDENTIAL_HELPER` to one standard Git
+credential-helper command. The helper receives Git's operation and credential
+request, including the exact repository path (`credential.useHttpPath=true`).
+The helper owns credential acquisition and repository scope. Yrd reads no token
+or key and writes no credential file.
+
+When this setting is present, Yrd rebuilds its Git environment from a fixed
+transport policy. It removes inherited Git configuration, GitHub token variables
+and SSH agent access, resets credential helpers and HTTP authorization headers,
+disables prompts and SSH, and rewrites GitHub SSH URLs to HTTPS. An unavailable
+helper fails the Git operation; there is no inherited credential fallback.
+An empty or multiline helper setting is refused before spawning Git.
+
+Without this setting, Yrd retains its ordinary configured Git transport. The
+launcher must set it on a queue that requires this credential boundary. Checks
+and submitted changes do not choose the queue's helper.

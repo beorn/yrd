@@ -7,12 +7,13 @@
  */
 import { describe, expect, test } from "vitest"
 import { execFileSync } from "node:child_process"
-import { realpathSync } from "node:fs"
+import { existsSync, realpathSync, readFileSync } from "node:fs"
 import { mkdtemp, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createLogger } from "loggily"
 import { safeRemoveSync } from "removely"
+import { shellQuote } from "git-super/shell-command"
 import { adaptProcessGit } from "../src/git-super.ts"
 import { createProcess } from "../src/index.ts"
 
@@ -59,34 +60,182 @@ describe("adaptProcessGit", () => {
     expect(limits).toEqual([...fullReads.map(() => 128 * 1024 * 1024), ...otherReads.map(() => undefined)])
   })
 
-  test("scrubs the caller's Git routing variables and keeps the rest", async () => {
-    const asyncRequests: unknown[] = []
-    const git = adaptProcessGit(
-      {
-        async run(request) {
-          asyncRequests.push(request)
-          return { exitCode: 0, signal: null, stdout: "async\n", stderr: "", durationMs: 1, timedOut: false }
+  test.each(["run", "stream"] as const)(
+    "%s preserves explicit transport policy while scrubbing repository routing",
+    async (mode) => {
+      const asyncRequests: unknown[] = []
+      const transport = {
+        GIT_SSH_COMMAND: "false",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: "",
+        GIT_CONFIG_KEY_1: "credential.helper",
+        GIT_CONFIG_VALUE_1: "!queue-test-helper",
+      }
+      const git = adaptProcessGit(
+        {
+          async run(request) {
+            asyncRequests.push(request)
+            return { exitCode: 0, signal: null, stdout: "async\n", stderr: "", durationMs: 1, timedOut: false }
+          },
         },
-      },
-      { env: { GIT_DIR: "/wrong", KEEP: "yes" }, timeoutMs: 321 },
-    )
+        {
+          env: {
+            GIT_DIR: "/wrong",
+            GIT_WORK_TREE: "/wrong",
+            KEEP: "yes",
+            YRD_GITHUB_CREDENTIAL_HELPER: "!queue-test-helper",
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "credential.helper",
+            GIT_CONFIG_VALUE_0: "!inherited-helper",
+            SSH_AUTH_SOCK: "/inherited/agent",
+            GH_TOKEN: "synthetic-inherited-token",
+          },
+          timeoutMs: 321,
+        },
+      )
 
-    await expect(git.run({ repo: "/repo", args: ["status"], env: { EXTRA: "async" } })).resolves.toMatchObject({
-      code: 0,
-      stdout: "async\n",
-    })
+      const request = {
+        repo: "/repo",
+        args: ["status"],
+        env: { EXTRA: "async", GIT_INDEX_FILE: "/owned/index", GIT_NO_LAZY_FETCH: "1" },
+      }
+      if (mode === "run") {
+        await expect(git.run(request)).resolves.toMatchObject({ code: 0, stdout: "async\n" })
+      } else {
+        if (git.stream === undefined) throw new Error("adaptProcessGit must provide streamed Git reads")
+        const stream = git.stream(request)
+        for await (const _line of stream.lines) {
+          /* drain before settlement */
+        }
+        expect(await stream.outcome).toMatchObject({ code: 0 })
+      }
 
-    expect(asyncRequests).toEqual([
-      expect.objectContaining({
-        argv: ["git", "-C", "/repo", "status"],
-        cwd: "/repo",
-        timeoutMs: 321,
-        env: expect.objectContaining({ KEEP: "yes", EXTRA: "async", GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", TZ: "UTC" }),
-      }),
-    ])
-    expect(asyncRequests).not.toEqual([
-      expect.objectContaining({ env: expect.objectContaining({ GIT_DIR: "/wrong" }) }),
-    ])
+      expect(asyncRequests).toEqual([
+        expect.objectContaining({
+          argv: ["git", "-C", "/repo", "status"],
+          cwd: "/repo",
+          timeoutMs: 321,
+          env: expect.objectContaining({
+            ...transport,
+            KEEP: "yes",
+            EXTRA: "async",
+            GIT_INDEX_FILE: "/owned/index",
+            GIT_NO_LAZY_FETCH: "1",
+            GIT_TERMINAL_PROMPT: "0",
+            LC_ALL: "C",
+            TZ: "UTC",
+          }),
+        }),
+      ])
+      expect(asyncRequests).not.toEqual([
+        expect.objectContaining({ env: expect.objectContaining({ GIT_DIR: "/wrong" }) }),
+      ])
+      for (const key of ["GIT_WORK_TREE", "SSH_AUTH_SOCK", "GH_TOKEN"]) {
+        expect(asyncRequests).not.toEqual([
+          expect.objectContaining({ env: expect.objectContaining({ [key]: expect.any(String) }) }),
+        ])
+      }
+    },
+  )
+
+  test("real Git uses only the declared helper and refuses without inherited auth when it fails", async () => {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), "yrd-credential-")))
+    const trap = join(root, "inherited-helper-ran")
+    const requests = join(root, "requests")
+    const helper = `!f() { test -z "$SSH_AUTH_SOCK$GH_TOKEN$GITHUB_TOKEN" || exit 97; cat >> ${shellQuote(requests)}; printf 'username=x-access-token\\npassword=queue-fixture\\n'; }; f`
+    const inherited = `!f() { touch ${shellQuote(trap)}; printf 'username=operator\\npassword=inherited-fixture\\n'; }; f`
+    const cli = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { stdio: "pipe" })
+    try {
+      cli("init", "--quiet")
+      cli("config", "credential.helper", inherited)
+      cli("config", "credential.https://github.com/beorn/root.git.helper", inherited)
+      cli("config", "core.sshCommand", `touch ${shellQuote(trap)}`)
+      cli(
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=fixture@invalid.test",
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "seed",
+      )
+      await writeFile(join(root, "global-config"), `[credential]\n\thelper = ${inherited}\n`)
+      const source = {
+        ...process.env,
+        HOME: root,
+        GIT_CONFIG_GLOBAL: join(root, "global-config"),
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: inherited,
+        SSH_AUTH_SOCK: "/synthetic/operator-agent",
+        GH_TOKEN: "synthetic-gh-token",
+        GITHUB_TOKEN: "synthetic-github-token",
+        YRD_GITHUB_CREDENTIAL_HELPER: helper,
+      }
+      await using child = createProcess({ inject: { log: silentLog } })
+      const request = {
+        repo: root,
+        args: ["credential", "fill"],
+        stdin: "protocol=https\nhost=github.com\npath=beorn/root.git\n\n",
+      }
+      const answered = await adaptProcessGit(child, { env: source }).run(request)
+      expect(answered.code).toBe(0)
+      expect(answered.stdout).toContain("password=queue-fixture\n")
+      expect(readFileSync(requests, "utf8")).toContain("path=beorn/root.git\n")
+      expect(existsSync(trap)).toBe(false)
+
+      const ssh = await adaptProcessGit(child, { env: source }).run({
+        repo: root,
+        args: ["ls-remote", "ssh://unreachable.invalid/repo"],
+      })
+      expect(ssh.code).not.toBe(0)
+      expect(ssh.stderr).toContain("transport 'ssh' not allowed")
+      expect(existsSync(trap)).toBe(false)
+
+      const refused = await adaptProcessGit(child, {
+        env: { ...source, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" },
+      }).run(request)
+      expect(refused.code).not.toBe(0)
+      expect(refused.stdout).not.toContain("password=")
+      expect(refused.stderr).toContain("terminal prompts disabled")
+      expect(existsSync(trap)).toBe(false)
+
+      // A credential query alone does not prove a push will fail before it can
+      // prompt. This loopback server challenges the real Git HTTP transport.
+      const server = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch: () =>
+          new Response("authentication required", {
+            status: 401,
+            headers: { "WWW-Authenticate": 'Basic realm="yrd-fixture"' },
+          }),
+      })
+      try {
+        for (const [command, diagnostic] of [
+          [join(root, "missing-helper"), "missing-helper"],
+          ["!printf 'quit=1\\n'; exit 1", "told us to quit"],
+        ]) {
+          const failedPush = await adaptProcessGit(child, {
+            env: { ...source, YRD_GITHUB_CREDENTIAL_HELPER: command },
+            timeoutMs: 5000,
+          }).run({
+            repo: root,
+            args: ["push", "--dry-run", `http://127.0.0.1:${server.port}/beorn/root.git`, "HEAD:refs/heads/test"],
+          })
+          expect(failedPush.code).not.toBe(0)
+          expect(failedPush.timedOut).not.toBe(true)
+          expect(failedPush.stderr).toContain(diagnostic)
+          expect(existsSync(trap)).toBe(false)
+        }
+      } finally {
+        await server.stop(true)
+      }
+    } finally {
+      safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
   })
 
   // 24669: past maxOutputBytes the capture keeps a head and a tail and lets the child exit 0, so the
