@@ -10,7 +10,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { changesRef, listQueueIntents, readQueueIntent } from "@yrd/queue-core"
+import { changesRef, listQueueIntents, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { afterAll, describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
@@ -20,6 +20,7 @@ import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { resolveQueueWorkdir } from "../src/queue-location.ts"
 
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
 })
@@ -92,7 +93,7 @@ describe("yrd submit refusal when the branch conflicts with the target (28928)",
 
     const requested = await yrd(w.work, "submit", "task/conflict", "--submitter", "@dev/luna1", "--json")
     expect(requested.exitCode, requested.report).toBe(0)
-    const receipt = JSON.parse(requested.stdout)
+    const receipt = JSON.parse(requested.stdout) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/conflict" })
     expect(
       await git(["ls-remote", "--refs", "origin", "refs/heads/task/conflict", changesRef("main", "task/conflict")]),

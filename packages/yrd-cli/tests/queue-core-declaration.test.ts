@@ -86,7 +86,7 @@ import type { LocalBranchProtectionResult, YrdCliIO } from "../src/types.ts"
 import type { WatchSource } from "../src/watch-pane.tsx"
 import { workdirOf } from "../src/workdir.ts"
 import { fillStatusStore } from "./support/status-store.ts"
-import type { CheckView, QueueConfig } from "@yrd/queue-core"
+import type { CheckView, QueueConfig, SubmitIntent } from "@yrd/queue-core"
 
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof import("node:fs")>()
@@ -96,6 +96,7 @@ vi.mock("node:fs", async (original) => {
 vi.mock("removely", async (original) => ({ ...(await original<typeof import("removely")>()) }))
 
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 type ShownCheckHistory = {
   published: { changes: { head: string; checksNote?: string; checks?: readonly CheckView[] }[] }
 }
@@ -2178,7 +2179,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["commit", "--quiet", "-m", "broken branch head"])
     const submitted = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", queueBranch, "--json"], submitted.io)).toBe(0)
-    const receipt = JSON.parse(submitted.stdout())
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: brokenBranch })
     expect(custodyWarning).not.toHaveBeenCalled()
     const run = capture(repo)
@@ -5849,7 +5850,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    const receipt = JSON.parse(submitted.stdout())
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/event-submit", head })
     expect((await readEventQueue(store, "main")).tip).toBe(created)
     expect(
@@ -5898,7 +5899,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       head,
       requested: true,
     })
-    const retriedReceipt = JSON.parse(retried.stdout())
+    const retriedReceipt = JSON.parse(retried.stdout()) as SubmitReceipt
     const consumedRetry = capture(repo)
     expect(await consumePausedSubmit(repo, consumedRetry.io), consumedRetry.stderr()).toBe(0)
     expect(
@@ -5953,7 +5954,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(0)
     const submitted = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io)).toBe(0)
-    const receipt = JSON.parse(submitted.stdout())
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/warn-only" })
     expect(submitted.stderr()).not.toContain(reason)
     const consumed = capture(repo)
@@ -6025,7 +6026,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
       requested.stderr(),
     ).toBe(0)
-    const receipt = JSON.parse(requested.stdout())
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch, head })
     const refused = capture(repo)
     expect(await consumePausedSubmit(repo, refused.io), refused.stderr()).toBe(0)
@@ -6094,7 +6095,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
       requested.stderr(),
     ).toBe(0)
-    const receipt = JSON.parse(requested.stdout())
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch, head })
     const refused = capture(repo)
     expect(await consumePausedSubmit(repo, refused.io), refused.stderr()).toBe(0)
@@ -6177,7 +6178,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       timeout: 30000,
     })
     expect(submitted.status, submitted.stderr).toBe(0)
-    const receipt = JSON.parse(submitted.stdout)
+    const receipt = JSON.parse(submitted.stdout) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/kept", head: ready.row.head, authorPath: author })
     expect(await git(["ls-remote", "--refs", "origin", changesRef("main", "task/kept")])).toBe("")
     const paused = capture(author)
@@ -6616,7 +6617,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
       requested.stderr(),
     ).toBe(0)
-    const receipt = JSON.parse(requested.stdout())
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/event-fenced" })
     const attempted = capture(repo)
     expect(
@@ -6974,7 +6975,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", `${destination}#main`, "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    const receipt = JSON.parse(submitted.stdout())
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/addressed", head })
     expect(await git(["remote", "get-url", "origin"])).toBe(`${origin}\n`)
     expect(await git(["ls-remote", "--refs", "origin", "refs/heads/task/addressed", "refs/yrd/main/*"])).toBe("")

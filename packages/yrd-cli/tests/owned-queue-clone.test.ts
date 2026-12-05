@@ -11,7 +11,7 @@ import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { listQueueIntents, readQueueIntent } from "@yrd/queue-core"
+import { listQueueIntents, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { ownedQueueClone, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
@@ -34,6 +34,7 @@ function offlineEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 }
 
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 afterEach(() => {
   vi.unstubAllEnvs()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -115,7 +116,7 @@ describe("local submit request (hh 40878)", () => {
       "--json",
     )
     expect(requested.exitCode, requested.stderr).toBe(0)
-    const receipt = JSON.parse(requested.stdout)
+    const receipt = JSON.parse(requested.stdout) as SubmitReceipt
     expect(receipt).toMatchObject({
       requested: true,
       queue: w.queue,

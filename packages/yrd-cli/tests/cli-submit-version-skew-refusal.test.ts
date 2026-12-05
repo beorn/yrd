@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { shellQuote } from "git-super/shell-command"
 import { openEvents } from "gitomic/events"
-import { changesRef, readQueueIntent } from "@yrd/queue-core"
+import { changesRef, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
@@ -22,6 +22,7 @@ import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
 })
@@ -126,7 +127,7 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
     )
     const requested = await yrd(w.work, ["submit", "task/future-skew", "--submitter", "fixture", "--json"], format)
     expect(requested.exitCode, requested.report).toBe(0)
-    const receipt = JSON.parse(requested.stdout)
+    const receipt = JSON.parse(requested.stdout) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/future-skew" })
     expect(format).not.toHaveBeenCalled()
     expect(
@@ -192,7 +193,7 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
     expect(preview.stdout).toContain("would request locally")
     const requested = await yrd(w.work, ["submit", "task/fence-skew", "--submitter", "fixture", "--json"])
     expect(requested.exitCode, requested.report).toBe(0)
-    const receipt = JSON.parse(requested.stdout)
+    const receipt = JSON.parse(requested.stdout) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: "task/fence-skew" })
     expect(
       await git(["ls-remote", "--refs", "origin", "refs/heads/task/fence-skew", changesRef("main", "task/fence-skew")]),

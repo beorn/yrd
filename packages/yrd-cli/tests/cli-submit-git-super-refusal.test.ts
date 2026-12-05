@@ -12,7 +12,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { changesRef, freshWorktree, readQueueIntent } from "@yrd/queue-core"
+import { changesRef, freshWorktree, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
@@ -20,6 +20,7 @@ import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
 })
@@ -119,7 +120,7 @@ describe("queue consumption refusal when git super worktree add fails (25979)", 
 
       const requested = await yrd(w.work, "submit", "task/fail-super", "--submitter", "@dev/8", "--json")
       expect(requested.exitCode, requested.report).toBe(0)
-      const receipt = JSON.parse(requested.stdout)
+      const receipt = JSON.parse(requested.stdout) as SubmitReceipt
       expect(receipt).toMatchObject({ requested: true, branch: "task/fail-super" })
       expect(
         await git([
