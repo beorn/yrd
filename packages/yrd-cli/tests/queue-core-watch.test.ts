@@ -2117,15 +2117,9 @@ describe("the drafts a watch reads (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other, undefined, undefined, {
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "grace",
-        GIT_AUTHOR_EMAIL: "grace@yrd.test",
-        GIT_COMMITTER_NAME: "grace",
-        GIT_COMMITTER_EMAIL: "grace@yrd.test",
-      },
-    })
+    // The caller DELIBERATELY authors as grace; yrd replaces every identity it merely inherited, so a
+    // person's clone passes `author` rather than putting GIT_AUTHOR_* in an env the runner would overwrite.
+    const elsewhere = gitIn(other, undefined, undefined, { author: { name: "grace", email: "grace@yrd.test" } })
     // A person's clone here. The queue authors its OWN commits as yrd and never inherits an ambient identity
     // (D14), so a step that stands in for a person names that person to the caller's Git.
     await elsewhere(["config", "user.email", "grace@yrd.test"])
@@ -2426,15 +2420,7 @@ describe("a draft fetch that fails under a plain watch (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other, undefined, undefined, {
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "grace",
-        GIT_AUTHOR_EMAIL: "grace@yrd.test",
-        GIT_COMMITTER_NAME: "grace",
-        GIT_COMMITTER_EMAIL: "grace@yrd.test",
-      },
-    })
+    const elsewhere = gitIn(other, undefined, undefined, { author: { name: "grace", email: "grace@yrd.test" } })
     await elsewhere(["config", "user.email", "grace@yrd.test"])
     await elsewhere(["config", "user.name", "grace"])
     const pushElsewhere = async (branch: string): Promise<string> => {
