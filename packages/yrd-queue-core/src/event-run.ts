@@ -1465,22 +1465,6 @@ export async function eventQueueRun(
       const branch = intent.branch
       if (only !== undefined && only !== branch) continue
       const ref = changesRef(queue, branch)
-      if (intent.head !== undefined) {
-        // A moved head is named, never guessed: the caller filed this at one head.
-        const seen = await readChange(branch, "withdrawIntentHead")
-        if (seen.commit !== intent.head) {
-          log.write({
-            kind: "observation",
-            subject: "withdraw-intent-held",
-            branch,
-            ref,
-            reason:
-              `the intent names head ${intent.head}, the queue reads ${seen.commit ?? "no submitted commit"}; ` +
-              `a moved head is named, never guessed`,
-          })
-          continue
-        }
-      }
       const staged = stageWithdrawIntent(file)
       const settle = (outcome: WithdrawOutcome): void => {
         settleWithdrawIntent(staged, outcome)
@@ -1493,6 +1477,21 @@ export async function eventQueueRun(
           ...(outcome.kind === "too-late" ? { mergedAs: outcome.mergedAs } : {}),
           ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
         })
+      }
+      if (intent.head !== undefined) {
+        // A NEW head is a NEW submission (@cto 9cab4601): the intent named one head, and
+        // leaving it standing would refuse the replacement every round — a wedge.
+        const seen = await readChange(branch, "withdrawIntentHead")
+        if (seen.commit !== intent.head) {
+          settle({
+            kind: "superseded",
+            intentHead: intent.head,
+            queueHead: seen.commit ?? "(no submitted commit)",
+            at: new Date().toISOString(),
+          })
+          changes.set(branch, seen)
+          continue
+        }
       }
       try {
         const taken = await withdraw(git, options.target.remote, {
@@ -1542,6 +1541,29 @@ export async function eventQueueRun(
       }
       changes.set(branch, await readChange(branch, "withdrawIntentStatus"))
     }
+  }
+
+  /**
+   * The one pre-landing gate (@cto 9cab4601): an intent standing against this branch stops
+   * the landing of a NEW head until the lifecycle settles it, and blocks the landing
+   * outright when the lifecycle could not complete.
+   */
+  const stopIfWithdrawn = async (
+    branch: string,
+    head: string,
+    subject: string,
+  ): Promise<QueueRunOutcome | undefined> => {
+    if (withdrawIntentFor(options.workdir, queue, branch) === undefined) return undefined
+    await settleWithdrawIntents(branch)
+    const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
+    changes.set(branch, after)
+    // An intent the lifecycle could not complete still blocks the merge: an unreachable
+    // remote must never be a reason to land the change the caller withdrew.
+    const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
+    log.write({ kind: "observation", subject, branch, head, status: after.status, stillStanding })
+    return after.status === "cancelled" || stillStanding
+      ? result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+      : undefined
   }
 
   // #38855: settle a change whose merging round died BEFORE this round picks
@@ -2223,24 +2245,8 @@ export async function eventQueueRun(
     }
     // @cto ad1865f6: the intent is read AGAIN here, immediately before this merge would be
     // published, so a change withdrawn while its checks ran is stopped instead of landing.
-    if (withdrawIntentFor(options.workdir, queue, branch) !== undefined) {
-      await settleWithdrawIntents(branch)
-      const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
-      changes.set(branch, after)
-      // An intent the lifecycle could not complete still blocks the merge: an unreachable
-      // remote must never be a reason to land the change the caller withdrew.
-      const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
-      log.write({
-        kind: "observation",
-        subject: "withdraw-intent-before-publish",
-        branch,
-        head,
-        status: after.status,
-        stillStanding,
-      })
-      if (after.status === "cancelled" || stillStanding)
-        return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
-    }
+    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-publish")
+    if (stopped !== undefined) return stopped
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
@@ -3740,22 +3746,8 @@ export async function eventQueueRun(
     const { branch, commit: head } = selectedChange
     // @cto ad1865f6: the intent is read before the merging marker is written, so a change
     // withdrawn while its checks ran is cancelled instead of being left mid-landing.
-    if (withdrawIntentFor(options.workdir, queue, branch) !== undefined) {
-      await settleWithdrawIntents(branch)
-      const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
-      changes.set(branch, after)
-      const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
-      log.write({
-        kind: "observation",
-        subject: "withdraw-intent-before-merge",
-        branch,
-        head,
-        status: after.status,
-        stillStanding,
-      })
-      if (after.status === "cancelled" || stillStanding)
-        return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
-    }
+    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-merge")
+    if (stopped !== undefined) return stopped
     let tip = checkedTip
     try {
       tip = await appendOwnedChange("mergingWrite", store, queue, branch, tip, {

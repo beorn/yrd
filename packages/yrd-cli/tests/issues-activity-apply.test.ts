@@ -24,7 +24,8 @@ const LINES: readonly IssuesActivityEvent[] = [
   event("@i/a/38002-two.md", "@dev/5", 900_000),
 ]
 
-const asMap = (state: ReturnType<typeof applyActivity>) => new Map([...state.latest].sort(([a], [b]) => a.localeCompare(b)))
+const asMap = (state: ReturnType<typeof applyActivity>) =>
+  new Map([...state.latest].sort(([a], [b]) => a.localeCompare(b)))
 
 describe("applyActivity: the activity window as a fold over journal lines (#38182)", () => {
   test("splitting the same lines at any boundary answers the same state as one fold", () => {
@@ -45,7 +46,11 @@ describe("applyActivity: the activity window as a fold over journal lines (#3818
   })
 
   test("a record exactly at the window edge is out, and a stale line never lowers what is held", () => {
-    const atEdge = applyActivity(EMPTY_ACTIVITY, [event("@i/a/38003-three.md", "@dev/6", OWNER_ACTIVITY_WINDOW_MS)], NOW)
+    const atEdge = applyActivity(
+      EMPTY_ACTIVITY,
+      [event("@i/a/38003-three.md", "@dev/6", OWNER_ACTIVITY_WINDOW_MS)],
+      NOW,
+    )
     expect(atEdge.latest.size).toBe(0)
     const held = applyActivity(EMPTY_ACTIVITY, [event("@i/a/38003-three.md", "@dev/6", 1_000)], NOW)
     const stale = applyActivity(held, [event("@i/a/38003-three.md", "@dev/6", 5_000)], NOW)

@@ -18,6 +18,7 @@ import {
   readWithdrawIntent,
   settleWithdrawIntent,
   stageWithdrawIntent,
+  supersededWithdrawals,
   unstageWithdrawIntent,
   WithdrawIntentConflictError,
   withdrawIntentFile,
@@ -124,5 +125,31 @@ describe("withdraw intents", () => {
     expect([...pendingWithdrawBranches(dir, "main")]).toEqual(["task/read-a"])
     expect([...pendingWithdrawBranches(dir, "release")]).toEqual(["task/read-b"])
     expect([...pendingWithdrawBranches(join(dir, "absent"), "main")]).toEqual([])
+  })
+
+  /** @failure @cto 9cab4601: a settled superseded intent left no trace on the new head, so the
+   *          author could not tell why their withdrawal did not apply to their resubmission.
+   * @level l2 @consumer the author who resubmitted a head after withdrawing the old one
+   */
+  it("names a settled supersede for the new head's branch, newest per branch", () => {
+    const dir = workdir()
+    const first = writeWithdrawIntent(dir, intent({ head: "a".repeat(40) }))
+    settleWithdrawIntent(stageWithdrawIntent(first.file), {
+      kind: "superseded",
+      intentHead: "a".repeat(40),
+      queueHead: "b".repeat(40),
+      at: "2026-12-04T23:00:00.000Z",
+    })
+    const second = writeWithdrawIntent(dir, intent())
+    settleWithdrawIntent(stageWithdrawIntent(second.file), {
+      kind: "superseded",
+      intentHead: "b".repeat(40),
+      queueHead: "c".repeat(40),
+      at: "2026-12-04T23:30:00.000Z",
+    })
+    expect([...supersededWithdrawals(dir, "main")]).toEqual([
+      ["task/40637-diagnostics", { intentHead: "b".repeat(40), queueHead: "c".repeat(40) }],
+    ])
+    expect(supersededWithdrawals(dir, "release").size).toBe(0)
   })
 })

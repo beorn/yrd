@@ -7214,6 +7214,47 @@ describe("withdraw intents", () => {
     expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-too-late"))).toBe(false)
   })
 
+  /** @failure @cto 9cab4601: an intent filed at an old head was left standing, refusing the author's
+   *          resubmitted head every round — a wedge with only a journal line to explain it.
+   * @level l1 @consumer the author who resubmitted a head after asking for a withdrawal
+   */
+  it("settles an intent as superseded so the author's resubmitted head can land", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const first = await submitCommit(w, "task/intent-superseded", "one.txt")
+    fileWithdrawIntent(w, "task/intent-superseded", first, "filed at the first head")
+    // A new head is a new submission: the same branch, resubmitted at different content.
+    await w.git(["checkout", "--quiet", "task/intent-superseded"])
+    writeFileSync(join(w.work, "two.txt"), "two.txt\n")
+    await w.git(["add", "two.txt"])
+    await w.git(["commit", "--quiet", "-m", "two.txt"])
+    const second = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", {
+      branch: "task/intent-superseded",
+      submitter: "@dev/2",
+      target: { branch: "main", remote: "origin" },
+      issue: "@i/10-yrd/1",
+    })
+    expect(second).not.toBe(first)
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/intent-superseded"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-superseded",
+        outcome: "superseded",
+      }),
+    )
+    expect(settledIntent(w, "task/intent-superseded")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "superseded", intentHead: first, queueHead: second }),
+    })
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-superseded"))).toBe(false)
+  })
+
   /** @failure @cto ad1865f6: a withdrawal the round could not reach was dropped, landed anyway, or lost its ref name.
    * @level l1 @consumer a seat that filed a withdraw intent against an unreachable remote
    */

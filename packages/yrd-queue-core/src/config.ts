@@ -615,7 +615,7 @@ function readChecks(value: unknown): readonly CheckSpec[] {
 function isLiteralCheckoutDirectory(path: unknown): path is string {
   return (
     typeof path === "string" &&
-    !/[\u0000-\u001f\\*?\[\]]/u.test(path) &&
+    !/[\u0000-\u001f\\*?[\]]/u.test(path) &&
     !/^[a-z]:/iu.test(path) &&
     path.split("/").every((part) => part !== "" && part !== "." && part !== "..")
   )

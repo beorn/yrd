@@ -45,6 +45,9 @@ import {
   writeQueueEvent,
   readJournals,
   submit,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  withdrawIntentFile,
   writeWithdrawIntent,
   type Git,
 } from "@yrd/queue-core"
@@ -336,6 +339,27 @@ describe("event queue observation refusals", () => {
     expect(listed.published.changes.find((row) => row.branch === "task/pending-withdraw")).toMatchObject({
       state: "cancelled",
       reason: "withdrawn (awaiting the queue's next tick)",
+    })
+
+    // A settled "superseded" intent names the old head on the new head's row, so the request
+    // does not seem to have vanished once the queue no longer shows it as standing.
+    const oldHead = "1".repeat(40)
+    settleWithdrawIntent(stageWithdrawIntent(withdrawIntentFile(w.workdir, "main", "task/pending-withdraw")), {
+      kind: "superseded",
+      intentHead: oldHead,
+      queueHead: head,
+      at: new Date().toISOString(),
+    })
+    const resubmitted = capture(w.work)
+    expect(
+      await coreQueueCommand(w.work, resubmitted.io, { command: "list" }, { json: true, workdir: w.workdir }),
+    ).toBe(0)
+    const current = JSON.parse(resubmitted.stdout()) as {
+      published: { changes: readonly { branch: string; state: string; diagnostic?: string }[] }
+    }
+    expect(current.published.changes.find((row) => row.branch === "task/pending-withdraw")).toMatchObject({
+      state: "queued",
+      diagnostic: expect.stringContaining(`withdraw for ${oldHead.slice(0, 12)} superseded by ${head.slice(0, 12)}`),
     })
   })
 

@@ -76,8 +76,7 @@ type JournalAnswer = Readonly<{
 }>
 
 /** The frame as a reader hands it out: the projection plus how current it is (@cto 77dd37ea). */
-export type ServedProgress = IssuesProgress &
-  Readonly<{ seq: number; lagSeq: number | null; asOf: string | null }>
+export type ServedProgress = IssuesProgress & Readonly<{ seq: number; lagSeq: number | null; asOf: string | null }>
 
 export type ProgressServeOptions = Readonly<{
   argv: readonly string[]
@@ -129,9 +128,7 @@ async function* readLines(stream: AsyncIterable<Uint8Array | string>): AsyncGene
 }
 
 function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined),
-  )
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined))
 }
 
 /** The client's frame, as this module needs it: the answer slot and the provider request inside it. */
@@ -222,10 +219,7 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
   async function answerLine(what: string): Promise<string> {
     const next = await providerLines.next()
     if (next.done === true) {
-      throw new ProgressServeRefusal(
-        "page-serve-reader-exited",
-        `the provider closed before answering ${what}`,
-      )
+      throw new ProgressServeRefusal("page-serve-reader-exited", `the provider closed before answering ${what}`)
     }
     return next.value
   }
@@ -343,9 +337,9 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
     generation = nextGeneration
     journalAsOf = asOf
     say(
-      `yrd issues list-page-serve: rebuilt the activity window in ${String(Math.round(now() - began))} ms from ${
-        String(batches)
-      } journal batch(es): ${reason}`,
+      `yrd issues list-page-serve: rebuilt the activity window in ${String(Math.round(now() - began))} ms from ${String(
+        batches,
+      )} journal batch(es): ${reason}`,
     )
   }
 
@@ -389,9 +383,9 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
     held = state
     if (now() - began >= SLOW_ANSWER_MS) {
       say(
-        `yrd issues list-page-serve: journal refresh ${String(Math.round(now() - began))} ms from ${
-          String(batches)
-        } batch(es), head ${String(headSeq)}`,
+        `yrd issues list-page-serve: journal refresh ${String(Math.round(now() - began))} ms from ${String(
+          batches,
+        )} batch(es), head ${String(headSeq)}`,
       )
     }
   }
@@ -532,7 +526,9 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
     // Once on start, so the first answer is incremental: a failure is not fatal (the next answer retries and says so),
     // because the provider may be a `km` that predates the journal kind and the page reads must keep working.
     startup = rebuild("the reader started").catch((error: unknown) => {
-      say(`yrd issues list-page-serve: no activity window at start; the first progress answer retries: ${describe(error)}`)
+      say(
+        `yrd issues list-page-serve: no activity window at start; the first progress answer retries: ${describe(error)}`,
+      )
     })
     for await (const line of client) {
       if (line.trim() === "") continue

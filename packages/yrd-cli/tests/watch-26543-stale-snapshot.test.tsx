@@ -187,13 +187,11 @@ describe("bead 26543: yrd watch snapshot freshness and error recovery", () => {
       return snap3
     })
 
-    const open = vi.fn(
-      async (targetRow: WatchRow): Promise<ChangeDetail> => ({
-        row: targetRow.row,
-        run: runOf(targetRow.row, "main", [], "run-1"),
-        checks: [],
-      }),
-    )
+    const open = vi.fn(async (targetRow: WatchRow): Promise<ChangeDetail> => ({
+      row: targetRow.row,
+      run: runOf(targetRow.row, "main", [], "run-1"),
+      checks: [],
+    }))
 
     const app = render(
       <WatchPane

@@ -43,7 +43,12 @@ async function raiseFixture(candidateLock = "durable-file 0.2.0\n"): Promise<{
   await git(["config", "user.name", "yrd"])
   // The two component commits the gitlink moves between; nothing here needs a checkout, only the objects.
   const component = async (version: string): Promise<string> => {
-    const tree = (await git(["mktree"], `100644 blob ${(await git(["hash-object", "-w", "--stdin"], version)).trim()}\tpackage.json\n`)).trim()
+    const tree = (
+      await git(
+        ["mktree"],
+        `100644 blob ${(await git(["hash-object", "-w", "--stdin"], version)).trim()}\tpackage.json\n`,
+      )
+    ).trim()
     return (await git(["commit-tree", tree, "-m", `durable-file ${version}`])).trim()
   }
   const before = await component("0.1.0")
