@@ -1217,8 +1217,12 @@ async function proveEnvironmentRemovable(input: {
   // A private store is reported by its own class and retire route (#27120 AC2). Removal inspection refuses an empty
   // checkout whose store survives as an unknown submodule state (#30563), so the private-store question goes first.
   const adminDir = (await input.treeGit.at(input.path)(["rev-parse", "--absolute-git-dir"])).trim()
-  await assertNoPrivateStore(createLocalGitProcess(), { adminDir, repository: input.path, head: input.head })
   const env = input.env ?? globalThis.process.env
+  await assertNoPrivateStore(createLocalGitProcess(gitTransportEnvironment(env)), {
+    adminDir,
+    repository: input.path,
+    head: input.head,
+  })
   await preflightQueueGitConfig(input.path, env, input.reportGitAuthCure, "author")
   await using owner = createProcess({ cwd: input.path, env })
   const process = preflightGitProcess(owner, { cwd: input.path, env, reportGitAuthCure: input.reportGitAuthCure })
@@ -1514,12 +1518,11 @@ async function cleanupEnvironments(
     const holder = environmentCwdHolder(path, snapshot)
     return holder === undefined ? undefined : `process ${holder.pid} has CWD ${holder.cwd}`
   }
-  const process = createLocalGitProcess()
+  const process = createLocalGitProcess(gitTransportEnvironment(input.env ?? globalThis.process.env))
   const ancestor = async (root: string, head: string, target: string): Promise<void> => {
     const result = await process.run({
       repo: root,
       args: ["merge-base", "--is-ancestor", head, target],
-      env: input.env,
       timeoutMs: 10_000,
     })
     if (

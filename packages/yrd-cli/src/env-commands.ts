@@ -2794,11 +2794,16 @@ export async function closeEnvironment(
   const adminDir = (await treeGit(["rev-parse", "--absolute-git-dir"])).trim()
   let storeRefusals: readonly PrivateStoreRefusal[] = []
   try {
-    await assertNoPrivateStore(context === undefined ? createLocalGitProcess() : adaptProcessGit(process), {
-      adminDir,
-      repository: path,
-      head: commit,
-    })
+    await assertNoPrivateStore(
+      context === undefined
+        ? createLocalGitProcess(gitTransportEnvironment(env))
+        : adaptProcessGit(process, { env, executable: selection.executable }),
+      {
+        adminDir,
+        repository: path,
+        head: commit,
+      },
+    )
   } catch (reason) {
     if (!(reason instanceof PrivateStoreRefusalError)) throw reason
     // 27120 / @cto 0516210a: a typed refusal whose store list is EMPTY is still a REFUSAL, not the answer "this
