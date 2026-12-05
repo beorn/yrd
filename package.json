@@ -58,6 +58,6 @@
   "overrides": {
     "git-super": "github:beorn/git-super#bd77d4fe289b3532c272edbd370351537a1c2a0d",
     "gitomic": "github:beorn/gitomic#4c0ae0c85b95edbdfcc640074ca1173485ea0c93",
-    "loggily": "github:beorn/loggily#2d92ba7af82afc7a06d09785346215e63df46a3b"
+    "loggily": "github:beorn/loggily#71d3010d76036d5f6694895b91e841ee65a77318"
   }
 }
