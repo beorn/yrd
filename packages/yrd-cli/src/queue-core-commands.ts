@@ -1366,21 +1366,22 @@ export async function coreQueueCommand(
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
   const tempRoot = queueTempRoot(workdir, env ?? process.env)
-  const admissionFor = (declared: CapturedDeclaration) =>
-    declared.config.admission === undefined
-      ? undefined
-      : (issue: string, branch: string, head: string, targetHead: string) =>
-          runAdmission(
-            git,
-            repo,
-            workdir,
-            targetHead,
-            declared.config.admission!,
-            { issue, branch, head },
-            env ?? process.env,
-            options.populateReference,
-            io.reportGitAuthCure,
-          )
+  const admissionFor = (declared: CapturedDeclaration) => {
+    const admission = declared.config.admission
+    if (admission === undefined) return undefined
+    return (issue: string, branch: string, head: string, targetHead: string) =>
+      runAdmission(
+        git,
+        repo,
+        workdir,
+        targetHead,
+        admission,
+        { issue, branch, head },
+        env ?? process.env,
+        options.populateReference,
+        io.reportGitAuthCure,
+      )
+  }
   const admit = admissionFor(captured)
   const invalidateStatusSnapshot = async (): Promise<void> => {
     // The queue-owned clone is the list/show reader. A remote write can leave
