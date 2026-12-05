@@ -15,11 +15,12 @@ import { dirname, join } from "node:path"
 import { shellQuote } from "git-super/shell-command"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as removely from "removely"
-import { createEventQueue, createEventStore, readConfig, type Git } from "@yrd/queue-core"
+import { createEventQueue, createEventStore, readConfig, readStatus, type Git } from "@yrd/queue-core"
 import { createGitWorkspace } from "@yrd/bay"
 import { createProcess } from "@yrd/process"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { formatYrdRuntimeVersion } from "../src/version.ts"
 import type { YrdCliIO } from "../src/types.ts"
@@ -34,6 +35,10 @@ vi.mock("removely", async (importOriginal) => {
   const actual = await importOriginal<typeof import("removely")>()
   return { ...actual, inspectProcessCensus: vi.fn(actual.inspectProcessCensus) }
 })
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const realProcessCensus = (await vi.importActual<typeof import("removely")>("removely")).inspectProcessCensus
 const processCensus = vi.mocked(removely.inspectProcessCensus)
@@ -559,8 +564,21 @@ describe("yrd env open prepares the retained environment", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/child"])).trim()).toContain(
-      "refs/heads/task/child",
+    const receipt = JSON.parse(submitted.stdout()) as { requested: true; branch: string; head: string }
+    expect(receipt).toMatchObject({ requested: true, branch: "task/child" })
+    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/child"])).trim()).toBe("")
+    // The queue publishes the flat child and may retire its branch after merging.
+    const consumed = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], consumed.io),
+      consumed.stderr(),
+    ).toBe(0)
+    expect(
+      await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", "task/child"),
+      consumed.stdout() + consumed.stderr(),
+    ).toMatchObject({ commit: receipt.head, status: "merged" })
+    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/parent"])).trim()).toContain(
+      "refs/heads/task/parent",
     )
   })
 
