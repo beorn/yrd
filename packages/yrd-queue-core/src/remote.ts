@@ -11,18 +11,20 @@ export function queueTransportUrl(url: string, env: NodeJS.ProcessEnv): string {
 }
 
 /** Cure queue-owned config; author custody delegates to the shared read-only check. */
-export async function preflightQueueGitConfig(
+export function preflightQueueGitConfig(
   repo: string,
   source: NodeJS.ProcessEnv,
   report?: (event: GitAuthCure) => void,
   custody: "owned" | "author" = "owned",
   executable = "git",
 ): Promise<void> {
-  inspectGitAuthentication(repo, gitTransportEnvironment(source), {
-    custody,
-    executable,
-    ...(report === undefined ? {} : { report }),
-  })
+  return Promise.resolve().then(() =>
+    inspectGitAuthentication(repo, gitTransportEnvironment(source), {
+      custody,
+      executable,
+      ...(report === undefined ? {} : { report }),
+    }),
+  )
 }
 
 /**

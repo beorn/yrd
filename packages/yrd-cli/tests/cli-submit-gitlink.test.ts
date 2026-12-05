@@ -43,11 +43,16 @@ const gitConfigKeys = [
 ] as const
 const priorGitConfig = new Map(gitConfigKeys.map((key) => [key, process.env[key]]))
 afterAll(() => {
-  for (const root of roots) rmSync(root, { force: true, recursive: true })
+  for (const root of roots) {
+    rmSync(root, { force: true, recursive: true })
+  }
   for (const key of gitConfigKeys) {
     const prior = priorGitConfig.get(key)
-    if (prior === undefined) delete process.env[key]
-    else process.env[key] = prior
+    if (prior === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = prior
+    }
   }
 })
 
@@ -361,7 +366,9 @@ it.each(["topic", "main", "default", "new-default"] as const)(
     const untouched = gitIn(join(w.work, "vendor/two"))
     await untouched(["fetch", "--quiet", "--no-recurse-submodules", child, tip])
     const untouchedTip = mode === "main" ? (await untouched(["rev-parse", "refs/heads/main"])).trim() : tip
-    if (mode !== "main") await untouched(["branch", authorBranch, untouchedTip])
+    if (mode !== "main") {
+      await untouched(["branch", authorBranch, untouchedTip])
+    }
     await git(["add", "vendor/one"])
     await git(["commit", "--quiet", "-m", "deliver component\n\nRefs: 25804"])
     const submitted = await yrd(w.work, "submit", "--submitter", "fixture", "--json")
@@ -421,7 +428,9 @@ it.each(["topic", "main", "default", "new-default"] as const)(
       expect(retirement).toMatchObject({ outcome: "removed", branch: authorBranch, head: tip })
     } else {
       expect(await childGit(["for-each-ref", "--format=%(refname)", "refs/archive/"])).toBe("")
-      if (mode === "new-default") expect(landed.stderr).toContain("protected component")
+      if (mode === "new-default") {
+        expect(landed.stderr).toContain("protected component")
+      }
     }
   },
   60_000,
@@ -477,8 +486,9 @@ describe("queue-owned carrier preparation", () => {
     expect(
       (await git(["diff-tree", "--no-commit-id", "--name-only", "-r", w.base, first.head])).trim().split("\n").sort(),
     ).toEqual(pins.map((pin) => pin.path))
-    for (const pin of pins)
+    for (const pin of pins) {
       expect((await git(["ls-tree", first.head, pin.path])).trim()).toBe(`160000 commit ${pin.sha}\t${pin.path}`)
+    }
     expect(await git(["show", "-s", "--format=%B", first.head])).toContain("Refs: 25804")
     expect(await git(["for-each-ref", "--format=%(refname)", `refs/heads/${first.branch}`])).toBe("")
     expect(await refs(w.remote, [])).toBe(before)
@@ -588,14 +598,17 @@ describe("queue-owned carrier preparation", () => {
       head,
     )
     expect(inspected.verifying.state).toBe("verified")
-    if (inspected.verifying.state !== "verified") throw new Error("queue inspection did not verify its candidate")
+    if (inspected.verifying.state !== "verified") {
+      throw new Error("queue inspection did not verify its candidate")
+    }
     const row = inspected.verifying.gitlinks?.find((row) => row.path === one.path)
     expect(row).toMatchObject({ path: one.path, state: "merged", authorHead: altHead })
     expect(row?.landingPin).not.toBe(altHead)
     expect(row).not.toHaveProperty("custody")
     const storePath = row?.store
-    if (storePath === undefined || row?.landingPin === undefined)
+    if (storePath === undefined || row?.landingPin === undefined) {
       throw new Error("queue inspection omitted the child's store or landing pin")
+    }
     const store = gitIn(storePath)
     const anchor = (await store(["for-each-ref", "--format=%(refname) %(objectname)", "refs/yrd/preview/"]))
       .trim()
@@ -783,7 +796,9 @@ describe("local gitlink submission and queue publication", () => {
     await git(["commit", "--quiet", "-m", "root carries nested pins"])
     const requested = await requestLocal(w, branch)
     const intent = readQueueIntent(requested.file)
-    if (intent?.intent !== "submit") throw new Error("local request did not persist its submit intent")
+    if (intent?.intent !== "submit") {
+      throw new Error("local request did not persist its submit intent")
+    }
     const owned = await queueOwned(w)
     const before = await refs(w.remote, [])
     // This is the preparation contract: import and retain recursively before
