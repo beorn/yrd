@@ -15,9 +15,10 @@ export async function preflightGitRequest(request: ProcessRequest, options: Pref
   const source = request.env ?? options.env
   const cwd = request.cwd ?? options.cwd
   const policy = gitTransportEnvironment(source).GIT_SUPER_AUTH_POLICY
+  if (policy === undefined) return request
   const env = preflightGitAuthentication(request.argv.slice(1), {
     cwd,
-    env: { ...source, ...(policy === undefined ? {} : { GIT_SUPER_AUTH_POLICY: policy }) },
+    env: { ...source, GIT_SUPER_AUTH_POLICY: policy },
     ...(request.argv[0] === undefined ? {} : { executable: request.argv[0] }),
     ...(options.reportGitAuthCure === undefined ? {} : { report: options.reportGitAuthCure }),
   })
