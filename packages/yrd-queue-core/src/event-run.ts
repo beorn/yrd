@@ -47,6 +47,18 @@ import {
   type NotifyFloor,
 } from "./events.ts"
 import { eventRows } from "./event-table.ts"
+import { NothingToWithdraw, withdraw } from "./withdraw.ts"
+import {
+  listStagedWithdrawIntents,
+  listWithdrawIntents,
+  readWithdrawIntent,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  unstageWithdrawIntent,
+  withdrawIntentFile,
+  withdrawIntentFor,
+  type WithdrawOutcome,
+} from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
 import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
@@ -124,6 +136,10 @@ import { reviewPublication } from "./publication-review.ts"
 import { mergedBy } from "./git.ts"
 import { settledBaseCommit } from "./settled-base.ts"
 import { narrowingOf } from "./narrowing.ts"
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 function endingTime(event: Event, context: string): string {
   const time = event.props.find(([key]) => key === EVENT_TRAILERS.time)?.[1]
@@ -1407,11 +1423,135 @@ export async function eventQueueRun(
   }
   const changes = new Map([...histories].map(([branch, history]) => [branch, history.state]))
 
+  /**
+   * Consume the durable withdraw intents (@cto ad1865f6).
+   *
+   * A caller that could not hold the round's credential files its INTENT under
+   * the queue workdir; this is the only consumer. It runs the EXISTING withdraw
+   * lifecycle — the same one a credentialed `yrd queue withdraw` runs — so a
+   * withdrawn change is cancelled, its refs retired, by one code path. It reads
+   * at round start and again immediately before a merge is published, so a
+   * change that was about to land is stopped instead.
+   *
+   * A file a dead round left in `.processing` is restored and retried. When the
+   * lifecycle cannot reach the remote, the intent STAYS and the journal names
+   * the ref it could not retire, so the next round retries. A change already
+   * merged settles "too late" with its merge commit; an incomplete origin-branch
+   * retirement settles the leftover ref. Nothing is ever dropped silently.
+   */
+  const settleWithdrawIntents = async (only?: string): Promise<void> => {
+    for (const staged of listStagedWithdrawIntents(options.workdir)) {
+      let intent
+      try {
+        intent = readWithdrawIntent(staged)
+      } catch (error) {
+        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file: staged, error: messageOf(error) })
+        continue
+      }
+      if (intent === undefined || intent.queue !== queue) continue
+      if (only !== undefined && only !== intent.branch) continue
+      unstageWithdrawIntent(staged, withdrawIntentFile(options.workdir, intent.queue, intent.branch))
+      log.write({ kind: "observation", subject: "withdraw-intent-restored", branch: intent.branch, file: staged })
+    }
+    for (const file of listWithdrawIntents(options.workdir)) {
+      let intent
+      try {
+        intent = readWithdrawIntent(file)
+      } catch (error) {
+        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file, error: messageOf(error) })
+        continue
+      }
+      if (intent === undefined || intent.queue !== queue) continue
+      const branch = intent.branch
+      if (only !== undefined && only !== branch) continue
+      const ref = changesRef(queue, branch)
+      if (intent.head !== undefined) {
+        // A moved head is named, never guessed: the caller filed this at one head.
+        const seen = await readChange(branch, "withdrawIntentHead")
+        if (seen.commit !== intent.head) {
+          log.write({
+            kind: "observation",
+            subject: "withdraw-intent-held",
+            branch,
+            ref,
+            reason:
+              `the intent names head ${intent.head}, the queue reads ${seen.commit ?? "no submitted commit"}; ` +
+              `a moved head is named, never guessed`,
+          })
+          continue
+        }
+      }
+      const staged = stageWithdrawIntent(file)
+      const settle = (outcome: WithdrawOutcome): void => {
+        settleWithdrawIntent(staged, outcome)
+        log.write({
+          kind: "observation",
+          subject: "withdraw-intent",
+          branch,
+          head: intent.head,
+          outcome: outcome.kind,
+          ...(outcome.kind === "too-late" ? { mergedAs: outcome.mergedAs } : {}),
+          ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
+        })
+      }
+      try {
+        const taken = await withdraw(git, options.target.remote, {
+          branch,
+          by: intent.requester,
+          target: { remote: options.target.remote, branch: queue },
+          ...(intent.reason === undefined ? {} : { reason: intent.reason }),
+        })
+        const one = taken.withdrawn[0]
+        if (one === undefined) throw new Error(`withdrawal of ${branch} reported no withdrawn change`)
+        const at = new Date().toISOString()
+        if (one.remoteRemoved) {
+          settle({ kind: "withdrawn", head: one.head, remoteRemoved: true, at })
+        } else {
+          settle({
+            kind: "leftover-ref",
+            ref: `refs/heads/${branch}`,
+            reason: one.retirementError ?? "origin branch not proven removed",
+            at,
+          })
+        }
+      } catch (error) {
+        if (!(error instanceof NothingToWithdraw)) {
+          // Unreachable or refusing remote: the change was not touched, so the intent stays
+          // open and the journal names what the round could not reach.
+          unstageWithdrawIntent(staged, file)
+          log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
+          continue
+        }
+        const current = await readChange(branch, "withdrawIntentStatus")
+        const at = new Date().toISOString()
+        if (current.status === "merged" && current.merge !== undefined) {
+          settle({ kind: "too-late", mergedAs: current.merge, at })
+        } else if (current.status === "merged") {
+          unstageWithdrawIntent(staged, file)
+          log.write({
+            kind: "observation",
+            subject: "withdraw-intent-held",
+            branch,
+            ref,
+            reason: "the change reads merged but records no merge commit; the intent is kept",
+          })
+          continue
+        } else {
+          settle({ kind: "already-ended", status: current.status, at })
+        }
+      }
+      changes.set(branch, await readChange(branch, "withdrawIntentStatus"))
+    }
+  }
+
   // #38855: settle a change whose merging round died BEFORE this round picks
   // anything. The lock is already held here (every round-runner takes it), and
   // the test is the runner's own; a foreground `yrd merge` names one change and
   // picks nothing, so it leaves the rest of the line alone.
   if (options.only === undefined) await settleOrphanedMerging(changes)
+  // @cto ad1865f6: an intent filed before the round starts is acted on BEFORE this round
+  // picks anything, so a withdrawn change is never judged. Single-change runs leave the rest alone.
+  if (options.only === undefined) await settleWithdrawIntents()
   // #24052: stop a check group a SIGKILLed runner left behind BEFORE this round starts checks of its own. Only a
   // group whose writer is gone and whose identity still proves it is signalled; a live runner's checks are kept.
   await stopOrphanedCheckGroups()
@@ -2080,6 +2220,26 @@ export async function eventQueueRun(
         reason: discardedJudgementReason(current, "marker moved before child publication"),
       })
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+    }
+    // @cto ad1865f6: the intent is read AGAIN here, immediately before this merge would be
+    // published, so a change withdrawn while its checks ran is stopped instead of landing.
+    if (withdrawIntentFor(options.workdir, queue, branch) !== undefined) {
+      await settleWithdrawIntents(branch)
+      const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
+      changes.set(branch, after)
+      // An intent the lifecycle could not complete still blocks the merge: an unreachable
+      // remote must never be a reason to land the change the caller withdrew.
+      const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
+      log.write({
+        kind: "observation",
+        subject: "withdraw-intent-before-publish",
+        branch,
+        head,
+        status: after.status,
+        stillStanding,
+      })
+      if (after.status === "cancelled" || stillStanding)
+        return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
     }
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
@@ -3578,6 +3738,24 @@ export async function eventQueueRun(
     reason,
   }: PassingChange): Promise<QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
+    // @cto ad1865f6: the intent is read before the merging marker is written, so a change
+    // withdrawn while its checks ran is cancelled instead of being left mid-landing.
+    if (withdrawIntentFor(options.workdir, queue, branch) !== undefined) {
+      await settleWithdrawIntents(branch)
+      const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
+      changes.set(branch, after)
+      const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
+      log.write({
+        kind: "observation",
+        subject: "withdraw-intent-before-merge",
+        branch,
+        head,
+        status: after.status,
+        stillStanding,
+      })
+      if (after.status === "cancelled" || stillStanding)
+        return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+    }
     let tip = checkedTip
     try {
       tip = await appendOwnedChange("mergingWrite", store, queue, branch, tip, {

@@ -45,6 +45,7 @@ import {
   writeQueueEvent,
   readJournals,
   submit,
+  writeWithdrawIntent,
   type Git,
 } from "@yrd/queue-core"
 import { openEvents } from "gitomic/events"
@@ -304,6 +305,40 @@ process.exit(result.exitCode)
 }
 
 describe("event queue observation refusals", () => {
+  /** @failure @cto ad1865f6: a local read showed a change with a standing withdraw intent as still
+   *          open, so the caller who withdrew it read the queue as ignoring the request.
+   * @level l2 @consumer a seat that filed a withdraw intent and reads the queue locally
+   */
+  it("projects a standing withdraw intent as withdrawn in list JSON, before the queue's next tick", async () => {
+    const w = await world()
+    await change(w, "task/pending-withdraw", true)
+    const head = (await w.git(["rev-parse", "task/pending-withdraw"])).trim()
+    const before = capture(w.work)
+    expect(await coreQueueCommand(w.work, before.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+    type Listing = { published: { changes: readonly { branch: string; state: string; reason?: string }[] } }
+    const open = JSON.parse(before.stdout()) as Listing
+    expect(open.published.changes.find((row) => row.branch === "task/pending-withdraw")?.state).toBe("queued")
+
+    writeWithdrawIntent(w.workdir, {
+      intent: "withdraw",
+      queue: "main",
+      branch: "task/pending-withdraw",
+      head,
+      requester: "@dev/2",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+      reason: "the seat filed it and reads back",
+    })
+
+    const after = capture(w.work)
+    expect(await coreQueueCommand(w.work, after.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+    const listed = JSON.parse(after.stdout()) as Listing
+    expect(listed.published.changes.find((row) => row.branch === "task/pending-withdraw")).toMatchObject({
+      state: "cancelled",
+      reason: "withdrawn (awaiting the queue's next tick)",
+    })
+  })
+
   // AC4: reader-level fallback facts were invisible in the actual list/watch
   // outputs. One real command journey proves JSON facts, human narration and
   // watch deduplication without adding a test-only production surface.

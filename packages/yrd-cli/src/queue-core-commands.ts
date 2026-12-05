@@ -77,6 +77,7 @@ import {
   archiveQueue,
   assertPlainEventQueueConfig,
   changeName,
+  pendingWithdrawBranches,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -93,6 +94,7 @@ import {
   EventRefsAcquireExhausted,
   EventRefsMoved,
   isOpen,
+  type ChangeStatus,
   createEventStore,
   createLocalEventStore,
   selectionFor,
@@ -8675,12 +8677,15 @@ export async function readEventListing(
     !draftWindowChanged
   ) {
     return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, cache.branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
+      projectPendingWithdrawals(
+        {
+          ...cache.reading,
+          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+          observation: await observe(cache.queueRefs, cache.branchRefs),
+          ...(await journalsFor(cache.reading.history, cache.reading.all)),
+        },
+        pendingWithdrawBranches(workdir, config.target.branch),
+      ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -8715,12 +8720,15 @@ export async function readEventListing(
   ) {
     cache.lastHeadListingAt = headListingAt
     return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
+      projectPendingWithdrawals(
+        {
+          ...cache.reading,
+          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+          observation: await observe(cache.queueRefs, branchRefs),
+          ...(await journalsFor(cache.reading.history, cache.reading.all)),
+        },
+        pendingWithdrawBranches(workdir, config.target.branch),
+      ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -9028,11 +9036,40 @@ export async function readEventListing(
   })
 
   return withPostMergeIssueDiagnostics(
-    reading,
+    projectPendingWithdrawals(reading, pendingWithdrawBranches(workdir, config.target.branch)),
     workdir,
     options?.onIssueDiagnosticsUnavailable,
     options?.issueDiagnosticsNotBefore,
   )
+}
+
+const WITHDRAW_PENDING_REASON = "withdrawn (awaiting the queue's next tick)"
+
+/**
+ * @cto ad1865f6: a LOCAL read projects a change with a standing withdraw intent
+ * as withdrawn at once, before the queue's next tick cancels it for real. The
+ * file is the only thing consulted; the projection is never cached with the
+ * reading, so a settled intent disappears from the next read.
+ */
+function projectPendingWithdrawals<Run extends JournalSummary>(
+  reading: EventListingResult<Run>,
+  pending: ReadonlySet<string>,
+): EventListingResult<Run> {
+  if (pending.size === 0) return reading
+  const overlay = (row: Row): Row =>
+    pending.has(row.branch) && isOpen(row.state as ChangeStatus)
+      ? { ...row, state: "cancelled", reason: WITHDRAW_PENDING_REASON }
+      : row
+  return {
+    ...reading,
+    all: reading.all.map(overlay),
+    document: reading.document.map(overlay),
+    history: new Map(
+      [...reading.history].map(
+        ([branch, entries]) => [branch, entries.map((entry) => ({ ...entry, row: overlay(entry.row) }))] as const,
+      ),
+    ),
+  }
 }
 
 function withPostMergeIssueDiagnostics<Run extends JournalSummary>(

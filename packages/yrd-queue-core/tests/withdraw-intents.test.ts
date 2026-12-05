@@ -14,6 +14,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import {
   listStagedWithdrawIntents,
   listWithdrawIntents,
+  pendingWithdrawBranches,
   readWithdrawIntent,
   settleWithdrawIntent,
   stageWithdrawIntent,
@@ -110,5 +111,18 @@ describe("withdraw intents", () => {
       outcome: { kind: "too-late", mergedAs: "79acd0cd50bd6f3021e9eebeef7e29216a64b0d4" },
     })
     expect(withdrawIntentFile(dir, "main", "task/40637-diagnostics")).toBe(first.file)
+  })
+
+  /** @failure @cto ad1865f6: a local read could not tell which branch a standing intent covers, and
+   *          therefore showed a withdrawn change as still open until the queue's next tick.
+   * @level l2 @consumer every local read that projects a pending withdrawal
+   */
+  it("names the branches a local read must project as withdrawn, for one queue only", () => {
+    const dir = workdir()
+    writeWithdrawIntent(dir, intent({ branch: "task/read-a" }))
+    writeWithdrawIntent(dir, intent({ branch: "task/read-b", queue: "release" }))
+    expect([...pendingWithdrawBranches(dir, "main")]).toEqual(["task/read-a"])
+    expect([...pendingWithdrawBranches(dir, "release")]).toEqual(["task/read-b"])
+    expect([...pendingWithdrawBranches(join(dir, "absent"), "main")]).toEqual([])
   })
 })

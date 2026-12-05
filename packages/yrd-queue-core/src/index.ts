@@ -305,6 +305,7 @@ export type { WithdrawRequest, Withdrawn, WithdrawnChange } from "./withdraw.ts"
 export {
   listStagedWithdrawIntents,
   listWithdrawIntents,
+  pendingWithdrawBranches,
   readWithdrawIntent,
   settleWithdrawIntent,
   stageWithdrawIntent,

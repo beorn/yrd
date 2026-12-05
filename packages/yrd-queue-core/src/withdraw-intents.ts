@@ -40,6 +40,9 @@ export type WithdrawOutcome =
   | Readonly<{ kind: "withdrawn"; head: string; remoteRemoved: boolean; at: string }>
   | Readonly<{ kind: "too-late"; mergedAs: string; at: string }>
   | Readonly<{ kind: "leftover-ref"; ref: string; reason: string; at: string }>
+  // The change had already ended another way (a person withdrew or dropped it first): the
+  // intent asked for nothing that remains, and is settled rather than retried forever.
+  | Readonly<{ kind: "already-ended"; status: string; at: string }>
 
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
 
@@ -167,6 +170,20 @@ export function listWithdrawIntents(workdir: string): readonly string[] {
 export function withdrawIntentFor(workdir: string, queue: string, branch: string): string | undefined {
   const file = withdrawIntentFile(workdir, queue, branch)
   return readWithdrawIntent(file) === undefined ? undefined : file
+}
+
+/**
+ * The branches a LOCAL read projects as withdrawn before the queue's next tick
+ * (@cto ad1865f6). A malformed file throws here, as it does in the round: a read
+ * that cannot tell which branch was withdrawn must not quietly show it open.
+ */
+export function pendingWithdrawBranches(workdir: string, queue: string): ReadonlySet<string> {
+  const pending = new Set<string>()
+  for (const file of listWithdrawIntents(workdir)) {
+    const intent = readWithdrawIntent(file)
+    if (intent !== undefined && intent.queue === queue) pending.add(intent.branch)
+  }
+  return pending
 }
 
 /**
