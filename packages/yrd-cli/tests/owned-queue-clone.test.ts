@@ -165,6 +165,35 @@ describe("local submit request (hh 40878)", () => {
     expect(git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
   })
 
+  /** @failure A submit with no result recipient writes a receipt that cannot deliver its later refusal.
+   * @level l2 @consumer local submit callers; successful receipt cases always name a submitter.
+   */
+  it.each([
+    { args: ["submit"], defaultSubmitter: undefined },
+    { args: ["queue", "submit"], defaultSubmitter: "  " },
+    { args: ["submit", "--submitter", "unknown"], defaultSubmitter: "@dev/2" },
+  ])("refuses an unknown submitter before receipt or transport: $args", async ({ args, defaultSubmitter }) => {
+    const w = await fixture()
+    vi.stubEnv("YRD_DEFAULT_SUBMITTER", defaultSubmitter)
+    vi.stubEnv("TRIBE_SESSION_NAME", undefined)
+    const trace = join(w.root, "submit-git.trace")
+    vi.stubEnv("GIT_TRACE", trace)
+    vi.mocked(queueLocation.resolveQueueLocation).mockClear()
+
+    const result = await w.run(...args, "--json")
+
+    expect(result.exitCode, result.stderr).toBe(2)
+    expect(result.stderr).toContain("submitter resolves to unknown")
+    expect(result.stderr).toContain("--submitter")
+    expect(result.stderr).toContain("YRD_DEFAULT_SUBMITTER")
+    expect(result.stderr).toContain("TRIBE_SESSION_NAME")
+    expect(result.stdout).toBe("")
+    expect(listQueueIntents(w.workdir)).toEqual([])
+    expect(existsSync(w.state)).toBe(false)
+    expect(queueLocation.resolveQueueLocation).not.toHaveBeenCalled()
+    expect(existsSync(trace)).toBe(false)
+  })
+
   it("refuses removed preparation flags before resolving a queue or writing a request", async () => {
     const w = await fixture()
     git(w.clone, "remote", "set-head", "origin", "-d")

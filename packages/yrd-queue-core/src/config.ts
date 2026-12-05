@@ -187,6 +187,8 @@ export type QueueConfig = Readonly<{
   admission?: Readonly<{ run: string; timeoutMs: number }>
   /** Root-relative Bun glob patterns protected by a review at publication. */
   publicationReviewPaths?: readonly string[]
+  /** Host authentication command read from the installed landing's committed declaration. */
+  githubCredentialHelper?: readonly string[]
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
@@ -314,6 +316,7 @@ export function parseConfig(
   const teardown = optionalString(declared, "teardown")
   const admission = readAdmission(declared.admission)
   const publicationReviewPaths = readPublicationReviewPaths(declared["publication-review-paths"])
+  const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
@@ -329,6 +332,7 @@ export function parseConfig(
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
+    ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
@@ -635,6 +639,7 @@ const TOP_KEYS = [
   "derive-root-paths",
   "environments",
   "event-actor",
+  "github-credential-helper",
   "health",
   "ignore",
   "setup",
@@ -645,6 +650,22 @@ const TOP_KEYS = [
   "revert-guard",
   "train",
 ] as const
+
+function readGithubCredentialHelper(value: unknown): QueueConfig["githubCredentialHelper"] {
+  if (value === undefined) return undefined
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((part) => typeof part !== "string" || part === "" || /[\r\n\0]/u.test(part)) ||
+    typeof value[0] !== "string" ||
+    !isAbsolute(value[0])
+  ) {
+    throw new Error(
+      ".yrd.yml github-credential-helper: must be a non-empty argv of single-line strings with an absolute executable; value withheld",
+    )
+  }
+  return value as string[]
+}
 
 function readPublicationReviewPaths(value: unknown): QueueConfig["publicationReviewPaths"] {
   if (value === undefined) return undefined

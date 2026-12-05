@@ -8,11 +8,31 @@
 
 import { describe, expect, it, vi } from "vitest"
 import { onceEachHistoricalKey, parseConfig, queueName } from "../src/config.ts"
+import { assertPlainEventQueueConfig } from "../src/event-config.ts"
 
 const TARGET = { branch: "release/1.x", remote: "yrd" } as const
 const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: TARGET } as const
 
 describe("the queue declaration grammar", () => {
+  // CTO 85121c16: one committed argv supplies the host helper; the existing
+  // grammar tests did not exercise this authentication declaration.
+  it("reads a declared GitHub helper argv without interpreting it as shell", () => {
+    const helper = ["/bin/bun", "--no-env-file", "/owned/app/run.ts", "github-queue-credential"]
+    const config = parseConfig(`github-credential-helper: ${JSON.stringify(helper)}\n`, SOURCE)
+    expect(config.githubCredentialHelper).toEqual(helper)
+    expect(() => assertPlainEventQueueConfig(config, "run")).not.toThrow()
+    expect(parseConfig("{}\n", SOURCE).githubCredentialHelper).toBeUndefined()
+  })
+
+  it.each(["[]", "null", "'!gh auth git-credential'", "['bun']", "['/bin/bun', 1]", "['/bin/bun', '']"])(
+    "refuses malformed GitHub helper argv %s without echoing it",
+    (value) => {
+      expect(() => parseConfig(`github-credential-helper: ${value}\n`, SOURCE)).toThrow(
+        ".yrd.yml github-credential-helper: must be a non-empty argv of single-line strings with an absolute executable; value withheld",
+      )
+    },
+  )
+
   it("defaults a merge train to four places and accepts an explicit width of one", () => {
     expect(parseConfig("{}\n", SOURCE).train).toBe(4)
     expect(parseConfig("train: 1\n", SOURCE).train).toBe(1)

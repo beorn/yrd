@@ -871,10 +871,10 @@ describe("local gitlink submission and queue publication", () => {
       const head = (await git(["rev-parse", "HEAD"])).trim()
       const repositories = [w.work, w.remote, childPath, join(w.root, "one.git"), join(w.root, "two.git")]
       const before = await Promise.all(repositories.map((repo) => refs(repo, [])))
-      const text = await yrd(wt, "submit", branch, "--dry-run")
+      const text = await yrd(wt, "submit", branch, "--submitter", "fixture", "--dry-run")
       expect(text.exitCode, text.report).toBe(0)
       expect(text.stdout).toContain(`would request locally: ${branch} at ${head} from ${wt}`)
-      const json = await yrd(wt, "submit", branch, "--dry-run", "--json")
+      const json = await yrd(wt, "submit", branch, "--submitter", "fixture", "--dry-run", "--json")
       expect(json.exitCode, json.report).toBe(0)
       const receipt = JSON.parse(json.stdout)
       expect(receipt).toMatchObject({ requested: false, dryRun: true, branch, head, authorPath: wt, queue: "main" })

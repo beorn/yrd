@@ -21,6 +21,8 @@ const QUEUE_KEYS = {
   ignore: "supported",
   admission: "supported",
   publicationReviewPaths: "supported",
+  // The installed host launcher consumes this before the event runner loads.
+  githubCredentialHelper: "supported",
   blob: "supported",
   notify: "supported",
   queueRoot: "supported",

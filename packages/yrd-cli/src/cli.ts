@@ -157,7 +157,7 @@ const queueHealthCommand = async (
 }
 
 const NOTIFY_HELP = "deprecated alias for --submitter; both flags must name the same submitter"
-const SUBMITTER_HELP = `the submitter and result recipient; else ${DEFAULT_SUBMITTER_ENV}, else unknown`
+const SUBMITTER_HELP = `the submitter and result recipient; else ${DEFAULT_SUBMITTER_ENV}, else unknown (submit refuses unknown)`
 // 27262: on withdraw/drop the actor and the coordination recipient are two
 // fields. `--submitter` sets only `By:`; `--notify` sets `Recipient:` and sends
 // no notice, so this help must not reuse the "result recipient" wording.
@@ -645,6 +645,11 @@ function buildProgram(
       }
     }
     const { submitter } = submitterOption(options, env, io)
+    if (submitter === "unknown") {
+      throw new Error(
+        "submitter resolves to unknown; set --submitter <agent> or YRD_DEFAULT_SUBMITTER so the queue can deliver its result. The host launcher derives its default from TRIBE_SESSION_NAME.",
+      )
+    }
     const localEnv = { ...env, GIT_NO_LAZY_FETCH: "1" }
     const location = await resolveQueueLocation(cwd(), options.queue, localEnv, "submit")
     const authorPath = realpathSync(location.repo)
