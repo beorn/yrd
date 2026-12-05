@@ -124,6 +124,33 @@ it("refuses unsafe author config with its reason and leaves every byte unchanged
   expect(JSON.stringify(reports)).not.toContain("fixture-secret")
 })
 
+it("inspects an orphan module gitdir despite a stale worktree and leaves its author config unchanged", async () => {
+  const { root, git } = fixture()
+  const store = join(root, ".git", "modules", "orphan")
+  git("init", "--bare", "--quiet", store)
+  const storeGit = (...args: string[]) =>
+    execFileSync("git", ["--git-dir", store, "--work-tree", store, ...args], {
+      encoding: "utf8",
+      env: gitTransportEnvironment(env),
+    })
+  storeGit("config", "core.bare", "false")
+  storeGit("config", "core.worktree", join(root, "missing-author-checkout"))
+  const file = join(store, "config")
+  const clean = readFileSync(file, "utf8")
+  await preflightQueueGitConfig(store, env, () => undefined, "author")
+  expect(readFileSync(file, "utf8")).toBe(clean)
+
+  storeGit("config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret")
+  const before = readFileSync(file, "utf8")
+  const reports: GitAuthCure[] = []
+  await expect(preflightQueueGitConfig(store, env, (event) => reports.push(event), "author")).rejects.toThrow(
+    /author-config.*http\.<url>\.extraheader.*value withheld/iu,
+  )
+  expect(readFileSync(file, "utf8")).toBe(before)
+  expect(reports).toEqual([{ repo: store, key: "http.<url>.extraheader", outcome: "refused", reason: "author-config" }])
+  expect(JSON.stringify(reports)).not.toContain("fixture-secret")
+})
+
 it("refuses a failed config cure safely and leaves ordinary unconfigured callers alone", async () => {
   const { root, git } = fixture()
   git("config", "credential.helper", "!echo fixture-secret")
@@ -145,7 +172,7 @@ it("strips userinfo before clone arguments are built, retaining GitHub's HTTPS p
   expect(queueTransportUrl("git@github.com:owner/repo.git", env)).toBe("git@github.com:owner/repo.git")
 })
 
-it("reaches loopback HTTP without an inherited authorization header or URL password, then fails at the selected helper", async () => {
+it("removes inherited HTTP credentials and stops at the selected helper before contacting the remote", async () => {
   const { root, git } = fixture()
   const headers: (string | null)[] = []
   const server = Bun.serve({
@@ -169,8 +196,7 @@ it("reaches loopback HTTP without an inherited authorization header or URL passw
     const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
     expect(code).not.toBe(0)
     expect(stderr).toContain("told us to quit")
-    expect(headers.length).toBeGreaterThan(0)
-    expect(headers.every((header) => header === null)).toBe(true)
+    expect(headers).toEqual([])
   } finally {
     await server.stop(true)
   }
