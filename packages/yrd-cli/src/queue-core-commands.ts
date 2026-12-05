@@ -1979,9 +1979,10 @@ export async function coreQueueCommand(
     author: Parameters<typeof submit>[0],
     remote: string,
     submission: Parameters<typeof submit>[2],
+    imported?: Parameters<typeof submit>[3],
   ): Promise<Submitted> => {
     try {
-      return await submit(author, remote, submission)
+      return await submit(author, remote, submission, imported)
     } catch (error) {
       if (transientPush5xxOf(error) !== undefined) {
         const queue = formatStoredQueueAddress(queueName(submission.target, await remoteUrl(author, remote)))
@@ -2082,26 +2083,31 @@ export async function coreQueueCommand(
         if (withdrawIntentFor(workdir, queue, intent.branch) !== undefined) {
           throw new Error(`${intent.branch}: a withdrawal already stands; this local submit will not reopen it`)
         }
-        await importSubmitIntent(git, repo, intent, declared.oid, {
+        const imported = await importSubmitIntent(git, repo, intent, declared.oid, {
           env: env ?? process.env,
           reportGitAuthCure: io.reportGitAuthCure,
         })
-        const submitted = await submitWithInspection(git, declared.config.target.remote, {
-          branch: intent.branch,
-          head: intent.head,
-          submitter: intent.submitter,
-          target: declared.config.target,
-          expectedTargetHead: declared.oid,
-          ...(intent.issue === undefined ? {} : { issue: intent.issue }),
-          ...(intent.review === undefined ? {} : { ctoVerdict: intent.review }),
-          sameIssue: issueComparer({
-            projectRoot: repo,
-            cwd: repo,
-            env: env ?? process.env,
-            stderr: (text) => io.stderr(text),
-          }),
-          admit: admissionFor(declared),
-        })
+        const submitted = await submitWithInspection(
+          git,
+          declared.config.target.remote,
+          {
+            branch: intent.branch,
+            head: intent.head,
+            submitter: intent.submitter,
+            target: declared.config.target,
+            expectedTargetHead: declared.oid,
+            ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+            ...(intent.review === undefined ? {} : { ctoVerdict: intent.review }),
+            sameIssue: issueComparer({
+              projectRoot: repo,
+              cwd: repo,
+              env: env ?? process.env,
+              stderr: (text) => io.stderr(text),
+            }),
+            admit: admissionFor(declared),
+          },
+          imported,
+        )
         settleQueueIntent(staged, { kind: "submitted", head: submitted.head, at: new Date().toISOString() })
         io.stderr(`yrd: queued ${intent.branch} at ${submitted.head} from local request ${file}\n`)
         await notifyAdmissionWarning(submitted, intent.submitter)

@@ -24,6 +24,7 @@ import {
   freshWorktree,
   importSubmitIntent,
   preparePinCarrier,
+  prepareSubmit,
   inspectSubmitAtHead,
   listQueueIntents,
   readQueueIntent,
@@ -370,6 +371,8 @@ it.each(["topic", "main", "default", "new-default"] as const)(
     expect(await refs(w.remote)).not.toContain(rootBranch)
     const consumed = await yrd(queueClient, "queue", "run", "--queue", "main", "--json")
     expect(settlement(request)).toMatchObject({ outcome: { kind: "submitted" } })
+    expect((await childGit(["symbolic-ref", "--short", "HEAD"])).trim()).toBe(authorBranch)
+    expect((await childGit(["rev-parse", "HEAD"])).trim()).toBe(tip)
     const location = await resolveQueueLocation(w.work, "main", process.env, "queue")
     const state = await readStatus(createEventStore(location.repo, "origin", git.selection), "main", rootBranch)
     if (mode === "main" || mode === "default") {
@@ -608,6 +611,46 @@ describe("queue-owned carrier preparation", () => {
 })
 
 describe("local gitlink submission and queue publication", () => {
+  /** @failure Imported provenance is dropped, appended to an unrelated pin, or changes ordinary callers' receipts.
+   * @level l2 @consumer queue admission merging existing publication receipts with exact-source authorship
+   */
+  it("preserves ordinary receipt bytes and refuses unmatched import provenance", async () => {
+    const w = await world()
+    const one = w.components[0]!
+    const branch = "task/provenance-match"
+    const head = await authorPins(w, branch)
+    const intent = await requestLocal(w, branch)
+    const owned = await queueOwned(w)
+    await importSubmitIntent(owned.git, owned.repo, intent, w.base)
+    const request = { branch, head, target: owned.target, submitter: "fixture" }
+    const ordinary = await prepareSubmit(owned.git, "origin", request)
+    expect(JSON.stringify(ordinary.published)).toBe(
+      JSON.stringify([
+        {
+          path: one.path,
+          sha: one.unheld,
+          remote: one.remote,
+          ref: `refs/git-super/pins/${one.unheld}`,
+          state: "retained",
+          authorUnavailable: `component author unavailable for ${one.path}@${one.unheld} in ${join(owned.repo, one.path)}: protected component target branch main; submit continues without author attribution`,
+        },
+      ]),
+    )
+    const receipt = ordinary.published[0]!
+    const before = await refs(w.remote, [])
+    for (const { imported, path } of [
+      { imported: [], path: one.path },
+      { imported: [{ ...receipt, path: "vendor/other" }], path: "vendor/other" },
+      { imported: [{ ...receipt, sha: one.old }], path: one.path },
+      { imported: [receipt, { ...receipt, path: "vendor/extra" }], path: "vendor/extra" },
+    ]) {
+      const refused = prepareSubmit(owned.git, "origin", request, imported)
+      await expect(refused).rejects.toThrow(`${path}:`)
+      await expect(refused).rejects.toThrow("no matching")
+    }
+    expect(await refs(w.remote, [])).toBe(before)
+  }, 90_000)
+
   /** @failure Removed seat-side publication flags reach a remote mutation instead of naming the local carrier cure.
    * @level l2 @consumer former --prepare/--gitlink callers
    */

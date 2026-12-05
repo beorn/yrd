@@ -407,6 +407,8 @@ export type MovedGitlink = Readonly<
 /** Observe actual checkout authorship, never infer it from equal-tip refs or the root branch name. */
 async function componentAuthor(
   pin: MovedGitlink,
+  remoteGit: Git = pin.child,
+  remote = pin.remote,
 ): Promise<{ author: NonNullable<PublishedGitlink["author"]> } | { authorUnavailable: string }> {
   const unavailable = (reason: string) => ({
     authorUnavailable: `component author unavailable for ${pin.path}@${pin.sha} in ${pin.checkout}: ${reason}; submit continues without author attribution`,
@@ -444,7 +446,9 @@ async function componentAuthor(
     const branch = ref.slice("refs/heads/".length)
     assertBranch(branch)
     if (branch === "main") return unavailable("protected component target branch main")
-    const defaultBranch = await remoteHead(pin.child, pin.remote)
+    // Imported pins retain the source's local identity, while only the queue
+    // contacts the declared remote to protect its current default branch.
+    const defaultBranch = await remoteHead(remoteGit, remote)
     if (branch === defaultBranch) return unavailable(`protected component default branch ${defaultBranch}`)
     const head = await refAt(pin.child, "HEAD")
     const tip = await refAt(pin.child, ref)
@@ -1206,14 +1210,50 @@ async function composeSubmit(
   return { verifying, ...unmoved }
 }
 
-export async function prepareSubmit(git: Git, remote: string, request: SubmitRequest): Promise<Prepared> {
+/** Preserve only observed author fields; transport and custody facts stay queue-owned. */
+function withComponentAuthors(
+  published: readonly PublishedGitlink[],
+  observed: readonly Pick<PublishedGitlink, "path" | "sha" | "author" | "authorUnavailable">[],
+): readonly PublishedGitlink[] {
+  const byPath = new Map<string, (typeof observed)[number]>()
+  for (const source of observed) {
+    if (byPath.has(source.path)) throw new Error(`${source.path}: duplicate imported component author receipt`)
+    byPath.set(source.path, source)
+    if (!published.some((pin) => pin.path === source.path && pin.sha === source.sha)) {
+      throw new Error(`${source.path}: imported component author at ${source.sha} has no matching queue-owned receipt`)
+    }
+  }
+  return published.map((pin) => {
+    const source = byPath.get(pin.path)
+    if (source === undefined || source.sha !== pin.sha) {
+      throw new Error(`${pin.path}: queue-owned pin ${pin.sha} has no matching imported component author receipt`)
+    }
+    const { author: _author, authorUnavailable: _unavailable, ...receipt } = pin
+    return {
+      ...receipt,
+      ...(source.author === undefined ? {} : { author: source.author }),
+      ...(source.authorUnavailable === undefined ? {} : { authorUnavailable: source.authorUnavailable }),
+    }
+  })
+}
+
+export async function prepareSubmit(
+  git: Git,
+  remote: string,
+  request: SubmitRequest,
+  imported?: readonly PublishedGitlink[],
+): Promise<Prepared> {
   refuseTarget(request.branch, request.target.branch)
   const head = await submissionHead(git, request)
   const admitted = await withRemoteSeam("inspectSubmit", () => admitSubmitAtHead(git, remote, request, head))
   const published = await withRemoteSeam("publishMovedGitlinks", () =>
     publishMovedGitlinks(git, admitted.root, admitted.bases, head),
   )
-  return { ...admitted, branch: request.branch, published }
+  return {
+    ...admitted,
+    branch: request.branch,
+    published: imported === undefined ? published : withComponentAuthors(published, imported),
+  }
 }
 
 async function submissionHead(git: Git, request: SubmitRequest): Promise<string> {
@@ -1249,7 +1289,7 @@ export async function importSubmitIntent(
   intent: SubmitIntent,
   targetHead: string,
   options: Readonly<{ env?: NodeJS.ProcessEnv; reportGitAuthCure?: (event: GitAuthCure) => void }> = {},
-): Promise<void> {
+): Promise<readonly PublishedGitlink[]> {
   assertBranch(intent.branch)
   refuseTarget(intent.branch, intent.queue)
   if (!isAbsolute(intent.authorPath) || !existsSync(intent.authorPath)) {
@@ -1303,14 +1343,25 @@ export async function importSubmitIntent(
     gitIn: (path) => (!within(queuePath, path) && within(authorPath, path) ? author.at(path) : runnerFor(git).at(path)),
   })
   await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
-  for (const pin of pins) await requireLocalHead(pin.child, pin.checkout, pin.path, pin.sha, "HEAD")
+  const observed: Pick<PublishedGitlink, "path" | "sha" | "author" | "authorUnavailable">[] = []
+  for (const pin of pins) {
+    await requireLocalHead(pin.child, pin.checkout, pin.path, pin.sha, "HEAD")
+    const remoteGit = runnerFor(git).at(join(repo, pin.path))
+    observed.push({ path: pin.path, sha: pin.sha, ...(await componentAuthor(pin, remoteGit, "origin")) })
+  }
   // Uses the same retention publication as ordinary submit. A later admission refusal
   // leaves permanent object receipts, exactly as the former --prepare operation did.
-  await publishMovedGitlinks(git, repo, bases, intent.head)
+  const published = await publishMovedGitlinks(git, repo, bases, intent.head)
+  return withComponentAuthors(published, observed)
 }
 
-export async function submit(git: Git, remote: string, request: SubmitRequest): Promise<Submitted> {
-  const { branch: _branch, published, ...admitted } = await prepareSubmit(git, remote, request)
+export async function submit(
+  git: Git,
+  remote: string,
+  request: SubmitRequest,
+  imported?: readonly PublishedGitlink[],
+): Promise<Submitted> {
+  const { branch: _branch, published, ...admitted } = await prepareSubmit(git, remote, request, imported)
   const { ended, selected } = await withRemoteSeam("previewRetirement", () =>
     endedSubjects(git, admitted.root, remote, request),
   )
