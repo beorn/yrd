@@ -1420,8 +1420,10 @@ async function recoverSubmittedEvent(
     return held(`cannot read the original provider declaration at ${base}: ${String(error)}`)
   }
   const rawSubmitter = trailer(opening, "Submitter-Provenance")
-  const submitter = rawSubmitter === undefined ? undefined : readIssueEventSubmitter(rawSubmitter)
-  if (rawSubmitter !== undefined && (submitter === undefined || submitter.name !== trailer(opening, "By"))) {
+  const parsed = rawSubmitter === undefined ? undefined : readIssueEventSubmitter(rawSubmitter)
+  if (parsed?.ok === false) return held(`opening's submitter provenance is invalid: ${parsed.problem}`)
+  const submitter = parsed?.value
+  if (submitter !== undefined && submitter.name !== trailer(opening, "By")) {
     return held("opening's submitter provenance does not match its author")
   }
   const outcome = await recoverIssueEvent(

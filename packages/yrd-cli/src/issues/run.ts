@@ -376,8 +376,16 @@ function checkRequest(
   }
   if (verb === "event") {
     const submitter = options.eventSubmitter
-    if (submitter !== undefined && readIssueEventSubmitter(submitter) === undefined) {
-      return fail(2, ISSUES_CODES.badArguments, verb, "--submitter requires submitter provenance as JSON")
+    if (submitter !== undefined) {
+      const provenance = readIssueEventSubmitter(submitter)
+      if (!provenance.ok) {
+        return fail(
+          2,
+          ISSUES_CODES.badArguments,
+          verb,
+          `--submitter requires submitter provenance as JSON: ${provenance.problem}`,
+        )
+      }
     }
     values.submitter = submitter ?? "null"
   }
@@ -428,22 +436,26 @@ function checkRequest(
 
 export function readIssueEventSubmitter(
   json: string,
-): import("../issue-event-edge.ts").IssueEventSubmitter | undefined {
+): Readonly<
+  { ok: true; value: import("../issue-event-edge.ts").IssueEventSubmitter } | { ok: false; problem: string }
+> {
   let input: unknown
   try {
     input = JSON.parse(json)
   } catch {
-    return undefined
+    return { ok: false, problem: "malformed JSON" }
   }
-  if (input === null || typeof input !== "object") return undefined
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, problem: "expected a submitter object" }
+  }
   const { name, source, launchIdentity } = input as Record<string, unknown>
-  if (typeof name !== "string" || name.trim().length === 0) return undefined
-  if (source === "default" && launchIdentity === undefined) return { name, source }
-  if (source !== "explicit") return undefined
-  if (launchIdentity === undefined) return { name, source }
+  if (typeof name !== "string" || name.trim().length === 0) return { ok: false, problem: "missing submitter name" }
+  if (source === "default" && launchIdentity === undefined) return { ok: true, value: { name, source } }
+  if (source !== "explicit") return { ok: false, problem: "invalid submitter source or launch identity" }
+  if (launchIdentity === undefined) return { ok: true, value: { name, source } }
   return typeof launchIdentity === "string" && launchIdentity.trim().length > 0
-    ? { name, source, launchIdentity }
-    : undefined
+    ? { ok: true, value: { name, source, launchIdentity } }
+    : { ok: false, problem: "invalid launch identity" }
 }
 
 async function git(
