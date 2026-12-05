@@ -3323,7 +3323,7 @@ export async function closeEnvironment(
     options.noRehome === true ||
     options.preserve === true ||
     options.componentCustody !== undefined ||
-    env.YRD_GITHUB_CREDENTIAL_HELPER !== undefined ||
+    env.GIT_SUPER_AUTH_POLICY !== undefined ||
     context !== undefined
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
@@ -3351,7 +3351,7 @@ export async function closeEnvironment(
       }
     }
     try {
-      if (context !== undefined || env.YRD_GITHUB_CREDENTIAL_HELPER !== undefined) {
+      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined) {
         if (context !== undefined) closeWorkRemaining(context.budget)
         let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({

@@ -248,7 +248,11 @@ it("direct close refuses a declared-empty component's scoped header before its r
   const run = capture(w.work)
   const io = {
     ...run.io,
-    commandEnv: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
+    commandEnv: {
+      ...process.env,
+      YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!printf 'quit=1\\n'; exit 1", mode: "refuse" }),
+    },
     reportGitAuthCure: (event: GitAuthCure) => reports.push(event),
   }
   const failure = await closeEnvironment(path, { json: true }, io, idleCensus).then(
@@ -269,7 +273,7 @@ it("direct close refuses a declared-empty component's scoped header before its r
   expect(run.stdout()).toBe("")
 })
 
-it("direct close rechecks a scoped header introduced before retained native refresh fetch", async () => {
+it("direct close with policy alone rechecks a scoped header before retained native refresh fetch", async () => {
   const w = await world()
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   const { path } = await openEnvironment(w.work, head)
@@ -285,7 +289,11 @@ it("direct close rechecks a scoped header introduced before retained native refr
   const run = capture(w.work)
   const io = {
     ...run.io,
-    commandEnv: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
+    commandEnv: {
+      ...process.env,
+      YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!printf 'quit=1\\n'; exit 1", mode: "refuse" }),
+    },
   }
   const failure = await closeEnvironment(path, { json: true }, io, idleCensus).then(
     () => "",

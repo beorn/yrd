@@ -191,7 +191,17 @@ async function sweep(
     io: { cwd: w.repo, localBranchProtections: null, stdout: () => {}, stderr: () => {}, ...auth },
     ...(auth === undefined
       ? {}
-      : { env: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" } }),
+      : {
+          env: {
+            ...process.env,
+            YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+            GIT_SUPER_AUTH_POLICY: JSON.stringify({
+              version: 1,
+              helper: "!printf 'quit=1\\n'; exit 1",
+              mode: "refuse",
+            }),
+          },
+        }),
     selection: w.git.selection,
     outcome: { run, log: join(w.workdir, "journal.jsonl"), merged: [], target: w.target } as never,
   })

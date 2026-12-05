@@ -70,7 +70,12 @@ async function poolFixture(
     ...process.env,
     YRD_GIT_SUPER_BIN: join(gitSuperBin, "git-super"),
     YRD_GIT_SUPER_SHA: gitSuperSha,
-    ...(auth === undefined ? {} : { YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" }),
+    ...(auth === undefined
+      ? {}
+      : {
+          YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+          GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!printf 'quit=1\\n'; exit 1", mode: "refuse" }),
+        }),
   }
   const git = gitIn(repo, undefined, undefined, { env })
   await git(["init", "--quiet", "--initial-branch=main"])
@@ -100,7 +105,7 @@ async function poolFixture(
 }
 
 /** The queue must remove config auth written by a prior check before reusing its pool. */
-it("cures auth config on the queue reference and warm pooled checkout before reuse", async () => {
+it("cures auth config on the queue reference and warm pooled checkout with policy alone", async () => {
   const reports: GitAuthCure[] = []
   const { git, repo, pool, newPool } = await poolFixture(undefined, {
     reportGitAuthCure: (event) => reports.push(event),

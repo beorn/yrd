@@ -363,7 +363,7 @@ export class WorktreePool {
 
   private async preflight(path: string): Promise<void> {
     const env = this.options.gitOptions?.env ?? this.options.env ?? globalThis.process.env
-    if (this.options.populateReference !== true || env.YRD_GITHUB_CREDENTIAL_HELPER === undefined) return
+    if (this.options.populateReference !== true || env.GIT_SUPER_AUTH_POLICY === undefined) return
     await preflightQueueGitConfig(this.options.repo, env, this.options.reportGitAuthCure)
     await preflightQueueGitConfig(path, env, this.options.reportGitAuthCure)
     const gitIn = (cwd: string) => this.gitAt(cwd)
