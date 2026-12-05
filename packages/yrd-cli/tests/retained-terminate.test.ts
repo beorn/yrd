@@ -104,6 +104,9 @@ async function fixture(): Promise<
   const entry = entries[0] as string
   const manifestPath = join(retain, entry, "manifest.json")
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"))
+  if (manifest === null || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error(`retained fixture manifest is not an object: ${manifestPath}`)
+  }
   writeFileSync(manifestPath, JSON.stringify({ ...manifest, retainUntil: "2020-01-01T00:00:00Z" }))
   for (const store of [join(work, ".git"), join(work, ".git", "modules", "vendor", "dep"), join(dependency, ".git")]) {
     mkdirSync(join(store, "yrd-worktree-mutations"), { recursive: true })
