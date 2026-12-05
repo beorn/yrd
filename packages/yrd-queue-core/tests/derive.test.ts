@@ -9,11 +9,12 @@
  * @testonly none
  * @reach fs-walk <fixture-only: every git listing reads a mkdtemp fixture repository, never the real tree>
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { createProcess, type Process } from "@yrd/process"
+import { nativeGitExecutable } from "git-super/process"
 import { gitSuperBin } from "../../../tests/support/git-super-bin.ts"
 import { testGitIn as rawGitIn } from "../../../tests/support/test-git-in.ts"
 import { DeriveFailed, deriveInWorktree } from "../src/derive.ts"
@@ -260,6 +261,102 @@ function ambientTransport(w: World): Disposable {
 }
 
 describe("derive: the compose regenerates what the merged gitlinks decide", () => {
+  /** @failure The carrier's native child loses options.env-selected Git policy or its explicit object/index context.
+   * @level l2 @consumer queue derive with a launcher-selected helper and queue-owned object store
+   * Existing compose cases use ambient URL rewrites, so cannot detect a native constructor ignoring caller env.
+   */
+  it.each([false, true])(
+    "carries selected policy into native carrier Git (private objects: %s)",
+    async (privateObjects) => {
+      const w = await world()
+      await w.git(["submodule", "update", "--init"])
+      const bin = join(w.root, "observe-native")
+      mkdirSync(bin)
+      const observed = join(w.root, "carrier-git.jsonl")
+      const realGit = nativeGitExecutable(w.env.PATH)
+      writeFileSync(
+        join(bin, "git"),
+        [
+          `#!${process.execPath}`,
+          'import { appendFileSync } from "node:fs"',
+          'import { spawnSync } from "node:child_process"',
+          `const realGit = ${JSON.stringify(realGit)}`,
+          "const args = process.argv.slice(2)",
+          'if (process.env.GIT_INDEX_FILE?.includes("git-super-carrier-")) {',
+          '  const helpers = spawnSync(realGit, ["config", "--get-all", "credential.helper"], { encoding: "utf8" })',
+          '  const ssh = spawnSync(realGit, ["config", "--get", "protocol.ssh.allow"], { encoding: "utf8" })',
+          "  if (helpers.error) throw helpers.error",
+          "  if (ssh.error) throw ssh.error",
+          `  appendFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, helpers: helpers.stdout.trimEnd().split("\\n"), ssh: ssh.stdout.trim(), index: process.env.GIT_INDEX_FILE, objects: process.env.GIT_OBJECT_DIRECTORY, prompt: process.env.GIT_TERMINAL_PROMPT, inheritedToken: process.env.GH_TOKEN !== undefined }) + "\\n")`,
+          "}",
+          'const ran = spawnSync(realGit, args, { stdio: "inherit" })',
+          "if (ran.error) throw ran.error",
+          "process.exit(ran.status ?? 2)",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      )
+      const objects = privateObjects
+        ? { directory: join(w.root, "derived-objects"), alternates: [join(w.work, ".git", "objects")] }
+        : undefined
+      if (objects !== undefined) mkdirSync(objects.directory)
+      const env = {
+        ...w.env,
+        PATH: `${bin}:${w.env.PATH}`,
+        YRD_GITHUB_CREDENTIAL_HELPER: "!false",
+        GH_TOKEN: "fixture-not-a-secret",
+      }
+      const beforeIndex = (await w.git(["write-tree"])).trim()
+      const derived = await deriveInWorktree({
+        cwd: w.work,
+        repo: w.work,
+        candidate: w.target,
+        targetHead: w.target,
+        env,
+        selection: w.git.selection,
+        ...(objects === undefined ? {} : { gitOptions: { objects } }),
+        derive: {
+          run: 'printf "derived root\\n" > "$YRD_REPO/target.txt"; echo "derive root"',
+          rootPaths: ["target.txt"],
+          logDir: join(w.root, "derive-logs"),
+          tmpdir: join(w.root, "derive-tmp"),
+        },
+      })
+      if (derived === undefined) throw new Error("fixture derive produced no carrier")
+      expect(existsSync(observed), "options.env must select the actual private-index carrier child").toBe(true)
+      const rows = readFileSync(observed, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[]
+              helpers: string[]
+              ssh: string
+              index: string
+              objects?: string
+              prompt: string
+              inheritedToken: boolean
+            },
+        )
+      expect(rows.some((row) => row.args.includes("commit-tree"))).toBe(true)
+      for (const row of rows) {
+        expect(row).toMatchObject({ helpers: ["", "!false"], ssh: "never", prompt: "0", inheritedToken: false })
+        expect(row.index).not.toBe(join(w.work, ".git", "index"))
+        if (objects !== undefined) expect(row.objects).toBe(objects.directory)
+      }
+      const selected = rawGitIn(w.work, undefined, undefined, {
+        env: w.env,
+        ...(objects === undefined ? {} : { objects }),
+      })
+      expect(await selected(["show", `${derived.carrier}:target.txt`])).toBe("derived root\n")
+      expect((await w.git(["write-tree"])).trim()).toBe(beforeIndex)
+      expect(readFileSync(join(w.work, "target.txt"), "utf8")).toBe("base\n")
+      if (objects !== undefined)
+        await expect(w.git(["cat-file", "-e", `${derived.carrier}^{commit}`])).rejects.toThrow()
+    },
+  )
+
   /** @failure 27176 AC1: child publication can precede verification or publish a different derived candidate.
    * @level l2 @consumer the real event queue's check and child-publication path
    */
