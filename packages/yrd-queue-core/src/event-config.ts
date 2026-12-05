@@ -29,7 +29,7 @@ const QUEUE_KEYS = {
   derive: "supported",
   deriveRootPaths: "supported",
   retention: "supported",
-  // hh#39162: read only by `yrd env open`; an event runner's checkouts are not environments.
+  // hh#39162, #40861: author environments and submit composition consume the declared omissions.
   environments: "supported",
   // hh#39506: names the identity the queue's own event children carry; no executor needed, the launch reads it.
   eventActor: "supported",
@@ -44,7 +44,7 @@ const CHECK_KEYS = new Set([
   "long",
   "programRoot",
   "scripts",
-  // This is interpreted by manual check execution. Event-runner checkouts stay full.
+  // Manual checks consume these omissions. Submit composition checks that a reader tolerates the omitted directory.
   "omitCheckoutDirectories",
 ])
 

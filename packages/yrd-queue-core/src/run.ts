@@ -4,7 +4,7 @@ import { join } from "node:path"
 import type { Process } from "@yrd/process"
 import { validateScripts } from "./program-root.ts"
 import type { CheckSpec } from "./check.ts"
-import type { Notifier, Target } from "./config.ts"
+import type { Notifier, QueueConfig, Target } from "./config.ts"
 import {
   createEventStore,
   gitIn,
@@ -52,6 +52,8 @@ export type QueueRunOptions = Readonly<{
   train?: number
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
+  /** The checkout omissions declared by the target for author and compose environments. */
+  environments?: QueueConfig["environments"]
   /** Target-declared paths whose publication requires a review by the host authority. */
   publicationReviewPaths?: readonly string[]
   readPublicationVerdict?: (
