@@ -1,4 +1,4 @@
-import { createGitLineStream } from "git-super/process"
+import { createGitLineStream, gitAuthenticationEnvironment } from "git-super/process"
 import type { GitProcess, GitProcessResult } from "git-super/process"
 import type { OutputTruncation, Process, ProcessRequest } from "./index.ts"
 
@@ -14,63 +14,21 @@ export type GitProcessDefaults = Readonly<{
  * this scrubber rather than allowing ambient hook state to change authority. */
 export function cleanGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
-    Object.entries(source).filter(([key, value]) => value !== undefined && !key.startsWith("GIT_")),
+    Object.entries(source).filter(
+      ([key, value]) => value !== undefined && (!key.startsWith("GIT_") || key === "GIT_SUPER_AUTH_POLICY"),
+    ),
   )
 }
 
-/**
- * A queue launcher may select one standard Git credential helper. Its command
- * owns exact-repository credential dispatch; Yrd never reads or stores tokens.
- * Rebuild this policy at every Git boundary, after ambient configuration was
- * removed. Passing arbitrary GIT_CONFIG_* through the scrubber would also keep
- * an operator helper or header the queue did not select.
- */
+/** Yrd's launcher setting selects GitSuper's shared authentication policy. */
 export function gitTransportEnvironment(
   source: NodeJS.ProcessEnv,
   helper: string | undefined = source.YRD_GITHUB_CREDENTIAL_HELPER,
 ): NodeJS.ProcessEnv {
-  if (helper === undefined) return source
-  if (helper.trim() === "" || /[\r\n\0]/u.test(helper)) {
-    throw new Error("yrd: YRD_GITHUB_CREDENTIAL_HELPER must name one non-empty, single-line Git credential helper")
-  }
-  const env = Object.fromEntries(
-    Object.entries(source).filter(
-      ([key, value]) =>
-        value !== undefined &&
-        !/^(?:GIT_|GH_|GITHUB_)/u.test(key) &&
-        !["SSH_AUTH_SOCK", "SSH_AGENT_PID", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"].includes(key),
-    ),
+  return gitAuthenticationEnvironment(
+    helper === undefined ? source : { ...source, YRD_GITHUB_CREDENTIAL_HELPER: helper },
+    helper,
   )
-  const config = [
-    ["credential.helper", ""],
-    ["credential.helper", helper],
-    ["credential.useHttpPath", "true"],
-    ["http.proactiveAuth", "basic"],
-    ["http.emptyAuth", "false"],
-    ["url.https://github.com/.insteadOf", "git@github.com:"],
-    ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
-    ["protocol.ssh.allow", "never"],
-    ["http.extraHeader", ""],
-  ] as const
-  return {
-    ...env,
-    // This one caller setting only narrows reads: local submit must not fetch
-    // a promised object while resolving its authored head.
-    ...(source.GIT_NO_LAZY_FETCH === "1" ? { GIT_NO_LAZY_FETCH: "1" } : {}),
-    YRD_GITHUB_CREDENTIAL_HELPER: helper,
-    GIT_SSH_COMMAND: "false",
-    GIT_ASKPASS: "false",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_COUNT: String(config.length),
-    ...Object.fromEntries(
-      config.flatMap(([key, value], index) => [
-        [`GIT_CONFIG_KEY_${index}`, key],
-        [`GIT_CONFIG_VALUE_${index}`, value],
-      ]),
-    ),
-  }
 }
 
 function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
@@ -78,7 +36,8 @@ function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | 
     {
       ...cleanGitEnvironment(source),
       ...overlay,
-      ...(source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined && source.GIT_NO_LAZY_FETCH === "1"
+      ...((source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined || source.GIT_SUPER_AUTH_POLICY !== undefined) &&
+      source.GIT_NO_LAZY_FETCH === "1"
         ? { GIT_NO_LAZY_FETCH: "1" }
         : {}),
       GIT_TERMINAL_PROMPT: "0",
@@ -90,7 +49,7 @@ function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | 
   // GitSuper supplies these for its selected private index/object store and
   // bounded, read-only proofs. They are explicit call context, never ambient
   // repository pointers or credential settings.
-  if (source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined) {
+  if (source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined || source.GIT_SUPER_AUTH_POLICY !== undefined) {
     for (const key of [
       "GIT_INDEX_FILE",
       "GIT_OBJECT_DIRECTORY",

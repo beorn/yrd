@@ -213,6 +213,33 @@ it("removes local auth config and sanitizes all remote and rewrite URL values wi
   expect(reports).toHaveLength(count)
 })
 
+// Scoped HTTP auth overrides are more specific than the queue's command-scoped
+// defaults; the header/userinfo cases do not exercise this bypass.
+it.each([
+  ["http.https://github.com/.proactiveAuth", "none"],
+  ["http.https://github.com/.emptyAuth", "true"],
+])("refuses author and cures owned HTTP auth policy overrides in %s", async (key, value) => {
+  const { root, git } = fixture()
+  git("config", key, value)
+  const file = join(root, ".git", "config")
+  const before = readFileSync(file, "utf8")
+  const reports: GitAuthCure[] = []
+  await expect(preflightQueueGitConfig(root, env, (event) => reports.push(event), "author")).rejects.toThrow(
+    /author-config.*http\.<url>\.(proactiveauth|emptyauth).*value withheld/iu,
+  )
+  expect(readFileSync(file, "utf8")).toBe(before)
+  expect(reports).toEqual([
+    {
+      repo: root,
+      key: key.replace("https://github.com/", "<url>").toLowerCase(),
+      outcome: "refused",
+      reason: "author-config",
+    },
+  ])
+  await preflightQueueGitConfig(root, env, () => undefined)
+  expect(git("config", "--local", "--list")).not.toMatch(/proactiveauth|emptyauth/iu)
+})
+
 it("refuses auth inherited from an included file without changing that file or disclosing its values", async () => {
   const { root, git } = fixture()
   const included = join(root, "shared-config")
