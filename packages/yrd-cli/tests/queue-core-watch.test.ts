@@ -45,6 +45,10 @@ import {
   writeQueueEvent,
   readJournals,
   submit,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  withdrawIntentFile,
+  writeWithdrawIntent,
   type Git,
 } from "@yrd/queue-core"
 import { openEvents } from "gitomic/events"
@@ -304,6 +308,61 @@ process.exit(result.exitCode)
 }
 
 describe("event queue observation refusals", () => {
+  /** @failure @cto ad1865f6: a local read showed a change with a standing withdraw intent as still
+   *          open, so the caller who withdrew it read the queue as ignoring the request.
+   * @level l2 @consumer a seat that filed a withdraw intent and reads the queue locally
+   */
+  it("projects a standing withdraw intent as withdrawn in list JSON, before the queue's next tick", async () => {
+    const w = await world()
+    await change(w, "task/pending-withdraw", true)
+    const head = (await w.git(["rev-parse", "task/pending-withdraw"])).trim()
+    const before = capture(w.work)
+    expect(await coreQueueCommand(w.work, before.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+    type Listing = { published: { changes: readonly { branch: string; state: string; reason?: string }[] } }
+    const open = JSON.parse(before.stdout()) as Listing
+    expect(open.published.changes.find((row) => row.branch === "task/pending-withdraw")?.state).toBe("queued")
+
+    writeWithdrawIntent(w.workdir, {
+      intent: "withdraw",
+      queue: "main",
+      branch: "task/pending-withdraw",
+      head,
+      requester: "@dev/2",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+      reason: "the seat filed it and reads back",
+    })
+
+    const after = capture(w.work)
+    expect(await coreQueueCommand(w.work, after.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+    const listed = JSON.parse(after.stdout()) as Listing
+    expect(listed.published.changes.find((row) => row.branch === "task/pending-withdraw")).toMatchObject({
+      state: "cancelled",
+      reason: "withdrawn (awaiting the queue's next tick)",
+    })
+
+    // A settled "superseded" intent names the old head on the new head's row, so the request
+    // does not seem to have vanished once the queue no longer shows it as standing.
+    const oldHead = "1".repeat(40)
+    settleWithdrawIntent(stageWithdrawIntent(withdrawIntentFile(w.workdir, "main", "task/pending-withdraw")), {
+      kind: "superseded",
+      intentHead: oldHead,
+      queueHead: head,
+      at: new Date().toISOString(),
+    })
+    const resubmitted = capture(w.work)
+    expect(
+      await coreQueueCommand(w.work, resubmitted.io, { command: "list" }, { json: true, workdir: w.workdir }),
+    ).toBe(0)
+    const current = JSON.parse(resubmitted.stdout()) as {
+      published: { changes: readonly { branch: string; state: string; diagnostic?: string }[] }
+    }
+    expect(current.published.changes.find((row) => row.branch === "task/pending-withdraw")).toMatchObject({
+      state: "queued",
+      diagnostic: expect.stringContaining(`withdraw for ${oldHead.slice(0, 12)} superseded by ${head.slice(0, 12)}`),
+    })
+  })
+
   // AC4: reader-level fallback facts were invisible in the actual list/watch
   // outputs. One real command journey proves JSON facts, human narration and
   // watch deduplication without adding a test-only production surface.
@@ -2117,15 +2176,9 @@ describe("the drafts a watch reads (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other, undefined, undefined, {
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "grace",
-        GIT_AUTHOR_EMAIL: "grace@yrd.test",
-        GIT_COMMITTER_NAME: "grace",
-        GIT_COMMITTER_EMAIL: "grace@yrd.test",
-      },
-    })
+    // The caller DELIBERATELY authors as grace; yrd replaces every identity it merely inherited, so a
+    // person's clone passes `author` rather than putting GIT_AUTHOR_* in an env the runner would overwrite.
+    const elsewhere = gitIn(other, undefined, undefined, { author: { name: "grace", email: "grace@yrd.test" } })
     // A person's clone here. The queue authors its OWN commits as yrd and never inherits an ambient identity
     // (D14), so a step that stands in for a person names that person to the caller's Git.
     await elsewhere(["config", "user.email", "grace@yrd.test"])
@@ -2426,15 +2479,7 @@ describe("a draft fetch that fails under a plain watch (24196)", () => {
     const root = dirname(w.work)
     const other = join(root, "other")
     await gitIn(root)(["clone", "--quiet", join(root, "remote.git"), other])
-    const elsewhere = gitIn(other, undefined, undefined, {
-      env: {
-        ...process.env,
-        GIT_AUTHOR_NAME: "grace",
-        GIT_AUTHOR_EMAIL: "grace@yrd.test",
-        GIT_COMMITTER_NAME: "grace",
-        GIT_COMMITTER_EMAIL: "grace@yrd.test",
-      },
-    })
+    const elsewhere = gitIn(other, undefined, undefined, { author: { name: "grace", email: "grace@yrd.test" } })
     await elsewhere(["config", "user.email", "grace@yrd.test"])
     await elsewhere(["config", "user.name", "grace"])
     const pushElsewhere = async (branch: string): Promise<string> => {

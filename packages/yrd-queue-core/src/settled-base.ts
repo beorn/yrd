@@ -100,7 +100,10 @@ export async function settledBaseCommit(
       }
       for (const name of declared) {
         const entry = /^(100644|100755) blob ([0-9a-f]{40,64})\t(.*)$/u.exec(
-          (await wt(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", options.candidate, "--", name])).replace(/\0$/u, ""),
+          (await wt(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", options.candidate, "--", name])).replace(
+            /\0$/u,
+            "",
+          ),
         )
         if (entry === null) continue
         const targetEntry = await wt([

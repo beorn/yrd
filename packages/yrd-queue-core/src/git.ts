@@ -143,6 +143,11 @@ export type GitOutputSink = Readonly<{
 
 export type GitInvocationOptions = Readonly<{
   env?: NodeJS.ProcessEnv
+  /**
+   * The identity a caller DELIBERATELY authors as (fixtures, a tool asked to write as a person). Omitted
+   * always means yrd: an identity the process merely inherited never names a commit (@cto 0b3f0f06).
+   */
+  author?: Readonly<{ name: string; email: string }>
   /** Host-owned public stores, asserted physically closed before constructing the runner. */
   objects?: GitObjectContext
   signal?: AbortSignal
@@ -339,7 +344,7 @@ export function gitIn(
           directory: options.objects.directory,
           alternates: [...(options.objects.alternates ?? [])],
         }
-  const env = gitEnvironment(source, objects)
+  const env = gitEnvironment(source, objects, options.author)
   const runner = process ?? createProcess({ cwd, env })
   let backend: GitomicBackend | undefined
   let lastInvocation: GitInvocation | undefined
@@ -852,28 +857,25 @@ const ROUTING_VARIABLES = new Set<string>([
 export function gitEnvironment(
   source: NodeJS.ProcessEnv,
   objects?: GitInvocationOptions["objects"],
+  author?: GitInvocationOptions["author"],
 ): NodeJS.ProcessEnv {
   const env = Object.fromEntries(
     Object.entries(source).filter(([key, value]) => value !== undefined && !ROUTING_VARIABLES.has(key)),
   )
   const declared = Number(env.GIT_CONFIG_COUNT ?? "0")
   const count = Number.isInteger(declared) && declared >= 0 ? declared : 0
-  // An identity the CALLER deliberately chose wins, and yrd is the default for every other case: a caller
-  // that names an author — a fixture, or a tool asked to write as a person — keeps it, while the identity a
-  // queue command merely INHERITED never names the commit. Inherited is what the host unit (D14: 88 of the
-  // last 300 hh-dev merges authored as ahpd-codex-trial-services) and an agent's shell are; both name the
-  // launcher, not the writer. So a value equal to the ambient one is replaced, a different one is honoured.
-  const ambient = globalThis.process.env
-  const chosen = (key: "GIT_AUTHOR_EMAIL" | "GIT_AUTHOR_NAME" | "GIT_COMMITTER_EMAIL" | "GIT_COMMITTER_NAME") => {
-    const value = env[key]
-    return value !== undefined && value !== ambient[key] ? value : undefined
-  }
+  // yrd names its own commits, unless a caller passes the identity it deliberately authors as. Inferring
+  // "chosen" by comparing with process.env was implicit and fragile: a caller naming the ambient identity
+  // silently got yrd, and a launcher passing a copied env with an unrelated GIT_AUTHOR silently named the
+  // commit after the launcher — the D14 leak by another route (@cto 0b3f0f06).
+  const chosenName = author === undefined ? "yrd" : author.name
+  const chosenEmail = author === undefined ? `yrd@${hostname()}` : author.email
   const composed: NodeJS.ProcessEnv = {
     ...env,
-    GIT_AUTHOR_EMAIL: chosen("GIT_AUTHOR_EMAIL") ?? `yrd@${hostname()}`,
-    GIT_AUTHOR_NAME: chosen("GIT_AUTHOR_NAME") ?? "yrd",
-    GIT_COMMITTER_EMAIL: chosen("GIT_COMMITTER_EMAIL") ?? `yrd@${hostname()}`,
-    GIT_COMMITTER_NAME: chosen("GIT_COMMITTER_NAME") ?? "yrd",
+    GIT_AUTHOR_EMAIL: chosenEmail,
+    GIT_AUTHOR_NAME: chosenName,
+    GIT_COMMITTER_EMAIL: chosenEmail,
+    GIT_COMMITTER_NAME: chosenName,
     GIT_CONFIG_COUNT: String(count + 2),
     [`GIT_CONFIG_KEY_${count}`]: "fetch.recurseSubmodules",
     [`GIT_CONFIG_VALUE_${count}`]: "no",

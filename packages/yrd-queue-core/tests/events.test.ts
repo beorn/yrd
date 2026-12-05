@@ -3501,7 +3501,7 @@ describe("the queue-format boundary", () => {
     const old = evolve(opened, oldRecord)
     expect(old.diagnostic).toBe(`admission could not judge ${A.slice(0, 12)}: ${legacyReason}`)
     expect(JSON.stringify(oldRecord)).toBe(before)
-    for (const encoded of ["{", "null", '"\"']) {
+    for (const encoded of ["{", "null", '""']) {
       expect(() =>
         evolve(
           opened,

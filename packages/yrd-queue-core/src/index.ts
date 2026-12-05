@@ -302,6 +302,23 @@ export type {
 } from "./submit.ts"
 export { withdraw, NothingToWithdraw } from "./withdraw.ts"
 export type { WithdrawRequest, Withdrawn, WithdrawnChange } from "./withdraw.ts"
+export {
+  listStagedWithdrawIntents,
+  listWithdrawIntents,
+  pendingWithdrawBranches,
+  readWithdrawIntent,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  supersededWithdrawals,
+  unstageWithdrawIntent,
+  WITHDRAW_INTENT_DIRNAME,
+  WithdrawIntentConflictError,
+  withdrawIntentDirectory,
+  withdrawIntentFile,
+  withdrawIntentFor,
+  writeWithdrawIntent,
+} from "./withdraw-intents.ts"
+export type { StoredWithdrawIntent, WithdrawIntent, WithdrawOutcome } from "./withdraw-intents.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"
 export type { PauseCause, PauseRecord, PauseKind, StopFact } from "./pause.ts"
 export {
