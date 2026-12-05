@@ -5,6 +5,10 @@ import { runIssuesVerb } from "./issues/run.ts"
 
 type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
+const ISSUE_NOT_FOUND = "issue not found in saved state"
+const KM_STORE_REVISION_NOTICE =
+  /^km: answered from store revision [0-9a-f]{7,64}(?:, [1-9]\d* commits? behind refs\/\S+ \(at [0-9a-f]{7,64}\)|; refs\/\S+ is at [0-9a-f]{7,64}), so this answer may predate it\.$/u
+
 export type IssueComparerInput = Readonly<{
   /** The project whose `issues.yml` declares `resolve`. */
   projectRoot: string
@@ -105,16 +109,23 @@ async function resolveRaw(
         why: `${raw} was not checked against an issues store, because ${input.projectRoot} declares none for it: ${outcome.message}`,
       }
     }
-    const line = said
+    const lines = said
       .split(/\r?\n/u)
       .map((text) => text.trim())
       .filter((text) => text !== "")
-      .at(-1)
-    if (
-      outcome.code === ISSUES_CODES.providerFailed &&
-      line !== undefined &&
-      line.includes("issue not found in saved state")
-    ) {
+    const last = lines.at(-1)
+    const preceding = lines.at(-2)
+    // KM prints its freshness advisory after the result. Skip only that footer,
+    // and only when the immediately preceding result names this exact locator.
+    // The saved-index diagnostic omits KM's vault prefix and file extension.
+    const locator = raw.replace(/^pm\//u, "").replace(/\.md$/u, "")
+    const line =
+      last !== undefined &&
+      KM_STORE_REVISION_NOTICE.test(last) &&
+      preceding === `${JSON.stringify(locator)}: ${ISSUE_NOT_FOUND}`
+        ? preceding
+        : last
+    if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
       const leaf = raw
         .split("/")
         .filter((part) => part !== "")

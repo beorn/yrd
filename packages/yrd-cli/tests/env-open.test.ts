@@ -1693,15 +1693,30 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
 
-  it.each(["alias", "split", "fresh"] as const)(
+  it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
     "compares opaque branch aliases before provisioning (%s)",
     async (mode) => {
       const w = await world(":")
       const provider = join(w.work, "aliases.ts")
+      const movedLeaf = "31743-app-mode-sgr-reset-setup"
+      const movedPath = `@si/terminfo/30211-terminfo-273/${movedLeaf}`
+      const recordedPath = mode === "vault-path" ? `pm/${movedPath}.md` : movedPath
+      // Replay the provider's two decisive stderr lines from the failed open (40872).
+      const freshnessNotice =
+        "km: answered from store revision a829849c4ba697fa8620953eae9e0d608d9c8f51, 1 commit behind " +
+        "refs/km/retained/heads/main (at 78115072c143ccb29abc3d6b13f1f12421cddb9a), so this answer may predate it."
       writeFileSync(
         provider,
         `const raw = process.argv[2]
-if (raw === "old/unrelated-leaf") { console.error("issue not found in saved state"); process.exit(1) }
+if (raw === ${JSON.stringify(recordedPath)}) {
+  console.error(JSON.stringify(${JSON.stringify(movedPath)}) + ": issue not found in saved state")
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+if (${mode === "ambiguous-leaf"} && raw === ${JSON.stringify(movedLeaf)}) {
+  console.log(JSON.stringify({keys: ["new-issue", "different-issue"]}))
+  process.exit(0)
+}
 const aliases = ${JSON.stringify(["original-key", "requested-alias", ...(mode === "split" ? ["another-issue"] : [])])}
 const keys = raw === "bundled" ? ["unrelated-one", "unrelated-two"] : [aliases.includes(raw) ? "same-issue" : raw]
 console.log(JSON.stringify({keys}))\n`,
@@ -1712,7 +1727,7 @@ console.log(JSON.stringify({keys}))\n`,
       for (const [branch, key] of [
         ["task/renamed", "original-key"],
         ["task/unrelated", "another-issue"],
-        ["task/stale", "old/unrelated-leaf"],
+        ["task/stale", recordedPath],
         ["task/bundle", "bundled"],
       ] as const) {
         await w.git(["switch", "--quiet", "-c", branch, base])
@@ -1721,15 +1736,23 @@ console.log(JSON.stringify({keys}))\n`,
       await w.git(["switch", "--quiet", "main"])
       const before = await w.git(["worktree", "list", "--porcelain"])
       const run = capture(w.work)
-      const key = mode === "fresh" ? "new-issue" : "requested-alias"
+      const createNewBranch = mode === "fresh" || mode === "vault-path" || mode === "ambiguous-leaf"
+      const key = createNewBranch ? "new-issue" : "requested-alias"
       const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
       if (mode === "split") {
         expect(code, run.stderr()).toBe(2)
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else if (mode === "ambiguous-leaf") {
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain("could not compare 1 recorded issue key(s) to new-issue")
+        expect(run.stderr()).toContain(`resolve ${movedLeaf} returned 2 keys`)
+        expect(run.stdout()).toBe("")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+        expect((await w.git(["branch", "--list", "task/new-issue"])).trim()).toBe("")
       } else {
         expect(code, run.stderr()).toBe(0)
-        expect(JSON.parse(run.stdout())).toMatchObject({ branch: mode === "fresh" ? "task/new-issue" : "task/renamed" })
+        expect(JSON.parse(run.stdout())).toMatchObject({ branch: createNewBranch ? "task/new-issue" : "task/renamed" })
       }
       expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
     },
