@@ -34,6 +34,15 @@ process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
 process.env.GIT_CONFIG_VALUE_0 = "always"
 
+// CTO f959e597 requires this architectural boundary independently of individual cleanup cases:
+// synchronous status cannot use the supplied per-read authentication preflight.
+it("keeps cleanup and direct close off synchronous status entry points", () => {
+  for (const path of ["../src/env-cleanup.ts", "../src/env-commands.ts"]) {
+    const source = readFileSync(new URL(path, import.meta.url), "utf8")
+    expect(source, path).not.toMatch(/\b(?:superStatus|inspectRemovalStatus)\b/u)
+  }
+})
+
 vi.mock("removely", async (importOriginal) => {
   const actual = await importOriginal<typeof import("removely")>()
   return {
@@ -191,8 +200,8 @@ async function sweep(
   return { rows, closes }
 }
 
-/** Stage 1: the existing native orphan-store reader must not reach a remote before per-read preflight exists. */
-it("keeps orphan-store cleanup without allowing any protocol and counts the refusal", async () => {
+/** Orphan stores need the same read-only per-read auth check as materialized author components. */
+it("refuses an orphan store's auth config at its remote proof without changing it", async () => {
   const w = await world({ issue: ISSUE, pushBranch: true })
   const admin = (await w.envGit(["rev-parse", "--absolute-git-dir"])).trim()
   const orphan = join(admin, "modules", "orphan")
@@ -202,11 +211,14 @@ it("keeps orphan-store cleanup without allowing any protocol and counts the refu
   await orphanGit(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-only"])
   const configBefore = readFileSync(join(orphan, "config"), "utf8")
   vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
-  const { rows, closes } = await sweep(w, "orphan-transport-denied", { reportGitAuthCure: () => {} })
+  const reports: GitAuthCure[] = []
+  const { rows, closes } = await sweep(w, "orphan-auth-refused", { reportGitAuthCure: (event) => reports.push(event) })
   expect(closes, JSON.stringify(rows)).toEqual([])
-  expect(rows.find((row) => row.result === "kept")?.why).toBe(
-    `remote proof from orphan store ${orphan} unavailable until #40878 per-read preflight`,
-  )
+  expect(reports).toEqual([
+    { repo: orphan, key: "http.<url>.extraheader", outcome: "refused", reason: "author-config" },
+  ])
+  expect(rows.find((row) => row.result === "kept")?.why).toContain("auth-config-refused")
+  expect(JSON.stringify(rows)).not.toContain("fixture-only")
   expect(existsSync(w.env)).toBe(true)
   expect(readFileSync(join(orphan, "config"), "utf8")).toBe(configBefore)
   const summary = readFileSync(join(w.workdir, "journal.jsonl"), "utf8")
@@ -214,7 +226,7 @@ it("keeps orphan-store cleanup without allowing any protocol and counts the refu
     .split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>)
     .findLast((row) => row.scope === "environment-cleanup" && row.path === undefined)
-  expect(summary).toMatchObject({ kept: 1, orphanRemoteProofUnavailable: 1 })
+  expect(summary).toMatchObject({ kept: 1 })
 })
 
 /** Author config may authorize transport that cleanup does not own; refusal must preserve that author's work. */
