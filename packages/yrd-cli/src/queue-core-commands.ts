@@ -27,7 +27,7 @@ import {
   statSync,
 } from "node:fs"
 import { hostname, tmpdir } from "node:os"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
@@ -1610,47 +1610,52 @@ export async function coreQueueCommand(
           ),
         io,
       })
-      const proofs = await cleanupEnvironments({
-        repo,
-        git,
-        config,
-        workdir,
-        outcome,
-        io,
-        env,
-        selection,
-        ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
-        onEnvironmentClosed: teller,
-        // 29772: the round reruns a delegated release itself, --apply, under the same admission.
-        releaseCheckout: async (filed) => {
-          const filedGit = gitIn(filed.path, undefined, selection, { env })
-          const componentParent = await componentRetirementOwner({
-            repo: filed.path,
-            git: filedGit,
-            selection,
-            env,
-            targetDeclared: true,
-          })
-          return releaseRetainedCheckouts({
-            repo: filed.path,
-            git: filedGit,
-            selection,
-            env,
-            io,
-            log: retirementLog,
-            queue: componentParent !== undefined ? await remoteHead(filedGit, "origin") : config.target.branch,
-            remote: componentParent !== undefined ? "origin" : config.target.remote,
-            sameIssue: issueComparer({
-              projectRoot: filed.path,
-              cwd: filed.path,
-              ...(env === undefined ? {} : { env }),
-              stderr: (text) => io.stderr(text),
-            }),
-            componentStore: componentParent !== undefined,
-            request: { ...filed.release, apply: true },
-          })
-        },
-      }).finally(() => teller.flush())
+      let proofs: Awaited<ReturnType<typeof cleanupEnvironments>>
+      try {
+        proofs = await cleanupEnvironments({
+          repo,
+          git,
+          config,
+          workdir,
+          outcome,
+          io,
+          env,
+          selection,
+          ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
+          onEnvironmentClosed: teller,
+          // 29772: the round reruns a delegated release itself, --apply, under the same admission.
+          releaseCheckout: async (filed) => {
+            const filedGit = gitIn(filed.path, undefined, selection, { env })
+            const componentParent = await componentRetirementOwner({
+              repo: filed.path,
+              git: filedGit,
+              selection,
+              env,
+              targetDeclared: true,
+            })
+            return releaseRetainedCheckouts({
+              repo: filed.path,
+              git: filedGit,
+              selection,
+              env,
+              io,
+              log: retirementLog,
+              queue: componentParent !== undefined ? await remoteHead(filedGit, "origin") : config.target.branch,
+              remote: componentParent !== undefined ? "origin" : config.target.remote,
+              sameIssue: issueComparer({
+                projectRoot: filed.path,
+                cwd: filed.path,
+                ...(env === undefined ? {} : { env }),
+                stderr: (text) => io.stderr(text),
+              }),
+              componentStore: componentParent !== undefined,
+              request: { ...filed.release, apply: true },
+            })
+          },
+        })
+      } finally {
+        await teller.flush()
+      }
       await retireMergedComponentAuthors({
         authors: componentAuthors,
         proofs,
@@ -2075,11 +2080,11 @@ export async function coreQueueCommand(
     for (const file of listQueueIntents(workdir)) {
       const intent = readQueueIntent(file)
       if (intent?.intent !== "submit" || intent.queue !== queue) continue
-      if (options.populateReference !== true) {
-        throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
-      }
       const staged = stageQueueIntent(file)
       try {
+        if (options.populateReference !== true) {
+          throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
+        }
         if (withdrawIntentFor(workdir, queue, intent.branch) !== undefined) {
           throw new Error(`${intent.branch}: a withdrawal already stands; this local submit will not reopen it`)
         }
@@ -2130,10 +2135,51 @@ export async function coreQueueCommand(
         // the published change chain remains authoritative if a transport reply was lost.
         const reason = cause instanceof Error ? cause.message : String(cause)
         if (readQueueIntent(staged) === undefined) throw cause
-        settleQueueIntent(staged, { kind: "refused", reason, at: new Date().toISOString() })
+        const at = new Date().toISOString()
+        const receipt = settleQueueIntent(staged, { kind: "refused", reason, at })
         io.stderr(
           `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; inspect the queue before retrying\n`,
         )
+        try {
+          const deliveries = await dispatchNotifications(
+            {
+              git,
+              repo,
+              targetSha: declared.oid,
+              workdir,
+              tempRoot,
+              notify: declared.config.notify,
+              setup: declared.config.setup,
+              env: env ?? process.env,
+              populateReference: options.populateReference,
+              reportGitAuthCure: io.reportGitAuthCure,
+            },
+            "submit-refused",
+            [
+              {
+                record: "submit-refused",
+                change: `${intent.branch}@${intent.head}`,
+                endingId: `submit-refused:${basename(file, ".json")}:${intent.at}`,
+                endedAt: at,
+                submitter: intent.submitter,
+                ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+                reason,
+                log: receipt,
+              },
+            ],
+          )
+          for (const delivery of deliveries) {
+            if (delivery.delivery !== "sent") {
+              io.stderr(
+                `yrd: submit-refused ${file} notification ${delivery.name} ${delivery.delivery}: ${delivery.failure ?? "no target notify entry declared"}; receipt ${receipt}\n`,
+              )
+            }
+          }
+        } catch (notificationCause) {
+          io.stderr(
+            `yrd: submit-refused ${file} notification could not run: ${String(notificationCause)}; receipt ${receipt}\n`,
+          )
+        }
         if (isQueueEventShapeUnreadable(cause)) throw cause
       }
     }

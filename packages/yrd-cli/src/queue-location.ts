@@ -250,6 +250,47 @@ async function resolveHostWorkdir(
   }
 }
 
+/** Local intake and its runner share the installed service's declaration, never caller-selected state. */
+async function resolveServiceWorkdir(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  ownLocation: string = yrdOwnLocation(),
+): Promise<WorkdirResolution> {
+  const own = ownRepository(ownLocation)
+  if ("none" in own) {
+    throw new Error(
+      `local queue intake has no installed service repository: ${own.none}; install Yrd in its service repository and set git config --local yrd.workdir <directory> there`,
+    )
+  }
+  const ownGit = gitIn(own.repository, undefined, await resolveGitSelection(own.repository, { env }), { env })
+  const declared = (await ownGit(["config", "--local", "--default=", "--get", "yrd.workdir"])).trim()
+  if (declared === "") {
+    throw new Error(
+      `installed Yrd service repository ${own.repository} has no local yrd.workdir; configure it with git -C ${shellQuote(own.repository)} config --local yrd.workdir <directory> before submitting or starting the runner`,
+    )
+  }
+  const root = resolve(own.repository, declared)
+  if (env.YRD_WORKDIR !== undefined && resolve(cwd, env.YRD_WORKDIR) !== root) {
+    throw new Error(
+      `YRD_WORKDIR selects ${resolve(cwd, env.YRD_WORKDIR)}, but the service declares ${root} in ${own.repository}; remove the caller override or match the service declaration`,
+    )
+  }
+  const caller = repositoryHere(cwd) ?? cwd
+  const callerGit = gitIn(caller, undefined, await resolveGitSelection(caller, { env }), { env })
+  const callerDeclared = await configValue(callerGit, "yrd.workdir")
+  if (callerDeclared !== undefined && resolve(caller, callerDeclared) !== root) {
+    throw new Error(
+      `yrd.workdir at ${caller} selects ${resolve(caller, callerDeclared)}, but the service declares ${root} in ${own.repository}; remove the caller override or match the service declaration`,
+    )
+  }
+  return {
+    root,
+    kind: "own-repository",
+    source: `local yrd.workdir (installed service repository ${own.repository})`,
+    tried: [],
+  }
+}
+
 export async function hostWorkdir(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -392,7 +433,7 @@ async function resolveQueueAddress(
   cwd: string,
   value: string | undefined,
   env: NodeJS.ProcessEnv,
-  context: "queue" | "reader" | "submit",
+  context: "queue" | "reader" | "submit" | "runner",
   offline: boolean,
 ): Promise<ResolvedAddress> {
   const addressed =
@@ -402,7 +443,7 @@ async function resolveQueueAddress(
       value.startsWith("/") ||
       /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(value))
   const inside = addressed ? repositoryHere(cwd) : unaddressedRepository(cwd)
-  if (inside === undefined && context !== "queue") {
+  if (inside === undefined && context !== "queue" && context !== "runner") {
     throw new Error(
       `${context === "submit" ? "submit" : "queue list/show/watch"} at ${cwd} needs a repository; run inside a clone${context === "submit" ? " containing the branch to submit" : " or the queue-owned clone"}`,
     )
@@ -463,11 +504,13 @@ export async function resolveQueueLocation(
   cwd: string,
   value: string | undefined,
   env: NodeJS.ProcessEnv,
-  context: "queue" | "reader" | "submit" = "queue",
+  context: "queue" | "reader" | "submit" | "runner" = "queue",
   reportWorkdir?: (workdir: string, resolution: WorkdirResolution) => void,
   ownLocation?: string,
   reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<QueueLocation> {
+  const service =
+    context === "submit" || context === "runner" ? await resolveServiceWorkdir(cwd, env, ownLocation) : undefined
   const { inside, addressed, selection, git, address } = await resolveQueueAddress(
     cwd,
     value,
@@ -475,7 +518,7 @@ export async function resolveQueueLocation(
     context,
     context === "submit",
   )
-  const resolution = await resolveHostWorkdir(cwd, env, git, ownLocation)
+  const resolution = service ?? (await resolveHostWorkdir(cwd, env, git, ownLocation))
   const host = resolution.root
   const workdir = queueRoot(host, address)
   reportWorkdir?.(workdir, resolution)

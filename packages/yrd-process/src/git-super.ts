@@ -153,7 +153,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
           async (result) => {
             await framer.end()
             const failure = streamSettlementFailure(argv, result)
-            framer.settle({
+            return framer.settle({
               code: result.exitCode,
               stderr: result.stderr,
               ...(result.timedOut ? { timedOut: true } : {}),
@@ -191,8 +191,9 @@ function streamSettlementFailure(
   if (result.verdict !== undefined && result.verdict !== "EXITED") parts.push(`process verdict ${result.verdict}`)
   if (result.sweepFailure !== undefined) parts.push(result.sweepFailure)
   if (result.stalled === true) parts.push("the process stalled and was stopped")
-  if (result.escapedDescendant === true)
+  if (result.escapedDescendant === true) {
     parts.push("a descendant held stdout open past the child's exit, so the drain was abandoned")
+  }
   const stderrTruncation = truncationFailure(
     argv,
     (result.outputTruncation ?? []).filter((entry) => entry.stream === "stderr"),

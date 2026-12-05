@@ -97,6 +97,7 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // merge. Only an entry that names it hears it.
 export const ENDINGS = [
   "admission-warning",
+  "submit-refused",
   "merged",
   "failed",
   "stuck",

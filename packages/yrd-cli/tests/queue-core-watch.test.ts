@@ -48,7 +48,7 @@ import {
   settleWithdrawIntent,
   stageWithdrawIntent,
   withdrawIntentFile,
-  writeWithdrawIntent,
+  writeQueueIntent,
   type Git,
 } from "@yrd/queue-core"
 import { openEvents } from "gitomic/events"
@@ -322,7 +322,7 @@ describe("event queue observation refusals", () => {
     const open = JSON.parse(before.stdout()) as Listing
     expect(open.published.changes.find((row) => row.branch === "task/pending-withdraw")?.state).toBe("queued")
 
-    writeWithdrawIntent(w.workdir, {
+    writeQueueIntent(w.workdir, {
       intent: "withdraw",
       queue: "main",
       branch: "task/pending-withdraw",

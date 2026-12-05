@@ -390,7 +390,7 @@ type World = Readonly<{
 }>
 
 /** A bare remote whose `main` declares the queue, and a clone of it. */
-async function world(eventQueue = true): Promise<World> {
+async function world(eventQueue = true, declaration = DECLARATION): Promise<World> {
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-up-"))
   roots.push(root)
   const seed = gitIn(root)
@@ -403,7 +403,7 @@ async function world(eventQueue = true): Promise<World> {
   // Kept environments must not collide across independent fixture worlds.
   await git(["config", "worktree.poolRoot", join(root, "worktrees")])
   await git(["checkout", "--quiet", "-b", "main"])
-  writeFileSync(join(work, ".yrd.yml"), DECLARATION)
+  writeFileSync(join(work, ".yrd.yml"), declaration)
   await git(["add", ".yrd.yml"])
   await git(["commit", "--quiet", "-m", "main declares the queue"])
   await git(["push", "--quiet", "origin", "main"])
@@ -422,7 +422,11 @@ async function world(eventQueue = true): Promise<World> {
  * @level l2 @consumer queue-run local intake and crash recovery
  */
 it("consumes a staged local submit before picking and archives a named source refusal", async () => {
-  const w = await world()
+  const w = await world(
+    true,
+    'notify:\n  - submitter:\n      on: [submit-refused, failed]\n      run: cat >> "$YRD_TEST_NOTICES"\n',
+  )
+  const notices = join(dirname(w.work), "notifications.jsonl")
   const authorPath = join(dirname(w.work), "author")
   await w.git(["clone", "--quiet", w.work, authorPath])
   const author = gitIn(authorPath)
@@ -447,7 +451,12 @@ it("consumes a staged local submit before picking and archives a named source re
   const missing = writeQueueIntent(w.workdir, { ...input, branch: "task/gone", authorPath: join(authorPath, "gone") })
   const run = capture(w.work)
   expect(
-    await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir, populateReference: true }),
+    await queueCommand(
+      w.work,
+      run.io,
+      { command: "run" },
+      { workdir: w.workdir, populateReference: true, env: { ...process.env, YRD_TEST_NOTICES: notices } },
+    ),
     run.stderr(),
   ).toBe(0)
   expect(listQueueIntents(w.workdir)).toEqual([])
@@ -460,9 +469,51 @@ it("consumes a staged local submit before picking and archives a named source re
     outcome: { kind: "refused", reason: expect.stringContaining("not found at") },
   })
   expect(run.stderr()).toContain("task/gone")
+  const notifications = readFileSync(notices, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+  expect(notifications).toEqual([
+    expect.objectContaining({
+      record: "submit-refused",
+      change: `task/gone@${head}`,
+      submitter: input.submitter,
+      endingId: expect.stringContaining(basename(missing.file, ".json")),
+      reason: expect.stringContaining("not found at"),
+    }),
+  ])
+  expect(notifications.some((notice) => notice.record === "failed")).toBe(false)
+  expect((await w.git(["for-each-ref", "--format=%(refname)", changesRef("main", "task/gone")])).trim()).toBe("")
   const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
   expect(state.status).toBe("merged")
   expect((await author(["rev-parse", `refs/heads/${input.branch}`])).trim()).toBe(head)
+})
+
+/** @failure A local submit left in a non-owned queue workdir aborts every ordinary round.
+ * @level l2 @consumer queue-run request intake
+ * The owned-clone intake journey never exercises the refusal before the per-request handler.
+ */
+it("settles a local submit refused by a non-owned checkout and completes the queue round", async () => {
+  const w = await world()
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  const filed = writeQueueIntent(w.workdir, {
+    intent: "submit",
+    queue: "main",
+    branch: "task/foreign-request",
+    head,
+    authorPath: w.work,
+    submitter: "@dev/2",
+    uid: process.getuid!(),
+    at: new Date().toISOString(),
+  })
+  const run = capture(w.work)
+  expect(await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir }), run.stderr()).toBe(0)
+  expect(listQueueIntents(w.workdir)).toEqual([])
+  expect(readQueueIntent(join(dirname(filed.file), ".settled", basename(filed.file)))).toMatchObject({
+    outcome: { kind: "refused", reason: expect.stringContaining("needs the queue-owned clone") },
+  })
+  expect(run.stderr()).toContain("task/foreign-request")
+  expect((await w.git(["rev-parse", "HEAD"])).trim()).toBe(head)
 })
 
 /** The target's declaration taken away at the remote: a queue that is no longer there. */

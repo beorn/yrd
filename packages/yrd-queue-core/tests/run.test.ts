@@ -64,7 +64,7 @@ import {
   withdraw,
   withdrawIntentDirectory,
   withdrawIntentFile,
-  writeWithdrawIntent,
+  writeQueueIntent,
   writeQueueEvent,
   OverrideRefused,
   parseUntil,
@@ -7121,7 +7121,7 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
 
 /** The intent a seat files when it cannot hold the queue's own credential (@cto ad1865f6). */
 function fileWithdrawIntent(w: World, branch: string, head: string, reason: string): void {
-  writeWithdrawIntent(w.workdir, {
+  writeQueueIntent(w.workdir, {
     intent: "withdraw",
     queue: "main",
     branch,

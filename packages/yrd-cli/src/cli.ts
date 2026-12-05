@@ -1106,7 +1106,7 @@ function buildProgram(
         stopAtMs = parsed
       }
       const globalOptions = program.opts() as GlobalOptions
-      const location = await resolveQueueLocation(cwd(), queue, env, "queue", (workdir, resolution) => {
+      const location = await resolveQueueLocation(cwd(), queue, env, "runner", (workdir, resolution) => {
         // The own-repository arm names the repository it read; the other arms are their own names.
         const source = resolution.kind === "own-repository" ? resolution.source : resolution.kind
         io.stderr(
@@ -1157,7 +1157,7 @@ function buildProgram(
       let upWorkdir: string | undefined
       let location: Awaited<ReturnType<typeof resolveQueueLocation>>
       try {
-        location = await resolveQueueLocation(cwd(), queue, env, "queue", (workdir) => {
+        location = await resolveQueueLocation(cwd(), queue, env, "runner", (workdir) => {
           upWorkdir = workdir
         })
       } catch (error) {

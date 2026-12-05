@@ -267,7 +267,7 @@ export async function readComponentMain(
 
 export async function populateReferenceStores(options: PopulateReference): Promise<readonly ReferenceStore[]> {
   const root = resolve(options.repo)
-  const env = options.env ?? {}
+  const env = options.env ?? process.env
   await preflightQueueGitConfig(root, env, options.reportGitAuthCure)
   const created: ReferenceStore[] = []
   await walkRecordedClosure(

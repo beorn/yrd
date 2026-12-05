@@ -104,7 +104,6 @@ import {
   findEnvCustodyGroup,
   mintEnvCustodyGroup,
   readCustodyCensus,
-  resolveCustodyGroupRefs,
   resolveCustodyInputs,
   retireEnvCustodyGroup,
   sweepCustodyStores,
@@ -731,8 +730,9 @@ async function sweepCustodyRegistry(
     }
     const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
-    for (const ref of report.graced)
+    for (const ref of report.graced) {
       io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
+    }
     for (const ref of report.foreign) io?.stderr(`${where}: preserved another root's custody ref ${ref}\n`)
     for (const skipped of report.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)

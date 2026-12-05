@@ -29,7 +29,6 @@ import {
   WithdrawIntentConflictError,
   withdrawIntentFile,
   withdrawIntentFor,
-  writeWithdrawIntent,
   type WithdrawIntent,
   type SubmitIntent,
 } from "../src/withdraw-intents.ts"
@@ -85,7 +84,7 @@ describe("withdraw intents", () => {
     expect(() => writeQueueIntent(dir, { ...submit, authorPath: "/other/checkout" })).toThrow(/already stands/)
     expect(pendingWithdrawBranches(dir, "main").size).toBe(0)
     expect(withdrawIntentFor(dir, "main", submit.branch)).toBeUndefined()
-    const withdrawal = writeWithdrawIntent(dir, intent({ branch: submit.branch }))
+    const withdrawal = writeQueueIntent(dir, intent({ branch: submit.branch }))
     expect(new Set(listQueueIntents(dir))).toEqual(new Set([first.file, withdrawal.file]))
     expect(listWithdrawIntents(dir)).toEqual([withdrawal.file])
     const staged = stageQueueIntent(first.file)
@@ -131,18 +130,18 @@ describe("withdraw intents", () => {
 
   it("files an intent, matches a re-file, and refuses a different head by name", () => {
     const dir = workdir()
-    const first = writeWithdrawIntent(dir, intent())
+    const first = writeQueueIntent(dir, intent())
     expect(first.alreadyStood).toBe(false)
     expect(readWithdrawIntent(first.file)).toMatchObject({ branch: "task/40637-diagnostics", head: "eab778f9990f" })
     expect(withdrawIntentFor(dir, "main", "task/40637-diagnostics")).toBe(first.file)
 
-    const again = writeWithdrawIntent(dir, intent({ requester: "@dev/2", at: "2026-12-04T23:05:00.000Z" }))
+    const again = writeQueueIntent(dir, intent({ requester: "@dev/2", at: "2026-12-04T23:05:00.000Z" }))
     expect(again).toEqual({ file: first.file, alreadyStood: true })
     expect(readWithdrawIntent(first.file)?.requester).toBe("@dev/11")
 
     let conflict: unknown
     try {
-      writeWithdrawIntent(dir, intent({ head: "0123456789ab" }))
+      writeQueueIntent(dir, intent({ head: "0123456789ab" }))
     } catch (error) {
       conflict = error
     }
@@ -153,20 +152,20 @@ describe("withdraw intents", () => {
 
   it("refuses a file another uid wrote instead of overwriting it", () => {
     const dir = workdir()
-    const first = writeWithdrawIntent(dir, intent())
-    expect(() => writeWithdrawIntent(dir, intent({ uid: 4242 }))).toThrow(/written by uid 3001/)
+    const first = writeQueueIntent(dir, intent())
+    expect(() => writeQueueIntent(dir, intent({ uid: 4242 }))).toThrow(/written by uid 3001/)
     expect(readWithdrawIntent(first.file)?.uid).toBe(3001)
   })
 
   it("stages before acting so a crash leaves the intent findable, and a newer intent wins the slot", () => {
     const dir = workdir()
-    const first = writeWithdrawIntent(dir, intent())
+    const first = writeQueueIntent(dir, intent())
     const staged = stageWithdrawIntent(first.file)
     expect(listWithdrawIntents(dir)).toEqual([])
     expect(listStagedWithdrawIntents(dir)).toEqual([staged])
     expect(readWithdrawIntent(staged)?.branch).toBe("task/40637-diagnostics")
 
-    const newer = writeWithdrawIntent(dir, intent({ requester: "@dev/2", reason: "still superseded" }))
+    const newer = writeQueueIntent(dir, intent({ requester: "@dev/2", reason: "still superseded" }))
     expect(unstageWithdrawIntent(staged, newer.file)).toBe(false)
     expect(readWithdrawIntent(newer.file)?.requester).toBe("@dev/2")
     expect(listStagedWithdrawIntents(dir)).toEqual([staged])
@@ -174,7 +173,7 @@ describe("withdraw intents", () => {
 
   it("settles a staged intent with its outcome and never deletes it", () => {
     const dir = workdir()
-    const first = writeWithdrawIntent(dir, intent())
+    const first = writeQueueIntent(dir, intent())
     const staged = stageWithdrawIntent(first.file)
     const settled = settleWithdrawIntent(staged, {
       kind: "too-late",
@@ -196,8 +195,8 @@ describe("withdraw intents", () => {
    */
   it("names the branches a local read must project as withdrawn, for one queue only", () => {
     const dir = workdir()
-    writeWithdrawIntent(dir, intent({ branch: "task/read-a" }))
-    writeWithdrawIntent(dir, intent({ branch: "task/read-b", queue: "release" }))
+    writeQueueIntent(dir, intent({ branch: "task/read-a" }))
+    writeQueueIntent(dir, intent({ branch: "task/read-b", queue: "release" }))
     expect([...pendingWithdrawBranches(dir, "main")]).toEqual(["task/read-a"])
     expect([...pendingWithdrawBranches(dir, "release")]).toEqual(["task/read-b"])
     expect([...pendingWithdrawBranches(join(dir, "absent"), "main")]).toEqual([])
@@ -209,14 +208,14 @@ describe("withdraw intents", () => {
    */
   it("names a settled supersede for the new head's branch, newest per branch", () => {
     const dir = workdir()
-    const first = writeWithdrawIntent(dir, intent({ head: "a".repeat(40) }))
+    const first = writeQueueIntent(dir, intent({ head: "a".repeat(40) }))
     settleWithdrawIntent(stageWithdrawIntent(first.file), {
       kind: "superseded",
       intentHead: "a".repeat(40),
       queueHead: "b".repeat(40),
       at: "2026-12-04T23:00:00.000Z",
     })
-    const second = writeWithdrawIntent(dir, intent())
+    const second = writeQueueIntent(dir, intent())
     settleWithdrawIntent(stageWithdrawIntent(second.file), {
       kind: "superseded",
       intentHead: "b".repeat(40),

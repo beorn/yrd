@@ -15,8 +15,13 @@ import { listQueueIntents, readQueueIntent, type SubmitIntent } from "@yrd/queue
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { ownedQueueClone, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
+import * as queueLocation from "../src/queue-location.ts"
 import type { YrdCliIO } from "../src/types.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
 
 function git(cwd: string, ...args: string[]): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" })
@@ -35,8 +40,18 @@ function offlineEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 const roots: string[] = []
 type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
+
+async function installedService(service: string): Promise<void> {
+  const original = await vi.importActual<typeof import("../src/queue-location.ts")>("../src/queue-location.ts")
+  vi.spyOn(queueLocation, "resolveQueueLocation").mockImplementation(
+    (cwd, value, env, context, report, _ownLocation, reportAuth) =>
+      original.resolveQueueLocation(cwd, value, env, context, report, service, reportAuth),
+  )
+}
+
 afterEach(() => {
   vi.unstubAllEnvs()
+  vi.restoreAllMocks()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -67,6 +82,10 @@ describe("local submit request (hh 40878)", () => {
     git(w.clone, "checkout", "-q", "-b", "task/local-submit")
     vi.stubEnv("YRD_WORKDIR", join(w.state, "yrd"))
     vi.stubEnv("YRD_DEFAULT_SUBMITTER", "@dev/2")
+    const service = join(w.root, "installed-service")
+    git(w.root, "init", "-q", "-b", "main", service)
+    git(service, "config", "yrd.workdir", join(w.state, "yrd"))
+    await installedService(service)
     const { workdir } = await resolveQueueWorkdir(w.clone, undefined, process.env)
     const run = async (...args: string[]) => {
       let stdout = ""
@@ -236,6 +255,81 @@ describe("ownedQueueClone (hh 25626)", () => {
     await expect(ownedQueueClone(clone, offlineEnv({ YRD_WORKDIR: join(state, "yrd") }))).resolves.toBe(
       join(state, "yrd", "github.com", "beorn", "hh-dev~main", "repo"),
     )
+  })
+})
+
+/** @failure A local submit or daemon selects caller-specific state that the other process never reads.
+ * @level l2 @consumer local submit intake and queue daemon startup
+ * Existing workdir tests prove precedence, not that both producers and consumers obey the installed service declaration.
+ */
+describe("service-bound submit and runner workdir", () => {
+  function fixture() {
+    const w = offlineClone()
+    const service = join(w.root, "service")
+    git(w.root, "init", "-q", "-b", "main", service)
+    const state = join(w.root, "service-state")
+    git(service, "config", "yrd.workdir", state)
+    const env = offlineEnv({ XDG_STATE_HOME: join(w.root, "caller-state") })
+    delete env.YRD_WORKDIR
+    return { ...w, service, state, env }
+  }
+
+  it("submits to the installed service declaration even when the caller home would select another state root", async () => {
+    const w = fixture()
+    const location = await resolveQueueLocation(w.clone, "main", w.env, "submit", undefined, w.service)
+    expect(location.workdir).toBe(join(w.state, "github.com", "beorn", "hh-dev~main"))
+    expect(existsSync(w.state)).toBe(false)
+  })
+
+  it("refuses submitter overrides before a clone or request is written", async () => {
+    const w = fixture()
+    const wrong = join(w.root, "wrong-state")
+    await expect(
+      resolveQueueLocation(w.clone, "main", { ...w.env, YRD_WORKDIR: wrong }, "submit", undefined, w.service),
+    ).rejects.toThrow(`YRD_WORKDIR selects ${wrong}, but the service declares ${w.state}`)
+    git(w.clone, "config", "yrd.workdir", wrong)
+    await expect(resolveQueueLocation(w.clone, "main", w.env, "submit", undefined, w.service)).rejects.toThrow(
+      `yrd.workdir at ${w.clone} selects ${wrong}, but the service declares ${w.state}`,
+    )
+    expect(existsSync(wrong)).toBe(false)
+    expect(existsSync(w.state)).toBe(false)
+  })
+
+  it.each(["run", "up"])(
+    "refuses queue %s when the daemon environment selects a different workdir",
+    async (command) => {
+      const w = fixture()
+      const wrong = join(w.root, "daemon-state")
+      await installedService(w.service)
+      vi.stubEnv("YRD_WORKDIR", wrong)
+      let stdout = ""
+      let stderr = ""
+      const exit = await runYrdProcess([process.execPath, YRD_ENTRY, "queue", command, "--queue", "main"], {
+        cwd: w.clone,
+        color: false,
+        localBranchProtections: null,
+        stdout: (text) => {
+          stdout += text
+        },
+        stderr: (text) => {
+          stderr += text
+        },
+      })
+      expect(exit).toBe(2)
+      expect(stderr).toContain(`YRD_WORKDIR selects ${wrong}, but the service declares ${w.state}`)
+      expect(stdout).toBe("")
+      expect(existsSync(wrong)).toBe(false)
+      expect(existsSync(w.state)).toBe(false)
+    },
+  )
+
+  it("names the service setup command when its local declaration is absent", async () => {
+    const w = fixture()
+    git(w.service, "config", "--unset", "yrd.workdir")
+    await expect(resolveQueueLocation(w.clone, "main", w.env, "submit", undefined, w.service)).rejects.toThrow(
+      "config --local yrd.workdir",
+    )
+    expect(existsSync(w.state)).toBe(false)
   })
 })
 

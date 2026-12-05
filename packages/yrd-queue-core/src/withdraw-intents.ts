@@ -160,10 +160,6 @@ export function writeQueueIntent(
   return { file, alreadyStood: false }
 }
 
-export function writeWithdrawIntent(workdir: string, intent: WithdrawIntent): ReturnType<typeof writeQueueIntent> {
-  return writeQueueIntent(workdir, intent)
-}
-
 function validateQueueIntent(value: unknown, file: string): asserts value is StoredQueueIntent {
   if (typeof value !== "object" || value === null) {
     throw new Error(`queue intent ${file} is not an object; inspect it before retrying`)
