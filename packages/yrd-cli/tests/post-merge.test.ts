@@ -1747,6 +1747,7 @@ const submitChange = async (
   branch: string,
   issue: string | undefined,
   label: string,
+  submitterProvenance?: IssueEventLaunchInput["submitter"],
 ): Promise<void> => {
   await queue.git(["fetch", "--quiet", "origin"])
   await queue.git(["checkout", "--quiet", "-B", branch, "origin/main"])
@@ -1758,6 +1759,7 @@ const submitChange = async (
     submitter: "fixture",
     target: { remote: "origin", branch: "main" },
     ...(issue === undefined ? {} : { issue }),
+    ...(submitterProvenance === undefined ? {} : { submitterProvenance }),
   })
   await queue.git(["checkout", "--quiet", "main"])
 }
@@ -1771,6 +1773,93 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
   log: `${String(input.workdir)}/logs/issue-events/${input.opId}.log`,
   exited: Promise.resolve(0),
 })
+
+/**
+ * @failure Startup misses retained issue events when the author environment is absent or a branch name is reused.
+ * @level l2
+ * @consumer Yrd queue service recovering issue events after downtime
+ */
+it("recovers original submitted and merged issue events from retired and reopened branches", async () => {
+  const fixture = await eventQueue(eventDeclared)
+  const { repo, workdir, store, git } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+  }
+  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
+  const expected: Array<Partial<IssueEventLaunchInput>> = []
+  const publish = store.backend.publish
+  if (publish === undefined) throw new Error("fixture cannot transfer event history to cold custody")
+
+  for (const { branch, label, archive } of [
+    { branch: "task/retired", label: "retired", archive: true },
+    { branch: "task/reopened", label: "original", archive: true },
+    { branch: "task/reopened", label: "reopened", archive: false },
+  ]) {
+    const issue = `issue-${label}`
+    await submitChange(fixture, branch, issue, label, submitter)
+    const head = (await git(["rev-parse", branch])).trim()
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+    const { merge } = await readStatus(store, "main", branch)
+    if (merge === undefined) throw new Error(`fixture did not land ${label}`)
+    expected.push(
+      { kind: "submitted", opId: `yrd-submitted-${head}`, issue, text: `${branch} submitted at ${head}`, submitter },
+      { kind: "merged", opId: `yrd-merged-${merge}`, issue },
+    )
+    if (archive) {
+      const reading = await readBranchHistory(store, "main", branch)
+      const tip = reading.history?.state.tip
+      if (tip === undefined) throw new Error(`fixture has no history for ${label}`)
+      const cold = `refs/yrd-archive/main/${branch}`
+      await publish(
+        store.repo,
+        [
+          { ref: cold, expect: "0".repeat(40), oid: tip },
+          { ref: reading.ref, expect: tip, oid: null },
+        ],
+        "origin",
+      )
+      expect((await readBranchHistory(store, "main", branch)).ref).toBe(cold)
+    }
+  }
+
+  const reopened = await readBranchHistory(store, "main", "task/reopened")
+  expect(reopened.history?.events.filter(({ type }) => type === "opened")).toHaveLength(2)
+  expect(existsSync(join(workdir, "environments"))).toBe(false)
+  const replay: IssueEventLaunchInput[] = []
+  const stop = new AbortController()
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          try {
+            expect(outcome.merged).toEqual([])
+            await vi.waitFor(() => expect(replay).toHaveLength(expected.length), { timeout: 5000 })
+          } finally {
+            stop.abort()
+          }
+        },
+      },
+      {
+        ...options,
+        launchEvent: (input) => {
+          replay.push(input)
+          return testLauncher(input)
+        },
+      },
+    ),
+    diagnostics.join("\n"),
+  ).toBe(0)
+  expect(replay).toEqual(expect.arrayContaining(expected.map((event) => expect.objectContaining(event))))
+}, 60000)
 
 /** @failure Startup replay floods the issue writer, or waiting for one replay prevents a new merge. @level l2 @consumer Yrd queue service */
 it("waits for each startup issue event while a live merge goes through", async () => {
