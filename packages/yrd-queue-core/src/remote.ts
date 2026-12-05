@@ -1,5 +1,170 @@
 /** Remote identity and branch advertisement checks shared by event queues. */
 import type { Git } from "./git.ts"
+import { lstatSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { createLogger } from "loggily"
+import { createProcess, gitTransportEnvironment, type ProcessResult } from "@yrd/process"
+
+/** A credential-config health fact; keys never contain URL subsections or values. */
+export type GitAuthCure = Readonly<{
+  repo: string
+  key: string
+  outcome: "cured" | "refused"
+  reason?: "author-config"
+  /** Host-supplied submitter, only when tied to the exact author head being inspected. */
+  author?: string
+}>
+
+/** Remove URL credentials before a queue-owned transport or diagnostic sees the address. */
+export function queueTransportUrl(url: string, env: NodeJS.ProcessEnv): string {
+  if (env.YRD_GITHUB_CREDENTIAL_HELPER === undefined) return url
+  // Preserve Git's transport spelling; URL serialisation otherwise changes local
+  // paths and repository identity. SSH's usual GitHub user becomes the same
+  // HTTPS transport selected by the queue's insteadOf policy.
+  const https = url.replace(/^ssh:\/\/git@github\.com\//iu, "https://github.com/")
+  return https.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#]*@/iu, "$1")
+}
+
+function safeConfigKey(key: string): string {
+  return key
+    .replace(/^(credential|http|url)\..*\.([^.]+)$/iu, "$1.<url>.$2")
+    .replace(/^remote\..*\.(url|pushurl)$/iu, "remote.<remote>.$1")
+    .replace(/[\r\n\t]/gu, "?")
+}
+
+type ConfigRow = Readonly<{ scope: string; origin: string; key: string; value: string }>
+
+/**
+ * Cure only a queue-owned repository's own config before its Git operations.
+ * The launcher-selected helper cannot override URL-scoped extraHeader values
+ * or embedded passwords. Included auth config is refused: the queue has no
+ * custody of that file. Inspection uses a private, silent Process because the
+ * normal Git invocation journal would persist the credentials being removed.
+ * Author custody is inspection only: unsafe config is refused without a write.
+ */
+export async function preflightQueueGitConfig(
+  repo: string,
+  source: NodeJS.ProcessEnv,
+  report: (event: GitAuthCure) => void = (event) =>
+    console.error(
+      `queue-health: auth-config-${event.outcome} repo=${JSON.stringify(event.repo)} key=${event.key}${event.reason === undefined ? "" : ` reason=${event.reason}`}; value withheld`,
+    ),
+  custody: "owned" | "author" = "owned",
+): Promise<void> {
+  if (source.YRD_GITHUB_CREDENTIAL_HELPER === undefined) return
+  const env = { ...gitTransportEnvironment(source), GIT_NO_LAZY_FETCH: "1" }
+  const location = `repo=${JSON.stringify(repo)}`
+  const refuse = (detail: string, key = "config"): never => {
+    report({
+      repo,
+      key: safeConfigKey(key),
+      outcome: "refused",
+      ...(custody === "author" ? { reason: "author-config" as const } : {}),
+    })
+    throw new Error(`queue-health: auth-config-refused ${location}: refused ${detail}; value withheld`)
+  }
+  await using process = createProcess({
+    cwd: repo,
+    env,
+    inject: { log: createLogger("yrd:git-auth", [{ level: "silent" }]) },
+  })
+  const run = async (args: readonly string[], detail: string, key = "config"): Promise<string> => {
+    let result: ProcessResult
+    try {
+      result = await process.run({ argv: ["git", ...args], cwd: repo, env, timeoutMs: 10_000 })
+    } catch {
+      return refuse(detail, key)
+    }
+    if (
+      result.exitCode !== 0 ||
+      result.signal !== null ||
+      result.timedOut ||
+      result.stalled ||
+      result.sweepFailure !== undefined ||
+      result.outputTruncation !== undefined
+    )
+      return refuse(detail, key)
+    return result.stdout
+  }
+  const common = (
+    await run(["rev-parse", "--path-format=absolute", "--git-common-dir"], "repository config lookup")
+  ).trim()
+  const gitdir = (await run(["rev-parse", "--absolute-git-dir"], "worktree config lookup")).trim()
+  const owned = new Set([join(common, "config"), join(gitdir, "config.worktree")])
+  const read = async (): Promise<ConfigRow[]> => {
+    const output = await run(
+      ["config", "--null", "--show-scope", "--show-origin", "--includes", "--list"],
+      "config inspection",
+    )
+    const fields = output.split("\0")
+    if (fields.pop() !== "" || fields.length % 3 !== 0) return refuse("incomplete config inspection")
+    const rows: ConfigRow[] = []
+    for (let index = 0; index < fields.length; index += 3) {
+      const scope = fields[index]!
+      const origin = fields[index + 1]!
+      const entry = fields[index + 2]!
+      const split = entry.indexOf("\n")
+      rows.push({
+        scope,
+        origin,
+        key: split < 0 ? entry : entry.slice(0, split),
+        value: split < 0 ? "" : entry.slice(split + 1),
+      })
+    }
+    return rows
+  }
+  const repaired = (row: ConfigRow): Readonly<{ key: string; value: string }> | undefined => {
+    if (/^credential\./iu.test(row.key) || /^http(?:\..*)?\.extraheader$/iu.test(row.key)) return undefined
+    const rewrite = /^url\.(.*)\.(pushinsteadof|insteadof)$/iu.exec(row.key)
+    return {
+      key: rewrite === null ? row.key : `url.${queueTransportUrl(rewrite[1]!, env)}.${rewrite[2]!}`,
+      value:
+        rewrite !== null || /^remote\..*\.(?:pushurl|url)$/iu.test(row.key)
+          ? queueTransportUrl(row.value, env)
+          : row.value,
+    }
+  }
+  const changes = new Map<string, { file: string; key: string; rows: ConfigRow[] }>()
+  const rows = await read()
+  for (const row of rows) {
+    if (row.scope !== "local" && row.scope !== "worktree") continue
+    const clean = repaired(row)
+    if (clean !== undefined && clean.key === row.key && clean.value === row.value) continue
+    const key = safeConfigKey(row.key)
+    if (custody === "author") return refuse(`author-config ${key}`, key)
+    if (!row.origin.startsWith("file:")) return refuse(`unowned ${key}`, key)
+    const file = resolve(repo, row.origin.slice(5))
+    if (!owned.has(file)) return refuse(`included ${key}`, key)
+    let symlink: boolean
+    try {
+      symlink = lstatSync(file).isSymbolicLink()
+    } catch {
+      return refuse(`unowned ${key}`, key)
+    }
+    if (symlink) return refuse(`symlinked ${key}`, key)
+    changes.set(`${file}\0${row.key}`, {
+      file,
+      key: row.key,
+      rows: rows.filter((item) => item.origin === row.origin && item.key === row.key),
+    })
+  }
+  for (const change of changes.values()) {
+    const key = safeConfigKey(change.key)
+    await run(["config", "--file", change.file, "--unset-all", change.key], `cure of ${key}`, key)
+    for (const row of change.rows) {
+      const clean = repaired(row)
+      if (clean !== undefined)
+        await run(["config", "--file", change.file, "--add", clean.key, clean.value], `cure of ${key}`, key)
+    }
+    report({ repo, key, outcome: "cured" })
+  }
+  for (const row of await read()) {
+    if (row.scope !== "local" && row.scope !== "worktree") continue
+    const clean = repaired(row)
+    if (clean === undefined || clean.key !== row.key || clean.value !== row.value)
+      return refuse(`verification of ${safeConfigKey(row.key)}`, row.key)
+  }
+}
 
 /**
  * The default branch as `remote` itself answers it: a remote name, a path or a URL. It needs no

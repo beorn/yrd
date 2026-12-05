@@ -7,11 +7,14 @@ import {
   configValue,
   gitIn,
   populateReferenceStores,
+  preflightQueueGitConfig,
   queueName,
+  queueTransportUrl,
   remoteHead,
   remoteUrl,
   resolveGitSelection,
   type Git,
+  type GitAuthCure,
   type GitSelection,
   type ReferenceStore,
   type YrdQueueRunnerDeclaration,
@@ -79,6 +82,7 @@ export async function resolveDeclaredQueueLocations(
   cwd: string,
   declarations: readonly DeclaredQueue[],
   env: NodeJS.ProcessEnv,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<readonly DeclaredQueueLocation[]> {
   const base = unaddressedRepository(cwd) ?? resolve(cwd)
   const locations: DeclaredQueueLocation[] = []
@@ -106,6 +110,9 @@ export async function resolveDeclaredQueueLocations(
           ).canonical,
           env,
           "queue",
+          undefined,
+          undefined,
+          reportGitAuthCure,
         ),
       })
     } catch (error: unknown) {
@@ -131,7 +138,7 @@ export async function originHead(git: Git, remote = "origin", offline = false): 
   if (recorded.startsWith(prefix) && recorded.length > prefix.length) return recorded.slice(prefix.length)
   if (offline) {
     throw new Error(
-      `this clone records no refs/remotes/${remote}/HEAD and queue health reads no network; ` +
+      `this clone records no refs/remotes/${remote}/HEAD and this command reads no network; ` +
         `run \`git remote set-head ${remote} --auto\` or pass --queue <repo>@<branch>`,
     )
   }
@@ -294,8 +301,10 @@ async function ensureOwnedClone(
   address: QueueAddress,
   selection: GitSelection,
   env: NodeJS.ProcessEnv,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<Readonly<{ repo: string; referenceStores: readonly ReferenceStore[] }>> {
   const repo = queueDirectory(root, address)
+  const transport = queueTransportUrl(address.transport, env)
   if (!existsSync(repo)) {
     // 27065: a legacy percent-escaped root beside an absent tilde root is a stopped-line cutover, never a
     // silent second tree. Creating the new root here would leave two live queues for one address.
@@ -314,20 +323,23 @@ async function ensureOwnedClone(
       "--origin",
       "origin",
       "--no-checkout",
-      address.transport,
+      transport,
       repo,
     ])
   }
+  await preflightQueueGitConfig(repo, env, reportGitAuthCure)
   const git = gitIn(repo, undefined, selection, { env })
   // Identity is the DECLARED url (remoteUrl); `remote get-url` expands url.<base>.insteadOf, so a
   // host's transport rewrite would read as a clone of another repository.
   const actual = await remoteUrl(git, "origin")
-  if (actual !== address.transport) {
+  if (actual !== transport) {
     throw new Error(
-      `queue clone ${repo} has origin ${actual}, not ${address.transport}; move the mismatched clone aside and retry ${address.canonical}`,
+      `queue clone ${repo} has origin ${actual}, not ${transport}; move the mismatched clone aside and retry ${address.canonical}`,
     )
   }
   const referenceStores = await populateReferenceStores({
+    env,
+    reportGitAuthCure,
     gitIn: (cwd) => gitIn(cwd, undefined, selection, { env }),
     repo,
   })
@@ -406,11 +418,11 @@ async function resolveQueueAddress(
         `queue command at ${cwd} needs a repository; run inside a clone or pass --queue <repo>@<branch>, for example --queue beorn/hh@main`,
       )
     }
-    let selected = value
+    let selected = queueTransportUrl(value, env)
     if (!selected.includes("#") && !hasHumanQueueBranch(selected)) {
       if (offline) {
         throw new Error(
-          `queue health reads no network, so it cannot ask ${selected} for its default branch; ` +
+          `this command reads no network, so it cannot ask ${selected} for its default branch; ` +
             `name the branch: --queue ${selected}@<branch>`,
         )
       }
@@ -454,8 +466,15 @@ export async function resolveQueueLocation(
   context: "queue" | "reader" | "submit" = "queue",
   reportWorkdir?: (workdir: string, resolution: WorkdirResolution) => void,
   ownLocation?: string,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<QueueLocation> {
-  const { inside, addressed, selection, git, address } = await resolveQueueAddress(cwd, value, env, context, false)
+  const { inside, addressed, selection, git, address } = await resolveQueueAddress(
+    cwd,
+    value,
+    env,
+    context,
+    context === "submit",
+  )
   const resolution = await resolveHostWorkdir(cwd, env, git, ownLocation)
   const host = resolution.root
   const workdir = queueRoot(host, address)
@@ -472,7 +491,7 @@ export async function resolveQueueLocation(
       workdir,
     }
   }
-  const owned = await ensureOwnedClone(host, address, selection, env)
+  const owned = await ensureOwnedClone(host, address, selection, env, reportGitAuthCure)
   return {
     address,
     selection,

@@ -10,11 +10,20 @@
  * @testonly none — census, close, issue-read and child-process seams are module mocks, as in
  *           env-cleanup-kept-wording.test.ts.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, beforeEach, expect, it, vi } from "vitest"
-import type { QueueConfig } from "@yrd/queue-core"
+import type { GitAuthCure, QueueConfig } from "@yrd/queue-core"
 import { createEnvironmentCleanup } from "../src/env-cleanup.ts"
 import { closeEnvironment } from "../src/env-commands.ts"
 import { readEnvIssueState } from "../src/env-issue-state.ts"
@@ -160,13 +169,20 @@ function configFor(target: string): QueueConfig {
   }
 }
 
-async function sweep(w: Awaited<ReturnType<typeof world>>, run: string) {
+async function sweep(
+  w: Awaited<ReturnType<typeof world>>,
+  run: string,
+  auth?: { reportGitAuthCure: (event: GitAuthCure) => void },
+) {
   await createEnvironmentCleanup()({
     repo: w.repo,
     git: w.git,
     config: configFor(w.target),
     workdir: w.workdir,
-    io: { cwd: w.repo, localBranchProtections: null, stdout: () => {}, stderr: () => {} },
+    io: { cwd: w.repo, localBranchProtections: null, stdout: () => {}, stderr: () => {}, ...auth },
+    ...(auth === undefined
+      ? {}
+      : { env: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" } }),
     selection: w.git.selection,
     outcome: { run, log: join(w.workdir, "journal.jsonl"), merged: [], target: w.target } as never,
   })
@@ -174,6 +190,123 @@ async function sweep(w: Awaited<ReturnType<typeof world>>, run: string) {
   const closes = vi.mocked(closeEnvironment).mock.calls.filter((call) => call[0] === w.env)
   return { rows, closes }
 }
+
+/** Author config may authorize transport that cleanup does not own; refusal must preserve that author's work. */
+it.each([
+  {
+    key: "credential.helper",
+    value: "!echo fixture-secret",
+    safeKey: "credential.helper",
+    submitter: "@dev/7",
+    author: "@dev/7",
+  },
+  {
+    key: "http.https://github.com/.extraHeader",
+    value: "Authorization: fixture-secret",
+    safeKey: "http.<url>.extraheader",
+    submitter: "@dev/../secret-path",
+    author: undefined,
+  },
+  {
+    key: "remote.origin.url",
+    value: "http://person:fixture-secret@127.0.0.1:1/repo",
+    safeKey: "remote.<remote>.url",
+    submitter: "@dev/7",
+    author: "@dev/7",
+  },
+])(
+  "preserves a closed author's branch and config when cleanup finds $key",
+  async ({ key, value, safeKey, submitter, author }) => {
+    const w = await world({ issue: ISSUE, pushBranch: true })
+    await w.git(["config", "extensions.worktreeConfig", "true"])
+    await w.envGit(["config", "--worktree", key, value])
+    const configBefore = await w.envGit(["config", "--worktree", "--list"])
+    vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+    readBranchHistory.mockResolvedValue({
+      ref: "refs/yrd/main/changes/task/env-closed",
+      history: { state: { commit: w.head, submitter } },
+    })
+    const reports: GitAuthCure[] = []
+    const { rows, closes } = await sweep(w, "author-auth-refused", {
+      reportGitAuthCure: (event) => reports.push(event),
+    })
+    expect(closes, JSON.stringify(rows)).toEqual([])
+    expect(existsSync(w.env)).toBe(true)
+    expect((await w.git(["rev-parse", `refs/heads/${w.branch}`])).trim()).toBe(w.head)
+    expect(await w.envGit(["config", "--worktree", "--list"])).toBe(configBefore)
+    expect(reports).toEqual([
+      {
+        repo: w.env,
+        key: safeKey,
+        outcome: "refused",
+        reason: "author-config",
+        ...(author === undefined ? {} : { author }),
+      },
+    ])
+    expect(JSON.stringify(rows)).toContain("auth-config-refused")
+    expect(JSON.stringify(rows)).not.toContain("fixture-secret")
+    expect(JSON.stringify(reports)).not.toContain("@dev/../secret-path")
+  },
+)
+
+it("continues cleanup of a clean sibling after refusing one author's config", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  await w.git(["config", "extensions.worktreeConfig", "true"])
+  await w.envGit(["config", "--worktree", "credential.helper", "!echo fixture-secret"])
+  const sibling = join(w.repo, ".bays", "env-clean")
+  await w.git(["worktree", "add", "--quiet", "-b", "task/env-clean", sibling, "main"])
+  const siblingGit = gitIn(sibling)
+  const admin = (await siblingGit(["rev-parse", "--absolute-git-dir"])).trim()
+  writeEnvOpenRecord(admin, { version: 1, lifetime: "job", at: OPENED })
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "author-auth-sibling", { reportGitAuthCure: () => {} })
+  expect(closes).toEqual([])
+  expect(vi.mocked(closeEnvironment).mock.calls.map(([path]) => path)).toEqual([sibling])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain("auth-config-refused")
+  expect((await w.git(["rev-parse", `refs/heads/${w.branch}`])).trim()).toBe(w.head)
+})
+
+it("refuses an author's component auth at its remote proof without changing the component config", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  const source = join(w.workdir, "child")
+  mkdirSync(source)
+  const sourceGit = gitIn(source)
+  await sourceGit(["init", "--quiet", "--initial-branch=main"])
+  await sourceGit([
+    "-c",
+    "user.name=fixture",
+    "-c",
+    "user.email=fixture@yrd.test",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "child",
+  ])
+  await w.envGit(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", source, "vendor/child"])
+  await w.envGit(["commit", "--quiet", "-am", "add child"])
+  const head = (await w.envGit(["rev-parse", "HEAD"])).trim()
+  const child = join(w.env, "vendor/child")
+  const childGit = gitIn(child)
+  await childGit(["update-ref", "-d", "refs/remotes/origin/main"])
+  await childGit(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+  const before = await childGit(["config", "--local", "--list"])
+  readBranchHistory.mockResolvedValue({
+    ref: "refs/yrd/main/changes/task/env-closed",
+    history: { state: { commit: head, submitter: "@dev/7" } },
+  })
+  const reports: GitAuthCure[] = []
+  const { rows, closes } = await sweep({ ...w, head }, "author-component-auth", {
+    reportGitAuthCure: (event) => reports.push(event),
+  })
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect((await w.git(["rev-parse", `refs/heads/${w.branch}`])).trim()).toBe(head)
+  expect(await childGit(["config", "--local", "--list"])).toBe(before)
+  expect(reports).toEqual([
+    { repo: child, key: "http.<url>.extraheader", outcome: "refused", reason: "author-config", author: "@dev/7" },
+  ])
+  expect(JSON.stringify(rows)).not.toContain("fixture-secret")
+})
 
 it("an unlanded environment whose issue closed, with its branch published, is removed and its row names path, bytes and issue", async () => {
   const w = await world({ issue: ISSUE, pushBranch: true })

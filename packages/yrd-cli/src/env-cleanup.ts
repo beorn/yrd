@@ -2,10 +2,12 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } fro
 import { lstat, readdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
+import { gitTransportEnvironment } from "@yrd/process"
 import {
   createEventStore,
   gitIn,
   isAncestor,
+  preflightQueueGitConfig,
   readBranchHistory,
   readRemoteCommit,
   refAt,
@@ -15,6 +17,7 @@ import {
   type Git,
   type GitRunner,
   type GitSelection,
+  type GitAuthCure,
   type QueueConfig,
   type QueueRunOutcome,
 } from "@yrd/queue-core"
@@ -1190,6 +1193,7 @@ async function proveEnvironmentRemovable(input: {
   target: string
   originBranch: string
   treeGit: ReturnType<typeof gitIn>
+  reportGitAuthCure?: (event: GitAuthCure) => void
   ancestor: (root: string, head: string, target: string) => Promise<void>
   /**
    * 33170 (disk rule 3): the one route that releases a head NOT on the target — its recorded issue closed or
@@ -1209,7 +1213,12 @@ async function proveEnvironmentRemovable(input: {
   // checkout whose store survives as an unknown submodule state (#30563), so the private-store question goes first.
   const adminDir = (await input.treeGit.at(input.path)(["rev-parse", "--absolute-git-dir"])).trim()
   await assertNoPrivateStore(createLocalGitProcess(), { adminDir, repository: input.path, head: input.head })
-  const inspection = await createLocalGitWorktreeStore({ repo: input.repo, env: input.env }).inspectRemoval(input.path)
+  const env = input.env ?? globalThis.process.env
+  await preflightQueueGitConfig(input.path, env, input.reportGitAuthCure, "author")
+  const inspection = await createLocalGitWorktreeStore({
+    repo: input.repo,
+    env: gitTransportEnvironment({ ...env, GIT_NO_LAZY_FETCH: "1" }),
+  }).inspectRemoval(input.path)
   if (inspection.records.length > 0) throw new Error(`dirty root/components: ${inspection.records.join("; ")}`)
   if (inspection.notCompared.length > 0) {
     throw new Error(`repository coverage unproven: ${JSON.stringify(inspection.notCompared)}`)
@@ -1223,6 +1232,7 @@ async function proveEnvironmentRemovable(input: {
     if (localTarget !== undefined && (await isAncestor(componentGit, component.to, localTarget))) continue
     const remoteRef = `refs/heads/${input.originBranch}`
     try {
+      await preflightQueueGitConfig(component.root, env, input.reportGitAuthCure, "author")
       const published = await readRemoteCommit(componentGit, "origin", remoteRef)
       if (published === undefined) throw new Error(`origin ${remoteRef} is absent`)
       await input.ancestor(component.root, component.to, published)
@@ -1276,12 +1286,20 @@ export async function environmentBytes(
  */
 async function proveRootPublished(
   git: ReturnType<typeof gitIn>,
-  input: Readonly<{ head: string; branch: string | undefined; targetBranch: string }>,
+  input: Readonly<{
+    head: string
+    branch: string | undefined
+    targetBranch: string
+    repo: string
+    env?: NodeJS.ProcessEnv
+    reportGitAuthCure?: (event: GitAuthCure) => void
+  }>,
 ): Promise<void> {
   const refs = [`refs/heads/${input.targetBranch}`]
   if (input.branch !== undefined && input.branch !== "") refs.push(`refs/heads/${input.branch}`)
   const published: string[] = []
   for (const ref of refs) {
+    await preflightQueueGitConfig(input.repo, input.env ?? globalThis.process.env, input.reportGitAuthCure, "author")
     const commit = await readRemoteCommit(git, "origin", ref)
     if (commit !== undefined) published.push(commit)
   }
@@ -1691,7 +1709,10 @@ async function cleanupEnvironments(
         }
         resolvedPrimaryRoot = primary.path
       }
-      return createLocalGitWorktreeStore({ repo: registry, env: input.env }).inspectComponentCustodyFreshness(
+      return createLocalGitWorktreeStore({
+        repo: registry,
+        env: gitTransportEnvironment(input.env ?? globalThis.process.env),
+      }).inspectComponentCustodyFreshness(
         path,
         {
           primaryRoot: resolvedPrimaryRoot,
@@ -1843,7 +1864,19 @@ async function cleanupEnvironments(
       if (holder !== undefined) throw new Error(holder)
       // A corrupt change chain still refuses the close. This is a live read, not the
       // deleted custody-refusal cache: a thrown history keeps the environment.
-      if (row.branch !== undefined && row.branch !== "") await historyOf(row.branch)
+      const admitted =
+        row.branch === undefined || row.branch === "" ? undefined : (await historyOf(row.branch)).history?.state
+      const submitter = admitted?.commit === head ? admitted.submitter : undefined
+      const author =
+        submitter !== undefined && /^@[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/iu.test(submitter)
+          ? submitter
+          : undefined
+      const reportGitAuthCure =
+        io.reportGitAuthCure === undefined
+          ? undefined
+          : (event: GitAuthCure): void => {
+              io.reportGitAuthCure?.({ ...event, ...(author === undefined ? {} : { author }) })
+            }
       const recordedIssue = opening.status === "recorded" ? opening.record.issue : undefined
       let released: Readonly<{ issue: string; state: "closed" | "dropped" }> | undefined
       await proveEnvironmentRemovable({
@@ -1854,6 +1887,7 @@ async function cleanupEnvironments(
         target: outcome.target,
         originBranch: config.target.branch,
         treeGit,
+        reportGitAuthCure,
         ancestor,
         closedIssue: async (offTarget) => {
           if (recordedIssue === undefined || recordedIssue === "") {
@@ -1862,6 +1896,9 @@ async function cleanupEnvironments(
           const state = await issueStateOf(recordedIssue)
           if (state.kind === "keep") throw new Error(`${reasonText(offTarget)}; ${state.reason}`)
           await proveRootPublished(treeGit.at(row.path), {
+            repo: row.path,
+            env: input.env,
+            reportGitAuthCure,
             head,
             branch: row.branch,
             targetBranch: config.target.branch,

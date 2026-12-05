@@ -9,11 +9,12 @@
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { spawnSync } from "node:child_process"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { shellQuote } from "git-super/shell-command"
 import { openEvents } from "gitomic/events"
+import { changesRef, readQueueIntent } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
@@ -79,6 +80,7 @@ async function world(): Promise<World> {
   await git(["add", "."])
   await git(["commit", "--quiet", "-m", "initial main with .yrd.yml"])
   await git(["push", "--quiet", "origin", "main"])
+  await git(["remote", "set-head", "origin", "main"])
   await birthEventQueue(work, "main", { localStore: false })
 
   return { root, remote, work }
@@ -122,7 +124,21 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
       (args: readonly string[], cwd: string) =>
         `cd ${shellQuote(cwd)} && ${[executable, entry, ...args].map(shellQuote).join(" ")}`,
     )
-    const args = ["submit", "task/future-skew", "--submitter", "fixture"]
+    const requested = await yrd(w.work, ["submit", "task/future-skew", "--submitter", "fixture", "--json"], format)
+    expect(requested.exitCode, requested.report).toBe(0)
+    const receipt = JSON.parse(requested.stdout)
+    expect(receipt).toMatchObject({ requested: true, branch: "task/future-skew" })
+    expect(format).not.toHaveBeenCalled()
+    expect(
+      await git([
+        "ls-remote",
+        "--refs",
+        "origin",
+        "refs/heads/task/future-skew",
+        changesRef("main", "task/future-skew"),
+      ]),
+    ).toBe("")
+    const args = ["queue", "run", "--queue", "main"]
     const res = await yrd(w.work, args, format)
     expect(res.exitCode, res.report).toBe(2)
     expect(res.stderr, res.report).toContain("this CLI is older than the queue's writer")
@@ -135,6 +151,9 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
     // The fixture deliberately retains the future writer: the printed retry must reach that queue from outside it.
     expect(retried.status, retried.stderr).toBe(2)
     expect(retried.stderr).toContain("this CLI is older than the queue's writer")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining("future-migration-v99") },
+    })
   })
 
   it("diagnoses version skew without inventing a retry executable when merge-fenced writer fails validation", async () => {
@@ -168,11 +187,24 @@ describe("yrd submit refusal when queue carries an unreadable event shape (#2681
     await git(["add", "change.txt"])
     await git(["commit", "--quiet", "-m", "task/fence-skew: change"])
 
-    const res = await yrd(w.work, ["submit", "task/fence-skew", "--submitter", "fixture", "--dry-run"])
+    const preview = await yrd(w.work, ["submit", "task/fence-skew", "--submitter", "fixture", "--dry-run"])
+    expect(preview.exitCode, preview.report).toBe(0)
+    expect(preview.stdout).toContain("would request locally")
+    const requested = await yrd(w.work, ["submit", "task/fence-skew", "--submitter", "fixture", "--json"])
+    expect(requested.exitCode, requested.report).toBe(0)
+    const receipt = JSON.parse(requested.stdout)
+    expect(receipt).toMatchObject({ requested: true, branch: "task/fence-skew" })
+    expect(
+      await git(["ls-remote", "--refs", "origin", "refs/heads/task/fence-skew", changesRef("main", "task/fence-skew")]),
+    ).toBe("")
+    const res = await yrd(w.work, ["queue", "run", "--queue", "main"])
     expect(res.exitCode, res.report).toBe(2)
     expect(res.stderr, res.report).toContain("this CLI is older than the queue's writer")
     expect(res.stderr, res.report).toContain("repeat this invocation with a current build of Yrd")
     expect(res.stderr, res.report).not.toContain("@in")
     expect(res.stderr, res.report).not.toContain("\n  ")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining("merge-fenced") },
+    })
   })
 })

@@ -51,6 +51,8 @@ export type LocalBranchProtectionResult = Readonly<{
 export type YrdCliIO = {
   stdout(text: string): void
   stderr(text: string): void
+  /** Safe queue-store auth diagnostics; the host routes these to its existing health rail. */
+  reportGitAuthCure?: (event: import("@yrd/queue-core").GitAuthCure) => void
   /** The directory the command stands in. The declaration found there, or at
    * the nearest directory above it in the same repository, is the repository:
    * no command takes a repository operand and none resolves an alias. */

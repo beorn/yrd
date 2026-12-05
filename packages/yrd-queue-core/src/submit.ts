@@ -20,7 +20,7 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import { localMainsAtPin } from "git-super/local-main"
 import { pushRefUpdates } from "git-super/push"
 import { publishWithTransientRetry, retryTransientPush, transientPush5xxOf } from "./transient-push.ts"
@@ -46,10 +46,11 @@ import {
   readRemoteCommit,
   refAt,
   seamProcess,
+  gitIn,
   type Git,
 } from "./git.ts"
 import { type PauseRecord } from "./pause.ts"
-import { remoteHead, remoteUrl } from "./remote.ts"
+import { preflightQueueGitConfig, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
 import {
   admissionWarningReason,
   changeInput,
@@ -71,8 +72,15 @@ import {
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
-import { declaredSubmoduleConfig, declaredSubmodules, gitlinksAt, holdsCommit } from "./reference.ts"
+import {
+  declaredSubmoduleConfig,
+  declaredSubmodules,
+  gitlinksAt,
+  holdsCommit,
+  populateReferenceStores,
+} from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
+import type { SubmitIntent } from "./withdraw-intents.ts"
 
 /** Outward submission evidence observes the candidate rather than relabelling the producer's claims. */
 /**
@@ -263,6 +271,8 @@ async function composedChildCustody(
 export type SubmitRequest = Readonly<{
   /** The branch being submitted: the change's own. */
   branch: string
+  /** Exact head imported by the queue from a local intent; never overwrite an author-named branch. */
+  head?: string
   /** The queue's target: the branch it merges on, at the remote holding it. */
   target: Target
   /** Target declaration commit captured by the CLI; admission must not run newer code with older policy. */
@@ -465,6 +475,7 @@ export async function collectMovedGitlinks(
   from: string | readonly string[],
   to: string,
   prefix = "",
+  localOnly = false,
 ): Promise<readonly MovedGitlink[]> {
   const pins: MovedGitlink[] = []
   const collect = async (git: Git, root: string, from: string | readonly string[], to: string, prefix: string) => {
@@ -480,8 +491,11 @@ export async function collectMovedGitlinks(
       const path = prefix === "" ? row.path : `${prefix}/${row.path}`
       const checkout = join(root, row.path)
       const child = runnerFor(git).at(checkout)
-      // The DECLARED submodule url is what the record names; the transport rewrite is the host's.
-      const remote = await remoteUrl(child, "origin")
+      if (localOnly) await requireLocalHead(child, checkout, path, row.sha, "HEAD")
+      // A local import's source is this checkout; reading its remote config
+      // would disclose credentials the queue neither needs nor owns.
+      // Publication records instead name the DECLARED submodule URL.
+      const remote = localOnly ? checkout : await remoteUrl(child, "origin")
       // Where the pin is: this checkout, else the remote under some ref (a branch
       // somebody pushed by hand; the queue fetches by sha, so ask the same way),
       // else nowhere, which is a refusal before anything is pushed.
@@ -494,6 +508,8 @@ export async function collectMovedGitlinks(
         // next line goes and fetches it. Nothing is swallowed: if the fetch ALSO
         // fails, the inner catch below rethrows with `{ cause }` and the message
         // names the checkout, the remote and the sha.
+        if (localOnly)
+          throw new Error(`${path}: head ${row.sha} not found at ${checkout}; no remote fallback for a local submit`)
         try {
           await child([
             "fetch",
@@ -815,7 +831,7 @@ function refuseMergedSubmit(events: readonly Event[], ref: string, root: string,
 /** The same read-only admission checks serve the action and its preview. */
 export async function inspectSubmit(git: Git, remote: string, request: SubmitRequest): Promise<SubmitInspection> {
   refuseTarget(request.branch, request.target.branch)
-  const head = (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  const head = await submissionHead(git, request)
   return inspectSubmitAtHead(git, remote, request, head)
 }
 
@@ -1191,12 +1207,102 @@ async function composeSubmit(
 
 export async function prepareSubmit(git: Git, remote: string, request: SubmitRequest): Promise<Prepared> {
   refuseTarget(request.branch, request.target.branch)
-  const head = (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  const head = await submissionHead(git, request)
   const admitted = await withRemoteSeam("inspectSubmit", () => admitSubmitAtHead(git, remote, request, head))
   const published = await withRemoteSeam("publishMovedGitlinks", () =>
     publishMovedGitlinks(git, admitted.root, admitted.bases, head),
   )
   return { ...admitted, branch: request.branch, published }
+}
+
+async function submissionHead(git: Git, request: SubmitRequest): Promise<string> {
+  if (request.head === undefined) {
+    return (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  }
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.head)) {
+    throw new Error(`${request.branch}: imported head must be a full commit SHA`)
+  }
+  await git(["cat-file", "-e", `${request.head}^{commit}`])
+  return request.head
+}
+
+async function requireLocalHead(git: Git, path: string, branch: string, head: string, ref: string): Promise<void> {
+  let observed: string
+  try {
+    observed = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).trim()
+  } catch (cause) {
+    throw new Error(`${branch}: head ${head} not found at ${path}`, { cause })
+  }
+  if (observed !== head) {
+    throw new Error(`${branch}: head ${head} not found at ${path}; ${ref} now names ${observed}`)
+  }
+}
+
+/**
+ * Take custody of the exact local root and child objects before the queue's admission.
+ * The author is read only. All imports and child publications use the queue's Git runner.
+ */
+export async function importSubmitIntent(
+  git: Git,
+  repo: string,
+  intent: SubmitIntent,
+  targetHead: string,
+  options: Readonly<{ env?: NodeJS.ProcessEnv; reportGitAuthCure?: (event: GitAuthCure) => void }> = {},
+): Promise<void> {
+  assertBranch(intent.branch)
+  refuseTarget(intent.branch, intent.queue)
+  if (!isAbsolute(intent.authorPath) || !existsSync(intent.authorPath)) {
+    throw new Error(
+      `${intent.branch}: head ${intent.head} not found at ${intent.authorPath}; expected a local author repository`,
+    )
+  }
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(intent.head)) {
+    throw new Error(`${intent.branch}: imported head must be a full commit SHA`)
+  }
+  const env = options.env ?? globalThis.process.env
+  await preflightQueueGitConfig(repo, env, options.reportGitAuthCure)
+  const authorPath = resolve(intent.authorPath)
+  const queuePath = resolve(repo)
+  const author = gitIn(authorPath, undefined, selectionFor(git), { env: { ...env, GIT_NO_LAZY_FETCH: "1" } })
+  const within = (root: string, path: string): boolean => {
+    const suffix = relative(root, resolve(path))
+    return suffix === "" || (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`))
+  }
+  const authorRef = `refs/heads/${intent.branch}`
+  await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
+  await git([
+    "-c",
+    "protocol.file.allow=always",
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--no-recurse-submodules",
+    "--no-write-fetch-head",
+    intent.authorPath,
+    `${intent.head}:refs/yrd-intake/${intent.head}`,
+  ])
+  const bases = await mergeBases(git, targetHead, intent.head)
+  if (bases.length === 0) throw new Error(`${intent.branch}: head ${intent.head} has no common base with ${targetHead}`)
+  // Existing pin discovery also validates nested author stores. Its local mode refuses
+  // drift or absence instead of asking a remote for an object the author did not hand over.
+  const pins = await collectMovedGitlinks(author, intent.authorPath, bases, intent.head, "", true)
+  await refuseMovedPrivateGitlinks(git, repo, intent.branch, bases[0]!, intent.head)
+  await populateReferenceStores({
+    env,
+    reportGitAuthCure: options.reportGitAuthCure,
+    repo,
+    commit: intent.head,
+    source: intent.authorPath,
+    // Population mutates queue stores but only inspects the author. Equal
+    // roots retain queue ownership; the explicit author validation stays
+    // immutable and no-lazy. A sibling with the same prefix is not a source.
+    gitIn: (path) => (!within(queuePath, path) && within(authorPath, path) ? author.at(path) : runnerFor(git).at(path)),
+  })
+  await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
+  for (const pin of pins) await requireLocalHead(pin.child, pin.checkout, pin.path, pin.sha, "HEAD")
+  // Uses the same retention publication as ordinary submit. A later admission refusal
+  // leaves permanent object receipts, exactly as the former --prepare operation did.
+  await publishMovedGitlinks(git, repo, bases, intent.head)
 }
 
 export async function submit(git: Git, remote: string, request: SubmitRequest): Promise<Submitted> {

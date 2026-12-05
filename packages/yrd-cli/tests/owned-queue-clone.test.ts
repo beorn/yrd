@@ -9,11 +9,12 @@
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { basename, join } from "node:path"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { listQueueIntents, readQueueIntent } from "@yrd/queue-core"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
-import { ownedQueueClone, resolveQueueLocation } from "../src/queue-location.ts"
+import { ownedQueueClone, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import type { YrdCliIO } from "../src/types.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 
@@ -34,6 +35,7 @@ function offlineEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
 
 const roots: string[] = []
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
@@ -50,6 +52,141 @@ function offlineClone(): { root: string; clone: string; state: string } {
   renameSync(upstream, join(root, "gone"))
   return { root, clone, state: join(root, "state") }
 }
+
+/** @failure A seat submit publishes or reads a remote, claims admission, or writes during dry-run.
+ * @level l2 @consumer yrd submit and yrd queue submit callers without queue credentials
+ * Existing offline lookup cases never execute the submit command or inspect its durable request.
+ */
+describe("local submit request (hh 40878)", () => {
+  async function fixture() {
+    const w = offlineClone()
+    // Even pre-fix admission cannot contact a real host: this origin no longer exists.
+    const missing = join(w.root, "missing-upstream")
+    git(w.clone, "remote", "set-url", "origin", missing)
+    git(w.clone, "checkout", "-q", "-b", "task/local-submit")
+    vi.stubEnv("YRD_WORKDIR", join(w.state, "yrd"))
+    vi.stubEnv("YRD_DEFAULT_SUBMITTER", "@dev/2")
+    const { workdir } = await resolveQueueWorkdir(w.clone, undefined, process.env)
+    const run = async (...args: string[]) => {
+      let stdout = ""
+      let stderr = ""
+      const exitCode = await runYrdProcess([process.execPath, YRD_ENTRY, ...args], {
+        localBranchProtections: null,
+        color: false,
+        cwd: w.clone,
+        stdout: (text) => {
+          stdout += text
+        },
+        stderr: (text) => {
+          stderr += text
+        },
+      })
+      return { exitCode, stdout, stderr }
+    }
+    return { ...w, workdir, run, queue: "main", head: git(w.clone, "rev-parse", "HEAD") }
+  }
+
+  it("previews without writes, then records the local head and truthful request receipt without contacting origin", async () => {
+    const w = await fixture()
+    const refs = git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")
+    const preview = await w.run("submit", "--dry-run")
+    expect(preview.exitCode, preview.stderr).toBe(0)
+    expect(preview.stdout).toContain("would request locally")
+    expect(preview.stdout).not.toContain("queued")
+    const previewJson = await w.run("submit", "task/local-submit", "--dry-run", "--json")
+    expect(previewJson.exitCode, previewJson.stderr).toBe(0)
+    expect(JSON.parse(previewJson.stdout)).toMatchObject({
+      requested: false,
+      dryRun: true,
+      head: w.head,
+      authorPath: w.clone,
+    })
+    expect(existsSync(w.state)).toBe(false)
+
+    const review = "aa555e0c-1111-2222-3333-444444444444"
+    const requested = await w.run(
+      "queue",
+      "submit",
+      "task/local-submit",
+      "--issue",
+      "40878",
+      "--cto-verdict",
+      review,
+      "--json",
+    )
+    expect(requested.exitCode, requested.stderr).toBe(0)
+    const receipt = JSON.parse(requested.stdout)
+    expect(receipt).toMatchObject({
+      requested: true,
+      queue: w.queue,
+      branch: "task/local-submit",
+      head: w.head,
+      authorPath: w.clone,
+    })
+    const files = listQueueIntents(w.workdir)
+    expect(files).toEqual([receipt.file])
+    expect(receipt.id).toBe(basename(receipt.file, ".json"))
+    expect(readQueueIntent(receipt.file)).toMatchObject({
+      intent: "submit",
+      queue: w.queue,
+      branch: "task/local-submit",
+      head: w.head,
+      authorPath: w.clone,
+      submitter: "@dev/2",
+      issue: "40878",
+      review,
+      uid: process.getuid!(),
+    })
+    const retry = await w.run("submit", "--issue", "40878", "--cto-verdict", review)
+    expect(retry.exitCode, retry.stderr).toBe(0)
+    expect(retry.stdout).toBe(`submit requested locally (request ${receipt.id})\n`)
+    expect(listQueueIntents(w.workdir)).toEqual(files)
+    expect(existsSync(join(w.workdir, "repo"))).toBe(false)
+    expect(git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
+  })
+
+  it("refuses removed preparation flags before resolving a queue or writing a request", async () => {
+    const w = await fixture()
+    git(w.clone, "remote", "set-head", "origin", "-d")
+    for (const flags of [["--prepare"], ["--gitlink", `vendor/child=${w.head}`]]) {
+      const result = await w.run("submit", ...flags)
+      expect(result.exitCode).toBe(2)
+      expect(result.stderr).toContain(
+        "--prepare/--gitlink are gone: commit the gitlink locally (git super), then yrd submit <branch>; the queue publishes the child commits.",
+      )
+      expect(result.stdout).toBe("")
+    }
+    expect(existsSync(w.state)).toBe(false)
+  })
+
+  it("refuses missing local heads, invalid names, the target branch and unresolved target without remote fallback", async () => {
+    const w = await fixture()
+    for (const branch of ["task/missing", "bad..branch", "main"]) {
+      const result = await w.run("submit", branch, "--dry-run")
+      expect(result.exitCode).toBe(2)
+      expect(result.stderr).toContain(branch)
+      expect(result.stdout).toBe("")
+    }
+    const invalidTarget = await w.run("submit", "--queue", "bad..target", "--dry-run")
+    expect(invalidTarget.exitCode).toBe(2)
+    expect(invalidTarget.stderr).toContain("bad..target")
+    const invalidReview = await w.run("submit", "--cto-verdict", "short", "--dry-run")
+    expect(invalidReview.exitCode).toBe(2)
+    expect(invalidReview.stderr).toContain("--cto-verdict requires a full Tribe message ID")
+    git(w.clone, "remote", "set-head", "origin", "-d")
+    const missingTarget = await w.run("submit", "--dry-run")
+    expect(missingTarget.exitCode).toBe(2)
+    expect(missingTarget.stderr).toContain("no refs/remotes/origin/HEAD")
+    expect(missingTarget.stderr).toContain("--queue")
+    const explicit = await w.run("submit", "--queue", "main", "--dry-run")
+    expect(explicit.exitCode, explicit.stderr).toBe(0)
+    git(w.clone, "checkout", "-q", "--detach")
+    const detached = await w.run("submit", "--queue", "main", "--dry-run")
+    expect(detached.exitCode).toBe(2)
+    expect(detached.stderr).toContain("branch")
+    expect(existsSync(w.state)).toBe(false)
+  })
+})
 
 describe("ownedQueueClone (hh 25626)", () => {
   it("names the queue-owned clone from local records alone, as the queue resolves it", async () => {

@@ -29,7 +29,16 @@ import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { fillStatusStore } from "./support/status-store.ts"
-import { createLocalEventStore, freshWorktree, preparePinCarrier, readRunLog, readStatus } from "@yrd/queue-core"
+import {
+  createLocalEventStore,
+  createEventStore,
+  freshWorktree,
+  importSubmitIntent,
+  preparePinCarrier,
+  readRunLog,
+  readStatus,
+  submit,
+} from "@yrd/queue-core"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 
 const roots: string[] = []
@@ -184,6 +193,72 @@ const refs = async (remote: string, prefixes: readonly string[] = ["refs/heads/p
 
 const remoteHead = async (remote: string, branch: string): Promise<string> =>
   (await gitIn(remote)(["rev-parse", `refs/heads/${branch}`])).trim()
+
+/** @failure Removing seat-side --prepare must not strand a locally authored component pin.
+ * @level l2 @consumer queue import of ordinary local root carriers; prior tests start with remote-held child refs.
+ */
+it.each(["present", "missing", "drifted"] as const)(
+  "imports an unpublished child from the local carrier author (%s)",
+  async (source) => {
+    const w = await world()
+    const component = w.components[0]!
+    const authorChild = join(w.work, component.path)
+    const child = gitIn(authorChild)
+    await child(["fetch", "--quiet", component.work, component.unheld])
+    await child(["checkout", "--quiet", "--detach", component.unheld])
+    const root = gitIn(w.work)
+    await root(["checkout", "--quiet", "-b", "task/local-component"])
+    await root(["add", component.path])
+    await root(["commit", "--quiet", "-m", "local component carrier"])
+    const head = (await root(["rev-parse", "HEAD"])).trim()
+    const queuePath = join(w.root, "queue-import")
+    await root(["clone", "--quiet", w.remote, queuePath])
+    await identity(queuePath)
+    const queue = gitIn(queuePath)
+    await queue(["remote", "set-url", "origin", "https://git-super.test/owned/root.git"])
+    const intent = {
+      intent: "submit" as const,
+      queue: "main",
+      branch: "task/local-component",
+      head,
+      authorPath: w.work,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }
+    if (source === "missing") {
+      // Remove only the fixture's source checkout; its objects remain elsewhere but are not the requested source.
+      rmSync(authorChild, { recursive: true })
+    } else if (source === "drifted") {
+      await child(["checkout", "--quiet", "--detach", component.old])
+    }
+    if (source !== "present") {
+      await expect(importSubmitIntent(queue, queuePath, intent, w.base)).rejects.toThrow(
+        `${component.path}: head ${component.unheld} not found at ${authorChild}`,
+      )
+      expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toBe("")
+      return
+    }
+    await importSubmitIntent(queue, queuePath, intent, w.base)
+    const admitted = await submit(queue, "origin", {
+      branch: intent.branch,
+      head,
+      target: { remote: "origin", branch: "main" },
+      submitter: intent.submitter,
+      admit: async () => {
+        expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toContain(
+          component.unheld,
+        )
+        return { kind: "admit" }
+      },
+    })
+    expect(admitted.admission.kind).toBe("admitted")
+    expect(
+      (await readStatus(createEventStore(queuePath, "origin", queue.selection), "main", intent.branch)).status,
+    ).toBe("queued")
+    expect((await gitIn(join(queuePath, component.path))(["cat-file", "-t", component.unheld])).trim()).toBe("commit")
+  },
+)
 
 /**
  * @failure A native root landing leaves a topic author behind, deletes an unrelated equal-tip ref,

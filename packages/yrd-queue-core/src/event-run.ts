@@ -408,6 +408,7 @@ async function settleEventNotice(
           setup: options.setup,
           env: options.env,
           populateReference: options.populateReference,
+          reportGitAuthCure: options.reportGitAuthCure,
           process: options.process,
         },
         kind,
@@ -511,6 +512,7 @@ export async function eventQueueRun(
   // #28503 slice 2: one warm check tree per (repository, ref, role) for the whole
   // queue, instead of one made and torn down per phase and per change.
   const pool = new WorktreePool({
+    reportGitAuthCure: options.reportGitAuthCure,
     workdir: options.workdir,
     ref: queue,
     repo: options.repo,
@@ -1299,6 +1301,7 @@ export async function eventQueueRun(
             ...(options.setup === undefined ? {} : { setup: options.setup }),
             ...(options.env === undefined ? {} : { env: options.env }),
             ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+            reportGitAuthCure: options.reportGitAuthCure,
             ...(options.process === undefined ? {} : { process: options.process }),
           },
           notice,
@@ -2310,6 +2313,7 @@ export async function eventQueueRun(
         () =>
           seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
             publishCheckedChildren({
+              reportGitAuthCure: options.reportGitAuthCure,
               git,
               cwd: options.repo,
               candidate,
@@ -2823,6 +2827,7 @@ export async function eventQueueRun(
           hooksPath,
           timed: (name, work) => timedStep(log, { branch, head, phase: "submit", name }, work),
           worktree: {
+            reportGitAuthCure: options.reportGitAuthCure,
             plumbing,
             env: options.env,
             gitOptions,
@@ -3018,6 +3023,7 @@ export async function eventQueueRun(
         let baseFailure: SetupFailed | undefined
         try {
           const baseCommit = await settledBaseCommit({
+            reportGitAuthCure: options.reportGitAuthCure,
             git,
             repo: options.repo,
             targetSha: base,
@@ -3220,6 +3226,7 @@ export async function eventQueueRun(
               if (check.programRoot === true) {
                 try {
                   checked = await programRootCheck({
+                    reportGitAuthCure: options.reportGitAuthCure,
                     plumbing,
                     queueRun: true,
                     git,
@@ -3448,6 +3455,7 @@ export async function eventQueueRun(
           let baseWorktree
           try {
             const baseCommit = await settledBaseCommit({
+              reportGitAuthCure: options.reportGitAuthCure,
               git,
               repo: options.repo,
               targetSha: base,
@@ -3495,6 +3503,7 @@ export async function eventQueueRun(
               let checked: CheckResult
               if (check.programRoot === true) {
                 checked = await programRootCheck({
+                  reportGitAuthCure: options.reportGitAuthCure,
                   plumbing,
                   queueRun: true,
                   git,
@@ -3944,6 +3953,7 @@ export async function eventQueueRun(
             () =>
               seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
                 publishCheckedChildren({
+                  reportGitAuthCure: options.reportGitAuthCure,
                   git,
                   cwd: options.repo,
                   candidate,

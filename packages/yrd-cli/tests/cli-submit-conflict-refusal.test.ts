@@ -1,13 +1,7 @@
 /**
  * @reach fs-walk <fixture-only: submit refusal runs against a temporary local repository>
- * @failure a submit whose branch cannot be composed with the target must exit nonzero and
- *          name the refusal; a submit that opens no change must never read as success
- *          (NO SILENT ERRORS). 28928: a reported "exit 0, no change" on a conflicting
- *          branch was a pipeline artifact (`... | tail -40` returns tail status, never
- *          yrd status), and yrd already returns 2 with a named reason on every throw.
- *          This test pins the contract the report supposed was missing: a conflicting
- *          submit refuses at exit 2 with "cannot be composed"/"merge-conflict", so it can
- *          never read as a silent success.
+ * @failure Local submit claims admission, a conflicting request loses its refusal,
+ *          or merge publishes an unqueued author branch instead of requiring local submit.
  * @level   l2 (the public CLI, a real remote and a real event queue)
  * @consumer seats running yrd submit when their branch conflicts with the target
  * @testonly none
@@ -15,13 +9,15 @@
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
+import { changesRef, listQueueIntents, readQueueIntent } from "@yrd/queue-core"
 import { afterAll, describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
+import { resolveQueueWorkdir } from "../src/queue-location.ts"
 
 const roots: string[] = []
 afterAll(() => {
@@ -70,13 +66,14 @@ async function world(): Promise<World> {
   await git(["add", "."])
   await git(["commit", "--quiet", "-m", "initial main"])
   await git(["push", "--quiet", "origin", "main"])
+  await git(["remote", "set-head", "origin", "main"])
   // Since 25041 a queue is its event ref: submit refuses a target without one.
   await birthEventQueue(work, "main", { localStore: false })
   return { root, remote, work }
 }
 
 describe("yrd submit refusal when the branch conflicts with the target (28928)", () => {
-  it("exits nonzero and names the merge-conflict instead of opening nothing", async () => {
+  it("records a local request, then archives the queue's named merge-conflict without opening a change", async () => {
     const w = await world()
     const git = gitIn(w.work)
 
@@ -93,10 +90,50 @@ describe("yrd submit refusal when the branch conflicts with the target (28928)",
     await git(["commit", "--quiet", "-m", "main moves the same line"])
     await git(["push", "--quiet", "origin", "main"])
 
-    const res = await yrd(w.work, "submit", "task/conflict", "--submitter", "@dev/luna1")
-    expect(res.exitCode, res.report).not.toBe(0)
-    expect(res.exitCode, res.report).toBe(2)
+    const requested = await yrd(w.work, "submit", "task/conflict", "--submitter", "@dev/luna1", "--json")
+    expect(requested.exitCode, requested.report).toBe(0)
+    const receipt = JSON.parse(requested.stdout)
+    expect(receipt).toMatchObject({ requested: true, branch: "task/conflict" })
+    expect(
+      await git(["ls-remote", "--refs", "origin", "refs/heads/task/conflict", changesRef("main", "task/conflict")]),
+    ).toBe("")
+    const res = await yrd(w.work, "queue", "run", "--queue", "main")
     expect(`${res.stdout}${res.stderr}`).toContain("cannot be composed")
     expect(`${res.stdout}${res.stderr}`).toContain("merge-conflict")
+    expect(res.stderr).toContain(receipt.file)
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining("merge-conflict") },
+    })
+    expect(await git(["ls-remote", "--refs", "origin", "refs/heads/task/conflict"])).toBe("")
+  })
+
+  /** @failure Merge bypasses the local submit boundary and publishes an unqueued author head.
+   * @level l2 @consumer yrd merge callers with a local draft
+   * Conflict refusal alone cannot distinguish a publication attempt from a local-submit cure.
+   */
+  it("requires a local submit for an unqueued head and preserves already-merged readback", async () => {
+    const w = await world()
+    const git = gitIn(w.work)
+    const branch = "task/local-draft"
+    await git(["checkout", "--quiet", "-b", branch])
+    writeFileSync(join(w.work, "draft.txt"), "local draft\n")
+    await git(["add", "draft.txt"])
+    await git(["commit", "--quiet", "-m", "draft"])
+    const before = await git(["ls-remote", "--refs", "origin"])
+    const refused = await yrd(w.work, "merge", branch)
+    expect(refused.exitCode, refused.report).toBe(2)
+    expect(refused.stderr).toContain(`yrd submit '${branch}' --queue`)
+    expect(await git(["ls-remote", "--refs", "origin"])).toBe(before)
+    const { workdir } = await resolveQueueWorkdir(w.work, "main", process.env)
+    expect(listQueueIntents(workdir)).toEqual([])
+
+    const requested = await yrd(w.work, "submit", branch, "--json")
+    expect(requested.exitCode, requested.report).toBe(0)
+    const consumed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(consumed.exitCode, consumed.report).toBe(0)
+    expect(JSON.parse(consumed.stdout)).toMatchObject({ merged: [branch] })
+    const already = await yrd(w.work, "merge", branch, "--json")
+    expect(already.exitCode, already.report).toBe(0)
+    expect(JSON.parse(already.stdout)).toMatchObject({ branch, state: "merged" })
   })
 })

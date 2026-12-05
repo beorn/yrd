@@ -14,12 +14,61 @@ import { join } from "node:path"
 import { createLogger } from "loggily"
 import { safeRemoveSync } from "removely"
 import { shellQuote } from "git-super/shell-command"
-import { adaptProcessGit } from "../src/git-super.ts"
+import { adaptProcessGit, gitTransportEnvironment } from "../src/git-super.ts"
 import { createProcess } from "../src/index.ts"
 
 const silentLog = createLogger("test", [{ level: "silent" }])
 
 describe("adaptProcessGit", () => {
+  /** @failure Local submit loses its no-lazy-fetch restriction when queue helper policy is rebuilt.
+   * @level l1 @consumer native and supervised Git reads in a partial clone
+   * Existing transport cases supply the restriction only in the per-call overlay, never caller defaults.
+   */
+  test("preserves only the literal read-only lazy-fetch restriction through policy rebuilding", async () => {
+    const observed: {
+      source: string | undefined
+      overlay: string | undefined
+      native: string | undefined
+      adapted: string | undefined
+    }[] = []
+    for (const [sourceFlag, overlayFlag] of [
+      ["1", undefined],
+      ["1", "0"],
+      ["0", "1"],
+      ["0", "0"],
+      ["true", "true"],
+    ]) {
+      const source = { YRD_GITHUB_CREDENTIAL_HELPER: "!queue-test-helper", GIT_NO_LAZY_FETCH: sourceFlag }
+      const native = gitTransportEnvironment(source).GIT_NO_LAZY_FETCH
+      let adapted: string | undefined
+      const git = adaptProcessGit(
+        {
+          async run(request) {
+            adapted = request.env?.GIT_NO_LAZY_FETCH
+            return { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false }
+          },
+        },
+        { env: source },
+      )
+      await git.run({ repo: "/repo", args: ["rev-parse", "HEAD"], env: { GIT_NO_LAZY_FETCH: overlayFlag } })
+      observed.push({ source: sourceFlag, overlay: overlayFlag, native, adapted })
+    }
+    expect(observed).toEqual([
+      { source: "1", overlay: undefined, native: "1", adapted: "1" },
+      { source: "1", overlay: "0", native: "1", adapted: "1" },
+      { source: "0", overlay: "1", native: undefined, adapted: "1" },
+      { source: "0", overlay: "0", native: undefined, adapted: undefined },
+      { source: "true", overlay: "true", native: undefined, adapted: undefined },
+    ])
+    const ordinary = {
+      GIT_NO_LAZY_FETCH: "0",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "credential.helper",
+      GIT_CONFIG_VALUE_0: "ordinary-helper",
+    }
+    expect(gitTransportEnvironment(ordinary)).toEqual(ordinary)
+  })
+
   test("raises stdout capture only for complete worktree index and tree reads", async () => {
     const oid = "a".repeat(40)
     const fullReads = [

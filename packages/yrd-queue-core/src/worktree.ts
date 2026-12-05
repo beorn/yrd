@@ -23,8 +23,9 @@
 
 import { existsSync, lstatSync, readdirSync, readlinkSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { createGitWorktreeStore } from "git-super/worktree"
+import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
 import { checkLogPath, DEFAULT_CHECK_BOUND_MS, runCheck, type CheckedTree, type CheckResult } from "./check.ts"
 import { frozenLockfileDiagnosis } from "./lockfile-diagnosis.ts"
 import type { LogWrite } from "./log.ts"
@@ -101,6 +102,7 @@ export type FreshWorktree = Readonly<{
    * that decision.
    */
   populateReference?: boolean
+  reportGitAuthCure?: (event: GitAuthCure) => void
   plumbing?: PlumbingLog
   /** The command's fixed selection and invocation evidence, for the reference stores as for the tree. */
   selection?: GitSelection
@@ -129,6 +131,8 @@ export async function freshWorktree(
   path: string,
   options: FreshWorktree = {},
 ): Promise<Worktree> {
+  const env = options.gitOptions?.env ?? options.env ?? globalThis.process.env
+  if (options.populateReference === true) await preflightQueueGitConfig(repo, env, options.reportGitAuthCure)
   const plumbing = options.plumbing
   const objects = runnerFor(git).objects
   // Query the selected commit, not the reference checkout's working tree.
@@ -168,6 +172,8 @@ export async function freshWorktree(
           ...options.gitOptions,
         })
       await populateReferenceStores({
+        env,
+        reportGitAuthCure: options.reportGitAuthCure,
         acquired: (pin) => {
           plumbing?.journal?.({
             action: "acquired",
@@ -363,6 +369,7 @@ export type PrepareWorktree = Readonly<{
   omitCheckoutDirectories?: readonly string[]
   /** Whether `repo` is the queue's own clone; see {@link FreshWorktree.populateReference}. */
   populateReference?: boolean
+  reportGitAuthCure?: (event: GitAuthCure) => void
   /** Run once in the fresh worktree, after materialization and before any check. Absent, nothing runs. */
   setup?: SetupSpec
   /** Told how the setup went, pass or not, before a failure throws: the one place a caller records it. */
@@ -601,6 +608,7 @@ export async function prepareWorktree(
   const objects = runnerFor(git).objects
   const worktree = await freshWorktree(git, repo, commit, path, {
     ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+    ...(options.reportGitAuthCure === undefined ? {} : { reportGitAuthCure: options.reportGitAuthCure }),
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.omitCheckoutDirectories === undefined
       ? {}
@@ -687,6 +695,11 @@ export function nameAbandonedTree(path: string, why: string): void {
  */
 async function removeWorktree(git: Git, path: string, repo: string, options: FreshWorktree): Promise<void> {
   const checkout = resolve(repo)
+  const env = options.gitOptions?.env ?? options.env ?? globalThis.process.env
+  if (options.populateReference === true) {
+    await preflightQueueGitConfig(checkout, env, options.reportGitAuthCure)
+    await preflightQueueGitConfig(path, env, options.reportGitAuthCure)
+  }
   const at = (cwd: string): Git => {
     const inherited = runnerFor(git)
     if (
@@ -706,6 +719,7 @@ async function removeWorktree(git: Git, path: string, repo: string, options: Fre
   }
   // No options, so no borrowers or compaction result to read.
   await createGitWorktreeStore({
+    env: gitTransportEnvironment(env),
     gitProcess: seamProcess(git, checkout, { also: [path], at }),
     repo: checkout,
   }).remove(path)

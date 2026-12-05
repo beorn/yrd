@@ -1,5 +1,14 @@
 /** Submit against a real event queue and remote. */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -39,6 +48,9 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runnerFor } from "../src/git.ts"
 import { requireFrozenGitSuper } from "../src/git-super-selection.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
+import { importSubmitIntent } from "../src/submit.ts"
+import type { SubmitIntent } from "../src/withdraw-intents.ts"
+import { shellQuote } from "git-super/shell-command"
 
 const roots: string[] = []
 afterAll(() => {
@@ -95,6 +107,155 @@ function store(w: World) {
   return createEventStore(w.work, "origin", selectionFor(w.git))
 }
 describe("event submit", () => {
+  /** @failure Queue intake's local author reads inherit lazy fetching and inspect author remote credentials.
+   * @level l2 @consumer local root/child custody import; prior cases exercise only complete root repositories.
+   */
+  it("keeps every author root and child read no-lazy without reading or changing their remote config", async () => {
+    const w = await world()
+    const parent = dirname(w.work)
+    const childSeed = join(parent, "child-seed")
+    const childRemote = join(parent, "child.git")
+    const queuePath = join(parent, "queue-clone")
+    mkdirSync(childSeed)
+    const seed = gitIn(childSeed)
+    await seed(["init", "--quiet", "--initial-branch=main"])
+    await seed([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@yrd.test",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "child base",
+    ])
+    await seed(["clone", "--quiet", "--bare", childSeed, childRemote])
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    await w.git(["checkout", "--quiet", "-b", "task/local-child"])
+    await w.git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", childRemote, "vendor/dep"])
+    const childPath = join(w.work, "vendor/dep")
+    const child = gitIn(childPath)
+    await child([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@yrd.test",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "local child",
+    ])
+    await w.git(["add", ".gitmodules", "vendor/dep"])
+    await w.git(["commit", "--quiet", "-m", "local child pin"])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const authorUrl = "https://person:fixture-secret@github.com/owner/dep.git"
+    await child(["config", "remote.origin.url", authorUrl])
+    await child(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+    const calls = join(parent, "git-calls.tsv")
+    const wrapper = join(parent, "observe-git")
+    const native = Bun.which("git")
+    if (native === null) throw new Error("fixture needs Git")
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' "$PWD" "$GIT_NO_LAZY_FETCH" "$*" >> ${shellQuote(calls)}\nexec ${shellQuote(native)} "$@"\n`,
+    )
+    chmodSync(wrapper, 0o700)
+    const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" }
+    const queue = gitIn(queuePath, undefined, { ...selectionFor(w.git), executable: wrapper }, { env })
+    await importSubmitIntent(
+      queue,
+      queuePath,
+      {
+        intent: "submit",
+        queue: "main",
+        authorPath: w.work,
+        branch: "task/local-child",
+        head,
+        submitter: "@dev/2",
+        uid: process.getuid!(),
+        at: new Date().toISOString(),
+      },
+      w.target,
+      { env },
+    )
+    const authorCalls = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .filter(([cwd]) => cwd === w.work || cwd?.startsWith(`${w.work}${sep}`))
+    expect(authorCalls.some(([cwd]) => cwd === w.work)).toBe(true)
+    expect(authorCalls.some(([cwd]) => cwd === childPath)).toBe(true)
+    expect(authorCalls.every(([, noLazy]) => noLazy === "1")).toBe(true)
+    expect(authorCalls.some(([, , args]) => args?.includes("remote.origin.url"))).toBe(false)
+    expect((await child(["config", "--get", "remote.origin.url"])).trim()).toBe(authorUrl)
+    expect((await child(["config", "--get", "http.https://github.com/.extraHeader"])).trim()).toBe(
+      "Authorization: fixture-secret",
+    )
+  })
+
+  /** @failure A queue must import the recorded local commit, not a moved branch or an author-owned ref.
+   * @level l2 @consumer local-submit queue intake; synchronous submit tests use the author's repository.
+   */
+  it("imports and submits an exact local head without writing its branch in the queue clone", async () => {
+    const w = await world()
+    const queuePath = join(dirname(w.work), "queue-clone")
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    const queue = gitIn(queuePath)
+    const head = await branchWithCommit(w, "task/local-intake", "local-only.txt")
+    const intent: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      authorPath: w.work,
+      branch: "task/local-intake",
+      head,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }
+    await importSubmitIntent(queue, queuePath, intent, w.target)
+    expect(await refAt(queue, `refs/heads/${intent.branch}`)).toBeUndefined()
+    const submitted = await submit(queue, "origin", {
+      branch: intent.branch,
+      head,
+      submitter: intent.submitter,
+      target: { branch: "main", remote: "origin" },
+    })
+    expect(submitted.head).toBe(head)
+    expect(
+      (await readStatus(createEventStore(queuePath, "origin", queue.selection), "main", intent.branch)).status,
+    ).toBe("queued")
+    expect((await w.git(["rev-parse", `refs/heads/${intent.branch}`])).trim()).toBe(head)
+  })
+
+  it("refuses a gone author or drifted local branch before publishing", async () => {
+    const w = await world()
+    const queuePath = join(dirname(w.work), "queue-clone")
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    const queue = gitIn(queuePath)
+    const head = await branchWithCommit(w, "task/local-drift", "local-only.txt")
+    const intent: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      authorPath: w.work,
+      branch: "task/local-drift",
+      head,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }
+    await w.git(["update-ref", `refs/heads/${intent.branch}`, w.target, head])
+    await expect(importSubmitIntent(queue, queuePath, intent, w.target)).rejects.toThrow(
+      `${intent.branch}: head ${head}`,
+    )
+    await expect(
+      importSubmitIntent(queue, queuePath, { ...intent, authorPath: join(w.work, "gone") }, w.target),
+    ).rejects.toThrow(/not found at .*gone/)
+    expect(await refAt(queue, `refs/heads/${intent.branch}`)).toBeUndefined()
+    expect((await remoteRefs(w)).includes(`refs/heads/${intent.branch}`)).toBe(false)
+  })
+
   /** @failure 28187: submit creates a registered candidate inside the inherited habitat scratch root.
    * @level l2 @consumer Yrd submit verification
    * Existing submit tests verify composition but never observe the live worktree's location.

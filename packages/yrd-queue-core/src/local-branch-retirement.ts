@@ -1,5 +1,6 @@
 import { closeSync, fsyncSync, openSync, realpathSync } from "node:fs"
 import { dirname, resolve } from "node:path"
+import { gitTransportEnvironment } from "@yrd/process"
 
 import { findArchiveRefFor } from "git-super/archive-ref"
 import { changedCommitGitlinks } from "git-super/commit-graph"
@@ -96,7 +97,11 @@ class RetirementKept extends Error {
  */
 export async function retireLocalBranch(input: LocalBranchRetirement): Promise<LocalBranchRetirementResult> {
   const { repo, git, branch, tip, actor, issue, reason, disposition } = input
-  const store = createGitWorktreeStore({ repo, gitProcess: seamProcess(git, repo) })
+  const store = createGitWorktreeStore({
+    repo,
+    gitProcess: seamProcess(git, repo),
+    env: gitTransportEnvironment(globalThis.process.env),
+  })
   const retainedMetadata =
     input.retainedCheckout === undefined ? undefined : await inspectCheckoutGitMetadata(input.retainedCheckout)
   let firstProtectionRead = true

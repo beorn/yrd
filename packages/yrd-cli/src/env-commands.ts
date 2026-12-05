@@ -55,7 +55,7 @@ import {
   type ReconstructedCommit,
   type Reconstruction,
 } from "@yrd/queue-core"
-import { adaptProcessGit, createProcess, type Process } from "@yrd/process"
+import { adaptProcessGit, createProcess, gitTransportEnvironment, type Process } from "@yrd/process"
 // 29073: `env close --preserve` reaches the ONE worktree preserve (bearly's preserveSlotState, the
 // choke point remove/reset flow through) across the CLI boundary — a subprocess, exactly as yrd
 // reaches git super — never a workspace dependency on bearly. A workspace dependency here stopped
@@ -3312,6 +3312,7 @@ export async function closeEnvironment(
         const native = createGitWorktreeStore({
           repo: root,
           gitProcess: adaptProcessGit(process),
+          env: gitTransportEnvironment(io.commandEnv ?? globalThis.process.env),
           signal: context.budget.signal,
           remainingMs: () => context.budget.remainingMs(),
           report: (line) => io.stderr(line),

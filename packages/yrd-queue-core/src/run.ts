@@ -22,12 +22,13 @@ import { openLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { overrideLine, type OverrideEntry, type OverrideTable } from "./override.ts"
 import type { PauseRecord } from "./pause.ts"
 import { BEYOND_REFRESH_LIMIT, roundRemoteCallsRow, traceRemoteCalls } from "./remote-calls.ts"
-import { remoteUrl } from "./remote.ts"
+import { remoteUrl, type GitAuthCure } from "./remote.ts"
 import type { Change } from "./refs.ts"
 import type { PlumbingLog } from "./worktree.ts"
 export { readSuperMergeResult } from "./verifying.ts"
 
 export type QueueRunOptions = Readonly<{
+  reportGitAuthCure?: (event: GitAuthCure) => void
   /** The declaration resolved once by the command/service entry. */
   selection?: GitSelection
   /** The working repository the run reads and writes through. */

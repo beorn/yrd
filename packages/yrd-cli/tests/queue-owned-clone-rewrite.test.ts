@@ -11,7 +11,7 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { queueName, remoteUrl } from "@yrd/queue-core"
+import { queueName, remoteUrl, type GitAuthCure } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { parseQueueAddress } from "../src/address.ts"
@@ -66,6 +66,36 @@ async function fixture(): Promise<Fixture> {
 }
 
 describe("resolveQueueLocation behind a transport rewrite", () => {
+  /** @failure A reused queue clone retains repository-scoped auth despite the launcher's helper policy.
+   * @level l2 @consumer queue-owned clone resolution before reference population
+   */
+  it("cures auth config in the reused owned clone before reading or populating it", async () => {
+    const { env, outside } = await fixture()
+    const location = await resolveQueueLocation(outside, address, env)
+    const clone = gitIn(location.repo, undefined, undefined, { env })
+    await clone(["config", "credential.helper", "!echo fixture-secret"])
+    await clone(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+    await clone(["config", "remote.origin.pushurl", "https://person:fixture-secret@github.com/owner/repo.git"])
+    const reports: GitAuthCure[] = []
+    const reopened = await resolveQueueLocation(
+      outside,
+      address,
+      { ...env, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" },
+      "queue",
+      undefined,
+      undefined,
+      (event) => reports.push(event),
+    )
+    expect(reopened.repo).toBe(location.repo)
+    expect(await clone(["config", "--local", "--list"])).not.toContain("fixture-secret")
+    expect(reports).toHaveLength(3)
+    for (const report of reports) {
+      expect(Object.keys(report).sort()).toEqual(["key", "outcome", "repo"])
+      expect(report.outcome).toBe("cured")
+    }
+    expect(JSON.stringify(reports)).not.toContain("fixture-secret")
+  })
+
   it("accepts the owned clone whose declared origin is the address, whatever the transport resolves to", async () => {
     const { env, outside, product } = await fixture()
 

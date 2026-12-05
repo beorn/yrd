@@ -113,6 +113,45 @@ async function queueClone(root: string, product: string): Promise<string> {
 }
 
 describe("populateReferenceStores", () => {
+  /** @failure A credential-bearing .gitmodules URL is sent to clone before the new store can be cured.
+   * @level l2 @consumer queue-owned reference-store creation
+   * The config-cure tests inspect existing repositories; only this boundary sees an uncreated store.
+   */
+  it("removes URL userinfo before issuing a component clone", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yrd-reference-clone-auth-"))
+    roots.push(root)
+    const sha = await repository(join(root, "source"), "child.txt")
+    const repo = join(root, "queue")
+    await repository(repo, "root.txt")
+    const git = gitIn(repo)
+    writeFileSync(
+      join(repo, ".gitmodules"),
+      '[submodule "vendor/dep"]\n path = vendor/dep\n url = https://person:fixture-secret@github.com/owner/dep.git\n',
+    )
+    await git(["add", ".gitmodules"])
+    await git(["update-index", "--add", "--cacheinfo", `160000,${sha},vendor/dep`])
+    await git([...author, "commit", "--quiet", "--message", "declare child"])
+    const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" }
+    const clones: string[] = []
+    await expect(
+      populateReferenceStores({
+        repo,
+        env,
+        gitIn: (cwd) => {
+          const native = gitIn(cwd, undefined, undefined, { env })
+          return async (args, input) => {
+            if (args.includes("clone")) {
+              clones.push(args.at(-2)!)
+              throw new Error("fixture stops before transport")
+            }
+            return native(args, input)
+          }
+        },
+      }),
+    ).rejects.toThrow("fixture stops before transport")
+    expect(clones).toEqual(["https://github.com/owner/dep.git"])
+  })
+
   it("gives every gitlink a real store with its own origin refs, nested ones included", async () => {
     const root = mkdtempSync(join(tmpdir(), "yrd-reference-populate-"))
     roots.push(root)

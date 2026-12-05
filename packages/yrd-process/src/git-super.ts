@@ -51,6 +51,9 @@ export function gitTransportEnvironment(
   ] as const
   return {
     ...env,
+    // This one caller setting only narrows reads: local submit must not fetch
+    // a promised object while resolving its authored head.
+    ...(source.GIT_NO_LAZY_FETCH === "1" ? { GIT_NO_LAZY_FETCH: "1" } : {}),
     YRD_GITHUB_CREDENTIAL_HELPER: helper,
     GIT_SSH_COMMAND: "false",
     GIT_ASKPASS: "false",
@@ -72,6 +75,9 @@ function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | 
     {
       ...cleanGitEnvironment(source),
       ...overlay,
+      ...(source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined && source.GIT_NO_LAZY_FETCH === "1"
+        ? { GIT_NO_LAZY_FETCH: "1" }
+        : {}),
       GIT_TERMINAL_PROMPT: "0",
       LC_ALL: "C",
       TZ: "UTC",
@@ -86,7 +92,6 @@ function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | 
       "GIT_INDEX_FILE",
       "GIT_OBJECT_DIRECTORY",
       "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-      "GIT_NO_LAZY_FETCH",
       "GIT_NO_REPLACE_OBJECTS",
       "GIT_OPTIONAL_LOCKS",
     ]) {

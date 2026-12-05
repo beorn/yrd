@@ -33,6 +33,7 @@ import { WorktreePool } from "../src/pool.ts"
 import { SetupFailed } from "../src/worktree.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { gitSuperBin, gitSuperSha } from "../../../tests/support/git-super-bin.ts"
+import type { GitAuthCure } from "../src/remote.ts"
 
 const scratch: string[] = []
 /** Fixtures deliberately OUTSIDE tmpdir(), where removely's default allowed root refuses them. */
@@ -49,7 +50,10 @@ afterAll(() => {
 const WITNESS = join("node_modules", "cache-witness")
 
 /** A repository and a pool over it, with the notes each borrow left behind. */
-async function poolFixture(outside?: string): Promise<{
+async function poolFixture(
+  outside?: string,
+  auth?: { reportGitAuthCure: (event: GitAuthCure) => void },
+): Promise<{
   git: Git
   repo: string
   pool: WorktreePool
@@ -65,6 +69,7 @@ async function poolFixture(outside?: string): Promise<{
     ...process.env,
     YRD_GIT_SUPER_BIN: join(gitSuperBin, "git-super"),
     YRD_GIT_SUPER_SHA: gitSuperSha,
+    ...(auth === undefined ? {} : { YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" }),
   }
   const git = gitIn(repo, undefined, undefined, { env })
   await git(["init", "--quiet", "--initial-branch=main"])
@@ -85,12 +90,41 @@ async function poolFixture(outside?: string): Promise<{
     selection: git.selection,
     env,
     workdir: join(root, "queue"),
+    ...(auth === undefined ? {} : { populateReference: true, ...auth }),
   }
   // The queue makes a NEW pool every round (#28503 keeps the warm tree, not the object), so a case that must
   // hold across the round boundary builds its second round through this, not by borrowing twice from one object.
   const newPool = (): WorktreePool => new WorktreePool({ ...options })
   return { git, newPool, notes, pool: newPool(), repo }
 }
+
+/** The queue must remove config auth written by a prior check before reusing its pool. */
+it("cures auth config on the queue reference and warm pooled checkout before reuse", async () => {
+  const reports: GitAuthCure[] = []
+  const { git, repo, pool, newPool } = await poolFixture(undefined, {
+    reportGitAuthCure: (event) => reports.push(event),
+  })
+  const commit = await withLocalSubmodule(repo, git)
+  await git(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+  const first = await borrowWithCache(pool, commit)
+  expect(await git(["config", "--local", "--list"])).not.toContain("fixture-secret")
+  await git(["config", "extensions.worktreeConfig", "true"])
+  const warm = gitIn(first)
+  await warm(["config", "--worktree", "credential.helper", "!echo fixture-secret"])
+  const warmChild = gitIn(join(first, "vendor/pkg"))
+  await warmChild(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+  const second = await newPool().borrow({ commit, role: "candidate", targetSha: commit })
+  expect(second.path).toBe(first)
+  expect(existsSync(join(first, WITNESS))).toBe(true)
+  expect(await warm(["config", "--worktree", "--list"])).not.toContain("fixture-secret")
+  expect(await warmChild(["config", "--local", "--list"])).not.toContain("fixture-secret")
+  expect(reports).toEqual([
+    { repo, key: "http.<url>.extraheader", outcome: "cured" },
+    { repo: first, key: "credential.helper", outcome: "cured" },
+    { repo: join(first, "vendor/pkg"), key: "http.<url>.extraheader", outcome: "cured" },
+  ])
+  await second.remove()
+})
 
 /** Borrow, leave an install cache where a setup would have, and give the tree back. */
 async function borrowWithCache(pool: WorktreePool, commit: string): Promise<string> {

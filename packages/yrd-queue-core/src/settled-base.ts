@@ -12,6 +12,7 @@ import type { Process } from "@yrd/process"
 import { gitIn, resolveGitSelection, type Git, type GitInvocationOptions, type GitSelection } from "./git.ts"
 import type { RootChanges } from "./root-changes.ts"
 import { freshWorktree, type PlumbingLog, discardWorktree } from "./worktree.ts"
+import type { GitAuthCure } from "./remote.ts"
 
 export async function settledBaseCommit(
   options: Readonly<{
@@ -32,6 +33,7 @@ export async function settledBaseCommit(
     gitOptions?: GitInvocationOptions
     plumbing?: PlumbingLog
     populateReference?: boolean
+    reportGitAuthCure?: (event: GitAuthCure) => void
     process?: Process
     selection?: GitSelection
   }>,
@@ -40,6 +42,7 @@ export async function settledBaseCommit(
   const selection =
     options.selection ?? (await resolveGitSelection(options.repo, { process: options.process, env: options.env }))
   const composing = await freshWorktree(options.git, options.repo, options.targetSha, options.path, {
+    reportGitAuthCure: options.reportGitAuthCure,
     env: options.env,
     gitOptions: options.gitOptions,
     plumbing: options.plumbing,

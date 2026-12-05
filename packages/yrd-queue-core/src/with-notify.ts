@@ -10,6 +10,7 @@ import type { ObservationNotice, Git, GitSelection } from "./git.ts"
 import type { Ending, Notifier } from "./config.ts"
 import type { OverrideEntry } from "./override.ts"
 import { queueHooksPath, short } from "./run.ts"
+import type { GitAuthCure } from "./remote.ts"
 
 const NOBODY = "none"
 
@@ -449,6 +450,7 @@ export type OutsideRound = Readonly<{
   setup?: string
   env?: NodeJS.ProcessEnv
   populateReference?: boolean
+  reportGitAuthCure?: (event: GitAuthCure) => void
   process?: Process
 }>
 
@@ -544,6 +546,7 @@ export async function dispatchNotifications(
       resources.defer(() => hold.release())
       const selection = selectionOf(context.git)
       const pool = new WorktreePool({
+        reportGitAuthCure: context.reportGitAuthCure,
         workdir: context.workdir,
         ref: OUTSIDE_ROUND_REF,
         repo: context.repo,

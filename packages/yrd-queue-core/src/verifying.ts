@@ -304,6 +304,8 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
     // closure into the queue's stores before releasing that temporary owner.
     // A failed adoption leaves the source intact and propagates the failure.
     await populateReferenceStores({
+      env: population.gitOptions?.env ?? population.env ?? globalThis.process.env,
+      reportGitAuthCure: population.reportGitAuthCure,
       acquired: (pin) => {
         population.plumbing?.journal?.({
           action: "acquired",

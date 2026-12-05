@@ -52,7 +52,7 @@ import {
   type SameIssue,
 } from "@yrd/queue-core"
 import { samenessDetail } from "./issue-sameness.ts"
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import type { CloseExecutionBudget, LocalBranchProtectionResult, YrdCliIO } from "./types.ts"
 import { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
@@ -2159,7 +2159,11 @@ export async function releaseRetainedCheckouts(
             local: { tip: request.tip },
           })
         }
-        const store = createGitWorktreeStore({ repo: row.repo, gitProcess: seamProcess(candidate.git, row.repo) })
+        const store = createGitWorktreeStore({
+          repo: row.repo,
+          gitProcess: seamProcess(candidate.git, row.repo),
+          env: gitTransportEnvironment(input.env ?? globalThis.process.env),
+        })
         const retainedCheckout = input.componentStore === true && !candidate.detached ? candidate.checkout : undefined
         if (!candidate.detached && retainedCheckout === undefined) {
           original = await store.detachAt(candidate.checkout, row.head, `refs/heads/${row.branch}`)

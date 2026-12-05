@@ -78,6 +78,17 @@ import {
   assertPlainEventQueueConfig,
   changeName,
   pendingWithdrawBranches,
+  listQueueIntents,
+  listStagedQueueIntents,
+  queueIntentFile,
+  readQueueIntent,
+  settleQueueIntent,
+  stageQueueIntent,
+  unstageQueueIntent,
+  withdrawIntentFor,
+  importSubmitIntent,
+  preflightQueueGitConfig,
+  isQueueEventShapeUnreadable,
   supersededWithdrawals,
   checksOf,
   claimWorktrees,
@@ -952,6 +963,7 @@ export async function coreQueueCommand(
     }
     repo = options.localStatusStore.path
   }
+  if (options.populateReference === true) await preflightQueueGitConfig(repo, env, io.reportGitAuthCure)
   const selection = options.selection ?? (await resolveGitSelection(repo, { env }))
   const git = gitIn(repo, undefined, selection, { env })
   const log = options.log?.child("queue")
@@ -1354,9 +1366,8 @@ export async function coreQueueCommand(
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
   const tempRoot = queueTempRoot(workdir, env ?? process.env)
-  const admission = config.admission
-  const admit =
-    admission === undefined
+  const admissionFor = (declared: CapturedDeclaration) =>
+    declared.config.admission === undefined
       ? undefined
       : (issue: string, branch: string, head: string, targetHead: string) =>
           runAdmission(
@@ -1364,11 +1375,13 @@ export async function coreQueueCommand(
             repo,
             workdir,
             targetHead,
-            admission,
+            declared.config.admission!,
             { issue, branch, head },
             env ?? process.env,
             options.populateReference,
+            io.reportGitAuthCure,
           )
+  const admit = admissionFor(captured)
   const invalidateStatusSnapshot = async (): Promise<void> => {
     // The queue-owned clone is the list/show reader. A remote write can leave
     // its refs and 60-second stamp behind, so its next read must fetch once.
@@ -1852,6 +1865,7 @@ export async function coreQueueCommand(
       )
       outcome = await queueRun({
         ...baseOptions,
+        reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
         ...(onRecord === undefined
           ? {}
@@ -1898,6 +1912,7 @@ export async function coreQueueCommand(
       // Cleanup used to run outside this catch. Keep its original process
       // failure path: the round judged, so reporting stuck() would be false.
       if (error instanceof QueueRunAfterRunFailed) throw error.cause
+      if (isQueueEventShapeUnreadable(error)) throw error
       if (error instanceof LegacyOverridePresent && request.command === "up") {
         return { kind: "legacy-override-present", error }
       }
@@ -2016,6 +2031,7 @@ export async function coreQueueCommand(
           setup: config.setup,
           env: env ?? process.env,
           populateReference: options.populateReference,
+          reportGitAuthCure: io.reportGitAuthCure,
         },
         "admission-warning",
         [
@@ -2039,6 +2055,80 @@ export async function coreQueueCommand(
       }
     } catch (cause) {
       io.stderr(`yrd: admission-warning ${warning.event} notification could not run: ${String(cause)}\n`)
+    }
+  }
+
+  /** Local intent is consumed under the round lock; only this queue-owned clone publishes. */
+  const consumeSubmitIntents = async (declared: CapturedDeclaration): Promise<void> => {
+    const queue = declared.config.target.branch
+    for (const staged of listStagedQueueIntents(workdir)) {
+      const intent = readQueueIntent(staged)
+      if (intent?.intent !== "submit" || intent.queue !== queue) continue
+      if (!unstageQueueIntent(staged, queueIntentFile(workdir, intent))) {
+        throw new Error(
+          `submit request ${staged} could not be restored: a standing request occupies its slot; inspect both requests`,
+        )
+      }
+    }
+    for (const file of listQueueIntents(workdir)) {
+      const intent = readQueueIntent(file)
+      if (intent?.intent !== "submit" || intent.queue !== queue) continue
+      if (options.populateReference !== true) {
+        throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
+      }
+      const staged = stageQueueIntent(file)
+      try {
+        if (withdrawIntentFor(workdir, queue, intent.branch) !== undefined) {
+          throw new Error(`${intent.branch}: a withdrawal already stands; this local submit will not reopen it`)
+        }
+        await importSubmitIntent(git, repo, intent, declared.oid, {
+          env: env ?? process.env,
+          reportGitAuthCure: io.reportGitAuthCure,
+        })
+        const submitted = await submitWithInspection(git, declared.config.target.remote, {
+          branch: intent.branch,
+          head: intent.head,
+          submitter: intent.submitter,
+          target: declared.config.target,
+          expectedTargetHead: declared.oid,
+          ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+          ...(intent.review === undefined ? {} : { ctoVerdict: intent.review }),
+          sameIssue: issueComparer({
+            projectRoot: repo,
+            cwd: repo,
+            env: env ?? process.env,
+            stderr: (text) => io.stderr(text),
+          }),
+          admit: admissionFor(declared),
+        })
+        settleQueueIntent(staged, { kind: "submitted", head: submitted.head, at: new Date().toISOString() })
+        io.stderr(`yrd: queued ${intent.branch} at ${submitted.head} from local request ${file}\n`)
+        await notifyAdmissionWarning(submitted, intent.submitter)
+        await launchSubmitEvent({
+          io,
+          git,
+          repo,
+          workdir,
+          env,
+          targetRemote: declared.config.target.remote,
+          targetBranch: queue,
+          submitted,
+        })
+        await echoStop(submitted.stop)
+        echoAdmission(submitted.admission)
+        echoRevertWarning(submitted)
+        echoComponentAuthors(submitted.published)
+      } catch (cause) {
+        // A request is not queue authority. Preserve its named failure in the same archive;
+        // the published change chain remains authoritative if a transport reply was lost.
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        if (readQueueIntent(staged) === undefined) throw cause
+        settleQueueIntent(staged, { kind: "refused", reason, at: new Date().toISOString() })
+        io.stderr(
+          `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; inspect the queue before retrying\n`,
+        )
+        if (isQueueEventShapeUnreadable(cause)) throw cause
+      }
     }
   }
 
@@ -2173,6 +2263,7 @@ export async function coreQueueCommand(
       }
       const before = await round.before?.(declared)
       if (before !== undefined) return before
+      if (round.only === undefined) await consumeSubmitIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
       try {
         outcome = await oneRound(
@@ -3341,6 +3432,7 @@ export async function coreQueueCommand(
             issue: canonicalIssue,
             pins: request.pins,
             env: env ?? process.env,
+            reportGitAuthCure: io.reportGitAuthCure,
           })
         } catch (error) {
           if (!(error instanceof PinCarrierConflict)) throw error
@@ -3590,11 +3682,10 @@ export async function coreQueueCommand(
       // and on a stopped line too, in a foreground round that judges and merges
       // that change and no other (ADR-0015 decision 5).
       //
-      // Merge is submit, idempotent. A change already open is merged on its
-      // standing, so a checked verdict is kept rather than dropped by a
-      // same-head retry. A merged change is an answer: exit 0, nothing written
-      // and no round run. Anything else is submitted first, from the author's
-      // checkout, exactly as `yrd submit` would.
+      // A change already open is merged on its standing, preserving a checked
+      // verdict. A merged change is an answer: exit 0, nothing written and no
+      // round run. A local draft must enter through the local submit request;
+      // merge never publishes from the author's checkout.
       const { branch } = request
       const author =
         request.author === undefined
@@ -3635,31 +3726,12 @@ export async function coreQueueCommand(
       if (standing !== undefined && inLineState(standing.reading.state)) {
         change = { branch, head: standing.change.head }
       } else {
-        if (author === undefined || request.author === undefined) {
-          io.stderr(
-            `yrd: merge needs ${branch} submitted, and no change of it is in line on ${targetName(config.target)}; ` +
-              `submit from a clone that contains ${branch}, then merge its queued change\n`,
-          )
-          return 2
-        }
-        const remote = request.author.remote ?? "origin"
-        const submitted = await submitWithInspection(author, remote, {
-          branch,
-          submitter: request.submitter,
-          target: { branch: config.target.branch, remote },
-          ...(request.issue === undefined ? {} : { issue: request.issue }),
-        })
-        // The stop the submit was accepted under is not echoed here: this
-        // command does not wait for it to lift, and the stop that still stands
-        // once its rounds are done is said below.
-        const { stop: _acceptedUnder, ...accepted } = submitted
-        emit(
-          io,
-          options.json,
-          { ...accepted, ...issueOutput(io, branch, submitted.issue) },
-          `${submitted.retry ? "retried" : "submitted"} ${branch} at ${submitted.head.slice(0, 12)} to ${targetName(config.target)}; ${freshnessLine(submitted.targetHead)}`,
+        const queue = formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote)))
+        io.stderr(
+          `yrd: merge needs ${branch}${local === undefined ? "" : ` at ${local}`} admitted on ${targetName(config.target)}; ` +
+            `run yrd submit ${shellQuote(branch)} --queue ${shellQuote(queue)} from its author checkout, then merge after the queue admits the local request\n`,
         )
-        change = { branch, head: submitted.head }
+        return 2
       }
 
       const merging = await lockedRound({ only: change, noCheck: request.noCheck })
@@ -5995,6 +6067,7 @@ export async function coreQueueCommand(
                 selection,
                 gitOptions,
                 populateReference: options.populateReference,
+                reportGitAuthCure: io.reportGitAuthCure,
                 plumbing: options.log?.child("worktree"),
                 setup: config.setup,
                 observeWorktree: (path, role) => recordMaterialization(path, [], 0, role),
@@ -6006,6 +6079,7 @@ export async function coreQueueCommand(
                 prepared = await prepareWorktree(checkGit, repo, head, join(worktrees, "check", head.slice(0, 12)), {
                   env: options.env,
                   populateReference: options.populateReference,
+                  reportGitAuthCure: io.reportGitAuthCure,
                   selection,
                   gitOptions,
                   plumbing: options.log?.child("worktree"),
@@ -6734,7 +6808,7 @@ async function handToEntries(
 ): Promise<readonly TellDelivery[]> {
   let handed: readonly TellDelivery[]
   try {
-    handed = await run(outsideRoundOf(context))
+    handed = await run({ ...outsideRoundOf(context), reportGitAuthCure: io.reportGitAuthCure })
   } catch (error) {
     handed = [{ delivery: "failed", failure: error instanceof Error ? error.message : String(error), name: "notify" }]
   }

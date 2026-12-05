@@ -28,8 +28,8 @@ A stopped queue does no automatic checking or merging, and `yrd queue up` stays 
 
 - **Operator stop.** `yrd queue pause --reason <text>`. Only `yrd queue resume` lifts it.
 - **Stuck stop.** A stuck change stops the line by itself, naming that change. It lifts when the change leaves the line (withdrawn or merged), or when `yrd queue resume` follows a repair. While it stands, the health probe reports unhealthy, with the stuck record's cures.
-- **Maintenance stop.** `yrd queue pause --maintenance <reason>` also closes submit intake. Submit and `--dry-run` refuse with who, why, when, and the instruction to submit after resume.
-- Operator and stuck stops still accept submits; the submit says who stopped the line, and the change waits.
+- **Maintenance stop.** `yrd queue pause --maintenance <reason>` closes admission. The queue archives a local submit request as refused, naming who stopped admission, why, when, and the instruction to submit after resume. Local `submit --dry-run` does not inspect queue state.
+- Operator and stuck stops still accept local requests; the queue admits them and reports the stop while the change waits.
 - `yrd queue list --json` carries `stopped: {cause, change, by, since}`, or `null` while the line runs.
 - An explicit `yrd queue run` works on a stopped line and leaves the stop in place.
 - `yrd merge <branch>` merges on a stopped line too. Once it has merged, the stuck change is judged once more on the new queue branch; if it passes, it merges and the stop lifts.
@@ -82,7 +82,11 @@ Every round walks the queue branch since the queue's first record and reports ea
 - `refs/yrd/<queue>/queue`: the queue's own record. `refs/yrd/<queue>/pause`: its pause.
 - `<queue>` is encoded, so `release/stable` becomes `release%2Fstable`.
 
-The submitter and the queue share only the remote. The submitter pushes a branch and its first record; the queue fetches it into its own clone, works in fresh checkouts, and pushes merges back. They can be on different machines.
+The submitter writes a local request into the queue's request directory, naming its author checkout and exact branch head. The queue must be able to read that checkout and its component stores. Under its round lock it imports those exact objects, runs admission, and publishes the change and child commits. It then works in fresh checkouts and pushes merges back.
+
+`yrd submit <branch>` says `submit requested locally (request <id>)`; this is not an admission receipt. Keep the author checkout and its heads until the queue consumes the request. Missing objects, deleted paths and changed heads are refused by name. Requests and their outcomes use the existing `state/yrd/withdraw-requests` lifecycle beside withdrawal requests. A standing withdrawal takes precedence.
+
+`--dry-run` checks only the local path and head and writes no request. `--prepare` and `--gitlink` are removed: commit the gitlink locally with GitSuper, then submit its branch. The queue imports and publishes unpublished child commits. `yrd merge` requires an admitted change; it no longer submits a local draft.
 
 **On the queue's machine**, the root is `YRD_WORKDIR`, else `git config yrd.workdir` as the current repository reads it, else the `yrd.workdir` declared by the main checkout of the repository Yrd itself ships in (the outermost superproject when Yrd is a submodule), otherwise `$XDG_STATE_HOME/yrd` (default `~/.local/state/yrd`). An ssh address (`git@host:owner/repo.git`, `ssh://git@host/owner/repo.git`) is the same queue, at the same root, as its `https://host/owner/repo.git` twin. `yrd queue health` computes this path and reads one file there; it never clones, and an absent document names the root and where it came from. Each queue gets `<host>/<repository-path>~<encoded-queue>` under it; a repository on the local disk uses `local/<absolute-path-without-leading-slash>~<encoded-queue>`.
 
@@ -140,6 +144,14 @@ and SSH agent access, resets credential helpers and HTTP authorization headers,
 disables prompts and SSH, and rewrites GitHub SSH URLs to HTTPS. An unavailable
 helper fails the Git operation; there is no inherited credential fallback.
 An empty or multiline helper setting is refused before spawning Git.
+
+Before using a queue-owned store, Yrd removes inherited local credential and
+HTTP-header settings and strips credentials from transport URLs. A failed cure
+refuses the operation. Author stores are read-only: unsafe auth configuration
+refuses the affected cleanup proof and preserves that branch. Each cure or
+refusal reports the repository, a redacted key name and outcome, never the value.
+Hosts can route these typed reports through `YrdCliIO.reportGitAuthCure`; without
+a host callback, Yrd writes the safe diagnostic to stderr.
 
 Without this setting, Yrd retains its ordinary configured Git transport. The
 launcher must set it on a queue that requires this credential boundary. Checks

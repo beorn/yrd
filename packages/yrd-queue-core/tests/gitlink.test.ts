@@ -768,6 +768,50 @@ it("refuses a changed gitlink with no frozen intent row before pushing any child
  * A child is read when its own or an ancestor root gitlink changed against the first parent, so nested
  * km/apps/maddoc is read with km. A remote that must not be read points at a missing repository: reading it refuses.
  */
+/** Frozen remote addresses are immutable and must never replay embedded credentials. */
+it.each(["root", "child"])("refuses %s credentials in a frozen publication before child transport", async (where) => {
+  const root = mkdtempSync(join(tmpdir(), "yrd-frozen-auth-"))
+  roots.push(root)
+  const git = gitIn(root)
+  await git(["init", "--quiet", "--initial-branch=main"])
+  await git(["config", "user.name", "yrd fixture"])
+  await git(["config", "user.email", "fixture@yrd.test"])
+  const tree = (await git(["mktree"], "")).trim()
+  const base = (await git(["commit-tree", tree, "-m", "base"])).trim()
+  const side = (await git(["commit-tree", tree, "-p", base, "-m", "side"])).trim()
+  const remote = "https://github.com/yrd-test/root.git"
+  const secret = "https://person:fixture-secret@github.com/yrd-test/child.git"
+  const intent = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      rootRemote: where === "root" ? secret : remote,
+      children: [{ path: "vendor/child", remote: where === "child" ? secret : remote, pin: base }],
+    }),
+  ).toString("base64")
+  const candidate = (
+    await git(["commit-tree", tree, "-p", base, "-p", side, "-m", `merge\n\nGit-Super-Push: ${intent}`])
+  ).trim()
+  const marker = (await git(["commit-tree", tree, "-p", candidate, "-m", "marker"])).trim()
+  await git(["update-ref", "refs/heads/main", base])
+  const origin = join(root, "origin.git")
+  await git(["init", "--quiet", "--bare", origin])
+  await git(["remote", "add", "origin", origin])
+  const ref = "refs/yrd/main/changes/task/fixture"
+  await git(["push", "--quiet", "origin", `${marker}:${ref}`])
+  const published = publishCheckedChildren({
+    git,
+    cwd: root,
+    candidate,
+    remote: "origin",
+    branch: "main",
+    marker: { ref, tip: marker },
+    env: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
+  })
+  await expect(published).rejects.toMatchObject({
+    message: "Invalid frozen Git Super push intent: remote URLs must not contain credentials, a query or a fragment",
+  })
+})
+
 it.each([
   { name: "km and nested maddoc moved: both are read, never the unmoved child", change: "km", maddoc: "agrees" },
   { name: "km and nested maddoc moved: a disagreeing maddoc refuses", change: "km", maddoc: "disagrees" },

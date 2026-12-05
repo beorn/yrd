@@ -1,6 +1,6 @@
 /**
  * @reach fs-walk <fixture-only: submit refusal runs against a temporary local repository>
- * @failure yrd submit refusal when git-super fails inlines git-super stderr into one
+ * @failure queue consumption of a local submit inlines git-super stderr into one
  *          4,300-character line with literal \n escapes, so line filters swallow the
  *          entire reason and hide the failing step, command, exit code, and git error.
  * @level   l2
@@ -10,9 +10,9 @@
 
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { freshWorktree } from "@yrd/queue-core"
+import { changesRef, freshWorktree, readQueueIntent } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
@@ -80,6 +80,7 @@ async function world(): Promise<World> {
   await git(["add", "."])
   await git(["commit", "--quiet", "-m", "initial main with .gitmodules"])
   await git(["push", "--quiet", "origin", "main"])
+  await git(["remote", "set-head", "origin", "main"])
   // Since 25041 a queue is its event ref: submit refuses a target without one.
   await birthEventQueue(work, "main", { localStore: false })
 
@@ -105,77 +106,69 @@ async function world(): Promise<World> {
   return { root, remote, work }
 }
 
-describe("yrd submit refusal when git super worktree add fails (25979)", () => {
-  it("prints failing step, command, exit code and unescaped git error with fatal first on separate lines", async () => {
-    const w = await world()
-    const git = gitIn(w.work)
-    await git(["checkout", "--quiet", "-b", "task/fail-super"])
-    writeFileSync(join(w.work, "change.txt"), "some change\n")
-    await git(["add", "change.txt"])
-    await git(["commit", "--quiet", "-m", "task/fail-super: change"])
+describe("queue consumption refusal when git super worktree add fails (25979)", () => {
+  it.each([false, true])(
+    "archives the refusal and prints unescaped diagnostics after local submission (json=%s)",
+    async (json) => {
+      const w = await world()
+      const git = gitIn(w.work)
+      await git(["checkout", "--quiet", "-b", "task/fail-super"])
+      writeFileSync(join(w.work, "change.txt"), "some change\n")
+      await git(["add", "change.txt"])
+      await git(["commit", "--quiet", "-m", "task/fail-super: change"])
 
-    const res = await yrd(w.work, "submit", "task/fail-super", "--submitter", "@dev/8")
-    expect(res.exitCode, res.report).toBe(2)
+      const requested = await yrd(w.work, "submit", "task/fail-super", "--submitter", "@dev/8", "--json")
+      expect(requested.exitCode, requested.report).toBe(0)
+      const receipt = JSON.parse(requested.stdout)
+      expect(receipt).toMatchObject({ requested: true, branch: "task/fail-super" })
+      expect(
+        await git([
+          "ls-remote",
+          "--refs",
+          "origin",
+          "refs/heads/task/fail-super",
+          changesRef("main", "task/fail-super"),
+        ]),
+      ).toBe("")
+      const res = await yrd(w.work, "queue", "run", "--queue", "main", ...(json ? ["--json"] : []))
+      const archived = readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))
+      expect(archived).toMatchObject({
+        outcome: { kind: "refused", reason: expect.stringContaining("fatal: bad object .alternate") },
+      })
+      expect(res.stderr).toContain(receipt.file)
 
-    // Stderr must be multiline
-    const lines = res.stderr.split("\n").filter((l) => l.trim().length > 0)
-    expect(lines.length, res.report).toBeGreaterThan(3)
+      // Stderr must be multiline
+      const lines = res.stderr.split("\n").filter((l) => l.trim().length > 0)
+      expect(lines.length, res.report).toBeGreaterThan(3)
 
-    // Names step on its own line
-    const stepLine = lines.find((l) => l.includes("worktree") && l.includes("git-super") && l.includes("failed"))
-    expect(stepLine, res.report).toBeDefined()
-    expect(stepLine, res.report).not.toContain("command:")
-    expect(stepLine, res.report).not.toContain("exit code:")
+      // Names step on its own line
+      const stepLine = lines.find((l) => l.includes("worktree") && l.includes("git-super") && l.includes("failed"))
+      expect(stepLine, res.report).toBeDefined()
+      expect(stepLine, res.report).not.toContain("command:")
+      expect(stepLine, res.report).not.toContain("exit code:")
 
-    // Names command on its own line
-    const commandLine = lines.find((l) => l.startsWith("command: git") || l.includes("command: git super"))
-    expect(commandLine, res.report).toBeDefined()
-    expect(commandLine, res.report).not.toContain("exit code:")
+      // Names command on its own line
+      const commandLine = lines.find((l) => l.startsWith("command: git") || l.includes("command: git super"))
+      expect(commandLine, res.report).toBeDefined()
+      expect(commandLine, res.report).not.toContain("exit code:")
 
-    // Names exit code on its own line
-    const exitLine = lines.find((l) => l.startsWith("exit code: 2") || l.includes("exit code: 2"))
-    expect(exitLine, res.report).toBeDefined()
+      // Names exit code on its own line
+      const exitLine = lines.find((l) => l.startsWith("exit code: 2") || l.includes("exit code: 2"))
+      expect(exitLine, res.report).toBeDefined()
 
-    // Git error: fatal line is first among stderr lines and unescaped
-    const fatalIndex = lines.findIndex((l) => l.startsWith("fatal: bad object .alternate"))
-    expect(fatalIndex, res.report).toBeGreaterThan(-1)
+      // Git error: fatal line is first among stderr lines and unescaped
+      const fatalIndex = lines.findIndex((l) => l.startsWith("fatal: bad object .alternate"))
+      expect(fatalIndex, res.report).toBeGreaterThan(-1)
 
-    // Unescaped: no literal \n escapes
-    expect(res.stderr, res.report).not.toContain("\\n")
+      // Unescaped: no literal \n escapes
+      expect(res.stderr, res.report).not.toContain("\\n")
 
-    // The fatal line appears before the non-fatal error lines
-    const errorIndex = lines.findIndex((l) => l.includes("ignoring alternate object stores"))
-    expect(errorIndex, res.report).toBeGreaterThan(fatalIndex)
-  })
-
-  it("prints the refusal naming step, command, exit code and git error on separate lines under --json", async () => {
-    const w = await world()
-    const git = gitIn(w.work)
-    await git(["checkout", "--quiet", "-b", "task/fail-super-json"])
-    writeFileSync(join(w.work, "change.txt"), "some change json\n")
-    await git(["add", "change.txt"])
-    await git(["commit", "--quiet", "-m", "task/fail-super-json: change"])
-
-    const res = await yrd(w.work, "submit", "task/fail-super-json", "--submitter", "@dev/8", "--json")
-    expect(res.exitCode, res.report).toBe(2)
-
-    const lines = res.stderr.split("\n").filter((l) => l.trim().length > 0)
-    expect(lines.length, res.report).toBeGreaterThan(3)
-
-    const stepLine = lines.find((l) => l.includes("worktree") && l.includes("git-super") && l.includes("failed"))
-    expect(stepLine, res.report).toBeDefined()
-
-    const commandLine = lines.find((l) => l.startsWith("command: git") || l.includes("command: git super"))
-    expect(commandLine, res.report).toBeDefined()
-
-    const exitLine = lines.find((l) => l.startsWith("exit code: 2") || l.includes("exit code: 2"))
-    expect(exitLine, res.report).toBeDefined()
-
-    const fatalIndex = lines.findIndex((l) => l.startsWith("fatal: bad object .alternate"))
-    expect(fatalIndex, res.report).toBeGreaterThan(-1)
-
-    expect(res.stderr, res.report).not.toContain("\\n")
-  })
+      // The fatal line appears before the non-fatal error lines
+      const errorIndex = lines.findIndex((l) => l.includes("ignoring alternate object stores"))
+      expect(errorIndex, res.report).toBeGreaterThan(fatalIndex)
+      expect(await git(["ls-remote", "--refs", "origin", "refs/heads/task/fail-super"])).toBe("")
+    },
+  )
 
   it("prints exit code none and error message without synthesized command on non-git spawn failure (25979 P3)", async () => {
     async function said(thrown: unknown): Promise<string> {

@@ -9,7 +9,8 @@
  * `yrd list` as the aliases of the two used most, `yrd watch` as
  * `queue list --watch`, and `yrd bay` as `env`'s until flag day's word is
  * retired. Every
- * queue command is `@yrd/queue-core` through `coreQueueCommand`; nothing here
+ * queue command uses `@yrd/queue-core`: submit writes a local intent, while
+ * admission and other operations run through `coreQueueCommand`. Nothing here
  * holds queue state, and nothing here parses `.yrd.yml` past the one line
  * that selects the core.
  *
@@ -30,7 +31,7 @@
 
 import { Command as CliCommand, CommanderError, Option, int } from "@silvery/commander"
 import { realpathSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
   activateRunIndex,
@@ -43,11 +44,13 @@ import {
   readRemoteCommits,
   resolveGitSelection,
   refAt,
+  refuseTarget,
   readRunLog,
   runIndexPath,
   runIndexRef,
   RUN_INDEX_CODES,
   unreadableQueueHealthDocument,
+  writeQueueIntent,
   yrdQueueRunnerDeclarations,
 } from "@yrd/queue-core"
 import type { CoreQueueCommand } from "./queue-core-commands.ts"
@@ -73,7 +76,7 @@ import {
   hostWorkdirHere,
   originHead,
   resolveDeclaredQueueLocations,
-  resolveQueueLocation,
+  resolveQueueLocation as resolveQueueLocationWithReport,
   resolveQueueWorkdir,
   retainedComponentStoreHere,
   type QueueLocation,
@@ -161,35 +164,24 @@ const SUBMITTER_HELP = `the submitter and result recipient; else ${DEFAULT_SUBMI
 const WITHDRAW_SUBMITTER_HELP = `the actor who ends the change, recorded as By:; else ${DEFAULT_SUBMITTER_ENV}, else unknown`
 const ISSUE_HELP =
   "the issue; needed only when the commits carry no Refs/Resolves binding; checked against the branch's first such binding; unbound legacy name fallback is reported"
-const DRY_RUN_HELP = "preview admission and push nothing; fetches the queue tip into refs/gitomic/fetched/"
+const DRY_RUN_HELP = "check the local branch and head without writing a request or contacting the remote"
 const QUEUE_HELP = "a branch at origin or <repo>#<branch> address; defaults to origin/HEAD inside a clone"
 const REPO_HELP =
   "the authoring repository whose local branch is dropped, when it is not this checkout; the queue still comes from --queue or this checkout s own declaration"
 
 const SUBMIT_HELP: [string, string][] = [
   [
-    "Preparation",
-    "run --prepare before lock sync to retain moved child commits; then commit regenerated locks and submit normally. Refuses --dry-run and --gitlink combinations.",
-  ],
-  ["Result", "one recipient: --submitter; another seat can read yrd queue show <branch> after submission"],
-  [
-    "Pin-only",
-    "repeat --gitlink <path>=<full-sha> with --issue <id> to build an exact-target-parent carrier in the queue-owned clone; a remote-unheld pin or branch operand refuses",
+    "1. Read locally",
+    "resolve the author checkout, local branch and exact committed head; refuse the target branch; no remote is contacted",
   ],
   [
-    "1. Inspect",
-    "read this branch and fetch the configured target's advertised commit objects without pulling or integrating; refuse the target branch; a stopped line still accepts the change, and says who stopped it and what lifts it",
-  ],
-  ["2. Validate", "require shared history, then verify the submitted commit against the current target"],
-  [
-    "3. Compose",
-    "git-super merges the submitted commit onto the observed target and settles gitlinks; conflicts stop before a change opens",
+    "2. Request",
+    "record a local submit request for the queue; keep the author checkout and its commits available until the queue imports them",
   ],
   [
-    "4. Publish",
-    "keep the submitted commit unchanged; atomically push that commit as the branch head and its opened record with leases against observed remote refs",
+    "3. Return",
+    "submit requested locally; the queue later imports, validates and publishes the change and child commits",
   ],
-  ["5. Return", "the change is queued; checks and the merge run later, and the queue revalidates at merge"],
 ]
 
 const MERGE_HELP: [string, string][] = [
@@ -198,8 +190,8 @@ const MERGE_HELP: [string, string][] = [
     "the change of this checkout's branch head, or, with no such local branch, the branch's change in line; one already merged exits 0 and nothing runs",
   ],
   [
-    "2. Submit unless open",
-    "a change not in line is submitted from this checkout exactly as submit does; a change already queued, checked or stuck is not resubmitted, so a checked verdict is kept",
+    "2. Require admission",
+    "a local draft needs yrd submit first and admission by the queue; an admitted change is not resubmitted, so a checked verdict is kept",
   ],
   [
     "3. Wait for the round lock",
@@ -260,6 +252,9 @@ function buildProgram(
   log: () => ReturnType<typeof createYrdLogger> | undefined,
 ): CliCommand {
   const cwd = (): string => io.cwd
+  const resolveQueueLocation = (
+    ...[cwd, value, env, context, reportWorkdir, ownLocation]: Parameters<typeof resolveQueueLocationWithReport>
+  ) => resolveQueueLocationWithReport(cwd, value, env, context, reportWorkdir, ownLocation, io.reportGitAuthCure)
   const program = new CliCommand(name)
     .description("yrd (shipyard) — agentic software delivery")
     .showSuggestionAfterError()
@@ -639,57 +634,73 @@ function buildProgram(
   }
 
   const queueSubmit = async (branch: string | undefined, options: SubmitOptions): Promise<void> => {
+    if (options.prepare === true || (options.gitlink?.length ?? 0) > 0) {
+      throw new Error(
+        "--prepare/--gitlink are gone: commit the gitlink locally (git super), then yrd submit <branch>; the queue publishes the child commits.",
+      )
+    }
     if (options.ctoVerdict !== undefined) {
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.ctoVerdict)) {
         throw new Error(`--cto-verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
       }
-      if (options.prepare === true) throw new Error("--cto-verdict requires an opening; omit --prepare")
     }
-    if (options.prepare === true && options.dryRun === true) {
-      throw new Error("--prepare writes permanent child refs and cannot be combined with --dry-run")
-    }
-    if (options.prepare === true && (options.gitlink?.length ?? 0) > 0) {
-      throw new Error("--prepare cannot be combined with --gitlink; prepare an existing authored branch")
-    }
-    const pins = (options.gitlink ?? []).map((value) => {
-      const separator = value.indexOf("=")
-      if (separator <= 0 || separator === value.length - 1) {
-        throw new Error(`--gitlink needs <path>=<full-sha>, got ${value}`)
+    const { submitter } = submitterOption(options, env, io)
+    const localEnv = { ...env, GIT_NO_LAZY_FETCH: "1" }
+    const location = await resolveQueueLocation(cwd(), options.queue, localEnv, "submit")
+    const authorPath = realpathSync(location.repo)
+    const git = gitIn(authorPath, undefined, location.selection, { env: localEnv })
+    const queue = location.queue
+    if (queue === undefined)
+      throw new Error(`submit at ${authorPath} has no target branch; pass --queue <branch> or <repo>@<branch>`)
+    await git(["check-ref-format", `refs/heads/${queue}`])
+    let requestedBranch = branch
+    if (requestedBranch === undefined) {
+      try {
+        requestedBranch = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim()
+      } catch (cause) {
+        throw new Error(
+          `submit at ${authorPath} cannot read the local branch: ${cause instanceof Error ? cause.message : String(cause)}; pass yrd submit <branch>`,
+          { cause },
+        )
       }
-      return { path: value.slice(0, separator), sha: value.slice(separator + 1) }
-    })
-    if (pins.length > 0 && branch !== undefined) {
-      throw new Error("--gitlink builds its own carrier branch; omit the branch operand")
     }
-    if (pins.length > 0 && options.issue === undefined) {
-      throw new Error("--gitlink needs --issue <id> for the carrier's Refs binding")
+    await git(["check-ref-format", `refs/heads/${requestedBranch}`])
+    refuseTarget(requestedBranch, queue)
+    const head = await refAt(git, `refs/heads/${requestedBranch}`)
+    if (head === undefined || !/^[0-9a-f]{40}$/u.test(head)) {
+      throw new Error(
+        `local branch ${requestedBranch} in ${authorPath} has no full commit head; commit it before submitting`,
+      )
     }
-    const location = await resolveQueueLocation(cwd(), options.queue, env, pins.length > 0 ? "queue" : "submit")
-    const taken = await coreQueueCommand(
-      location.repo,
-      io,
-      {
-        command: "submit",
-        ...submitterOption(options, env, io),
-        ...(branch === undefined ? {} : { branch }),
-        ...(options.issue === undefined ? {} : { issue: options.issue }),
-        ...(options.ctoVerdict === undefined ? {} : { ctoVerdict: options.ctoVerdict }),
-        ...(options.dryRun === true ? { dryRun: true } : {}),
-        ...(options.prepare === true ? { prepare: true } : {}),
-        ...(pins.length === 0 ? {} : { pins }),
-      },
-      {
-        json: options.json,
-        env,
-        log: log(),
-        selection: location.selection,
-        populateReference: location.owned,
-        queue: location.queue,
-        workdir: location.workdir,
-        remote: location.remote,
-      },
+    if (typeof process.getuid !== "function")
+      throw new Error("local submit cannot read the caller's uid on this platform")
+    const intent = {
+      intent: "submit" as const,
+      queue,
+      authorPath,
+      head,
+      branch: requestedBranch,
+      submitter,
+      ...(options.issue === undefined ? {} : { issue: options.issue }),
+      ...(options.ctoVerdict === undefined ? {} : { review: options.ctoVerdict }),
+      uid: process.getuid(),
+      at: new Date().toISOString(),
+    }
+    if (options.dryRun === true) {
+      io.stdout(
+        options.json === true
+          ? `${JSON.stringify({ ...intent, requested: false, dryRun: true, message: "would request locally" })}\n`
+          : `would request locally: ${requestedBranch} at ${head} from ${authorPath}\n`,
+      )
+      return
+    }
+    const { file } = writeQueueIntent(location.workdir, intent)
+    const id = basename(file, ".json")
+    io.stdout(
+      options.json === true
+        ? `${JSON.stringify({ ...intent, requested: true, id, file })}\n`
+        : `submit requested locally (request ${id})\n`,
     )
-    setExit(taken)
   }
   const queue = program.command("queue").description("the line of changes for the target branch")
   queue.helpCommand(false)
@@ -764,25 +775,25 @@ function buildProgram(
     })
   queue
     .command("submit [branch]")
-    .description("push the branch and open its change; defaults to the branch checked out here")
-    .option("--prepare", "retain moved child commits before lock sync; leave the root branch and change unopened")
+    .description("request local submission; defaults to the branch checked out here")
+    .addOption(new Option("--prepare").hideHelp())
     .option("--json", "emit stable JSON")
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
+    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
-    .option(
-      "--gitlink <path=sha>",
-      "pin an existing component commit; repeat for multiple gitlinks",
-      (value: string, previous: string[]) => [...previous, value],
-      [],
+    .addOption(
+      new Option("--gitlink <path=sha>")
+        .argParser((value: string, previous: string[]) => [...previous, value])
+        .default([])
+        .hideHelp(),
     )
     .addHelpSection("On submit:", SUBMIT_HELP)
     .addHelpSection(
       "Before submitting:",
-      "Commit your changes on your own branch. A separate git push or git super push is optional and does not queue a change. --dry-run previews admission and pushes nothing.",
+      "Commit your changes and gitlinks locally on your own branch. The queue publishes the commits. --dry-run checks the local head and writes no request.",
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
   queue
@@ -1290,14 +1301,15 @@ function buildProgram(
       (filters === undefined || filters.length === 0) &&
       status === undefined
     ) {
-      const declared = await resolveDeclaredQueueLocations(cwd(), yrdQueueRunnerDeclarations, env)
+      const declared = await resolveDeclaredQueueLocations(cwd(), yrdQueueRunnerDeclarations, env, io.reportGitAuthCure)
       if (declared.length > 0) {
         const sources: import("./watch-pane.tsx").WatchSource[] = []
         for (const entry of declared) {
           const id = `${entry.declaration.repository.name}#${entry.declaration.queue.base}`
           let reader: import("./watch-pane.tsx").WatchSource | undefined
           const initialize = async (initial?: typeof entry) => {
-            const resolved = initial ?? (await resolveDeclaredQueueLocations(cwd(), [entry.declaration], env))[0]
+            const resolved =
+              initial ?? (await resolveDeclaredQueueLocations(cwd(), [entry.declaration], env, io.reportGitAuthCure))[0]
             if (resolved === undefined) throw new Error(`declared queue ${id} did not resolve`)
             if (resolved.kind === "unreadable") throw resolved.error
             const location = resolved.location
@@ -1576,25 +1588,25 @@ function buildProgram(
   // than rewritten: one alias, visible in `--help`, with the same options.
   program
     .command("submit [branch]")
-    .description("push the branch and open its change")
-    .option("--prepare", "retain moved child commits before lock sync; leave the root branch and change unopened")
+    .description("request local submission of the branch")
+    .addOption(new Option("--prepare").hideHelp())
     .option("--json", "emit stable JSON")
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
+    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
-    .option(
-      "--gitlink <path=sha>",
-      "pin an existing component commit; repeat for multiple gitlinks",
-      (value: string, previous: string[]) => [...previous, value],
-      [],
+    .addOption(
+      new Option("--gitlink <path=sha>")
+        .argParser((value: string, previous: string[]) => [...previous, value])
+        .default([])
+        .hideHelp(),
     )
     .addHelpSection("On submit:", SUBMIT_HELP)
     .addHelpSection(
       "Before submitting:",
-      "Commit your changes on your own branch. A separate git push or git super push is optional and does not queue a change. --dry-run previews admission and pushes nothing.",
+      "Commit your changes and gitlinks locally on your own branch. The queue publishes the commits. --dry-run checks the local head and writes no request.",
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
 
@@ -1665,9 +1677,8 @@ function buildProgram(
   })
 
   const queueMerge = async (branch: string, options: MergeOptions): Promise<void> => {
-    // A change not in line yet is submitted from the checkout this runs in,
-    // exactly as submit does; outside a clone only a change already in line
-    // can be merged. The round itself runs where every queue round runs.
+    // Author state identifies the exact admitted head. A local draft must
+    // enter through submit first; the round runs in the queue-owned clone.
     const author =
       repositoryHere(cwd()) === undefined ? undefined : await resolveQueueLocation(cwd(), options.queue, env, "submit")
     const location = await resolveQueueLocation(cwd(), options.queue, env)
@@ -2340,7 +2351,7 @@ function addExamples(program: CliCommand, name: string): void {
     [`${name} bay`, `${name} env (today's word)`],
   ])
   program.addHelpSection("Examples:", [
-    [`$ ${name} submit fix-login`, "push the branch and open its change"],
+    [`$ ${name} submit fix-login`, "request local submission of the branch"],
     [`$ ${name} merge fix-login`, "merge the branch now, ahead of the line: its checks, then its merge"],
     [`$ ${name} queue list`, "the change under a check, the line, the ended, then the drafts"],
     [`$ ${name} queue stats --since 1d`, "merged, failed, retries, re-pushes and latency, per submitter"],
@@ -2353,7 +2364,7 @@ function addExamples(program: CliCommand, name: string): void {
 
 function addQueueExamples(queue: CliCommand, name: string): void {
   queue.addHelpSection("Examples:", [
-    [`$ ${name} queue submit fix-login`, "push the branch and open its change"],
+    [`$ ${name} queue submit fix-login`, "request local submission of the branch"],
     [`$ ${name} queue list`, "the change under a check, the line, the ended, then the drafts"],
     [`$ ${name} queue stats --since 1d`, "merged, failed, retries, re-pushes and latency, per submitter"],
     [`$ ${name} queue show fix-login`, "the branch's changes, each check's result and log"],
@@ -2456,6 +2467,7 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
+    | "reportGitAuthCure"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)

@@ -7,6 +7,7 @@ import {
   removeWorktreeRunScaffold,
   type AdmissionVerdict,
   type Git,
+  type GitAuthCure,
   type QueueConfig,
 } from "@yrd/queue-core"
 
@@ -64,6 +65,7 @@ export async function runAdmission(
   payload: Readonly<{ issue: string; branch: string; head: string }>,
   env: NodeJS.ProcessEnv = process.env,
   populateReference = false,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<AdmissionVerdict> {
   const parent = join(workdir, "admission")
   mkdirSync(parent, { recursive: true })
@@ -74,6 +76,7 @@ export async function runAdmission(
       process,
       env,
       populateReference,
+      reportGitAuthCure,
     })
     try {
       const admissionEnv = {

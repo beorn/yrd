@@ -71,10 +71,15 @@ import {
   runIndexRef,
   setBranchIgnored,
   submit,
+  selectionFor,
   trailer,
   watchRows,
   writeQueueEvent,
   writeQueueOverride,
+  writeQueueIntent,
+  stageQueueIntent,
+  readQueueIntent,
+  listQueueIntents,
   type Git,
   type QueueHealthDocument,
   type QueueRunOutcome,
@@ -412,6 +417,53 @@ async function world(eventQueue = true): Promise<World> {
   mkdirSync(workdir, { recursive: true })
   return { git, work, workdir }
 }
+
+/** @failure A local request needs a queue consumer; the old synchronous submit tests cannot prove intake.
+ * @level l2 @consumer queue-run local intake and crash recovery
+ */
+it("consumes a staged local submit before picking and archives a named source refusal", async () => {
+  const w = await world()
+  const authorPath = join(dirname(w.work), "author")
+  await w.git(["clone", "--quiet", w.work, authorPath])
+  const author = gitIn(authorPath)
+  await identity(author)
+  await author(["checkout", "--quiet", "-b", "task/local-request"])
+  writeFileSync(join(authorPath, "local.txt"), "authored locally\n")
+  await author(["add", "local.txt"])
+  await author(["commit", "--quiet", "-m", "local submission"])
+  const head = (await author(["rev-parse", "HEAD"])).trim()
+  const input = {
+    intent: "submit" as const,
+    queue: "main",
+    branch: "task/local-request",
+    head,
+    authorPath,
+    submitter: "@dev/2",
+    uid: process.getuid!(),
+    at: new Date().toISOString(),
+  }
+  const filed = writeQueueIntent(w.workdir, input)
+  stageQueueIntent(filed.file)
+  const missing = writeQueueIntent(w.workdir, { ...input, branch: "task/gone", authorPath: join(authorPath, "gone") })
+  const run = capture(w.work)
+  expect(
+    await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir, populateReference: true }),
+    run.stderr(),
+  ).toBe(0)
+  expect(listQueueIntents(w.workdir)).toEqual([])
+  expect(readQueueIntent(join(dirname(filed.file), ".settled", basename(filed.file)))).toMatchObject({
+    intent: "submit",
+    outcome: { kind: "submitted", head },
+  })
+  expect(readQueueIntent(join(dirname(missing.file), ".settled", basename(missing.file)))).toMatchObject({
+    intent: "submit",
+    outcome: { kind: "refused", reason: expect.stringContaining("not found at") },
+  })
+  expect(run.stderr()).toContain("task/gone")
+  const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
+  expect(state.status).toBe("merged")
+  expect((await author(["rev-parse", `refs/heads/${input.branch}`])).trim()).toBe(head)
+})
 
 /** The target's declaration taken away at the remote: a queue that is no longer there. */
 async function undeclare(w: World): Promise<void> {

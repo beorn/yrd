@@ -274,6 +274,7 @@ export { directMergeLine, eventDirectMergeCommits } from "./direct.ts"
 export {
   refuseTarget,
   collectMovedGitlinks,
+  importSubmitIntent,
   inspectSubmit,
   prepareSubmit,
   inspectSubmitAtHead,
@@ -381,7 +382,7 @@ export type {
   RetiredRootNotice,
 } from "./with-notify.ts"
 
-export { remoteHead, remoteUrl } from "./remote.ts"
+export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
 
 export {
   absentHealthDocument,

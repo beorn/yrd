@@ -26,8 +26,10 @@
 
 import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, type Dirent } from "node:fs"
 import { basename, dirname, join } from "node:path"
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { createGitWorktreeStore } from "git-super/worktree"
+import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
+import { isRepositoryAt, walkRecordedClosure } from "./reference.ts"
 import { gitIn, seamProcess, type Git, type GitInvocationOptions, type GitSelection } from "./git.ts"
 import {
   checkedTree,
@@ -77,6 +79,7 @@ export type WorktreePoolOptions = Readonly<{
   selection?: GitSelection
   gitOptions?: GitInvocationOptions
   populateReference?: boolean
+  reportGitAuthCure?: (event: GitAuthCure) => void
   plumbing?: PlumbingLog
   /**
    * Names a refused reuse, so the round's own output carries why a warm tree
@@ -95,6 +98,7 @@ export class WorktreePool {
     const base = pooledWorktreePath(this.options.workdir, this.options.ref, input.role)
     const path = base
     if (!existsSync(path)) return this.materialize(path, input)
+    await this.preflight(path)
     let cause: string
     try {
       cause = await this.reuseRefusal(path)
@@ -343,6 +347,7 @@ export class WorktreePool {
 
   /** Remove a pooled tree and forget its registration, exactly as a per-run tree's removal does. */
   private async forget(path: string): Promise<void> {
+    await this.preflight(path)
     // Through git-super's removal primitive, which renames the tree aside so whatever a check wrote
     // rides along, forgets the registration, then deletes the staged copy. It owns the admin-dir
     // custody and the private-store refusal that a bare filesystem delete could not see (28665).
@@ -356,6 +361,19 @@ export class WorktreePool {
     await this.store(path).remove(path)
   }
 
+  private async preflight(path: string): Promise<void> {
+    const env = this.options.gitOptions?.env ?? this.options.env ?? globalThis.process.env
+    if (this.options.populateReference !== true || env.YRD_GITHUB_CREDENTIAL_HELPER === undefined) return
+    await preflightQueueGitConfig(this.options.repo, env, this.options.reportGitAuthCure)
+    await preflightQueueGitConfig(path, env, this.options.reportGitAuthCure)
+    const gitIn = (cwd: string) => this.gitAt(cwd)
+    await walkRecordedClosure({ root: path, commit: "HEAD", excluded: [], gitIn }, async ({ store }) => {
+      if (!(await isRepositoryAt(gitIn, store))) return false
+      await preflightQueueGitConfig(store, env, this.options.reportGitAuthCure)
+      return true
+    })
+  }
+
   /**
    * A store whose seam answers for the reference checkout AND for `path`, the
    * worktree it is materializing, running each request in the cwd that request
@@ -366,6 +384,7 @@ export class WorktreePool {
   private store(path: string): ReturnType<typeof createGitWorktreeStore> {
     const checkout = this.options.repo
     return createGitWorktreeStore({
+      env: gitTransportEnvironment(this.options.env ?? globalThis.process.env),
       gitProcess: seamProcess(this.options.git, checkout, {
         also: [path],
         at: (cwd) => this.gitAt(cwd),
@@ -386,13 +405,14 @@ export class WorktreePool {
 
   private selectionOptions(): Pick<
     Parameters<typeof prepareWorktree>[4],
-    "env" | "gitOptions" | "plumbing" | "populateReference" | "process" | "selection"
+    "env" | "gitOptions" | "plumbing" | "populateReference" | "reportGitAuthCure" | "process" | "selection"
   > {
     return {
       ...(this.options.env === undefined ? {} : { env: this.options.env }),
       ...(this.options.gitOptions === undefined ? {} : { gitOptions: this.options.gitOptions }),
       ...(this.options.plumbing === undefined ? {} : { plumbing: this.options.plumbing }),
       ...(this.options.populateReference === undefined ? {} : { populateReference: this.options.populateReference }),
+      ...(this.options.reportGitAuthCure === undefined ? {} : { reportGitAuthCure: this.options.reportGitAuthCure }),
       ...(this.options.process === undefined ? {} : { process: this.options.process }),
       ...(this.options.selection === undefined ? {} : { selection: this.options.selection }),
     }
