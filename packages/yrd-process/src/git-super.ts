@@ -44,6 +44,8 @@ export function gitTransportEnvironment(
     ["credential.helper", ""],
     ["credential.helper", helper],
     ["credential.useHttpPath", "true"],
+    ["http.proactiveAuth", "basic"],
+    ["http.emptyAuth", "false"],
     ["url.https://github.com/.insteadOf", "git@github.com:"],
     ["url.https://github.com/.insteadOf", "ssh://git@github.com/"],
     ["protocol.ssh.allow", "never"],

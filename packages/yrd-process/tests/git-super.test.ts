@@ -287,6 +287,65 @@ describe("adaptProcessGit", () => {
     }
   })
 
+  /** @failure A public remote answers anonymously before the selected queue helper is consulted.
+   * @level l1 @consumer queue reads of public repositories
+   * The existing HTTP fixture challenges with 401, so it cannot prove credentials accompany the first request.
+   */
+  test("authenticates the first HTTP request even when the remote never challenges", async () => {
+    const root = realpathSync(await mkdtemp(join(tmpdir(), "yrd-proactive-auth-")))
+    const helperCalls = join(root, "helper-calls")
+    const received: { path: string; authorization: string | null; helperCalled: boolean }[] = []
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const path = new URL(request.url).pathname
+        received.push({
+          path,
+          authorization: request.headers.get("Authorization"),
+          helperCalled: existsSync(helperCalls),
+        })
+        // A public dumb-HTTP repository: both reads succeed without an auth challenge.
+        return new Response(path.endsWith("/HEAD") ? "ref: refs/heads/main\n" : "", {
+          headers: { "Content-Type": "text/plain" },
+        })
+      },
+    })
+    try {
+      execFileSync("git", ["-C", root, "init", "--quiet"], { stdio: "pipe" })
+      execFileSync("git", ["-C", root, "config", "http.emptyAuth", "true"], { stdio: "pipe" })
+      const helper = `!f() { printf 'operation=%s\\n' "$1" >> ${shellQuote(helperCalls)}; cat >> ${shellQuote(helperCalls)}; if test "$1" = get; then printf 'username=x-access-token\\npassword=public-fixture\\n'; fi; }; f`
+      await using child = createProcess({ inject: { log: silentLog } })
+      const source = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: helper }
+      const request = {
+        repo: root,
+        args: ["ls-remote", `http://127.0.0.1:${server.port}/beorn/public.git`],
+      }
+      const result = await adaptProcessGit(child, { env: source, timeoutMs: 5000 }).run(request)
+      expect(result.code, result.stderr).toBe(0)
+      expect(received.length).toBeGreaterThan(0)
+      expect(received[0]).toEqual({
+        path: "/beorn/public.git/info/refs",
+        authorization: `Basic ${Buffer.from("x-access-token:public-fixture").toString("base64")}`,
+        helperCalled: true,
+      })
+      expect(readFileSync(helperCalls, "utf8")).toContain("operation=get\n")
+      expect(readFileSync(helperCalls, "utf8")).toContain("path=beorn/public.git\n")
+
+      received.length = 0
+      const refused = await adaptProcessGit(child, {
+        env: { ...source, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
+        timeoutMs: 5000,
+      }).run(request)
+      expect(refused.code).not.toBe(0)
+      expect(refused.stderr).toContain("told us to quit")
+      expect(received).toEqual([])
+    } finally {
+      await server.stop(true)
+      safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
   // 24669: past maxOutputBytes the capture keeps a head and a tail and lets the child exit 0, so the
   // adapter must hand its consumer a failure it already reads. A consumer that checks only the text
   // notice still parses a hole in the middle of stdout as a complete read.
