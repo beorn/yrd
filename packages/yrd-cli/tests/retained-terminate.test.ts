@@ -5,6 +5,7 @@
  * @level l2 (a real yrd CLI process, a real child and grandchild tree, real signals)
  * @consumer every caller that bounds a retained-store batch: a seat's `timeout`, a supervisor's stop, Ctrl-C.
  * @testonly none
+ * @reach fs-walk <fixture-only: temporary repositories, retained stores and descendant-process evidence>
  */
 import { spawn, type ChildProcess } from "node:child_process"
 import {
