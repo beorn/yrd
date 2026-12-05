@@ -110,7 +110,7 @@ describe("adaptProcessGit", () => {
   })
 
   test.each(["run", "stream"] as const)(
-    "%s preserves explicit transport policy while scrubbing repository routing",
+    "%s preserves the selected executable and transport policy while scrubbing repository routing",
     async (mode) => {
       const asyncRequests: unknown[] = []
       const transport = {
@@ -128,6 +128,7 @@ describe("adaptProcessGit", () => {
           },
         },
         {
+          executable: "/selected/git",
           env: {
             GIT_DIR: "/wrong",
             GIT_WORK_TREE: "/wrong",
@@ -161,7 +162,7 @@ describe("adaptProcessGit", () => {
 
       expect(asyncRequests).toEqual([
         expect.objectContaining({
-          argv: ["git", "-C", "/repo", "status"],
+          argv: ["/selected/git", "-C", "/repo", "status"],
           cwd: "/repo",
           timeoutMs: 321,
           env: expect.objectContaining({

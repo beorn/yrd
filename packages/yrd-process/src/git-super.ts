@@ -3,6 +3,7 @@ import type { GitProcess, GitProcessResult } from "git-super/process"
 import type { OutputTruncation, Process, ProcessRequest } from "./index.ts"
 
 export type GitProcessDefaults = Readonly<{
+  executable?: string
   env?: NodeJS.ProcessEnv
   signal?: AbortSignal
   timeoutMs?: number
@@ -126,7 +127,7 @@ export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest,
 export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProcessDefaults = {}): GitProcess {
   return {
     async run(request) {
-      const argv = ["git", "-C", request.repo, ...request.args]
+      const argv = [defaults.executable ?? "git", "-C", request.repo, ...request.args]
       const env = gitEnvironment(defaults.env ?? globalThis.process.env, request.env)
       const result = await process.run({
         argv,
@@ -163,7 +164,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
      * stderr truncation still does, because a warning Git wrote there is evidence the read is short.
      */
     stream(request) {
-      const argv = ["git", "-C", request.repo, ...request.args]
+      const argv = [defaults.executable ?? "git", "-C", request.repo, ...request.args]
       const env = gitEnvironment(defaults.env ?? globalThis.process.env, request.env)
       // One signal stops the child for both causes: the caller cancelling, and a framing bound being crossed.
       const stop = new AbortController()
