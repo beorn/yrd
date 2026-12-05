@@ -498,7 +498,13 @@ export async function retireIssueBranches(
               // A descendant of a merged head is admitted only by its verified retention
               // link (30432); an archive or a name cannot admit it.
               descendantOfMerged = true
-              if (await keptLinkAdmits(childGit, head, segment.events.flatMap((event) => event.links))) {
+              if (
+                await keptLinkAdmits(
+                  childGit,
+                  head,
+                  segment.events.flatMap((event) => event.links),
+                )
+              ) {
                 bindings.add(recorded)
               }
             }

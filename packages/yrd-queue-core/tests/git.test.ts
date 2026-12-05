@@ -252,7 +252,7 @@ describe("the git runner", () => {
   // @failure D14 named the launcher instead of the writer: forcing yrd over an author a caller deliberately
   // named made fixtures and person-writing tools read back as yrd (drafts, watch and gitlink reds on dev main).
   // @level l1 @consumer every caller of gitEnvironment
-  it("keeps an author the caller deliberately named and replaces the identity it only inherited", () => {
+  it("names commits as yrd for any inherited identity and honours only an explicit author", () => {
     vi.stubEnv("GIT_AUTHOR_NAME", "ahpd-codex-trial-services")
     vi.stubEnv("GIT_AUTHOR_EMAIL", "unit@host.invalid")
     vi.stubEnv("GIT_COMMITTER_NAME", "ahpd-codex-trial-services")
@@ -261,13 +261,19 @@ describe("the git runner", () => {
       const inherited = gitRunner.gitEnvironment(process.env)
       expect(inherited.GIT_AUTHOR_NAME).toBe("yrd")
       expect(inherited.GIT_COMMITTER_NAME).toBe("yrd")
-      const chosen = gitRunner.gitEnvironment({
+      // A launcher's copied env with a foreign author is still inherited, not chosen (@cto 0b3f0f06).
+      const copied = gitRunner.gitEnvironment({
         ...process.env,
         GIT_AUTHOR_NAME: "grace",
         GIT_AUTHOR_EMAIL: "grace@test.invalid",
         GIT_COMMITTER_NAME: "grace",
         GIT_COMMITTER_EMAIL: "grace@test.invalid",
       })
+      expect(copied.GIT_AUTHOR_NAME).toBe("yrd")
+      expect(copied.GIT_AUTHOR_EMAIL).toMatch(/^yrd@/u)
+      expect(copied.GIT_COMMITTER_NAME).toBe("yrd")
+      expect(copied.GIT_COMMITTER_EMAIL).toMatch(/^yrd@/u)
+      const chosen = gitRunner.gitEnvironment(process.env, undefined, { name: "grace", email: "grace@test.invalid" })
       expect(chosen.GIT_AUTHOR_NAME).toBe("grace")
       expect(chosen.GIT_AUTHOR_EMAIL).toBe("grace@test.invalid")
       expect(chosen.GIT_COMMITTER_NAME).toBe("grace")

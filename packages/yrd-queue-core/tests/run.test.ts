@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -62,6 +62,9 @@ import {
   trailer,
   trailers,
   withdraw,
+  withdrawIntentDirectory,
+  withdrawIntentFile,
+  writeWithdrawIntent,
   writeQueueEvent,
   OverrideRefused,
   parseUntil,
@@ -7113,5 +7116,177 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
     })
     expect(outcome.merged).toEqual([])
     expect(existsSync(join(w.workdir, "worktrees", "pool", "main", "candidate"))).toBe(false)
+  })
+})
+
+/** The intent a seat files when it cannot hold the queue's own credential (@cto ad1865f6). */
+function fileWithdrawIntent(w: World, branch: string, head: string, reason: string): void {
+  writeWithdrawIntent(w.workdir, {
+    intent: "withdraw",
+    queue: "main",
+    branch,
+    head,
+    requester: "@dev/2",
+    uid: process.getuid?.() ?? 0,
+    at: new Date().toISOString(),
+    reason,
+  })
+}
+
+/** What a settled intent recorded, read back from the queue workdir. */
+function settledIntent(w: World, branch: string): Record<string, unknown> | undefined {
+  const name = basename(withdrawIntentFile(w.workdir, "main", branch))
+  const directory = join(withdrawIntentDirectory(w.workdir), ".settled")
+  if (!existsSync(join(directory, name))) return undefined
+  return JSON.parse(readFileSync(join(directory, name), "utf8")) as Record<string, unknown>
+}
+
+describe("withdraw intents", () => {
+  /** @failure @cto ad1865f6: an intent filed while a change's checks ran did not stop its merge.
+   * @level l1 @consumer a seat that cannot hold the queue credential but must withdraw
+   */
+  it("stops a merge whose withdraw intent was filed while its checks ran", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-mid-round", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const hold = join(w.workdir, "release-check")
+    const running = queueRun({ ...(await w.options({ exit: 0, hold })), notify: undefined })
+    await checkRunning(w)
+    fileWithdrawIntent(w, "task/intent-mid-round", head, "a seat withdraws it mid-round")
+    writeFileSync(hold, "go\n")
+
+    const outcome = await running
+
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [] })
+    const change = await readStatus(store, "main", "task/intent-mid-round")
+    expect(change.status).toBe("cancelled")
+    expect(change.reason).toBe("withdrawn")
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent-before-merge",
+        branch: "task/intent-mid-round",
+      }),
+    )
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-mid-round",
+        outcome: "withdrawn",
+      }),
+    )
+    expect(settledIntent(w, "task/intent-mid-round")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "withdrawn", head }),
+    })
+  })
+
+  /** @failure @cto ad1865f6: an intent whose change the queue had already merged was not reported too late.
+   * @level l1 @consumer the seat that filed a withdraw intent
+   */
+  it("reports an intent for a change the queue already merged as too late", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-too-late", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const first = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+    expect(first.merged).toEqual(["task/intent-too-late"])
+    const merged = (await readStatus(store, "main", "task/intent-too-late")).merge
+    expect(merged).toBeDefined()
+    fileWithdrawIntent(w, "task/intent-too-late", head, "filed after the queue merged it")
+
+    const second = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(second.merged).toEqual([])
+    expect(logRecords(second)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-too-late",
+        outcome: "too-late",
+        mergedAs: merged,
+      }),
+    )
+    expect(settledIntent(w, "task/intent-too-late")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "too-late", mergedAs: merged }),
+    })
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-too-late"))).toBe(false)
+  })
+
+  /** @failure @cto 9cab4601: an intent filed at an old head was left standing, refusing the author's
+   *          resubmitted head every round — a wedge with only a journal line to explain it.
+   * @level l1 @consumer the author who resubmitted a head after asking for a withdrawal
+   */
+  it("settles an intent as superseded so the author's resubmitted head can land", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const first = await submitCommit(w, "task/intent-superseded", "one.txt")
+    fileWithdrawIntent(w, "task/intent-superseded", first, "filed at the first head")
+    // A new head is a new submission: the same branch, resubmitted at different content.
+    await w.git(["checkout", "--quiet", "task/intent-superseded"])
+    writeFileSync(join(w.work, "two.txt"), "two.txt\n")
+    await w.git(["add", "two.txt"])
+    await w.git(["commit", "--quiet", "-m", "two.txt"])
+    const second = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", {
+      branch: "task/intent-superseded",
+      submitter: "@dev/2",
+      target: { branch: "main", remote: "origin" },
+      issue: "@i/10-yrd/1",
+    })
+    expect(second).not.toBe(first)
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/intent-superseded"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-superseded",
+        outcome: "superseded",
+      }),
+    )
+    expect(settledIntent(w, "task/intent-superseded")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "superseded", intentHead: first, queueHead: second }),
+    })
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-superseded"))).toBe(false)
+  })
+
+  /** @failure @cto ad1865f6: a withdrawal the round could not reach was dropped, landed anyway, or lost its ref name.
+   * @level l1 @consumer a seat that filed a withdraw intent against an unreachable remote
+   */
+  it("holds the intent and names the ref when the remote read the withdrawal needs fails", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-unreachable", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const branchRef = "refs/heads/task/intent-unreachable"
+    const fault = new gitomic.GitTimeout(`git fetch origin ${branchRef}`, 300_000)
+    using _backend = beforeGitomicPublish(
+      async () => {},
+      async (_repo, refs, remote) => {
+        if (remote === "origin" && (refs === branchRef || (Array.isArray(refs) && refs.includes(branchRef)))) {
+          throw fault
+        }
+      },
+    )
+    fileWithdrawIntent(w, "task/intent-unreachable", head, "the remote went away")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [] })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent-held",
+        branch: "task/intent-unreachable",
+        ref: changesRef("main", "task/intent-unreachable"),
+      }),
+    )
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-unreachable"))).toBe(true)
+    expect((await readStatus(store, "main", "task/intent-unreachable")).status).not.toBe("merged")
   })
 })

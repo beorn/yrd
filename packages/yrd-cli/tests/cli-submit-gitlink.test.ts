@@ -168,13 +168,7 @@ async function world(): Promise<World> {
     const unheld =
       component.path === "vendor/one"
         ? gitIn(component.work, undefined, undefined, {
-            env: {
-              ...process.env,
-              GIT_AUTHOR_NAME: "yrd-detached-pin",
-              GIT_AUTHOR_EMAIL: "detached-pin@yrd.test",
-              GIT_COMMITTER_NAME: "yrd-detached-pin",
-              GIT_COMMITTER_EMAIL: "detached-pin@yrd.test",
-            },
+            author: { name: "yrd-detached-pin", email: "detached-pin@yrd.test" },
           })
         : child
     await unheld(["commit", "--quiet", "-am", "unheld"])

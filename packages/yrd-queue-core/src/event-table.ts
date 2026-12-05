@@ -131,17 +131,15 @@ export function eventRows(
     return (right.endedAt?.getTime() ?? 0) - (left.endedAt?.getTime() ?? 0) || left.branch.localeCompare(right.branch)
   })
   const draftRows: Row<ChangeStatus>[] = drafts
-    .map(
-      (draft): Row<ChangeStatus> => ({
-        branch: draft.branch,
-        head: draft.head,
-        state: "draft",
-        format: "event",
-        ...(draft.committedAt === undefined ? {} : { at: draft.committedAt }),
-        ...(draft.author === undefined ? {} : { author: draft.author }),
-        ...(draft.movedSinceSubmit ? { movedSinceSubmit: true } : {}),
-      }),
-    )
+    .map((draft): Row<ChangeStatus> => ({
+      branch: draft.branch,
+      head: draft.head,
+      state: "draft",
+      format: "event",
+      ...(draft.committedAt === undefined ? {} : { at: draft.committedAt }),
+      ...(draft.author === undefined ? {} : { author: draft.author }),
+      ...(draft.movedSinceSubmit ? { movedSinceSubmit: true } : {}),
+    }))
     .sort(
       (left, right) =>
         (right.at?.getTime() ?? Number.NEGATIVE_INFINITY) - (left.at?.getTime() ?? Number.NEGATIVE_INFINITY) ||

@@ -111,7 +111,10 @@ function runner(delays: Readonly<{ journalMs?: number }> = {}): Runner {
   const write = (next: { generation: string; head: number; lines: unknown[] }): void => {
     writeFileSync(state, JSON.stringify(next))
   }
-  const lines = (): string[] => readFileSync(log, "utf8").split("\n").filter((line) => line !== "")
+  const lines = (): string[] =>
+    readFileSync(log, "utf8")
+      .split("\n")
+      .filter((line) => line !== "")
   const open = async (): Promise<Session> => {
     const child = spawn(process.execPath, [YRD, "issues", "list-page-serve", "--project-root", root], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -138,7 +141,12 @@ function runner(delays: Readonly<{ journalMs?: number }> = {}): Runner {
       while (buffered.length > 0 && waiting.length > 0) waiting.shift()?.(buffered.shift() as string)
     })
     let closed = false
-    const ended = new Promise<void>((resolve) => child.once("close", () => { closed = true; resolve() }))
+    const ended = new Promise<void>((resolve) =>
+      child.once("close", () => {
+        closed = true
+        resolve()
+      }),
+    )
     const nextLine = async (): Promise<string> => {
       const answer = new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no answer in 20 s; stderr: ${stderr}`)), 20_000)
