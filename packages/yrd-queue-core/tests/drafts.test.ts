@@ -44,19 +44,12 @@ describe("the one definition of a draft (24196, A2-set-v3)", () => {
     const seed = gitIn(root)
     await seed(["init", "--quiet", "--bare", "--initial-branch=main", remote])
     await seed(["clone", "--quiet", remote, work])
-    // Every commit is dated, so the window has exact edges to fall on either side of. The author rides the
-    // environment too: a caller's GIT_AUTHOR_NAME (every seat exports one) outranks `-c user.name`.
+    // Every commit is dated, so the window has exact edges to fall on either side of. A fixture standing in
+    // for a person states that person as the deliberate author; an ambient GIT_AUTHOR_NAME is never read.
     const dated = (dir: string, at: Date, author = "yrd") =>
       gitIn(dir, undefined, undefined, {
-        env: {
-          ...process.env,
-          GIT_AUTHOR_NAME: author,
-          GIT_AUTHOR_EMAIL: "queue@yrd.test",
-          GIT_COMMITTER_NAME: author,
-          GIT_COMMITTER_EMAIL: "queue@yrd.test",
-          GIT_AUTHOR_DATE: at.toISOString(),
-          GIT_COMMITTER_DATE: at.toISOString(),
-        },
+        author: { name: author, email: "queue@yrd.test" },
+        env: { ...process.env, GIT_AUTHOR_DATE: at.toISOString(), GIT_COMMITTER_DATE: at.toISOString() },
       })
     const git = gitIn(work)
     await git(["config", "user.email", "queue@yrd.test"])
