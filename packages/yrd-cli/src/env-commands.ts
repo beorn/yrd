@@ -674,7 +674,12 @@ function warnUnknownNotifyEvents(
  * is retired, a named (bay, at) is kept, and an unreadable record — or an unreadable worktree list — preserves
  * everything and says so. Each store's groups retire under that store's own lease.
  */
-async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | undefined, where: string): Promise<void> {
+async function sweepCustodyRegistry(
+  gitAt: GitAt,
+  root: string,
+  io: YrdCliIO | undefined,
+  where: string,
+): Promise<void> {
   try {
     const census = await readCustodyCensus({ gitAt, root })
     if (census.preserveAll) {
@@ -687,7 +692,8 @@ async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | u
     }
     const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
-    for (const ref of report.graced) io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
+    for (const ref of report.graced)
+      io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
     for (const ref of report.foreign) io?.stderr(`${where}: preserved another root's custody ref ${ref}\n`)
     for (const skipped of report.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)
@@ -2815,7 +2821,9 @@ export async function closeEnvironment(
     try {
       const bay = opening.record.bay ?? basename(path)
       const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
-      const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+      const owner = custodyOwner(
+        (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      )
       // The env's HEAD may have moved since the open, so the group is found by its exact (owner, bay, instant) prefix
       // in the stores the sweep would visit — never recomputed from today's commit.
       const universe = await custodyStoreUniverse({ gitAt, root })

@@ -151,10 +151,7 @@ export function readEnvOpenRecord(gitDir: string): EnvOpenRecordRead {
   // that is not a string is malformed, and reading it as absent would silently lift the time hold it records,
   // so it is reported unreadable and keeps the bay loudly instead.
   if (row.expiresAt !== undefined && typeof row.expiresAt !== "string") {
-    return unreadableOpenRecord(
-      path,
-      `expiresAt must be an ISO instant string (got ${JSON.stringify(row.expiresAt)})`,
-    )
+    return unreadableOpenRecord(path, `expiresAt must be an ISO instant string (got ${JSON.stringify(row.expiresAt)})`)
   }
   return {
     status: "recorded",

@@ -78,6 +78,7 @@ import {
   assertPlainEventQueueConfig,
   changeName,
   pendingWithdrawBranches,
+  supersededWithdrawals,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -8673,6 +8674,7 @@ export async function readEventListing(
           ...(await journalsFor(cache.reading.history, cache.reading.all)),
         },
         pendingWithdrawBranches(workdir, config.target.branch),
+        supersededWithdrawals(workdir, config.target.branch),
       ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
@@ -8716,6 +8718,7 @@ export async function readEventListing(
           ...(await journalsFor(cache.reading.history, cache.reading.all)),
         },
         pendingWithdrawBranches(workdir, config.target.branch),
+        supersededWithdrawals(workdir, config.target.branch),
       ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
@@ -9024,7 +9027,11 @@ export async function readEventListing(
   })
 
   return withPostMergeIssueDiagnostics(
-    projectPendingWithdrawals(reading, pendingWithdrawBranches(workdir, config.target.branch)),
+    projectPendingWithdrawals(
+      reading,
+      pendingWithdrawBranches(workdir, config.target.branch),
+      supersededWithdrawals(workdir, config.target.branch),
+    ),
     workdir,
     options?.onIssueDiagnosticsUnavailable,
     options?.issueDiagnosticsNotBefore,
@@ -9042,12 +9049,27 @@ const WITHDRAW_PENDING_REASON = "withdrawn (awaiting the queue's next tick)"
 function projectPendingWithdrawals<Run extends JournalSummary>(
   reading: EventListingResult<Run>,
   pending: ReadonlySet<string>,
+  superseded: ReadonlyMap<string, Readonly<{ intentHead: string; queueHead: string }>>,
 ): EventListingResult<Run> {
-  if (pending.size === 0) return reading
-  const overlay = (row: Row): Row =>
-    pending.has(row.branch) && isOpen(row.state as ChangeStatus)
-      ? { ...row, state: "cancelled", reason: WITHDRAW_PENDING_REASON }
-      : row
+  if (pending.size === 0 && superseded.size === 0) return reading
+  const overlay = (row: Row): Row => {
+    if (pending.has(row.branch) && isOpen(row.state as ChangeStatus)) {
+      return { ...row, state: "cancelled", reason: WITHDRAW_PENDING_REASON }
+    }
+    const settled = superseded.get(row.branch)
+    if (settled !== undefined && row.head === settled.queueHead) {
+      return {
+        ...row,
+        diagnostic: [
+          row.diagnostic,
+          `withdraw for ${settled.intentHead.slice(0, 12)} superseded by ${settled.queueHead.slice(0, 12)}`,
+        ]
+          .filter(Boolean)
+          .join("; "),
+      }
+    }
+    return row
+  }
   return {
     ...reading,
     all: reading.all.map(overlay),

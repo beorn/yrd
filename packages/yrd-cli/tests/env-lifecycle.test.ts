@@ -3754,9 +3754,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         `the detached HEAD ${head}'s 1 commit(s) ahead of origin/main are all on refs/heads/keeper`,
       )
       expect(
-        withoutCustody(
-          await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"]),
-        ),
+        withoutCustody(await w.git(["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/", "refs/yrd/"])),
       ).toBe(refsBefore)
       expect((await w.git(["for-each-ref", "--format=%(refname)", "refs/yrd/env/"])).trim()).toBe("")
     },

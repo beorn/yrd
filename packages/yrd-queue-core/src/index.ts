@@ -309,6 +309,7 @@ export {
   readWithdrawIntent,
   settleWithdrawIntent,
   stageWithdrawIntent,
+  supersededWithdrawals,
   unstageWithdrawIntent,
   WITHDRAW_INTENT_DIRNAME,
   WithdrawIntentConflictError,

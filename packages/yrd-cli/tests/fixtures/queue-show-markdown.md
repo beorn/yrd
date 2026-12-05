@@ -13,7 +13,7 @@
 
 ## Changes
 
-```json
+````json
 [
   {
     "branch": "task/markdown",
@@ -38,4 +38,4 @@
     "reason": "pipe | `code` <tag> ```"
   }
 ]
-```
+````

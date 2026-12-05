@@ -43,6 +43,9 @@ export type WithdrawOutcome =
   // The change had already ended another way (a person withdrew or dropped it first): the
   // intent asked for nothing that remains, and is settled rather than retried forever.
   | Readonly<{ kind: "already-ended"; status: string; at: string }>
+  // The withdrawer named head X and a NEW head Y was submitted: a new head is a new
+  // submission, so the intent is settled rather than left standing to wedge Y forever.
+  | Readonly<{ kind: "superseded"; intentHead: string; queueHead: string; at: string }>
 
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
 
@@ -184,6 +187,38 @@ export function pendingWithdrawBranches(workdir: string, queue: string): Readonl
     if (intent !== undefined && intent.queue === queue) pending.add(intent.branch)
   }
   return pending
+}
+
+/**
+ * Settled "superseded" intents for this queue, the newest per branch: a local
+ * read names on the new head's row that the withdraw filed at the old head was
+ * superseded by this one, instead of the request seeming to have vanished.
+ */
+export function supersededWithdrawals(
+  workdir: string,
+  queue: string,
+): ReadonlyMap<string, Readonly<{ intentHead: string; queueHead: string }>> {
+  const directory = join(withdrawIntentDirectory(workdir), ".settled")
+  let names: string[]
+  try {
+    names = readdirSync(directory)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return new Map()
+    throw new Error(`settled withdraw intent directory ${directory} could not be read: ${String(cause)}`, { cause })
+  }
+  const newest = new Map<string, Readonly<{ intentHead: string; queueHead: string; at: string }>>()
+  for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
+    const settled = readWithdrawIntent(join(directory, name))
+    const outcome = settled?.outcome
+    if (settled === undefined || outcome?.kind !== "superseded" || settled.queue !== queue) continue
+    const prior = newest.get(settled.branch)
+    if (prior === undefined || prior.at <= outcome.at) {
+      newest.set(settled.branch, { intentHead: outcome.intentHead, queueHead: outcome.queueHead, at: outcome.at })
+    }
+  }
+  return new Map(
+    [...newest].map(([branch, settled]) => [branch, { intentHead: settled.intentHead, queueHead: settled.queueHead }]),
+  )
 }
 
 /**
