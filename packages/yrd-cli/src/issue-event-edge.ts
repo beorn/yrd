@@ -102,7 +102,7 @@ type IssueEventReceipt = Readonly<{ status: "applied" | "absent" }> | Readonly<{
 /** Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay. */
 export async function readIssueEventReceipt(
   input: Pick<IssueEventLaunchInput, "opId" | "projectRoot" | "declaration" | "cwd" | "env">,
-  observedAt: Date,
+  notBefore: Date,
   signal?: AbortSignal,
 ): Promise<IssueEventReceipt> {
   const held = (reason: string): IssueEventReceipt => ({ status: "held", reason: `${input.opId}: ${reason}` })
@@ -134,7 +134,7 @@ export async function readIssueEventReceipt(
   }
   if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status }
   const through = receiptTime(asOf)
-  if (status === "absent" && at === undefined && Number.isFinite(through) && through >= observedAt.getTime()) {
+  if (status === "absent" && at === undefined && Number.isFinite(through) && through >= notBefore.getTime()) {
     return { status }
   }
   return held("provider did not establish an applied or current absent receipt")
@@ -176,12 +176,19 @@ export async function recoverIssueEvent(
   try {
     owned = tryAcquireFlock(writerPath, { create: false, noFollow: true })
   } catch (error) {
-    custody = `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
+    custody =
+      (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? `no local writer lock at ${writerPath}; prior writer custody was not recorded here`
+        : `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
   }
   using writer = owned
-  const receipt = await readIssueEventReceipt(input, observedAt, signal)
+  const coveredThrough = new Date(Math.max(observedAt.getTime(), Date.now()))
+  const receipt = await readIssueEventReceipt(input, coveredThrough, signal)
   if (receipt.status === "applied") return { status: "fulfilled" }
-  if (receipt.status === "held") return { status: "unavailable", diagnostic: `${receipt.reason}; evidence ${log}` }
+  if (receipt.status === "held") {
+    const evidence = writer === null ? `${custody}; evidence ${log}` : `evidence ${log}`
+    return { status: "unavailable", diagnostic: `${receipt.reason}; ${evidence}` }
+  }
   if (writer === null) return held(custody)
   if (signal?.aborted) return held("startup stopped before redispatch")
   const result = launch(input, writer)

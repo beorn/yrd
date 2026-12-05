@@ -17,7 +17,8 @@ import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { readIssueEventReceipt } from "../src/issue-event-edge.ts"
+import { readIssueEventReceipt, recoverIssueEvent } from "../src/issue-event-edge.ts"
+import { tryAcquireFlock } from "@bearly/flock"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
@@ -108,6 +109,47 @@ async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
 const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
+  /**
+   * @failure A receipt snapshot predating current writer custody authorizes replay of an operation that might have landed since.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("holds a certified absence older than the current writer lock", async () => {
+    const key = `yrd-merged-${"c".repeat(40)}`
+    const asOf = new Date(Date.now() - 60_000).toISOString()
+    const root = project({
+      "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, status: "absent", asOf }), "<key>") }),
+    })
+    const workdir = scratch()
+    const previous = tryAcquireFlock(join(workdir, "logs", "issue-events", `${key}.lock`))
+    if (previous === null) throw new Error("fixture writer lock was already held")
+    previous.release()
+    const launches: string[] = []
+    const outcome = await recoverIssueEvent(
+      {
+        kind: "merged",
+        issue: "issue-held",
+        source: "repo@head",
+        text: "original merge",
+        opId: key,
+        projectRoot: root,
+        cwd: root,
+        env: GIT_ENV,
+        workdir,
+      },
+      new Date(Date.now() - 120_000),
+      (input) => {
+        launches.push(input.opId)
+        return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+      },
+    )
+    expect(outcome).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining("current absent receipt"),
+    })
+    expect(launches).toEqual([])
+  })
+
   /**
    * @failure An unavailable or mismatched receipt can be treated as proof that replay is safe.
    * @level l2
