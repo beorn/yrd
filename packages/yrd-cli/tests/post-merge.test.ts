@@ -2735,6 +2735,136 @@ it("records a planned close for a pass the stop ends before it starts, and recov
   await restarted[Symbol.asyncDispose]()
 }, 60000)
 
+/**
+ * @failure A plan hint for a branch name that merged more than once re-closes its older segments through the provider,
+ *   so a resumed pass closes an issue a person reopened by hand (hh 41228, @cto 0ad89546). The older segment must
+ *   answer from the close effect it already recorded, never a provider call.
+ * @level l2 @consumer Yrd post-merge recovery after a queue stop @testonly none
+ */
+it("resumes every merged segment of a reused branch, and answers the older close from its recorded effect", async () => {
+  const root = world()
+  const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(root, "event-calls")),
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\n" "$1" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const branch = "task/reused-close"
+  const diagnostics: string[] = []
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  const closedEffects = async () =>
+    Object.values((await readEventQueue(store, "main")).issueEffects).filter(
+      ({ effect }) => effect.trailer !== undefined,
+    )
+  const land = async (label: string, issue: string) => {
+    await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+    writeFileSync(join(repo, `${label}.txt`), label)
+    await git(["add", "."])
+    await git(["commit", "--quiet", "-m", `land the ${label} fixture\n\nCloses: ${issue}`])
+    await submit(git, "origin", { branch, issue, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+    await git(["checkout", "--quiet", "main"])
+  }
+  const round = async (until: () => Promise<void>) => {
+    const stop = new AbortController()
+    try {
+      expect(
+        await coreQueueCommand(
+          repo,
+          fixtureIo(repo, diagnostics),
+          {
+            command: "up",
+            intervalSeconds: 0,
+            stop: stop.signal,
+            afterRound: async () => {
+              await until()
+              stop.abort()
+            },
+          },
+          options,
+        ),
+        diagnostics.join(""),
+      ).toBe(0)
+    } finally {
+      stop.abort()
+    }
+  }
+
+  // The first landing closes issue-first and records its effect; the branch is then retired and reopened by name.
+  await land("first", "issue-first")
+  await round(async () => {
+    await vi.waitFor(
+      async () => {
+        const landed = await readStatus(store, "main", branch)
+        expect(landed.merge, `merge did not land: ${diagnostics.join("\n")}`).toBeDefined()
+        expect(await closedEffects()).toHaveLength(1)
+      },
+      { timeout: 20000 },
+    )
+  })
+  const reading = await readBranchHistory(store, "main", branch)
+  const tip = reading.history?.state.tip
+  if (tip === undefined) throw new Error("fixture has no first segment")
+  const publish = store.backend.publish
+  if (publish === undefined) throw new Error("fixture cannot transfer event history to cold custody")
+  await publish(
+    store.repo,
+    [
+      { ref: `refs/yrd-archive/main/${branch}`, expect: "0".repeat(40), oid: tip },
+      { ref: reading.ref, expect: tip, oid: null },
+    ],
+    "origin",
+  )
+
+  // The second landing merges the same branch name; this pass is stopped before its post-merge close runs.
+  await land("second", "issue-second")
+  await round(async () => {})
+  const directory = join(workdir, "post-merge")
+  const attempts = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+  const stopped = JSON.parse(readFileSync(join(directory, attempts.at(-1)!), "utf8")) as {
+    status: string
+    issueActions?: Array<Record<string, unknown>>
+  }
+  expect(stopped.status, "a pass the stop ends never records succeeded").toBe("interrupted")
+  expect(
+    (stopped.issueActions ?? [])
+      .filter((action) => action.verb === "close" && action.branch === branch)
+      .map((action) => action.status),
+    "the stopped pass left the branch's close owed",
+  ).toEqual(["not-attempted"])
+  expect(readFileSync(calls, "utf8").trim().split("\n"), "the stopped pass called no provider").toEqual(["issue-first"])
+
+  // The next start resumes the whole branch: the older segment answers from its recorded effect, the newer closes once.
+  await round(async () => {
+    await vi.waitFor(async () => expect(await closedEffects()).toHaveLength(2), { timeout: 20000 })
+  })
+  const closed = readFileSync(calls, "utf8").trim().split("\n")
+  expect(
+    closed.filter((key) => key === "issue-first"),
+    "the older segment was never re-sent to the provider",
+  ).toHaveLength(1)
+  expect(
+    closed.filter((key) => key === "issue-second"),
+    "the newer segment closed exactly once",
+  ).toHaveLength(1)
+  expect(readPostMergeIssueDiagnostics(workdir).filter(({ diagnostic }) => /close/u.test(diagnostic))).toEqual([])
+}, 120000)
+
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
 const eventActionsIn = (workdir: string): Array<Record<string, unknown>> =>
   readdirSync(join(workdir, "post-merge"))
