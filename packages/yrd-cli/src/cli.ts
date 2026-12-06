@@ -254,7 +254,16 @@ function buildProgram(
   const cwd = (): string => io.cwd
   const resolveQueueLocation = (
     ...[cwd, value, env, context, reportWorkdir, ownLocation]: Parameters<typeof resolveQueueLocationWithReport>
-  ) => resolveQueueLocationWithReport(cwd, value, env, context, reportWorkdir, ownLocation, io.reportGitAuthCure)
+  ) =>
+    resolveQueueLocationWithReport(
+      cwd,
+      value,
+      env,
+      context,
+      reportWorkdir,
+      ownLocation ?? io.ownLocation,
+      io.reportGitAuthCure,
+    )
   const program = new CliCommand(name)
     .description("yrd (shipyard) — agentic software delivery")
     .showSuggestionAfterError()
@@ -982,7 +991,7 @@ function buildProgram(
     .option("--json", "emit stable JSON")
     .action(async (operand: string, options: { dryRun?: boolean; json?: boolean }) => {
       const address = parseQueueAddress(operand)
-      const host = await hostWorkdirHere(cwd(), env)
+      const host = await hostWorkdirHere(cwd(), env, io.ownLocation)
       const result = await retireRetiredRoot({ host, address, dryRun: options.dryRun === true })
       if (options.json === true) {
         io.stdout(`${JSON.stringify(result)}\n`)

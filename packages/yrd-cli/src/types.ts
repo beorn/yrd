@@ -53,6 +53,10 @@ export type YrdCliIO = {
   stderr(text: string): void
   /** Safe queue-store auth diagnostics; the host routes these to its existing health rail. */
   reportGitAuthCure?: (event: import("@yrd/queue-core").GitAuthCure) => void
+  /** In-process only (hh 41009, @cto fe104d14): the directory Yrd ships from, which names the installed service
+   * repository whose `yrd.workdir` local intake and the runner must match. Unset, it is this module's own location.
+   * No flag, environment variable or config key reaches it, so a shell caller can never select another service. */
+  ownLocation?: string
   /** The directory the command stands in. The declaration found there, or at
    * the nearest directory above it in the same repository, is the repository:
    * no command takes a repository operand and none resolves an alias. */
