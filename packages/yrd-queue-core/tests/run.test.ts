@@ -7144,12 +7144,12 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
 })
 
 /** The intent a seat files when it cannot hold the queue's own credential (@cto ad1865f6). */
-function fileWithdrawIntent(w: World, branch: string, head: string, reason: string): void {
+function fileWithdrawIntent(w: World, branch: string, head: string | undefined, reason: string): void {
   writeQueueIntent(w.workdir, {
     intent: "withdraw",
     queue: "main",
     branch,
-    head,
+    ...(head === undefined ? {} : { head }),
     requester: "@dev/2",
     uid: process.getuid?.() ?? 0,
     at: new Date().toISOString(),
@@ -7295,6 +7295,38 @@ describe("withdraw intents", () => {
     expect(outcome.merged).toEqual(["task/intent-unknown-head"])
     expect(settledIntent(w, "task/intent-unknown-head")).toMatchObject({
       outcome: expect.objectContaining({ kind: "superseded", intentHead: never, queueHead: inLine }),
+    })
+  })
+
+  /** @failure P0 @chief 86e06524: a withdraw intent for a branch with no change chain was restored and retried every
+   * round, and its "missing event chain" abort stopped the whole line (Hightea, 2026-12-06 00:39-01:00).
+   * @level l1 @consumer every change waiting behind a seat's mistaken withdraw
+   */
+  it("settles a withdraw for a branch with no change as refused, and the line keeps landing", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/in-line", "one.txt")
+    fileWithdrawIntent(w, "task/never-submitted", "e".repeat(40), "a branch this queue never had")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/in-line"])
+    expect(settledIntent(w, "task/never-submitted")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "refused", reason: "no such change task/never-submitted" }),
+    })
+  })
+
+  it("settles a headless withdraw for a branch with no change as refused, and the line keeps landing", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/in-line", "one.txt")
+    fileWithdrawIntent(w, "task/never-submitted", undefined, "a branch this queue never had")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/in-line"])
+    expect(settledIntent(w, "task/never-submitted")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "refused", reason: "no such change task/never-submitted" }),
     })
   })
 
