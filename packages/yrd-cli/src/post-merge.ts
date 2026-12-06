@@ -1335,11 +1335,43 @@ export function mergedEventSource(url: string, mergeSha: string): string {
  * named after the id, one ref segment with no colon, so the ruled `yrd:<kind>:<sha>` (@cto 721b42d7 condition 2) is
  * spelled with dashes; #31194 acceptance row 4 holds the test that proves this id against km's rule.
  */
+/** A receipt read the provider's own process failed: km down, refusing reads, or crashed. */
+const PROVIDER_UNREACHABLE = /yrd-issues-provider-failed: receipt (\S+)/u
+
+/** How long one event may be held because the provider is unreachable before health pages (hh 41283). */
+export const ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS = 30 * 60_000
+
+/**
+ * Stamp a recovery answer with the instant this service first saw the provider unreachable for that event, and
+ * forget the instant on any other answer. The stamp is what lets health tell one failed pass from a long outage.
+ */
+export function stampProviderOutage<A extends { status: string; diagnostic?: unknown }>(
+  since: Map<string, number>,
+  key: string,
+  action: A,
+  nowMs: number,
+): A & { heldSince?: string } {
+  if (action.status !== "unavailable" || !PROVIDER_UNREACHABLE.test(String(action.diagnostic))) {
+    since.delete(key)
+    return action
+  }
+  const first = since.get(key) ?? nowMs
+  since.set(key, first)
+  return { ...action, heldSince: new Date(first).toISOString() }
+}
+
 /**
  * Why startup recovery holds an event, and the cure in flight for it (hh 41164, @cto 64e0fb67). A cause that is
  * not in this table has no named cure, and the queue's health says so.
  */
 const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: string }>> = [
+  // hh 41283 (@cto 5a234489): km being down for a pass is not a fault of the event. The next pass asks again, so
+  // health stays healthy; an event still held this way after ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS loses the cure.
+  {
+    match: PROVIDER_UNREACHABLE,
+    cause: "the issues provider was unreachable for the receipt read",
+    cure: "none needed: the next pass asks again; held this way for 30 minutes, it pages",
+  },
   {
     match: /yrd-issues-verb-unsupported: receipt\b/u,
     cause: "the issues provider declares no receipt verb",
@@ -1376,7 +1408,7 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
 
 /** The held causes a later pass of the same service can cure by asking again (hh 41249). */
 const ASKED_AGAIN_NEXT_PASS =
-  /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at /u
+  /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at |yrd-issues-provider-failed: receipt /u
 
 /** Group the recovery actions that were held, by cause. Undefined when recovery held nothing. */
 export function heldIssueEvents(
@@ -1389,9 +1421,17 @@ export function heldIssueEvents(
     if (action.recovery !== true || (action.status !== "unavailable" && action.status !== "failed")) continue
     count++
     const diagnostic = typeof action.diagnostic === "string" ? action.diagnostic : ""
-    const known = HELD_CAUSES.find((row) => row.match.test(diagnostic))
+    let known = HELD_CAUSES.find((row) => row.match.test(diagnostic))
+    // A long outage is a fault someone must cure: it names the provider and keeps no cure, so health pages.
+    const heldSince = typeof action.heldSince === "string" ? Date.parse(action.heldSince) : Number.NaN
+    const outage =
+      known?.match === PROVIDER_UNREACHABLE && now.getTime() - heldSince >= ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS
+        ? `the issues provider ${PROVIDER_UNREACHABLE.exec(diagnostic)?.[1] ?? ""} has been unreachable for over 30 minutes`
+        : undefined
+    if (outage !== undefined) known = undefined
     // An unknown cause keeps its own words, without the one event's key, shas and evidence path.
     const cause =
+      outage ??
       known?.cause ??
       (diagnostic
         .replace(typeof action.providerId === "string" && action.providerId !== "" ? `${action.providerId}: ` : "", "")
@@ -1701,7 +1741,11 @@ async function recordMergedEvents(
       }
     }
   }
-  const progress = input.recovery ?? { settled: new Set<string>(), asked: new Map<string, number>() }
+  const progress = input.recovery ?? {
+    settled: new Set<string>(),
+    asked: new Map<string, number>(),
+    unreachableSince: new Map<string, number>(),
+  }
   const asked = (key: string): number => progress.asked.get(key) ?? 0
   const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
   const tick = input.issueEventClock?.now ?? Date.now
@@ -1716,8 +1760,10 @@ async function recordMergedEvents(
       continue
     }
     const started = tick()
-    const action = await item.run()
+    const answered = await item.run()
     spentMs += tick() - started
+    const action =
+      answered === undefined ? undefined : stampProviderOutage(progress.unreachableSince, item.key, answered, tick())
     progress.asked.set(item.key, asked(item.key) + 1)
     // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
     if (action?.status !== "unavailable") progress.settled.add(item.key)
@@ -1726,7 +1772,7 @@ async function recordMergedEvents(
       if (item.merged) recorded++
       record(action)
     } else if (action.status === "ended") {
-      // Information: the provider settled it (hh 41283). It is neither recorded nor held.
+      // The provider settled it (hh 41283): recorded as information, never held.
       record(action)
     } else {
       record(action, typeof action.diagnostic === "string" ? action.diagnostic : undefined)
@@ -1741,7 +1787,12 @@ async function recordMergedEvents(
 }
 
 /** One service's recovery progress across its post-merge passes (hh 41249). A restart starts it again. */
-export type IssueEventRecoveryProgress = { settled: Set<string>; asked: Map<string, number> }
+export type IssueEventRecoveryProgress = {
+  settled: Set<string>
+  asked: Map<string, number>
+  /** When this service first saw the provider unreachable for an event that is still held for it (hh 41283). */
+  unreachableSince: Map<string, number>
+}
 
 /** What a retained segment must show to be compared: its head and its events' types and properties. */
 type RetainedOpening = Readonly<{
@@ -1966,7 +2017,11 @@ export function createPostMerge<C extends Context>(
    * skipping an earlier delivery of a branch merged again (@dev/4).
    */
   const baseOf = new Map<string, string | undefined>()
-  const recoveryProgress: IssueEventRecoveryProgress = { settled: new Set(), asked: new Map() }
+  const recoveryProgress: IssueEventRecoveryProgress = {
+    settled: new Set(),
+    asked: new Map(),
+    unreachableSince: new Map(),
+  }
   /** The startup recovery still owed: set while a pass held any retained event, cleared by the pass that holds none. */
   let recoveryOpen: C["startupEvents"]
   let recoveryContinues = false
