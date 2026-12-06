@@ -903,6 +903,9 @@ async function admitSubmitAtHead(
     )
   }
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
+  // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
+  // at submit, where the author is present, instead of letting the merge land and close nothing.
+  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1816,6 +1819,22 @@ export async function* closingReferencesOf(
       throw new Error(`cannot identify the closing trailer in ${branch} at ${field.commit}`)
     }
     yield { value: field.issue, commit: field.commit, trailer: field.trailer }
+  }
+}
+
+/**
+ * hh 41103 (@cto 2026-12-06): strict closing intent means a trailer-shaped `Closes:`/`Fixes:`/`Resolves:` line in
+ * the body — above a blank line, with the `Co-Authored-By` attribution in the last paragraph — would land and close
+ * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
+ * body shorthand on purpose (27041).
+ */
+export async function refuseBodyClosingLines(git: Git, revisions: readonly string[], branch: string): Promise<void> {
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
+    throw new Error(
+      `${reference.trailer}: ${reference.value} at ${reference.commit} is in the body, not the last paragraph of ` +
+        `${branch}; move it under Co-Authored-By with no blank line between, then resubmit`,
+    )
   }
 }
 

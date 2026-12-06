@@ -2060,3 +2060,68 @@ describe("event submit", () => {
     ])
   })
 })
+
+describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", () => {
+  /**
+   * @failure The three real shapes from hightea #41065, #40601 and #40426 submit clean, the merge says succeeded,
+   *          and the issue stays open: a `Closes:` line above a blank line is body text Git never parses.
+   * @level l2 @consumer yrd submit admission, before composition or any publication.
+   */
+  const shapes = [
+    ["41065", "Closes: @i/20-hightea/41065-hightea-posts-and-actions-never-acked"],
+    [
+      "40601",
+      "Closes: @i/30-layers/32350-new-architecture-ahp-ade/34955-hightea-umbrella/40601-hightea-the-issue-menu-has",
+    ],
+    ["40426", "Closes: #40426"],
+  ] as const
+  for (const [issue, line] of shapes) {
+    it(`refuses the body-only Closes line of hightea #${issue} by name, with the cure`, async () => {
+      const w = await world()
+      const branch = `task/body-closes-${issue}`
+      await w.git(["checkout", "--quiet", "-b", branch, "main"])
+      writeFileSync(join(w.work, `body-${issue}.txt`), `${issue}\n`)
+      await w.git(["add", `body-${issue}.txt`])
+      await w.git([
+        "commit",
+        "--quiet",
+        "-m",
+        `feat: the change hightea #${issue} describes\n\n${line}\n\nCo-Authored-By: Fixture <fixture@yrd.test>`,
+      ])
+      const head = (await w.git(["rev-parse", "HEAD"])).trim()
+      await w.git(["checkout", "--quiet", "main"])
+      await expect(
+        submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } }),
+      ).rejects.toThrow(
+        new RegExp(
+          `${line.split(": ")[0]}: ${line.split(": ")[1]!.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")} at ${head} ` +
+            "is in the body, not the last paragraph",
+        ),
+      )
+      await expect(
+        submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } }),
+      ).rejects.toThrow("move it under Co-Authored-By with no blank line between, then resubmit")
+      expect(await remoteRefs(w), "nothing was published").not.toContain(branch)
+    })
+  }
+
+  it("accepts the same line once it is in the last paragraph", async () => {
+    const w = await world()
+    const branch = "task/trailer-block"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "trailer.txt"), "in the block\n")
+    await w.git(["add", "trailer.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: the change lands\n\nCo-Authored-By: Fixture <fixture@yrd.test>\nCloses: #40426",
+    ])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } })
+    const status = await readStatus(store(w), "main", branch)
+    expect(status.status).toBe("queued")
+    expect(head).toHaveLength(40)
+  })
+})

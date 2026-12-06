@@ -285,6 +285,7 @@ export {
   issueBindingsOf,
   auditIssueReferencesOf,
   closingReferencesOf,
+  refuseBodyClosingLines,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"
