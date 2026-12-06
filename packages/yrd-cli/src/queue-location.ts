@@ -250,6 +250,22 @@ async function resolveHostWorkdir(
   }
 }
 
+/**
+ * The state root the installed Yrd service declares (its repository's local `yrd.workdir`), or undefined when no
+ * service is installed or it declares none. Read only, with none of resolveServiceWorkdir's caller checks: a verb
+ * asks whether the queue it addresses IS the service's, and a caller-selected root simply is not (hh 41034).
+ */
+export async function installedServiceRoot(
+  env: NodeJS.ProcessEnv,
+  ownLocation: string = yrdOwnLocation(),
+): Promise<string | undefined> {
+  const own = ownRepository(ownLocation)
+  if ("none" in own) return undefined
+  const ownGit = gitIn(own.repository, undefined, await resolveGitSelection(own.repository, { env }), { env })
+  const declared = (await ownGit(["config", "--local", "--default=", "--get", "yrd.workdir"])).trim()
+  return declared === "" ? undefined : resolve(own.repository, declared)
+}
+
 /** Local intake and its runner share the installed service's declaration, never caller-selected state. */
 async function resolveServiceWorkdir(
   cwd: string,
@@ -493,10 +509,10 @@ export async function resolveQueueWorkdir(
   value: string | undefined,
   env: NodeJS.ProcessEnv,
   ownLocation?: string,
-): Promise<Readonly<{ workdir: string; resolution: WorkdirResolution }>> {
+): Promise<Readonly<{ workdir: string; resolution: WorkdirResolution; address: QueueAddress }>> {
   const { git, address } = await resolveQueueAddress(cwd, value, env, "queue", true)
   const resolution = await resolveHostWorkdir(cwd, env, git, ownLocation)
-  return { workdir: queueRoot(resolution.root, address), resolution }
+  return { workdir: queueRoot(resolution.root, address), resolution, address }
 }
 
 /** Resolve the one queue selector; only submission retains the author's checkout. */
