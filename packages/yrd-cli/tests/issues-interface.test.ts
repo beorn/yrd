@@ -290,6 +290,26 @@ describe("yrd issues", () => {
         window,
       )
     expect(await ask(before)).toEqual({ status: "applied", declaredAt: target })
+    // hh 41249: a held or ended answer names the declaration that gave it too.
+    for (const [answer, status] of [
+      ["refused", "held"],
+      ["ended", "ended"],
+    ] as const) {
+      writeFileSync(join(root, "issues.yml"), declare({ ...ALL_READS, receipt: windowed(calls, answer) }))
+      git(root, "commit", "--quiet", "-am", `receipt answers ${answer}`)
+      const tip = git(root, "rev-parse", "HEAD")
+      const got = await readIssueEventReceipt(
+        {
+          opId: key,
+          projectRoot: root,
+          cwd: root,
+          env: GIT_ENV,
+          declaration: { repository: root, commit: before, target: tip },
+        },
+        window,
+      )
+      expect(got).toMatchObject({ status, declaredAt: tip })
+    }
     // An event whose own declaration has the verb is answered there, and names no other commit.
     expect(await ask(target)).toEqual({ status: "applied" })
   })

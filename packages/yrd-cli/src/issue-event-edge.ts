@@ -98,11 +98,11 @@ export type IssueEventLaunchInput = Readonly<{
   readonly spawn?: (argv: readonly string[], options: Record<string, unknown>) => unknown
 }>
 
-/** `declaredAt` is the commit whose issues.yml answered, named only when it is not the event's own. */
+/** `declaredAt` is the commit whose issues.yml answered, named on every answer it gave when it is not the event's own. */
 type IssueEventReceipt =
   | Readonly<{ status: "applied" | "absent"; declaredAt?: string }>
-  | Readonly<{ status: "held"; reason: string }>
-  | Readonly<{ status: "ended"; outcome: IssueEventEndedOutcome; reason: string }>
+  | Readonly<{ status: "held"; reason: string; declaredAt?: string }>
+  | Readonly<{ status: "ended"; outcome: IssueEventEndedOutcome; reason: string; declaredAt?: string }>
 
 /** How the provider says a write ended without landing (@cto a375be70). Terminal: never replayed, never asked again. */
 const ISSUE_EVENT_ENDED_OUTCOMES = ["conflict", "withdrawn", "refused"] as const
@@ -162,18 +162,20 @@ export async function readIssueEventReceipt(
   }
   if (!outcome.ok) return held(outcome.message)
   const answered = declaredAt === undefined ? {} : { declaredAt }
+  // From here a declaration did answer, so a hold names it too.
+  const heldAnswer = (reason: string): IssueEventReceipt => ({ ...held(reason), ...answered })
   const result = outcome.envelope.result
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
-    return held("expected one receipt object")
+    return heldAnswer("expected one receipt object")
   }
   const { status, key, at, asOf, reason, outcome: ended } = result as Record<string, unknown>
-  if (key !== input.opId) return held("provider receipt did not match the original event key")
+  if (key !== input.opId) return heldAnswer("provider receipt did not match the original event key")
   if (status === "refused" && typeof reason === "string" && reason.trim() !== "") {
-    return held(`provider refused the receipt: ${reason.slice(0, 300)}`)
+    return heldAnswer(`provider refused the receipt: ${reason.slice(0, 300)}`)
   }
   const endedAs = ISSUE_EVENT_ENDED_OUTCOMES.find((name) => name === ended)
   if (status === "ended" && endedAs !== undefined && typeof reason === "string" && reason.trim() !== "") {
-    return { status: "ended", outcome: endedAs, reason: reason.slice(0, 300) }
+    return { status: "ended", outcome: endedAs, reason: reason.slice(0, 300), ...answered }
   }
   if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status, ...answered }
   const provenThrough = receiptTime(asOf)
@@ -185,7 +187,9 @@ export async function readIssueEventReceipt(
   ) {
     return { status, ...answered }
   }
-  return held(`provider did not establish an applied receipt, or an absence through ${window.through.toISOString()}`)
+  return heldAnswer(
+    `provider did not establish an applied receipt, or an absence through ${window.through.toISOString()}`,
+  )
 }
 
 function receiptTime(value: unknown): number {
@@ -247,21 +251,21 @@ export async function recoverIssueEvent(
     )
   }
   const receipt = await readIssueEventReceipt(input, window, signal)
+  const answered = receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
   if (receipt.status === "ended") {
     // Terminal, and nobody's to retry: no cure is named for it, so the queue's health says a person must settle it.
     return {
       status: "failed",
+      ...answered,
       diagnostic:
         `${input.opId}: the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} ` +
-        `at the provider and never landed; it is not replayed and not asked again: ${receipt.reason}; evidence ${log}`,
+        `at the provider and never landed; it is never replayed; a restart within 24 h reports it again: ${receipt.reason}; evidence ${log}`,
     }
   }
-  const answered =
-    receipt.status === "held" || receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
   if (receipt.status === "applied") return { status: "fulfilled", ...answered }
   if (receipt.status === "held") {
     const evidence = writer === null ? `${custody}; evidence ${log}` : `evidence ${log}`
-    return { status: "unavailable", diagnostic: `${receipt.reason}; ${evidence}` }
+    return { status: "unavailable", ...answered, diagnostic: `${receipt.reason}; ${evidence}` }
   }
   if (writer === null) return held(custody)
   if (signal?.aborted) return held("startup stopped before redispatch")
