@@ -7112,6 +7112,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     mkdirSync(nested)
     await git(["config", "yrd.workdir", join(dirname(repo), "state")])
     vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
+    // watch reads the queue-owned store (hh #40878); fill it as the service tick would. list/show pass --fresh.
+    await fillStatusStore(repo, "release/1.x", "origin", "release/1.x")
     for (const selector of ["release/1.x", `${join(dirname(repo), "remote.git")}#release/1.x`]) {
       for (const command of [
         ["queue", "list", "topic"],

@@ -154,6 +154,8 @@ describe("yrd queue stats through the process entry", () => {
     await dated(["commit", "--quiet", "-m", "old pushed-only branch"])
     await git(["push", "--quiet", "origin", "task/old-pushed-only"])
     await git(["checkout", "--quiet", "main"])
+    // Stats reads the queue-owned store (hh #40878); the tick would carry this push into it.
+    await fillStatusStore(work)
 
     const recent = await yrd(work, "queue", "stats", "--json")
     expect(recent.exitCode, recent.report).toBe(0)
