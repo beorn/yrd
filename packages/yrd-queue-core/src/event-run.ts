@@ -2127,7 +2127,8 @@ export async function eventQueueRun(
       } else if (decision.kind === "wait") {
         log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
       } else if (decision.kind === "settle") {
-        let settled: string | undefined
+        // A string is the settled file; undefined, another hand got there first; null, the settle failed (warned above).
+        let settled: string | undefined | null
         try {
           settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
         } catch (error) {
@@ -2140,9 +2141,9 @@ export async function eventQueueRun(
             error: messageOf(error),
             next: "the next round decides again; `yrd queue mark` shows what stands",
           })
-          settled = undefined
+          settled = null
         }
-        if (settled !== undefined) log.write({
+        if (typeof settled === "string") log.write({
           kind: "observation",
           subject: "fixes-main-settled",
           ...said,
@@ -2150,7 +2151,9 @@ export async function eventQueueRun(
           detail: decision.detail,
           file: settled,
         })
-        else log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled, replaced or could not settle the mark first" })
+        else if (settled === undefined) {
+          log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled or replaced the mark first" })
+        }
       }
     }
   }

@@ -90,9 +90,11 @@ function validMark(value: unknown, file: string): FixesMainMark {
     !FULL_HEAD.test(record.head) ||
     typeof record.cures !== "string" ||
     typeof record.by !== "string" ||
-    typeof record.at !== "string"
+    // An unparseable time would make the expiry NaN and the mark stand forever, unsaid (@cto 6951057c).
+    typeof record.at !== "string" ||
+    Number.isNaN(Date.parse(record.at))
   ) {
-    throw new Error(`fixes-main mark ${file} is not a mark this Yrd reads; settle or remove it by hand after reading it`)
+    throw new Error(`fixes-main mark ${file} is not a mark this Yrd reads; \`yrd queue mark --clear\` moves it aside`)
   }
   return record as FixesMainMark
 }
