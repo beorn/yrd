@@ -1182,6 +1182,23 @@ export async function eventQueueRun(
       })
     }
   }
+  /**
+   * Merged notices a train holds until its last member has published (queue-30s phase 0(b), @cto 8dd826e6). A
+   * notice takes 50 to 70 s, and sent inside the loop it stood between one member's publish and the next. Undefined
+   * outside a train: the notice follows its own merge at once. A round that dies holding some leaves them owed on
+   * their chains, and the next round's start sweep sends them.
+   */
+  let heldMergedNotices: { branch: string; head: string; ending: string; freshNotice?: boolean }[] | undefined
+  const tellMerged = (notice: { branch: string; head: string; ending: string; freshNotice?: boolean }): Promise<void> =>
+    timedStep(log, { branch: notice.branch, head: notice.head, name: "notify", phase: "merge" }, () =>
+      tell(notice.branch, "merged", notice.ending, undefined, notice.freshNotice),
+    )
+  /** Send what the train held, in merge order. */
+  const sendHeldMergedNotices = async (): Promise<void> => {
+    const held = heldMergedNotices ?? []
+    heldMergedNotices = undefined
+    for (const notice of held) await tellMerged(notice)
+  }
   const finishPublishedMerge = async ({
     branch: mergedBranch,
     head,
@@ -1203,9 +1220,6 @@ export async function eventQueueRun(
   }>): Promise<void> => {
     const change = { branch: mergedBranch, head }
     const ref = changesRef(queue, mergedBranch)
-    await timedStep(log, { ...change, name: "notify", phase: "merge" }, () =>
-      tell(mergedBranch, "merged", ending, undefined, freshNotice),
-    )
     if (clearTransientHold === true) {
       log.write({
         kind: "observation",
@@ -1220,6 +1234,10 @@ export async function eventQueueRun(
     log.write({ kind: "merge", ...change, commit: candidate, ref, marker, ...detail })
     log.write({ kind: "change", ...change, decision: "merged", ...detail })
     await deleteMergedBranch(mergedBranch, head)
+    // The merge's own record and its branch come first; the notice is never on the way to them.
+    const notice = { ...change, ending, ...(freshNotice === undefined ? {} : { freshNotice }) }
+    if (heldMergedNotices === undefined) await tellMerged(notice)
+    else heldMergedNotices.push(notice)
   }
   /**
    * The `opened` event directly above `expected` on this change's chain, when a new submission is what moved it;
@@ -4173,6 +4191,7 @@ export async function eventQueueRun(
         }
       }
       publishQueueTip = landed.queueTip
+      heldMergedNotices = []
       for (const [index, member] of members.entries()) {
         const ending = landed.events[index]
         if (ending === undefined) throw new Error(`${member.branch}: batch publication omitted its merge event`)
@@ -4181,6 +4200,7 @@ export async function eventQueueRun(
         await finishPublishedMerge({ branch, head, candidate, marker, ending, freshNotice: true })
         observedMerged.push(branch)
       }
+      await sendHeldMergedNotices()
       return result(0, observedMerged, failed, [], [], undefined, last.candidate)
     }
   }
@@ -4218,6 +4238,7 @@ export async function eventQueueRun(
   }
 
   let landedTarget = target
+  heldMergedNotices = []
   for (const [index, judged] of passing.entries()) {
     const { branch } = judged.selectedChange
     const published = await land(judged)
@@ -4234,6 +4255,7 @@ export async function eventQueueRun(
     )
     break
   }
+  await sendHeldMergedNotices()
   await pendingStop.write?.()
   const outcome = result(
     terminal?.exitCode ?? (failed.length > 0 ? 1 : 0),
