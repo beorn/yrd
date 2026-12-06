@@ -149,6 +149,52 @@ describe("the after-round conflict check runs safely beside the service (@dev/5 
     expect(most).toBe(1)
   })
 
+  /** @failure A superseded writer that threw, or a pass that rejected, escaped the line or dropped the pass behind it. */
+  it("keeps running passes when a superseded writer throws or a pass rejects, and says each on stderr", async () => {
+    const line = conflictPassLine()
+    const ran: string[] = []
+    const gate = deferred()
+    const said: string[] = []
+    const write = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string) => {
+      said.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      line.start(
+        async () => {
+          await gate.promise
+          ran.push("a")
+          throw new Error("pass a broke")
+        },
+        () => undefined,
+      )
+      line.start(
+        async () => {
+          ran.push("b")
+        },
+        () => {
+          throw new Error("the journal refused superseded")
+        },
+      )
+      expect(() =>
+        line.start(
+          async () => {
+            ran.push("c")
+          },
+          () => undefined,
+        ),
+      ).not.toThrow()
+      gate.resolve()
+      await expect(line.drained()).resolves.toBeUndefined()
+    } finally {
+      process.stderr.write = write
+    }
+    expect(ran).toEqual(["a", "c"])
+    expect(said.join("")).toContain("could not be recorded: the journal refused superseded")
+    expect(said.join("")).toContain("failed outside its own journal: pass a broke")
+  })
+
   /** @failure A torn told-file threw on every later pass, so the check and its cleanup never ran again. */
   it("counts an unreadable told-file as not told, naming it with its reason", () => {
     const workdir = mkdtempSync(join(tmpdir(), "yrd-conflict-told-"))
