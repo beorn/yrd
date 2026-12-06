@@ -989,8 +989,13 @@ export async function bindBranchToIssue(
   return { issue: boundKey, head: bound, previousHead: head, wrote: true, wouldWrite: false, bindingCommit: bound }
 }
 
-/** The key in a branch's stack that names the requested issue; an exact match wins, then the sameness judge. */
-async function requestedBindingKey(
+/**
+ * The key in a branch's stack that names the requested issue; an exact match wins, then the sameness judge.
+ * A requested key the stack does not carry refuses by name (#41303): the stack is what the branch is bound to, so
+ * silently binding to its first key would write a different issue than the caller asked for. Exported @testonly so the
+ * guard can be driven with a judge that cannot reach it through issuesOf.
+ */
+export async function requestedBindingKey(
   issues: readonly string[],
   requested: string,
   sameIssue: SameIssue,
@@ -999,7 +1004,8 @@ async function requestedBindingKey(
     if (key === requested) return key
     if ((await sameIssue(key, requested))?.same === true) return key
   }
-  return issues[0] ?? requested
+  if (issues.length === 0) return requested
+  throw new Error(`requested issue ${requested} is not in the branch's stack [${issues.join(", ")}]`)
 }
 
 /**
