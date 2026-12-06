@@ -20,6 +20,13 @@ import { runIssuesVerb } from "./issues/run.ts"
 
 /** The bound the detached child hands its provider: generous, because the submit never waits for it. */
 export const ISSUE_EVENT_EDGE_TIMEOUT_MS = 60_000
+/**
+ * hh 41249 (@cto 0837277b): what one post-merge pass may spend on recovery reads. A slow provider (40 to 60 s a read
+ * was measured) would otherwise hold the live closes of that pass behind every retained event.
+ */
+export const ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS = 120_000
+/** The held diagnostic of an event the pass budget left unasked; the next pass continues with it. */
+export const ISSUE_EVENT_RECOVERY_BUDGET_SPENT = "recovery budget spent: "
 export const ISSUE_EVENT_WRITER_ENV = "YRD_ISSUE_EVENT_WRITER"
 
 /** The change transitions this edge writes. Both replay under a key named after the head they were observed at. */
@@ -104,7 +111,7 @@ type IssueEventReceipt =
   | Readonly<{ status: "held"; reason: string; declaredAt?: string }>
   | Readonly<{ status: "ended"; outcome: IssueEventEndedOutcome; reason: string; declaredAt?: string }>
 
-/** How the provider says a write ended without landing (@cto a375be70). Terminal: never replayed, never asked again. */
+/** How the provider says a write ended without landing (@cto a375be70). Terminal: never replayed. */
 const ISSUE_EVENT_ENDED_OUTCOMES = ["conflict", "withdrawn", "refused"] as const
 type IssueEventEndedOutcome = (typeof ISSUE_EVENT_ENDED_OUTCOMES)[number]
 
@@ -116,8 +123,8 @@ export const issueEventReceiptWindow = (
   budgetMs: number = ISSUE_EVENT_EDGE_TIMEOUT_MS,
 ): IssueEventReceiptWindow => ({ since, through: new Date(since.getTime() + budgetMs) })
 
-/** What a test replaces in {@link recoverIssueEvent}: the write's attempt budget and the clock. */
-export type IssueEventRecoveryClock = Readonly<{ budgetMs?: number; now?: () => number }>
+/** What a test replaces in recovery: the write's attempt budget, the clock, and one pass's budget for reads. */
+export type IssueEventRecoveryClock = Readonly<{ budgetMs?: number; now?: () => number; passBudgetMs?: number }>
 
 /**
  * Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay.
@@ -130,6 +137,7 @@ export async function readIssueEventReceipt(
   input: Pick<IssueEventLaunchInput, "opId" | "projectRoot" | "declaration" | "cwd" | "env">,
   window: IssueEventReceiptWindow,
   signal?: AbortSignal,
+  timeoutMs: number = ISSUE_EVENT_EDGE_TIMEOUT_MS,
 ): Promise<IssueEventReceipt> {
   const held = (reason: string): IssueEventReceipt => ({ status: "held", reason: `${input.opId}: ${reason}` })
   const ask = (declaration: IssueEventLaunchInput["declaration"]) =>
@@ -146,7 +154,7 @@ export async function readIssueEventReceipt(
             declarationCommit: declaration.commit,
             targetCommit: declaration.target,
           }),
-      timeoutMs: ISSUE_EVENT_EDGE_TIMEOUT_MS,
+      timeoutMs,
       signal,
     })
   let outcome = await ask(input.declaration)
@@ -160,7 +168,14 @@ export async function readIssueEventReceipt(
     outcome = await ask({ ...input.declaration, commit: input.declaration.target })
     declaredAt = input.declaration.target
   }
-  if (!outcome.ok) return held(outcome.message)
+  if (!outcome.ok) {
+    // Named, so health groups it under its own cause and cure instead of the runner's kill text (hh 41249).
+    return held(
+      outcome.code === ISSUES_CODES.providerTimedOut
+        ? `receipt read timed out after ${timeoutMs / 1000} s (km slow); the next pass asks again: ${outcome.message}`
+        : outcome.message,
+    )
+  }
   const answered = declaredAt === undefined ? {} : { declaredAt }
   // From here a declaration did answer, so a hold names it too.
   const heldAnswer = (reason: string): IssueEventReceipt => ({ ...held(reason), ...answered })

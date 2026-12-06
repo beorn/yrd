@@ -39,6 +39,8 @@ import {
   issueEventSource,
   launchIssueEvent,
   recoverIssueEvent,
+  ISSUE_EVENT_RECOVERY_BUDGET_SPENT,
+  ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS,
   submittedIssueEvent,
   type IssueEventLaunch,
   type IssueEventLaunchInput,
@@ -1177,12 +1179,27 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
     cause: "the event's write could still be inside its attempt window",
     cure: "none needed: the next recovery asks once the window has ended",
   },
+  // hh 41249 (@cto 0837277b): a slow provider is not a fault of the event either; both are asked again next pass.
+  {
+    match: /receipt read timed out after /u,
+    cause: "receipt read timed out after 60 s (km slow)",
+    cure: "none needed: the next pass asks again; hh 41212 owns km's read latency",
+  },
+  {
+    match: /recovery budget spent: /u,
+    cause: "recovery budget spent; the next pass continues",
+    cure: "none needed: a pass spends at most its budget on receipt reads, and the next pass continues oldest first",
+  },
   {
     match: /provider refused the receipt: /u,
     cause: "the issues provider could not yet prove the event applied or absent",
     cure: "none needed: the next recovery asks again; each diagnostic names the bound that was not proven",
   },
 ]
+
+/** The held causes a later pass of the same service can cure by asking again (hh 41249). */
+const ASKED_AGAIN_NEXT_PASS =
+  /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at /u
 
 /** Group the recovery actions that were held, by cause. Undefined when recovery held nothing. */
 export function heldIssueEvents(
@@ -1278,6 +1295,8 @@ async function recordMergedEvents(
     eventActor?: string
     launchEvent: IssueEventLauncher
     issueEventClock?: IssueEventRecoveryClock
+    /** What earlier passes of this service already settled or asked, so a later pass continues instead of repeating. */
+    recovery?: IssueEventRecoveryProgress
     report: (message: string) => void
     stop?: AbortSignal
   }>,
@@ -1359,6 +1378,16 @@ async function recordMergedEvents(
   }
   const submittedConflicts = conflictingSubmittedHeads(retained)
   let recorded = 0
+  // hh 41249: recoveries are collected here and run after the walk, under one budget, least-asked and oldest first.
+  const recoveries: Array<
+    Readonly<{
+      key: string
+      at: number
+      branch: string
+      merged: boolean
+      run: () => Promise<(Record<string, unknown> & { status: string; diagnostic?: string }) | undefined>
+    }>
+  > = []
   for (const branch of new Set([...retained.keys(), ...liveBranches])) {
     if (input.stop?.aborted) break
     const retainedSegments = retained.get(branch)
@@ -1380,8 +1409,14 @@ async function recordMergedEvents(
     for (const segment of segments) {
       if (input.stop?.aborted) break
       if (startup !== undefined && retainedOpenings.has(segment.opened)) {
-        const action = await recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts)
-        if (action !== undefined) record(action, action.status === "fulfilled" ? undefined : action.diagnostic)
+        const opening = segment.events.find((event) => event.id === segment.opened)
+        recoveries.push({
+          key: `submitted:${branch}:${segment.opened}`,
+          at: Date.parse((opening === undefined ? undefined : trailer(opening, "Time")) ?? "") || 0,
+          branch,
+          merged: false,
+          run: () => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts),
+        })
       }
       if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
       const mergedEvent = segment.events.findLast((event) => event.type === "merged")
@@ -1466,13 +1501,18 @@ async function recordMergedEvents(
         fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
       }
       if (recovering) {
-        const outcome = await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, input.issueEventClock)
-        if (outcome.status === "fulfilled") {
-          recorded++
-          record({ ...identity, issue, recovery: true, ...outcome })
-        } else {
-          record({ ...identity, issue, recovery: true, ...outcome }, outcome.diagnostic)
-        }
+        recoveries.push({
+          key: `merged:${providerId}`,
+          at: observedAt.getTime(),
+          branch,
+          merged: true,
+          run: async () => ({
+            ...identity,
+            issue,
+            recovery: true,
+            ...(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, input.issueEventClock)),
+          }),
+        })
         continue
       }
       const launched = input.launchEvent(event)
@@ -1484,6 +1524,33 @@ async function recordMergedEvents(
       }
     }
   }
+  const progress = input.recovery ?? { settled: new Set<string>(), asked: new Map<string, number>() }
+  const asked = (key: string): number => progress.asked.get(key) ?? 0
+  const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
+  let spentMs = 0
+  for (const item of recoveries
+    .filter(({ key }) => !progress.settled.has(key))
+    .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)) {
+    if (input.stop?.aborted) break
+    if (spentMs >= passBudgetMs) {
+      const diagnostic = `${ISSUE_EVENT_RECOVERY_BUDGET_SPENT}${Math.round(passBudgetMs / 1000)} s of receipt reads in this pass; the next pass continues`
+      record({ ...branchLevel, branch: item.branch, providerId: item.key, recovery: true, diagnostic }, diagnostic)
+      continue
+    }
+    const started = Date.now()
+    const action = await item.run()
+    spentMs += Date.now() - started
+    progress.asked.set(item.key, asked(item.key) + 1)
+    // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
+    if (action?.status !== "unavailable") progress.settled.add(item.key)
+    if (action === undefined) continue
+    if (action.status === "fulfilled") {
+      if (item.merged) recorded++
+      record(action)
+    } else {
+      record(action, action.diagnostic)
+    }
+  }
   if (unrecorded.length > 0) {
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
@@ -1491,6 +1558,9 @@ async function recordMergedEvents(
   if (held !== undefined) input.report(heldIssueEventsLine(held))
   return outcomes
 }
+
+/** One service's recovery progress across its post-merge passes (hh 41249). A restart starts it again. */
+export type IssueEventRecoveryProgress = { settled: Set<string>; asked: Map<string, number> }
 
 /** What a retained segment must show to be compared: its head and its events' types and properties. */
 type RetainedOpening = Readonly<{
@@ -1703,6 +1773,10 @@ export function createPostMerge<C extends Context>(
    * skipping an earlier delivery of a branch merged again (@dev/4).
    */
   const baseOf = new Map<string, string | undefined>()
+  const recoveryProgress: IssueEventRecoveryProgress = { settled: new Set(), asked: new Map() }
+  /** The startup recovery still owed: set while a pass held any retained event, cleared by the pass that holds none. */
+  let recoveryOpen: C["startupEvents"]
+  let recoveryContinues = false
   let active: Promise<void> | undefined
   let cleanupPending: C | undefined
   let cleanupActive: Promise<void> | undefined
@@ -1814,25 +1888,37 @@ export function createPostMerge<C extends Context>(
     }
     try {
       const eventActor = actorOf(context)
-      const actions = await recordMergedEvents({
-        branches,
-        startupEvents: context.startupEvents,
-        queue: queueBranch,
-        store,
-        git,
-        remote,
-        target: context.target,
-        bases,
-        ...(context.projectRoot === undefined ? {} : { projectRoot: context.projectRoot }),
-        cwd: options.cwd,
-        workdir: options.workdir,
-        env: options.env,
-        ...(eventActor === undefined ? {} : { eventActor }),
-        launchEvent: options.launchEvent ?? launchIssueEvent,
-        ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
-        report: options.report,
-        stop: options.stop,
-      })
+      const record = (
+        live: readonly string[],
+        startupEvents: C["startupEvents"],
+      ): ReturnType<typeof recordMergedEvents> =>
+        recordMergedEvents({
+          branches: live,
+          startupEvents,
+          queue: queueBranch,
+          store,
+          git,
+          remote,
+          target: context.target,
+          bases,
+          ...(context.projectRoot === undefined ? {} : { projectRoot: context.projectRoot }),
+          cwd: options.cwd,
+          workdir: options.workdir,
+          env: options.env,
+          ...(eventActor === undefined ? {} : { eventActor }),
+          launchEvent: options.launchEvent ?? launchIssueEvent,
+          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
+          recovery: recoveryProgress,
+          report: options.report,
+          stop: options.stop,
+        })
+      // hh 41249: a recovery reopened on a round's pass runs after that round's own events, so a live event never
+      // waits for the retained history to be read. The startup pass itself keeps its one combined walk.
+      const reopened =
+        branches.length > 0 && context.startupEvents !== undefined && context.startupEvents === recoveryOpen
+      const actions = reopened
+        ? [...(await record(branches, undefined)), ...(await record([], context.startupEvents))]
+        : await record(branches, context.startupEvents)
       return {
         actions,
         failed: actions.some(
@@ -1872,7 +1958,20 @@ export function createPostMerge<C extends Context>(
       const events = await mergedEvents(context, bases)
       issueActions = events.actions
       eventsFailed = events.failed
-      if (context.startupEvents !== undefined) options.held?.(heldIssueEvents(events.actions))
+      if (context.startupEvents !== undefined) {
+        options.held?.(heldIssueEvents(events.actions))
+        // hh 41249: recovery stays open while an event is held for a cause the next pass can cure, so every later
+        // pass asks again; it continues on its own only while the pass budget left events unasked. A cause no pass
+        // cures (an undeclared verb, a conflicting request) waits for the next startup, and costs later passes nothing.
+        const heldRows = events.actions.filter(
+          ({ recovery, status, diagnostic }) =>
+            recovery === true && status === "unavailable" && ASKED_AGAIN_NEXT_PASS.test(String(diagnostic)),
+        )
+        recoveryOpen = heldRows.length > 0 ? context.startupEvents : undefined
+        recoveryContinues = heldRows.some(({ diagnostic }) =>
+          String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT),
+        )
+      }
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
         events.failed &&
@@ -2027,11 +2126,25 @@ export function createPostMerge<C extends Context>(
       )
     }
   }
+  const waiting = (): typeof pending => pending
   const pump = async (): Promise<void> => {
     while (pending !== undefined && !options.stop?.aborted) {
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
+      if (recoveryOpen === undefined || options.stop?.aborted) continue
+      // A nudge during the attempt may have queued a round; the compiler cannot see that write through the await.
+      const queued = waiting()
+      if (queued !== undefined) {
+        const context = { ...queued.context, startupEvents: queued.context.startupEvents ?? recoveryOpen }
+        pending = { ...queued, context }
+      } else if (recoveryContinues) {
+        // No round is waiting: one more pass, for recovery alone, on the bases this pass already proved.
+        pending = {
+          context: { ...next.context, merged: [], staleCloses: [], startupEvents: recoveryOpen },
+          bases: next.bases,
+        }
+      }
     }
     if (options.stop?.aborted) dropPending()
   }
@@ -2066,8 +2179,12 @@ export function createPostMerge<C extends Context>(
       failures.delete(branch)
     }
     foldCarried()
+    const round =
+      recoveryOpen === undefined || context.startupEvents !== undefined
+        ? context
+        : { ...context, startupEvents: recoveryOpen }
     // Coalescing keeps the newest round's context; its bases keep every round's, so no delivery is skipped (#31194).
-    pending = { context: coalesce(pending?.context, context), bases: [...(pending?.bases ?? []), context.base] }
+    pending = { context: coalesce(pending?.context, round), bases: [...(pending?.bases ?? []), context.base] }
     if (active !== undefined) return
     start()
   }

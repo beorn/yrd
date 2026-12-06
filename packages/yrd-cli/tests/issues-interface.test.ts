@@ -271,6 +271,37 @@ describe("yrd issues", () => {
   })
 
   /**
+   * @failure A receipt read the runner killed at its bound is held under the runner's kill text, which matches no cause, so health shows a held event with no cure named (hh 41249: km reads took 40 to 60 s).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("names a receipt read that timed out as its own held cause, asked again next pass", async () => {
+    const key = `yrd-merged-${"f".repeat(40)}`
+    const root = project({ "issues.yml": declare({ receipt: ["sh", "-c", "sleep 20", "receipt", "<key>"] }) })
+    const window = issueEventReceiptWindow(new Date(Date.now() - 120_000))
+    const got = await readIssueEventReceipt(
+      { opId: key, projectRoot: root, cwd: root, env: GIT_ENV },
+      window,
+      undefined,
+      300,
+    )
+    expect(got).toMatchObject({
+      status: "held",
+      reason: expect.stringContaining("receipt read timed out after 0.3 s (km slow)"),
+    })
+    const held = heldIssueEvents([
+      { recovery: true, status: "unavailable", providerId: key, diagnostic: (got as { reason: string }).reason },
+    ])
+    expect(held?.causes).toEqual([
+      {
+        cause: "receipt read timed out after 60 s (km slow)",
+        count: 1,
+        cure: expect.stringContaining("the next pass asks again"),
+      },
+    ])
+  })
+
+  /**
    * @failure An event retained before the project declared `receipt` can never be confirmed, so every such event stays held forever (hh 41164: 182 on hh-dev).
    * @level l2
    * @consumer Yrd startup issue-event recovery
