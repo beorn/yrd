@@ -114,6 +114,10 @@ export async function findConflicts(
   return { notices, gitlinkOnly, failures }
 }
 
+function reasonOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 function pick(change: WaitingChange): { branch: string; head: string } {
   return { branch: change.branch, head: change.head }
 }
@@ -158,7 +162,8 @@ export function readTold(workdir: string): {
 /**
  * Runs conflict passes one at a time (@dev/5 9efad136 point 1). A pass asked for while one runs waits for it; a newer
  * one replaces a pass still waiting, since the newer main's check covers the older, and `superseded` says so.
- * `drained` resolves once nothing runs or waits.
+ * `drained` resolves once nothing runs or waits. The line never throws into its caller and never rejects (@dev/5
+ * 7dc5d80f): a `superseded` that throws, or a pass that rejects, is said on stderr, and the next pass still runs.
  */
 export function conflictPassLine(): {
   start(pass: () => Promise<void>, superseded: () => void): void
@@ -168,14 +173,24 @@ export function conflictPassLine(): {
   let waiting: { pass: () => Promise<void>; superseded: () => void } | undefined
   return {
     start(pass, superseded) {
-      waiting?.superseded()
+      if (waiting !== undefined) {
+        try {
+          waiting.superseded()
+        } catch (error) {
+          process.stderr.write(`yrd: a superseded conflict check could not be recorded: ${reasonOf(error)}\n`)
+        }
+      }
       waiting = { pass, superseded }
       if (running !== undefined) return
       running = (async () => {
         while (waiting !== undefined) {
           const now = waiting
           waiting = undefined
-          await now.pass()
+          try {
+            await now.pass()
+          } catch (error) {
+            process.stderr.write(`yrd: a conflict check failed outside its own journal: ${reasonOf(error)}\n`)
+          }
         }
       })().finally(() => {
         running = undefined
