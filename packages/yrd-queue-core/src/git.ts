@@ -1549,13 +1549,34 @@ export async function readCompleteGitSuperDiff(git: Git, from: string, to: strin
   ) {
     throw new Error("git-super diff returned incomplete replay comparison")
   }
-  if (difference.notCompared.length > 0) {
-    throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
+  // One component the comparison could not read is one difference nobody proved, so it still refuses - except
+  // for a component this diff itself REMOVED (git-super reports old 160000 to new 000000 as reason "removed").
+  // There is nothing left to read there, and refusing made every submodule removal unlandable (#41039: the
+  // 40993 terminfo subtree could not pass @gate/yrd-cto-verdict). A removal is a change TO that path, never an
+  // absence of one, so the path joins the returned set twice: itself, and with a trailing slash for the globs
+  // that address a component's contents (`vendor/x/**` matches `vendor/x/`, not `vendor/x` - measured).
+  const removedPaths: string[] = []
+  for (const entry of difference.notCompared as readonly unknown[]) {
+    const path =
+      typeof entry === "object" && entry !== null && "path" in entry && typeof entry.path === "string"
+        ? entry.path
+        : undefined
+    const reason =
+      typeof entry === "object" && entry !== null && "reason" in entry && typeof entry.reason === "string"
+        ? entry.reason
+        : undefined
+    if (reason !== "removed" || path === undefined) {
+      throw new Error(`replay comparison left an unread component: ${JSON.stringify(entry)}`)
+    }
+    removedPaths.push(path, `${path}/`)
   }
   if (!("consultedRepositories" in difference) || !Array.isArray(difference.consultedRepositories)) {
     throw new Error("git-super diff returned no compared repository inventory")
   }
-  return { paths: difference.paths as string[], consultedRepositories: difference.consultedRepositories as unknown[] }
+  return {
+    paths: [...new Set([...(difference.paths as string[]), ...removedPaths])],
+    consultedRepositories: difference.consultedRepositories as unknown[],
+  }
 }
 
 /** The existing recursive diff supplies both incoming pins and the final content comparison. */

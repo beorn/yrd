@@ -3,6 +3,8 @@
  *           or a one-way-door path (migrations, queue/daemon source, hooks, guards, settings) rides a batch
  *           or merges without the verdict its target declared. docs/config.md states both halves; nothing
  *           pinned them, and `publication-review-paths` and the batch singleton list are different reads.
+ *           A removed component (git-super reason "removed") refused the whole comparison, so no submodule
+ *           removal could pass protected review (#41039); it is compared-to-absent and stays in the path set.
  * @level    l1 (stubbed git, real classification)
  * @consumer queue operator, @cto review seam, every reversible and every one-way-door change
  * @testonly none
@@ -10,6 +12,7 @@
 
 import { describe, expect, it } from "vitest"
 import type { Git } from "../src/git.ts"
+import { readCompleteGitSuperDiff } from "../src/git.ts"
 import { reviewPublication, singletonPublicationPath } from "../src/publication-review.ts"
 
 const BASE = "1111111111111111111111111111111111111111"
@@ -78,6 +81,68 @@ describe("singletonPublicationPath", () => {
     }
     await expect(singletonPublicationPath(git, [], change())).rejects.toThrow(/no readable merge base/u)
   })
+})
+
+/** A git that answers the same two reads with a component inventory that names what it could not compare. */
+function removalGit(paths: readonly string[], notCompared: readonly unknown[]): Git {
+  return async (args) => {
+    if (args[0] === "merge-base") return `${BASE}\n`
+    if (args.includes("super")) return JSON.stringify({ paths, notCompared, consultedRepositories: [{ path: "." }] })
+    throw new Error(`unexpected git invocation: ${args.join(" ")}`)
+  }
+}
+
+const removed = { path: "vendor/terminfo.dev", reason: "removed", message: "component removed, not compared" }
+
+describe("a component the diff removed (#41039)", () => {
+  it("is compared-to-absent: its path is returned instead of refusing the whole comparison", async () => {
+    const diff = await readCompleteGitSuperDiff(removalGit(["tools/gone.ts"], [removed]), TARGET, CANDIDATE)
+    expect(diff.paths).toContain("tools/gone.ts")
+    // The removal is a change TO the path, in both spellings, so a glob for the submodule and one for its
+    // contents each see it (Bun.Glob: "vendor/x" does not match "vendor/x/**", and that does not match "vendor/x").
+    expect(diff.paths).toContain("vendor/terminfo.dev")
+    expect(diff.paths).toContain("vendor/terminfo.dev/")
+  })
+
+  it("still requires review when a publication-review glob names the removed submodule", async () => {
+    const verdict = await reviewPublication(
+      removalGit([], [removed]),
+      { publicationReviewPaths: ["vendor/terminfo.dev"] },
+      change(),
+    )
+    expect(verdict).toEqual({
+      kind: "refuse",
+      reason: expect.stringMatching(/^vendor\/terminfo\.dev requires an exact-head CTO GO/u),
+    })
+  })
+
+  it("still requires review when the glob names the removed submodule's contents", async () => {
+    const verdict = await reviewPublication(
+      removalGit([], [removed]),
+      { publicationReviewPaths: ["vendor/terminfo.dev/**"] },
+      change(),
+    )
+    expect(verdict).toEqual({
+      kind: "refuse",
+      reason: expect.stringMatching(/^vendor\/terminfo\.dev\/ requires an exact-head CTO GO/u),
+    })
+  })
+
+  it("stays out of review when nothing declared covers the removal", async () => {
+    expect(
+      await reviewPublication(removalGit([], [removed]), { publicationReviewPaths: ["docs/locked.md"] }, change()),
+    ).toBeUndefined()
+  })
+
+  it.each([["absent"], ["excluded"], ["unreadable"], ["inconsistent"]])(
+    "still refuses an unread component whose reason is %s",
+    async (reason) => {
+      const entry = { path: "vendor/dependency", reason, message: `component ${reason}, not compared` }
+      await expect(readCompleteGitSuperDiff(removalGit([], [entry]), TARGET, CANDIDATE)).rejects.toThrow(
+        new RegExp(`replay comparison left an unread component: .*"${reason}"`, "u"),
+      )
+    },
+  )
 })
 
 describe("reviewPublication", () => {
