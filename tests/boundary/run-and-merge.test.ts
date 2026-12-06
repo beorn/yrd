@@ -33,6 +33,7 @@ import {
   refreshTarget,
   refs,
   removeTemporaryRoots,
+  settledRequest,
   temporaryLog,
   submitCommitWriting,
   submitOneCommit,
@@ -347,10 +348,13 @@ esac`,
 
   /**
    * "the target plus its head in a worktree (a conflict is a fail, the
-   * submitter's)". Exit 1, not 2: nothing about the queue is broken, and the
-   * author's refs stand so they can rebase.
+   * submitter's)". Since local intake (468ffe134) the round admits the request
+   * against the target it reads, so a conflict is refused at admission: the
+   * round exits 0, because nothing about the queue is broken, and it records the
+   * submitter's refusal in the settled request. The author's refs stand so they
+   * can rebase.
    */
-  it("a change that conflicts with the target ends failed, and the queue is not the one at fault", async () => {
+  it("a change that conflicts with the target is refused, and the queue is not the one at fault", async () => {
     const log = await temporaryLog("conflict")
     const { repo, origin } = await boundaryRepositoryWith(passing(log))
     const change = await submitCommitWriting(repo, "conflict", { "shared.txt": "from the change\n" })
@@ -360,12 +364,17 @@ esac`,
 
     const run = await queueRunOnce(repo)
 
-    expect(run.exitCode, run.report).toBe(1)
+    expect(run.exitCode, run.report).toBe(0)
     expect(await targetTip(repo), run.report).toBe(before)
     expect(await mergedIntoTarget(repo, change.headSha), run.report).toBe(false)
+    expect(await settledRequest(run, change.id), run.report).toMatchObject({
+      intent: "submit",
+      branch: change.branch,
+      head: change.headSha,
+      outcome: { kind: "refused", reason: expect.stringMatching(/merge-conflict[\s\S]*"shared\.txt"/u) },
+    })
     // The author's refs stand: every ref name is still there and the branch
-    // still points at the head. The change's own ref moved forward by one
-    // failed record, which is the record of the refusal, not a loss.
+    // still points at the head.
     const after = await refs(repo)
     const names = (lines: readonly string[]): readonly string[] => lines.map((line) => line.split(" ")[1] ?? "")
     for (const name of names(refsBefore)) expect(names(after), run.report).toContain(name)

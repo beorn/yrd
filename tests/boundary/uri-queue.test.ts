@@ -17,10 +17,45 @@ import { birthEventQueue } from "../../packages/yrd-cli/tests/support/event-queu
 import { resolveGitSelection } from "../../packages/yrd-queue-core/src/git.ts"
 import { testGitIn as gitIn } from "../support/test-git-in.ts"
 import { publishMovedGitlinks } from "../../packages/yrd-queue-core/src/submit.ts"
+import { runYrdProcess } from "../../packages/yrd-cli/src/cli.ts"
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..")
 const roots: string[] = []
 const gitSuperBin = resolve(Bun.resolveSync("git-super", import.meta.dirname), "../../bin")
+
+/**
+ * An author-side Yrd call, in process, with the author as the service Yrd ships from (hh 41009, @cto 1ec38cb8). A
+ * subprocess names its service from its own install, which is never this row's throwaway repository, so local intake
+ * there rightly refuses the row's workdir. `ownLocation` is the existing in-process seam; the env it needs is set for
+ * the call alone and restored after.
+ */
+async function authorYrd(
+  author: string,
+  cwd: string,
+  env: Readonly<Record<string, string>>,
+  ...args: string[]
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const saved = Object.entries(env).map(([name]) => [name, process.env[name]] as const)
+  Object.assign(process.env, env)
+  let stdout = ""
+  let stderr = ""
+  try {
+    const code = await runYrdProcess([process.execPath, join(REPO_ROOT, "bin/yrd.ts"), ...args], {
+      localBranchProtections: null,
+      cwd,
+      ownLocation: author,
+      color: false,
+      stdout: (text) => void (stdout += text),
+      stderr: (text) => void (stderr += text),
+    })
+    return { code, stdout, stderr }
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  }
+}
 
 function gitSubcommand(args: readonly string[]): Readonly<{ name: string; tail: readonly string[] }> | undefined {
   const withValue = new Set(["--git-dir", "--work-tree", "--namespace", "--config-env", "-C", "-c"])
@@ -159,23 +194,23 @@ describe("a queue started by address on a host with no checkout", () => {
         .some(({ cwd, args }) => cwd === author && args[0] === "ls-tree"),
     ).toBe(true)
 
-    const submit = Bun.spawn(
-      ["bun", join(REPO_ROOT, "bin/yrd.ts"), "submit", "task/uri", "--queue", "main", "--notify", "@dev/3", "--json"],
-      {
-        cwd: author,
-        stderr: "pipe",
-        stdout: "pipe",
-      },
+    // Since local intake (468ffe134) submit files a request in the author's service; the round below admits it.
+    await git(author, "config", "--local", "yrd.workdir", workdir)
+    const submit = await authorYrd(
+      author,
+      author,
+      { YRD_WORKDIR: workdir },
+      "submit",
+      "task/uri",
+      "--queue",
+      "main",
+      "--submitter",
+      "@dev/3",
+      "--json",
     )
-    const [submitStdout, submitStderr, submitExit] = await Promise.all([
-      new Response(submit.stdout).text(),
-      new Response(submit.stderr).text(),
-      submit.exited,
-    ])
-    expect(submitExit, `${submitStderr}\n${submitStdout}`).toBe(0)
-    expect(await git(remote, "for-each-ref", "--format=%(refname)", "refs/yrd/main/")).toContain(
-      "refs/yrd/main/changes/task/uri",
-    )
+    expect(submit.code, `${submit.stderr}\n${submit.stdout}`).toBe(0)
+    expect(JSON.parse(submit.stdout)).toMatchObject({ requested: true, branch: "task/uri" })
+    expect(await git(remote, "for-each-ref", "--format=%(refname)", "refs/yrd/main/changes/")).toBe("")
 
     const address = `${remote}#main`
     for (const verb of ["pause", "resume"]) {
@@ -214,11 +249,15 @@ describe("a queue started by address on a host with no checkout", () => {
       expect(code, stderr).toBe(0)
       expect(JSON.parse(stdout)).toMatchObject({ kind: verb === "pause" ? "paused" : "resumed" })
     }
-    const proc = Bun.spawn(["bun", join(REPO_ROOT, "bin/yrd.ts"), "queue", "run", "--queue", address, "--json"], {
-      cwd: outside,
-      timeout: 15_000,
-      env: {
-        ...process.env,
+    // The round runs in process from outside any checkout, under the author's service, which its intake must match.
+    const {
+      stdout,
+      stderr,
+      code: exitCode,
+    } = await authorYrd(
+      author,
+      outside,
+      {
         PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
         GIT_CONFIG_GLOBAL: selectionConfig,
         GIT_CONFIG_COUNT: "1",
@@ -227,15 +266,13 @@ describe("a queue started by address on a host with no checkout", () => {
         // The same root through YRD_WORKDIR, which outranks git config and which the test pin sets (hh 38659).
         YRD_WORKDIR: workdir,
       },
-      stderr: "pipe",
-      stdout: "pipe",
-    })
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ])
-
+      "queue",
+      "run",
+      "--queue",
+      address,
+      "--json",
+    )
+    expect(stdout.trim(), `${exitCode}\n${stderr}`).not.toBe("")
     const result = JSON.parse(stdout) as { exitCode: number; merged: string[]; log: string }
     expect(exitCode, `${stderr}\n${stdout}\n${readFileSync(result.log, "utf8")}`).toBe(0)
     const owned = queueDirectory(workdir, parseQueueAddress(address))
@@ -243,33 +280,36 @@ describe("a queue started by address on a host with no checkout", () => {
     const selectedCalls = selected.readCalls()
     expect(selectedCalls.some(({ cwd, args }) => cwd === dirname(owned) && args[0] === "clone")).toBe(true)
     expect(selectedCalls.some(({ cwd, args }) => cwd === owned && args[0] === "remote")).toBe(true)
-    // A bare-store command (`--git-dir`) now runs inside the store so a deleted
-    // caller cwd cannot fail it (gitomic a63a093, hh 37460): author-side bare
-    // calls report `author/.git`, worktree-scoped calls report `author`.
-    const authorStore = (await git(author, "rev-parse", "--absolute-git-dir")).trim()
-    const atAuthor = (cwd: string): boolean => cwd === author || cwd === authorStore
-    // Gitomic places global options before the subcommand. The selected
-    // executable still owns the one atomic, leased author publication.
-    const authorPush = selectedCalls
-      .filter(({ cwd }) => atAuthor(cwd))
-      .map(({ args }) => gitSubcommand(args))
-      .find((call) => call?.name === "push")
-    expect(authorPush, "selected author Git saw no push verb").toBeDefined()
-    expect(authorPush?.tail).toContain("--atomic")
-    // Three leases in one atomic event push: task branch, change chain, and
-    // queue tip. The queue tip fences intake against a racing maintenance event.
-    const leases = authorPush?.tail.filter((arg) => arg.startsWith("--force-with-lease=")) ?? []
-    expect(leases).toHaveLength(3)
-    expect(leases.some((arg) => arg.startsWith("--force-with-lease=refs/yrd/main/queue:"))).toBe(true)
+    // Since local intake (468ffe134) the author never publishes: the queue clone reads the author's head and makes the
+    // one atomic, leased event push itself (@cto 1ec38cb8). A bare-store command (`--git-dir`) runs inside the store
+    // (gitomic a63a093, hh 37460), so clone-side calls report `owned` or `owned/.git`.
+    const ownedStore = (await git(owned, "rev-parse", "--absolute-git-dir")).trim()
+    const atOwned = (cwd: string): boolean => cwd === owned || cwd === ownedStore
+    const head = (await git(author, "rev-parse", "refs/heads/task/uri")).trim()
     expect(
       selectedCalls.some(
         ({ cwd, args }) =>
-          atAuthor(cwd) &&
-          args[0] === "--git-dir" &&
+          atOwned(cwd) &&
           gitSubcommand(args)?.name === "fetch" &&
-          args.some((arg) => arg.includes("refs/heads/main")),
+          args.includes(author) &&
+          args.some((arg) => arg.startsWith(`${head}:`)),
       ),
+      "the queue clone did not read the author's head with selected Git",
     ).toBe(true)
+    // Gitomic places global options before the subcommand. The admission is the push that publishes the task branch.
+    const admission = selectedCalls
+      .filter(({ cwd }) => atOwned(cwd))
+      .map(({ args }) => gitSubcommand(args))
+      .find((call) => call?.name === "push" && call.tail.includes(`${head}:refs/heads/task/uri`))
+    expect(admission, "selected Git saw no admission push from the queue clone").toBeDefined()
+    expect(admission?.tail).toContain("--atomic")
+    // Three leases in one atomic event push: task branch, change chain, and
+    // queue tip. The queue tip fences intake against a racing maintenance event.
+    const leases = admission?.tail.filter((arg) => arg.startsWith("--force-with-lease=")) ?? []
+    expect(leases).toHaveLength(3)
+    expect(leases.some((arg) => arg.startsWith("--force-with-lease=refs/yrd/main/queue:"))).toBe(true)
+    expect(leases.some((arg) => arg.startsWith("--force-with-lease=refs/heads/task/uri:"))).toBe(true)
+    expect(leases.some((arg) => arg.startsWith("--force-with-lease=refs/yrd/main/changes/task/uri:"))).toBe(true)
     expect(result, `${stderr}\n${readFileSync(result.log, "utf8")}`).toMatchObject({
       exitCode: 0,
       merged: ["task/uri"],
@@ -292,31 +332,35 @@ describe("a queue started by address on a host with no checkout", () => {
     const target = await git(remote, "rev-parse", "refs/heads/main")
     expect((await git(remote, "rev-list", "--parents", "-n", "1", target)).split(" ")).toHaveLength(3)
 
-    // An event queue read must use the selected executable for its remote
+    // An event queue read with --fresh (the one read that fetches since 06c39fc06) must use the selected executable for its remote
     // fetch after the target moves.
     await git(author, "checkout", "--quiet", "main")
     await git(author, "pull", "--quiet", "--ff-only", "origin", "main")
-    writeFileSync(join(author, ".yrd.yml"), "{}\n")
+    // A one-change train, so the terminal rows below can leave a change admitted but queued behind a merging lead.
+    writeFileSync(join(author, ".yrd.yml"), "train: 1\n")
     await git(author, "add", ".yrd.yml")
     await git(author, "commit", "--quiet", "-m", "declare event queue")
     await git(author, "push", "--quiet", "origin", "main")
     const beforeEventRead = selected.readCalls().length
-    const listing = Bun.spawn(["bun", join(REPO_ROOT, "bin/yrd.ts"), "queue", "list", "--queue", address, "--json"], {
-      cwd: owned,
-      timeout: 15_000,
-      env: {
-        ...process.env,
-        PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
-        GIT_CONFIG_GLOBAL: selectionConfig,
-        GIT_CONFIG_COUNT: "1",
-        GIT_CONFIG_KEY_0: "yrd.workdir",
-        GIT_CONFIG_VALUE_0: workdir,
-        // The same root through YRD_WORKDIR, which outranks git config and which the test pin sets (hh 38659).
-        YRD_WORKDIR: workdir,
+    const listing = Bun.spawn(
+      ["bun", join(REPO_ROOT, "bin/yrd.ts"), "queue", "list", "--fresh", "--queue", address, "--json"],
+      {
+        cwd: owned,
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
+          GIT_CONFIG_GLOBAL: selectionConfig,
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "yrd.workdir",
+          GIT_CONFIG_VALUE_0: workdir,
+          // The same root through YRD_WORKDIR, which outranks git config and which the test pin sets (hh 38659).
+          YRD_WORKDIR: workdir,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
       },
-      stdout: "pipe",
-      stderr: "pipe",
-    })
+    )
     const [listOut, listErr, listExit] = await Promise.all([
       new Response(listing.stdout).text(),
       new Response(listing.stderr).text(),
@@ -327,60 +371,77 @@ describe("a queue started by address on a host with no checkout", () => {
     expect(
       eventReads.some(
         ({ cwd, args }) =>
-          cwd === owned && gitSubcommand(args)?.name === "fetch" && args.some((arg) => arg.includes("refs/yrd/main/*")),
+          // Gitomic fetches the queue's refs by name from the store (`--git-dir`), no longer one refs/yrd/main/* glob.
+          atOwned(cwd) &&
+          gitSubcommand(args)?.name === "fetch" &&
+          args.some((arg) => arg.startsWith("+refs/yrd/main/queue")),
       ),
       JSON.stringify(eventReads.filter(({ args }) => gitSubcommand(args)?.name === "fetch").map(({ args }) => args)),
     ).toBe(true)
 
     // Both terminal verbs inspect candidate refs after writing their event.
     // Those reads create a second runner from the event store's repository.
+    const authorEnv = {
+      GIT_CONFIG_GLOBAL: selectionConfig,
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "yrd.workdir",
+      GIT_CONFIG_VALUE_0: workdir,
+      // The same root through YRD_WORKDIR, which outranks git config and which the test pin sets (hh 38659).
+      YRD_WORKDIR: workdir,
+    }
     for (const terminal of ["withdraw", "drop"] as const) {
       const branch = `task/${terminal}`
-      await git(author, "checkout", "--quiet", "main")
-      await git(author, "checkout", "--quiet", "-b", branch)
-      writeFileSync(join(author, `${terminal}.txt`), `${terminal}\n`)
-      await git(author, "add", `${terminal}.txt`)
-      await git(author, "commit", "--quiet", "-m", `${terminal} candidate`)
-      for (const command of [
-        ["submit", branch, "--queue", "main", "--notify", "@dev/3", "--json"],
-        [terminal, branch, "--queue", "main", "--notify", "@dev/3", "--json"],
-      ]) {
-        const before = selected.readCalls().length
-        const invoked = Bun.spawn(["bun", join(REPO_ROOT, "bin/yrd.ts"), ...command], {
-          cwd: author,
-          env: {
-            ...process.env,
-            GIT_CONFIG_GLOBAL: selectionConfig,
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: "yrd.workdir",
-            GIT_CONFIG_VALUE_0: workdir,
-            // The same root through YRD_WORKDIR, which outranks git config and which the test pin sets (hh 38659).
-            YRD_WORKDIR: workdir,
-          },
-          stdout: "pipe",
-          stderr: "pipe",
-        })
-        const [out, err, code] = await Promise.all([
-          new Response(invoked.stdout).text(),
-          new Response(invoked.stderr).text(),
-          invoked.exited,
-        ])
-        expect(code, `${command.join(" ")}: ${err}\n${out}`).toBe(0)
-        if (command[0] === terminal) {
-          expect(
-            selected
-              .readCalls()
-              .slice(before)
-              .some(
-                ({ cwd, args }) =>
-                  cwd === owned &&
-                  gitSubcommand(args)?.name === "ls-remote" &&
-                  args.some((arg) => arg.startsWith("refs/yrd/candidates/")),
-              ),
-            `${terminal} did not inspect candidate refs with selected Git`,
-          ).toBe(true)
-        }
+      // A terminal verb acts on an admitted change, and since local intake only a round admits. The lead sorts first
+      // (intake admits in file-name order, #41030), heads the one-change train and merges alone, so one round leaves
+      // the subject admitted and queued.
+      const lead = `task/0-${terminal}-lead`
+      for (const name of [lead, branch]) {
+        await git(author, "checkout", "--quiet", "main")
+        await git(author, "checkout", "--quiet", "-b", name)
+        writeFileSync(join(author, `${name.slice("task/".length)}.txt`), `${name}\n`)
+        await git(author, "add", `${name.slice("task/".length)}.txt`)
+        await git(author, "commit", "--quiet", "-m", `${name} candidate`)
+        const filed = await authorYrd(
+          author,
+          author,
+          authorEnv,
+          "submit",
+          name,
+          "--queue",
+          "main",
+          "--submitter",
+          "@dev/3",
+          "--json",
+        )
+        expect(filed.code, `submit ${name}: ${filed.stderr}\n${filed.stdout}`).toBe(0)
       }
+      const round = await authorYrd(
+        author,
+        outside,
+        { ...authorEnv, PATH: `${gitSuperBin}:${process.env.PATH ?? ""}` },
+        "queue",
+        "run",
+        "--queue",
+        address,
+        "--json",
+      )
+      expect(round.code, `${round.stderr}\n${round.stdout}`).toBe(0)
+      expect(JSON.parse(round.stdout)).toMatchObject({ merged: [lead] })
+      const before = selected.readCalls().length
+      const ended = await authorYrd(author, author, authorEnv, terminal, branch, "--queue", "main", "--json")
+      expect(ended.code, `${terminal} ${branch}: ${ended.stderr}\n${ended.stdout}`).toBe(0)
+      expect(
+        selected
+          .readCalls()
+          .slice(before)
+          .some(
+            ({ cwd, args }) =>
+              atOwned(cwd) &&
+              gitSubcommand(args)?.name === "ls-remote" &&
+              args.some((arg) => arg.startsWith("refs/yrd/candidates/")),
+          ),
+        `${terminal} did not inspect candidate refs with selected Git`,
+      ).toBe(true)
     }
   }, 120_000)
 })

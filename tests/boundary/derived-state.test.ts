@@ -31,6 +31,7 @@
 import { afterEach, describe, expect, it } from "vitest"
 import {
   boundaryRepository,
+  queuedBehindLead,
   queueRunOnce,
   refreshSecondReader,
   removeTemporaryRoots,
@@ -60,14 +61,14 @@ type PlanRow = Readonly<Record<string, unknown>> & { branch?: unknown; head?: un
  * Every change `queue list` reports, in the order it reported them. The ONE
  * place that knows the reader's shape: the plan says `queue list` answers with
  * the changes in line, so a reader that answers with something else fails here,
- * once, saying what it answered with instead.
+ * once, saying what it answered with instead. Since 06c39fc06 a queue read never fetches and the round writes the
+ * remote, not this process's status store, so every read here asks the remote with `--fresh`.
  */
 async function changesListed(
   repo: string,
   latest = false,
-  fresh = false,
 ): Promise<{ rows: readonly PlanRow[]; result: YrdJsonResult }> {
-  const result = await yrdJson(repo, "queue", "list", ...(latest ? ["--latest"] : []), ...(fresh ? ["--fresh"] : []))
+  const result = await yrdJson(repo, "queue", "list", ...(latest ? ["--latest"] : []), "--fresh")
   if (result.exitCode !== 0) throw new Error(`queue list did not answer\n${result.report}`)
   if (typeof result.json !== "object" || result.json === null) {
     throw new Error(`queue list answered with no JSON object, so it named no changes\n${result.report}`)
@@ -116,7 +117,7 @@ function headIs(row: PlanRow, sha: string): boolean {
  * change's state is the first thing it has to be able to say.
  */
 async function stateFromShow(repo: string, branch: string): Promise<{ state: string; report: string }> {
-  const result = await yrdJson(repo, "queue", "show", branch)
+  const result = await yrdJson(repo, "queue", "show", "--fresh", branch)
   if (result.exitCode !== 0) throw new Error(`queue show ${branch} did not answer\n${result.report}`)
   if (typeof result.json !== "object" || result.json === null) {
     throw new Error(`queue show ${branch} answered with no JSON object\n${result.report}`)
@@ -138,8 +139,8 @@ async function stateFromShow(repo: string, branch: string): Promise<{ state: str
 // 26183: boundary cases run against the event queue after the 25041 strict-reader cutover.
 describe("a change's state, derived", { timeout: 180_000 }, () => {
   it("queued — an opened change the queue has not checked stands first in line", async () => {
-    const { repo } = await boundaryRepository({ exit: 0 })
-    const { branch, headSha } = await submitOneCommit(repo, "alpha")
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
+    const { branch, headSha } = await queuedBehindLead(repo, () => submitOneCommit(repo, "alpha"))
 
     const { rows, result } = await changesListed(repo)
     const row = rowFor(rows, branch, result.report)
@@ -206,8 +207,10 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
 
   it("position — the change behind a merged one moves up, because nothing stores a position", async () => {
     const { repo } = await boundaryRepository({ exit: 0, train: 1 })
-    const first = await submitOneCommit(repo, "alpha")
-    const second = await submitOneCommit(repo, "beta")
+    const [first, second] = await queuedBehindLead(repo, async () => [
+      await submitOneCommit(repo, "alpha"),
+      await submitOneCommit(repo, "beta"),
+    ])
 
     const before = await changesListed(repo)
     expect(rowFor(before.rows, second.branch, before.result.report).position, before.result.report).toBe(2)
@@ -223,10 +226,12 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
   })
 
   it("position — the order of the opened records is the order of the line", async () => {
-    const { repo } = await boundaryRepository({ exit: 0 })
-    const first = await submitOneCommit(repo, "alpha")
-    const second = await submitOneCommit(repo, "beta")
-    const third = await submitOneCommit(repo, "gamma")
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
+    const [first, second, third] = await queuedBehindLead(repo, async () => [
+      await submitOneCommit(repo, "alpha"),
+      await submitOneCommit(repo, "beta"),
+      await submitOneCommit(repo, "gamma"),
+    ])
 
     const { rows, result } = await changesListed(repo)
     const inLine = rows.filter((row) => IN_LINE.includes(String(row.state)))
@@ -252,8 +257,9 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
       { bay: "stuck", exit: 2, run: true },
     ]
     for (const one of cases) {
-      const { repo } = await boundaryRepository({ exit: one.exit })
-      const { branch } = await submitOneCommit(repo, one.bay)
+      const { repo } = await boundaryRepository({ exit: one.exit, train: 1 })
+      const submit = () => submitOneCommit(repo, one.bay)
+      const { branch } = one.run ? await submit() : await queuedBehindLead(repo, submit)
       if (one.run) await queueRunOnce(repo)
 
       const { rows, result } = await changesListed(repo)
@@ -270,13 +276,13 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
     // that never ran the queue holds nothing else, so what it can say about a
     // change is exactly what the git store holds — and that has to be the same
     // answer the queue's own checkout gives.
-    const { repo, origin } = await boundaryRepository({ exit: 0 })
-    const { branch } = await submitOneCommit(repo, "alpha")
+    const { repo, origin } = await boundaryRepository({ exit: 0, train: 1 })
+    const { branch } = await queuedBehindLead(repo, () => submitOneCommit(repo, "alpha"))
     const reader = await secondReader(origin)
 
     const queued = await changesListed(repo)
     // This checkout holds Git data but has no queue-owned local status clone.
-    const queuedElsewhere = await changesListed(reader, false, true)
+    const queuedElsewhere = await changesListed(reader)
     expect(
       stateOf(rowFor(queuedElsewhere.rows, branch, queuedElsewhere.result.report), queuedElsewhere.result.report),
       `the queue's own checkout says '${stateOf(rowFor(queued.rows, branch, queued.result.report), queued.result.report)}'\n${queuedElsewhere.result.report}`,
@@ -285,7 +291,7 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
     await queueRunOnce(repo)
     await refreshSecondReader(reader)
 
-    const merged = await changesListed(reader, false, true)
+    const merged = await changesListed(reader)
     expect(stateOf(rowFor(merged.rows, branch, merged.result.report), merged.result.report), merged.result.report).toBe(
       "merged",
     )
@@ -294,8 +300,10 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
   it("a row names its issue", async () => {
     // An explicit issue binding reaches the row, so the queue's table can
     // join the bead table without inferring an issue from the branch name.
-    const { repo } = await boundaryRepository({ exit: 0 })
-    const { branch } = await submitOneCommit(repo, "24058-derived", "derived-state work\n\nRefs: 24058")
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
+    const { branch } = await queuedBehindLead(repo, () =>
+      submitOneCommit(repo, "24058-derived", "derived-state work\n\nRefs: 24058"),
+    )
 
     const { rows, result } = await changesListed(repo)
     const row = rowFor(rows, branch, result.report)
@@ -307,15 +315,17 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
   })
 
   it("merged rows go below the changes in line", async () => {
-    const { repo } = await boundaryRepository({ exit: 0 })
+    const { repo } = await boundaryRepository({ exit: 0, train: 1 })
     const first = await submitOneCommit(repo, "alpha")
     await queueRunOnce(repo)
-    const second = await submitOneCommit(repo, "beta")
+    const second = await queuedBehindLead(repo, () => submitOneCommit(repo, "beta"))
 
     const { rows, result } = await changesListed(repo)
     const order = rows.map((row) => String(row.branch))
-    expect(order, result.report).toEqual([second.branch, first.branch])
+    // The lead merged in the round that admitted beta, so it is a second merged row below the line.
+    expect(order[0], result.report).toBe(second.branch)
+    expect(order.slice(1), result.report).toContain(first.branch)
     expect(stateOf(rowFor(rows, second.branch, result.report), result.report)).toBe("queued")
-    expect(stateOf(rowFor(rows, first.branch, result.report), result.report)).toBe("merged")
+    for (const row of rows.slice(1)) expect(stateOf(row, result.report), result.report).toBe("merged")
   })
 })
