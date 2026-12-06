@@ -5,6 +5,7 @@
  * @level    l2 (hermetic queue workdir, real files)
  * @consumer queue operator, the round's withdraw seam, dark-work watchdog
  * @testonly none
+ * @reach fs-walk <fixture-only: reads the temporary queue workdir this test creates>
  */
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
