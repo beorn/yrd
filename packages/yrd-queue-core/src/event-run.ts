@@ -3096,7 +3096,9 @@ export async function eventQueueRun(
             base,
             reason: verified.verifying.detail.message,
           })
-          return result(0, observedMerged, failed, [], [branch])
+          // Only this member waits for the next round; the train goes on without it (queue phase 0 (h)).
+          deferredChanges.push(branch)
+          return undefined
         }
         const ended = await appendOwnedChange("verificationFailedWrite", store, queue, branch, tip, {
           type: "failed",
@@ -4077,12 +4079,19 @@ export async function eventQueueRun(
     const submissions = new Map<string, EventCheck[]>()
     let base = target
     let installInputsMoved = false
+    // A member that ends in preparation (failed, gone, or not composing on its predecessor) leaves the train and the
+    // members behind it go on (queue phase 0 (h)), so "first" means the first member still in the train.
+    let alone = false
     for (const [index, slot] of slots.entries()) {
       const { branch, commit: head } = slot
+      const leading = prepared.length === 0
       const verdict = changes.get(branch)?.ctoVerdict
       if (slot.status === "merging" || verdict !== undefined) {
-        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), "candidate needs a singleton round")
-        if (index === 0) slots = slots.slice(0, 1)
+        deferSuffix(branch, slots.slice(leading ? index + 1 : index), "candidate needs a singleton round")
+        if (leading) {
+          slots = [slot]
+          alone = true
+        }
         break
       }
       if (base !== target && (await isAncestor(git, head, base))) {
@@ -4090,14 +4099,18 @@ export async function eventQueueRun(
         break
       }
       const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
-      if (current === undefined || "exitCode" in current) {
+      if (current === undefined) {
+        log.write({ kind: "observation", subject: "train-member-dropped", branch, head, base })
+        continue
+      }
+      if ("exitCode" in current) {
         deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
         return finishBeforeBatchStop(prepared, submissions, current)
       }
       if (current.singletonReason !== undefined) {
         log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
-        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), current.singletonReason)
-        if (index === 0) return judgeSerialPrefix([current], new Map())
+        deferSuffix(branch, slots.slice(leading ? index + 1 : index), current.singletonReason)
+        if (leading) return judgeSerialPrefix([current], new Map())
         break
       }
       // Preparing the next slot writes its checking marker. Settle this submit phase first so a stop leaves the suffix untouched.
@@ -4115,6 +4128,8 @@ export async function eventQueueRun(
       if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
       base = current.candidate
     }
+    // Every member left the train: none is judged again by the serial loop below this round.
+    if (prepared.length === 0 && !alone) return finishBeforeBatchStop(prepared, submissions, undefined)
     const first = prepared[0]
     const last = prepared.at(-1)
     if (first !== undefined && last !== undefined) {
@@ -4130,7 +4145,7 @@ export async function eventQueueRun(
         return (
           combined ??
           result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -4179,7 +4194,7 @@ export async function eventQueueRun(
           if (current.tip === tip) throw error
           log.write({ kind: "discarded", branch, head, reason: discardedJudgementReason(current, error) })
           return result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -4291,7 +4306,7 @@ export async function eventQueueRun(
             const current = await readChange(firstBranch, "batchRejectedStatus")
             if (current.tip !== first.tip) {
               log.write({ kind: "discarded", branch: firstBranch, head: firstHead, reason: error.message })
-              return result(0, observedMerged, failed, [], [firstBranch])
+              return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [firstBranch])
             }
             return holdTransientPublication(firstBranch, firstHead, first.tip, transient, "merge publication", current)
           }
@@ -4307,7 +4322,7 @@ export async function eventQueueRun(
           const stop = fresh.stop
           if (stop !== undefined) log.write({ kind: "pause", reason: stop.reason, by: stop.by, sha: stop.sha })
           return result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -4328,7 +4343,8 @@ export async function eventQueueRun(
         observedMerged.push(branch)
       }
       await sendHeldMergedNotices()
-      return result(0, observedMerged, failed, [], [], undefined, last.candidate)
+      // A member dropped earlier in the train as failed keeps the round's exit 1 (@cto 21284e14).
+      return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, last.candidate)
     }
   }
   let terminal: QueueRunOutcome | undefined
