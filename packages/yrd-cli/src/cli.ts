@@ -293,7 +293,7 @@ function buildProgram(
     "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
     "content sticks on the same ground. On a queue the installed Yrd service runs, withdraw files a request " +
     "instead (as a local submit does) and says 'withdraw requested locally': the queue's next round ends the change " +
-    "under its own credential, so the caller needs none; `yrd show <branch>` reads the outcome."
+    "under its own credential, so the caller needs none; `yrd queue show <branch>` reads the outcome."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -570,7 +570,7 @@ function buildProgram(
           )
         }
         const id = basename(filed.file, ".json")
-        const show = `yrd show ${subject.branch}`
+        const show = `yrd queue show ${subject.branch}`
         io.stdout(
           options.json === true
             ? `${JSON.stringify({ ...intent, state: "requested", id, file: filed.file, alreadyStood: filed.alreadyStood, show })}\n`
