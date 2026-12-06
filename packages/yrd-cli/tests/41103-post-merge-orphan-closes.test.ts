@@ -1,18 +1,17 @@
 /**
- * @reach fs-walk <fixture-only: a temporary bare remote, an author clone and a fake issues.yml provider>
- * @failure A merged change whose `Closes:` line sits outside Git's trailer block (a later `Co-Authored-By:`
- *          paragraph ends the block) is silently left open, and the merge still records the branch row `fulfilled`
- *          and post-merge `succeeded` — the hightea #41065 shape (2026-12-06, hh #41103).
- * @level l2 (the real `yrd queue up` service against a bare remote and an issues.yml provider)
- * @consumer Yrd post-merge closer classifying a landing that yields no closing reference (hh 41103)
+ * @reach fs-walk <fixture-only: a temporary bare remote and an author clone>
+ * @failure A change whose `Closes:` line sits outside Git's trailer block (a later `Co-Authored-By:` paragraph
+ *          ends the block) was admitted and merged, and only the closer named it afterwards. Submit now refuses
+ *          that shape before admission (8dbffaa2c, hh #41103); this test holds the refusal and its message.
+ * @level l2 (the real submit against a bare remote)
+ * @consumer Yrd submit admission refusing a body closing line (hh 41103)
  * @testonly none
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, expect, it, vi } from "vitest"
+import { afterEach, expect, it } from "vitest"
 import { safeRemoveSync } from "removely"
-import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { createEventStore, createEventQueue, readConfig, submit } from "@yrd/queue-core"
 
@@ -66,26 +65,8 @@ const world = async () => {
   return { root, repo, workdir, git, closeCalls }
 }
 
-const closedKeys = (path: string): string[] =>
-  existsSync(path)
-    ? readFileSync(path, "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => line.split("\t")[0] as string)
-    : []
-
-type Attempt = {
-  status: string
-  merged?: string[]
-  issueActions: Array<{ status: string; diagnostic?: string; commit?: string }>
-}
-const attempts = (workdir: string): Attempt[] =>
-  readdirSync(join(workdir, "post-merge"))
-    .filter((name) => name.endsWith(".json"))
-    .map((name) => JSON.parse(readFileSync(join(workdir, "post-merge", name), "utf8")) as Attempt)
-
-it("names a closing line Git did not treat as a trailer instead of reporting the merge fulfilled", async () => {
-  const { repo, workdir, git, closeCalls } = await world()
+it("refuses a closing line outside the trailer block at submit, naming the branch and the commit", async () => {
+  const { repo, git } = await world()
   await git(["checkout", "--quiet", "-b", "task/orphan"])
   writeFileSync(join(repo, "composer.txt"), "a post the room never answers is refused to the composer\n")
   await git(["add", "composer.txt"])
@@ -96,64 +77,17 @@ it("names a closing line Git did not treat as a trailer instead of reporting the
     "test(rooms): a post the room never answers reaches the page composer as a refusal\n\nCloses: issue-orphan\n\nCo-Authored-By: Fixture <fixture@yrd.test>",
   ])
   const landed = (await git(["rev-parse", "HEAD"])).trim()
-  await submit(git, "origin", {
+  const refused = await submit(git, "origin", {
     branch: "task/orphan",
     submitter: "fixture",
     target: { remote: "origin", branch: "main" },
-  })
-  await git(["checkout", "--quiet", "main"])
-
-  const stop = new AbortController()
-  const merged: string[] = []
-  const diagnostics: string[] = []
-  try {
-    expect(
-      await coreQueueCommand(
-        repo,
-        {
-          cwd: repo,
-          stdout: (line) => diagnostics.push(line),
-          stderr: (line) => diagnostics.push(line),
-          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
-        },
-        {
-          command: "up",
-          intervalSeconds: 0,
-          stop: stop.signal,
-          afterRound: async (outcome) => {
-            merged.push(...outcome.merged)
-            if (!merged.includes("task/orphan")) return
-            // The close attempt is the post-merge worker's, after the round returns; abort only once it has written
-            // its own record, or the attempt dies before reading anything.
-            await vi.waitFor(
-              () =>
-                expect(
-                  attempts(workdir).some(
-                    (attempt) => attempt.merged?.includes("task/orphan") && attempt.status !== "running",
-                  ),
-                ).toBe(true),
-              { timeout: 20000 },
-            )
-            stop.abort()
-          },
-        },
-        { workdir, json: true, projectRoot: repo },
-      ),
-      diagnostics.join(" "),
-    ).toBe(0)
-  } finally {
-    stop.abort()
-  }
-
-  expect(merged).toContain("task/orphan")
-  expect(closedKeys(closeCalls), "a line outside the trailer block is not closing intent yet").toEqual([])
-  const named = attempts(workdir)
-    .flatMap((attempt) => attempt.issueActions)
-    .find((action) => action.status === "failed" && (action.diagnostic ?? "").includes("outside the Git trailer block"))
-  expect(named, "the merge says why the closer read nothing").toBeDefined()
-  expect(named?.diagnostic).toContain(landed.slice(0, 12))
-  expect(named?.diagnostic).toContain("issue-orphan")
-  expect(named?.diagnostic, "the message names the cure, not only the defect").toContain(
-    "same last paragraph as Co-Authored-By",
+  }).then(
+    () => undefined,
+    (error: unknown) => error as Error,
   )
-}, 180_000)
+  expect(refused, "a closing line outside the trailer block is refused before admission").toBeInstanceOf(Error)
+  expect(refused?.message).toBe(
+    `Closes: issue-orphan at ${landed} is in the body, not the last paragraph of task/orphan; ` +
+      "move it under Co-Authored-By with no blank line between, then resubmit",
+  )
+}, 60_000)
