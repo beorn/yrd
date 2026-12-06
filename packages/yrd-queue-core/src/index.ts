@@ -358,6 +358,7 @@ export type {
 } from "./override.ts"
 export {
   dispatchNotifications,
+  hears,
   holdQueueNotifyTree,
   notifyEnvRetired,
   notifyOutbox,

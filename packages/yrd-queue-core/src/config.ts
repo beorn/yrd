@@ -95,6 +95,8 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // service's own live identity, so a page a detached worker could not send
 // (its inherited identity retired) is delivered within minutes, merge or no
 // merge. Only an entry that names it hears it.
+// `submit-refused` is delivered to entries on failed or submit-refused (hh #41036, @cto
+// 2c18e11f): a refusal at admission is a failure before the queue held the change.
 export const ENDINGS = [
   "admission-warning",
   "submit-refused",

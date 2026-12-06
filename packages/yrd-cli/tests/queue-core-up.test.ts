@@ -424,12 +424,15 @@ async function world(eventQueue = true, declaration = DECLARATION): Promise<Worl
 }
 
 /** @failure A local request needs a queue consumer; the old synchronous submit tests cannot prove intake.
+ * hh #41036 (@cto 2c18e11f): the refusal reaches an entry on failed alone, once an entry on both, and never one on neither.
  * @level l2 @consumer queue-run local intake and crash recovery
  */
 it("consumes a staged local submit before picking and archives a named source refusal", async () => {
+  const entry = (name: string, on: string) =>
+    `  - ${name}:\n      on: [${on}]\n      run: cat >> "$YRD_TEST_NOTICES.${name}"\n`
   const w = await world(
     true,
-    'notify:\n  - submitter:\n      on: [submit-refused, failed]\n      run: cat >> "$YRD_TEST_NOTICES"\n',
+    `notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}`,
   )
   const notices = join(dirname(w.work), "notifications.jsonl")
   const authorPath = join(dirname(w.work), "author")
@@ -474,10 +477,14 @@ it("consumes a staged local submit before picking and archives a named source re
     outcome: { kind: "refused", reason: expect.stringContaining("not found at") },
   })
   expect(run.stderr()).toContain("task/gone")
-  const notifications = readFileSync(notices, "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line))
+  const heard = (name: string) =>
+    (existsSync(`${notices}.${name}`) ? readFileSync(`${notices}.${name}`, "utf8").trim().split("\n") : [])
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as { record: string })
+      .filter((notice) => notice.record === "submit-refused")
+  expect(heard("neither")).toEqual([])
+  expect(heard("failedonly")).toHaveLength(1)
+  const notifications = heard("both")
   expect(notifications).toEqual([
     expect.objectContaining({
       record: "submit-refused",
