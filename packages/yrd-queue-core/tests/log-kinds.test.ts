@@ -44,6 +44,7 @@ describe("the journal record-kind vocabulary", () => {
       "closed-issue-retirement",
       "notice-unrecorded",
       "remote-calls",
+      "remote",
     ])
   })
 })

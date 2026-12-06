@@ -104,7 +104,7 @@ import { queueRefPrefix, runIndexRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
-import { withRemoteSeam, withRemoteSeamGap } from "./remote-calls.ts"
+import { remoteSeam, withRemoteSeam as labelRemoteSeam } from "./remote-calls.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
 import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
@@ -522,6 +522,40 @@ export async function eventQueueRun(
   }
   const queue = options.target.branch
   const { git, gitOptions, hooksPath, log, selected, url } = prepared
+  /**
+   * One `remote` row for a remote call the round makes outside a timed step (queue-30s phase 0(d)): the calling
+   * line's site, when it began and how long it took, `threw` when it ended by throwing. Timed here, at Yrd's own
+   * call, so it holds for every transport: the closing `remote-calls` row counts ssh children from git's trace
+   * and reads 0 on an HTTPS remote, where each call waits seconds on a credential helper that no row named.
+   */
+  const timedRemote = async <T>(
+    site: string,
+    work: () => T | Promise<T>,
+    about: Readonly<{ branch?: string }> = {},
+  ): Promise<T> => {
+    const start = new Date().toISOString()
+    const began = performance.now()
+    const ended = (threw: boolean): void => {
+      const ms = Math.round(performance.now() - began)
+      log.write({ kind: "remote", site, ...about, start, ms, ...(threw ? { threw: true } : {}) })
+    }
+    try {
+      const value = await work()
+      ended(false)
+      return value
+    } catch (error) {
+      ended(true)
+      throw error
+    }
+  }
+  /** Label a remote call with its site and time it, unless a step already names and times it. */
+  const withRemoteSeam = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
+    remoteSeam() === undefined
+      ? timedRemote(site, () => labelRemoteSeam(site, work))
+      : Promise.resolve(labelRemoteSeam(site, work))
+  /** The gap filler of remote-calls.ts, timed: a step's own name and timing win wherever one is current. */
+  const withRemoteSeamGap = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
+    remoteSeam() === undefined ? timedRemote(site, () => labelRemoteSeam(site, work)) : Promise.resolve(work())
   const plumbing = {
     ...options.plumbing,
     journal: (record: Parameters<QueueRunLog["write"]>[0]) => {
@@ -798,13 +832,19 @@ export async function eventQueueRun(
   // Defined before its first use, below. It carries no name (29697, @cto R2): the name belongs on the caller's
   // line, because a name written here would attribute every caller of it at once.
   const refsList = (ref: string) => listRefs(ref, store)
-  // Each read below is named on its own line, never inside the helper (29697, @cto R2).
-  const advertised = await withRemoteSeamGap("lineAdvertise", () => refsList(prefix))
+  // ONE listing opens the round (queue-30s phase 0(g), @cto 2cba9878). It was three: the queue's refs, the target,
+  // and later every branch head, each its own remote call and its own wait on the credential helper. The three
+  // answers are slices of this one advertisement. Every read that guards a write, confirms a deletion or follows
+  // a lost lease stays live below; only inventory reads take the listing.
+  const listedAtOpen = await withRemoteSeamGap("roundListing", () => refsList("refs/"))
+  const listedUnder = (under: string): Map<string, string> =>
+    new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
+  const advertised = listedUnder(prefix)
   const legacyRef = `${prefix}/override`
   const legacyOid = advertised.get(legacyRef)
   if (legacyOid !== undefined) throw new LegacyOverridePresent(legacyRef, legacyOid)
   const targetRef = `refs/heads/${queue}`
-  const target = (await withRemoteSeamGap("targetRead", () => refsList(targetRef))).get(targetRef)
+  const target = listedAtOpen.get(targetRef)
   if (target === undefined) throw new Error(`event queue ${url}#${queue}: missing target ${targetRef}`)
   if (target !== options.targetSha) {
     throw new Error(
@@ -838,7 +878,7 @@ export async function eventQueueRun(
       { name: string; phase: string } & ({ branch: string; head: string } | { target: string; base: string })
     >,
     work: () => Promise<T>,
-  ): Promise<T> => timedStep(log, about, () => withRemoteSeam(about.name, work))
+  ): Promise<T> => timedStep(log, about, () => labelRemoteSeam(about.name, work))
   /**
    * The round's own store reads (29697, @cto R2), each taking the site name of the line that asks for it, like
    * runTransaction's site. The name is never written here: a name on this line would cover every caller at once,
@@ -1034,7 +1074,22 @@ export async function eventQueueRun(
     }
     return floor
   }
-  const tell = async (
+  /**
+   * Tell an ending's notify entries. A merged notice is timed by its own `notify` step; every other ending's notice
+   * was untimed (queue-30s phase 0(d)) and is one `remote` row, site `notify.<kind>`.
+   */
+  const tell = (
+    branch: string,
+    kind: "merged" | "failed" | "stuck" | "deferred" | "cancelled",
+    eventId: string,
+    existingEnding?: Event,
+    freshMergedEnding = false,
+  ): Promise<void> => {
+    if ((options.notify?.length ?? 0) === 0) return Promise.resolve()
+    const work = (): Promise<void> => tellNow(branch, kind, eventId, existingEnding, freshMergedEnding)
+    return kind === "merged" ? work() : timedRemote(`notify.${kind}`, work, { branch })
+  }
+  const tellNow = async (
     branch: string,
     kind: "merged" | "failed" | "stuck" | "deferred" | "cancelled",
     eventId: string,
@@ -1971,7 +2026,9 @@ export async function eventQueueRun(
     }
   }
   const repaired = await repairMissingBranchHeads(
-    await withRemoteSeamGap("branchHeadsRepair", () => refsList("refs/heads/")),
+    // The round's opening listing. A branch it lacks is confirmed by the exact live probe below before the change
+    // is treated as deleted, exactly as an omission from the old broad listing was.
+    listedUnder("refs/heads/"),
     open.map(({ branch, since }) => ({ branch, openedAt: since.getTime() })),
     store.remote,
     (exact) => withRemoteSeamGap("headRepairProbe", () => refsList(exact)),
@@ -2908,8 +2965,11 @@ export async function eventQueueRun(
       return result(0, observedMerged, [], [], [branch])
     }
     const branchRef = `refs/heads/${branch}`
+    // The round already holds this branch's head (its opening listing, or the exact probe that repaired it), so a
+    // branch it saw is not listed again per member (queue-30s phase 0(g)). One it did not see is probed live.
     if (
       selectedChange.status !== "merging" &&
+      !branchHeads.has(branchRef) &&
       !(await withRemoteSeamGap("branchPresence", () => refsList(branchRef))).has(branchRef)
     ) {
       await endDeletedChange({ ...selectedChange, tip })
