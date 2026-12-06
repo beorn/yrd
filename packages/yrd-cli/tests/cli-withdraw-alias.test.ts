@@ -13,7 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { settleQueueIntent, stageQueueIntent, submit } from "@yrd/queue-core"
+import { queueWakeMark, settleQueueIntent, stageQueueIntent, submit } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { coreQueueCommand } from "../src/queue-core-commands.ts"
@@ -189,6 +189,20 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     await git(["config", "--local", "yrd.workdir", declared])
     return { work, service }
   }
+
+  // queue-30s phase 0(a), @dev/5 residual 1, @cto d3797538: like a submit, a withdraw request wakes the running
+  // queue (cli-submit-wakes-queue.test.ts proves the loop starts its round on the wake), so it never waits an interval.
+  it("wakes the running queue when it files the request", async () => {
+    const { work, service } = await servedQueue("task/one")
+    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10", "--json")
+    expect(filed.exitCode, filed.report).toBe(0)
+    const { file } = JSON.parse(filed.stdout) as { file: string }
+    // <workdir>/state/yrd/withdraw-requests/<id>.json
+    const workdir = dirname(dirname(dirname(dirname(file))))
+    const first = queueWakeMark(workdir)
+    expect(first, `no wake mark in ${workdir}\n${filed.report}`).toBeDefined()
+    expect(filed.stderr).not.toMatch(/could not be woken/u)
+  })
 
   it("files a request and says so, with the remote unreachable", async () => {
     const { work, service } = await servedQueue("task/one", "task/two")
