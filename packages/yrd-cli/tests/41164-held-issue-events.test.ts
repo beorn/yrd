@@ -80,15 +80,12 @@ describe("held issue events, by cause (hh 41164)", () => {
 // hh 41168: 12 heads on one queue were each held twice because a bounced change was submitted again at the same
 // head after the target moved; only Base differed.
 describe("a head submitted twice (hh 41168)", () => {
-  type Retained = Parameters<typeof conflictingSubmittedHeads>[0]
   const head = sha("f")
-  const opening = (props: Record<string, string>) =>
-    ({
-      opened: sha("0"),
-      head,
-      events: [{ type: "opened", props: Object.entries({ Commit: head, ...props }) }],
-    }) as unknown as Retained extends ReadonlyMap<string, readonly (infer S)[]> ? S : never
-  const retained = (...segments: ReturnType<typeof opening>[]): Retained => new Map([["task/one", segments]])
+  const opening = (props: Record<string, string>) => ({
+    head,
+    events: [{ type: "opened", props: Object.entries({ Commit: head, ...props }) }],
+  })
+  const retained = (...segments: ReturnType<typeof opening>[]) => new Map([["task/one", segments]])
 
   it("is the same request when only the target moved between the two submits", () => {
     const again = retained(

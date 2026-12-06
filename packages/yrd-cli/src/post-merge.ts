@@ -1471,6 +1471,12 @@ async function recordMergedEvents(
   return outcomes
 }
 
+/** What a retained segment must show to be compared: its head and its events' types and properties. */
+type RetainedOpening = Readonly<{
+  head: string
+  events: ReadonlyArray<Parameters<typeof trailer>[0] & Readonly<{ type: string }>>
+}>
+
 /**
  * The per-head key cannot distinguish two retained openings of one head that carry different requests.
  *
@@ -1478,9 +1484,7 @@ async function recordMergedEvents(
  * fact about the moment, recorded on the opening and never compared, so a head submitted again after the target
  * moved is the same request (hh 41168, @cto 036481e5).
  */
-export function conflictingSubmittedHeads(
-  retained: ReadonlyMap<string, ReturnType<typeof enumerateChangeSegments>>,
-): Set<string> {
+export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly RetainedOpening[]>): Set<string> {
   const signatures = new Map<string, string>()
   const conflicts = new Set<string>()
   for (const [branch, segments] of retained) {
