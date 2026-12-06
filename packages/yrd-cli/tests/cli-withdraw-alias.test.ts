@@ -147,7 +147,7 @@ describe("`yrd withdraw` is `yrd queue withdraw`", () => {
     const aliasHelp = await yrd(work, "withdraw", "--help")
     expect(canonicalHelp.exitCode, canonicalHelp.report).toBe(0)
     expect(aliasHelp.exitCode, aliasHelp.report).toBe(0)
-    expect(flagsOf(aliasHelp.stdout)).toEqual(["--json", "--notify", "--queue", "--reason", "--submitter"])
+    expect(flagsOf(aliasHelp.stdout)).toEqual(["--head", "--json", "--notify", "--queue", "--reason", "--submitter"])
     expect(flagsOf(aliasHelp.stdout)).toEqual(flagsOf(canonicalHelp.stdout))
     // One explanation, on both spellings.
     for (const help of [canonicalHelp, aliasHelp]) {
@@ -285,6 +285,26 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     expect(unseen.exitCode, unseen.report).toBe(0)
     expect(unseen.stdout, unseen.report).toMatch(/^task\/unseen: withdraw requested at /mu)
     expect(unseen.stdout, unseen.report).not.toContain("no change for")
+  })
+
+  it("carries --head into the request, and refuses it where nothing would carry it (@cto 3ba4ca3a)", async () => {
+    const { work, service } = await servedQueue("task/one")
+    const head = (await gitIn(work)(["rev-parse", "task/one"])).trim()
+
+    const prefix = await yrdServedBy(service, work, "withdraw", "task/one", "--head", head.slice(0, 12))
+    expect(prefix.exitCode, prefix.report).not.toBe(0)
+    expect(prefix.stderr, prefix.report).toContain("is not a full commit id")
+
+    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--head", head, "--submitter", "@dev/10", "--json")
+    expect(filed.exitCode, filed.report).toBe(0)
+    const reply = JSON.parse(filed.stdout) as { head: string; file: string }
+    expect(reply.head).toBe(head)
+    expect(JSON.parse(readFileSync(reply.file, "utf8"))).toMatchObject({ intent: "withdraw", branch: "task/one", head })
+
+    // No installed service runs this queue: a direct withdraw has no request to carry the head, so it refuses.
+    const direct = await yrd(work, "withdraw", "task/one", "--head", head)
+    expect(direct.exitCode, direct.report).not.toBe(0)
+    expect(direct.stderr, direct.report).toContain("this queue is withdrawn directly")
   })
 
   it("names why the request rule did not apply when the queue cannot be named offline (@cto 54a950bb)", async () => {

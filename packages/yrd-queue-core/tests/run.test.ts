@@ -7279,6 +7279,25 @@ describe("withdraw intents", () => {
     expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-superseded"))).toBe(false)
   })
 
+  /** @failure hh 41034 (@cto 3ba4ca3a): a request naming a head the queue never had must settle naming it, never
+   * withdraw the change that is in line, and never vanish.
+   * @level l1 @consumer the seat that filed `yrd withdraw --head <sha>`
+   */
+  it("settles an intent whose head the queue never had as superseded, naming both heads", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const inLine = await submitCommit(w, "task/intent-unknown-head", "one.txt")
+    const never = "f".repeat(40)
+    fileWithdrawIntent(w, "task/intent-unknown-head", never, "named a head that was never submitted")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/intent-unknown-head"])
+    expect(settledIntent(w, "task/intent-unknown-head")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "superseded", intentHead: never, queueHead: inLine }),
+    })
+  })
+
   /** @failure @cto ad1865f6: a withdrawal the round could not reach was dropped, landed anyway, or lost its ref name.
    * @level l1 @consumer a seat that filed a withdraw intent against an unreachable remote
    */

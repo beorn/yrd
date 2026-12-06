@@ -126,6 +126,7 @@ type PauseOptions = Readonly<{
   queue?: string
   reason?: string
   maintenance?: string
+  head?: string
 }>
 type MergeOptions = Readonly<{
   json?: boolean
@@ -301,6 +302,10 @@ function buildProgram(
       .option("--notify <seat>", "the coordination seat recorded as Recipient:; no notice is sent (27262)")
       .option("--queue <value>", QUEUE_HELP)
       .option("--reason <text>", "why the change leaves the line, written on the record")
+      .option(
+        "--head <sha>",
+        "on a queue the service runs: the full submitted commit this request ends; a newer head settles it as superseded, naming both",
+      )
   const queueEnd = async (
     branch: string | undefined,
     options: PauseOptions & {
@@ -542,6 +547,9 @@ function buildProgram(
     // When a service is declared but the queue cannot be named offline, the direct path runs and its failure names
     // why the request rule did not apply (@cto 54a950bb), so a credential refusal there never reads as a mystery.
     let unnamedOffline: string | undefined
+    if (options.head !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
+      throw new Error(`withdraw: --head ${options.head} is not a full commit id; name the submitted head in full`)
+    }
     if (subject.command === "withdraw" && subject.retire === undefined && retainedStore === undefined) {
       const service = await installedServiceRoot(env, io.ownLocation)
       // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
@@ -569,6 +577,7 @@ function buildProgram(
           intent: "withdraw" as const,
           queue,
           branch: subject.branch,
+          ...(options.head === undefined ? {} : { head: options.head }),
           requester: resolveSubmitter(options.submitter, env),
           uid: process.getuid(),
           at: new Date().toISOString(),
@@ -627,6 +636,11 @@ function buildProgram(
           queue: location?.queue,
           workdir: location?.workdir,
         },
+      )
+    }
+    if (options.head !== undefined) {
+      throw new Error(
+        `withdraw ${branch ?? ""}: --head names the commit a queued request ends, and this queue is withdrawn directly (no installed service runs it), so nothing would carry it; drop --head`,
       )
     }
     const offlineHint =
