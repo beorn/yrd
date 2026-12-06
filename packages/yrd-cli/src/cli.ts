@@ -1431,7 +1431,9 @@ function buildProgram(
         json,
         env,
         interactive: interactiveHere(),
-        ...(fresh === true || watch === true ? {} : { localStatusStore: localStatusStore(location) }),
+        // hh #40878: a watch reads the queue-owned store like every other read; the service refreshes it each round,
+        // so a 5 s watch no longer mints a write token per poll. `--fresh` stays the one remote read.
+        ...(fresh === true ? {} : { localStatusStore: localStatusStore(location) }),
         log: log(),
       },
     )
@@ -1513,8 +1515,15 @@ function buildProgram(
     .option("--by <key>", "group under the queue line by submitter (default) or branch")
     .option("--json", "emit stable JSON: one document, complete on a pipe or a file")
     .option("--queue <value>", QUEUE_HELP)
+    .option("--fresh", "ask the remote instead of the queue-owned store the service refreshes")
     .action(async (options) => {
-      const { by, json, since, queue } = options as { by?: string; json?: boolean; since?: string; queue?: string }
+      const { by, json, since, queue, fresh } = options as {
+        by?: string
+        json?: boolean
+        since?: string
+        queue?: string
+        fresh?: boolean
+      }
       const location = await resolveQueueLocation(cwd(), queue, env, "reader")
       if (by !== undefined && by !== "submitter" && by !== "branch") {
         io.stderr(`yrd: --by takes submitter or branch, not ${by}\n`)
@@ -1533,6 +1542,8 @@ function buildProgram(
           populateReference: location.owned,
           queue: location.queue,
           workdir: location.workdir,
+          // hh #40878: stats reads the same local store as ls and list; `--fresh` asks the remote.
+          ...(fresh === true ? {} : { localStatusStore: localStatusStore(location) }),
         },
       )
       setExit(taken)

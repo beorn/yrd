@@ -7,7 +7,7 @@
  * @consumer the operator at the prompt (2026-09-04: "yrd list = yrd queue
  *           list") · the /yrd skill, which keeps `yrd queue list` canonical
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -246,6 +246,33 @@ describe("`yrd list` is `yrd queue list`", () => {
     ])
     expect(flagsOf(aliasHelp.stdout)).toEqual(flagsOf(canonicalHelp.stdout))
     expect(aliasHelp.stdout).toContain("[filter...]")
+  })
+
+  // hh #40878: `queue list --watch` (= `yrd watch`) and `queue stats` read the queue-owned store like every other
+  // read. Before, both asked the remote: under the App credential helper that is one contents:write mint per call,
+  // and a 5 s watch minted about twelve a minute. With the remote gone, both still answer; `--fresh` cannot.
+  it("watch and stats answer from the local store with the remote unreachable; --fresh is the one remote read", async () => {
+    const work = await queueWithOneChange()
+    const withdrawn = await yrd(work, "withdraw", "task/one", "--submitter", "@dev/10", "--json")
+    expect(withdrawn.exitCode, withdrawn.report).toBe(0)
+    const ran = await yrd(work, "queue", "run", "--json")
+    expect(ran.exitCode, ran.report).toBe(0)
+    await fillStatusStore(work)
+    const remote = join(work, "..", "remote.git")
+    renameSync(remote, `${remote}.gone`)
+
+    const watched = await yrd(work, "queue", "list", "--watch", "--interval", "1", "task/one")
+    // The watched change is withdrawn, so the watch ends at once (exit 1: it ended without merging).
+    expect(watched.stderr + watched.stdout, watched.report).not.toMatch(
+      /does not appear to be a git repository|fatal: /u,
+    )
+    expect(watched.stdout, watched.report).toContain("(local; remote not refreshed)")
+    expect(watched.stdout, watched.report).toContain("task/one")
+    const stats = await yrd(work, "queue", "stats", "--json")
+    expect(stats.exitCode, stats.report).toBe(0)
+
+    const fresh = await yrd(work, "queue", "stats", "--json", "--fresh")
+    expect(fresh.exitCode, fresh.report).not.toBe(0)
   })
 
   it("teaches aliases, the author workflow, and both submission spellings in help", async () => {

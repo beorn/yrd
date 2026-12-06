@@ -957,9 +957,17 @@ export async function coreQueueCommand(
     io.stderr("yrd: queue show --markdown requires one branch and excludes --all, --json and --project-root\n")
     return 2
   }
+  // The caller's own checkout, kept before a local status store replaces `repo`: a commit the caller names
+  // (stats --since <commit>) is theirs, and the store holds only what the queue tick fetched (hh #40878).
+  const callerRepo = repo
   if (options.localStatusStore !== undefined) {
-    if (request.command !== "list" && request.command !== "show" && request.command !== "ls") {
-      throw new Error("the local queue status store is only for list/show/ls")
+    if (
+      request.command !== "list" &&
+      request.command !== "show" &&
+      request.command !== "ls" &&
+      request.command !== "stats"
+    ) {
+      throw new Error("the local queue status store is only for list/show/ls/stats")
     }
     if (!existsSync(options.localStatusStore.path)) {
       throw new Error(`queue status store ${options.localStatusStore.path} is absent`)
@@ -6246,7 +6254,10 @@ export async function coreQueueCommand(
         if (parsed !== undefined) {
           window = { since: parsed.at, sinceFrom: { asked: request.since, kind: parsed.kind } }
         } else {
-          const committed = await instantOfCommit(git, request.since)
+          const committed = await instantOfCommit(
+            repo === callerRepo ? git : gitIn(callerRepo, undefined, selection, { env }),
+            request.since,
+          )
           if (committed === undefined) {
             io.stderr(
               `yrd: --since ${request.since} is not a duration (3h, 45m, 2d, 1w), an instant, or a commit this repository has\n`,
@@ -6259,7 +6270,12 @@ export async function coreQueueCommand(
       // Stats applies its own --since window to the drafts below, so it reads every draft (26014), and reads the
       // run journals of that same window, so a decision inside it is never left uncounted (28925).
       const statsSince = window?.since ?? new Date(now.getTime() - READ_HORIZON_MS)
-      const reading = await readEventListing(git, config, repo, workdir, captured.oid, eventStore, {
+      // hh #40878: stats reads the local store like list, so it checks the format on that store as list does.
+      const statsStore = statusEventStore(config.target.remote)
+      if (localStatus !== undefined && (await queueFormat(statsStore, config.target.branch)) === "legacy") {
+        await refuseMissingEventMarker(config.target.remote, config.target.branch)
+      }
+      const reading = await readEventListing(git, config, repo, workdir, captured.oid, statsStore, {
         onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
         all: true,
         draftWindow: "all",

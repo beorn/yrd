@@ -14,6 +14,7 @@
 
 import { execFileSync } from "node:child_process"
 import * as fs from "node:fs"
+import { fillStatusStore } from "./support/status-store.ts"
 import {
   chmodSync,
   mkdirSync,
@@ -2795,6 +2796,9 @@ describe("bare watch declared queues", () => {
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true })
     Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true })
     vi.stubEnv("XDG_STATE_HOME", join(root, "state"))
+    // A watch reads each queue-owned store the service ticks fill (hh #40878); fill both the way it would.
+    await fillStatusStore(first.work)
+    await fillStatusStore(second.work, secondQueue)
     rendered.onWait = undefined
     try {
       const watched = capture(first.work)
