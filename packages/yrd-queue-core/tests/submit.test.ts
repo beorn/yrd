@@ -979,11 +979,13 @@ describe("event submit", () => {
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/renamed", head, target)).toEqual({
       issue: "canonical-issue",
+      issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
     })
     expect(await issueOf(w.git, "task/renamed", head, target, "canonical-issue")).toEqual({
       issue: "canonical-issue",
+      issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
     })
@@ -991,6 +993,7 @@ describe("event submit", () => {
     expect(await issueOf(w.git, "task/123-label", target, target)).toBeUndefined()
     expect(await issueOf(w.git, "task/123-label", target, target, "requested-issue")).toEqual({
       issue: "requested-issue",
+      issues: ["requested-issue"],
       source: "declared",
     })
     for (const invalid of ["", " ", " leading", "trailing ", "issue\nRefs: injected", "issue\u0001"]) {
@@ -1035,6 +1038,7 @@ describe("event submit", () => {
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/fixer-ladder-fails", head, w.target)).toEqual({
       issue: "26335",
+      issues: ["26335"],
       source: "binding",
       commit: head,
     })
@@ -1063,6 +1067,7 @@ describe("event submit", () => {
     const head1 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/colonless-hash", head1, w.target)).toEqual({
       issue: "#26691",
+      issues: ["#26691"],
       source: "binding",
       commit: head1,
     })
@@ -1080,6 +1085,7 @@ describe("event submit", () => {
     const head2 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/prose-resolves", head2, w.target)).toEqual({
       issue: "27041",
+      issues: ["27041"],
       source: "binding",
       commit: head2,
     })
@@ -1091,6 +1097,7 @@ describe("event submit", () => {
     const head3 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/subject-resolves", head3, w.target)).toEqual({
       issue: "27041",
+      issues: ["27041"],
       source: "binding",
       commit: head3,
     })
@@ -1114,6 +1121,7 @@ describe("event submit", () => {
     const head5 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/prose-refs", head5, w.target)).toEqual({
       issue: "colonless-binding",
+      issues: ["colonless-binding"],
       source: "binding",
       commit: head5,
     })
@@ -1167,15 +1175,20 @@ describe("event submit", () => {
     expect(closing).toEqual([{ commit: head, value: "opaque key, unchanged", trailer: "Closes" }])
   })
 
-  /** @failure An absolute vault path and a vault-relative bead reference refuse as conflicting bindings (25719).
+  /** @failure An absolute vault path and a vault-relative bead reference refine as conflicting bindings in ONE commit (25719; one commit names one issue, #41245).
    * @level l2 @consumer Yrd submit and its opened change record
    */
   it("refusal for conflicting issue bindings says which trailer to fix (25719)", async () => {
     const w = await world()
     await branchWithCommit(w, "task/conflict", "change.txt")
     await w.git(["checkout", "--quiet", "task/conflict"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "first\n\nRefs: @ag/hab/25488-first"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "second\n\nRefs: @ag/hab/25489-second"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "one commit naming two issues\n\nRefs: @ag/hab/25488-first\nRefs: @ag/hab/25489-second",
+    ])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     await expect(issueOf(w.git, "task/conflict", head, w.target)).rejects.toThrow(`fix trailer at ${head}`)
     // Automatic environment closure must inspect both bindings while submit still refuses the conflict.
@@ -1199,8 +1212,7 @@ describe("event submit", () => {
     const path = "@ag/code/29456-ag-quota-one-typed-reader-per-provider"
     await branchWithCommit(w, "task/two-keys", "change.txt")
     await w.git(["checkout", "--quiet", "task/two-keys"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind\n\nRefs: #29456"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: ${path}`])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: #29456\nRefs: ${path}`])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     const message = await issueOf(w.git, "task/two-keys", head, w.target).then(
       () => "",
@@ -1222,7 +1234,7 @@ describe("event submit", () => {
    * @level   l2 (real git history through issueOf)
    * @consumer any submitter whose bind commit and later commits spell one issue two ways
    */
-  it("conflicting keys name the yrd env open bind commit as where the split starts (29738)", async () => {
+  it("two spellings on two commits are a stack, not a refusal (29738, 41245)", async () => {
     const w = await world()
     const path = "@i/1-instruments/one-seat-model/29731-status-truth-turn-marker"
     await branchWithCommit(w, "task/env-open-split", "change.txt")
@@ -1236,18 +1248,14 @@ describe("event submit", () => {
     ])
     await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: ${path}`])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
-    const message = await issueOf(w.git, "task/env-open-split", head, w.target).then(
-      () => "",
-      (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
-    )
-    expect(message).toContain("29731-status-truth-turn-marker")
-    expect(message).toContain(path)
-    // It names the fact a submitter needs: an env open bind commit carries the value exactly as given.
-    expect(message).toContain("yrd env open")
-    expect(message).toMatch(/carries the --issue value exactly as given/u)
-    expect(message).toMatch(/a split between two spellings can start there/u)
-    // No cure beyond the one it can stand behind: it never tells the author to re-run env open.
-    expect(message).not.toMatch(/re-run .*env open/u)
+    // #41245 (one commit names one issue): the env-open bind commit and the later commit are two commits, so this is
+    // a stack of two issues — the queue carries both, closes both, and the first spelling stays the row's issue.
+    expect(await issueOf(w.git, "task/env-open-split", head, w.target)).toEqual({
+      issue: "29731-status-truth-turn-marker",
+      issues: ["29731-status-truth-turn-marker", path],
+      source: "binding",
+      commit: expect.any(String),
+    })
   })
 
   /**
@@ -1273,12 +1281,14 @@ describe("event submit", () => {
     }
     expect(await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, sameIssue)).toEqual({
       issue: "26585",
+      issues: ["26585"],
       source: "binding",
       commit: bind,
     })
     // A declared spelling the provider also resolves to that issue is admitted against the binding.
     expect(await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, path, sameIssue)).toEqual({
       issue: "26585",
+      issues: ["26585"],
       source: "binding",
       commit: bind,
     })
@@ -1290,26 +1300,32 @@ describe("event submit", () => {
         () => "",
         (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
       )
-    // Two different issues: the refusal says so, and drops the rewrite hint that only fits one issue.
-    const different = await refusal(async () => ({ same: false, resolved: true }))
-    expect(different).toContain("conflicting issue bindings")
-    expect(different).toContain(`26585 and ${path} resolve to different issues`)
-    expect(different).not.toMatch(/rewrite .*trailer/u)
+    // Two issues the provider says resolve differently: on two commits that is a stack (#41245), not a refusal.
+    expect(
+      await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, async () => ({
+        same: false,
+        resolved: true,
+      })),
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
     // A declared key the provider names as another issue than the (one) binding.
     const other = "@hh/tooling/99999-other-issue"
     const declaredDifferent = await refusal(sameIssue, other)
     expect(declaredDifferent).toContain(`${other} and 26585 resolve to different issues`)
-    // No answer: exact comparison as today, plus what resolve returned.
+    // No answer: two commits are still a stack; the unanswerable comparison only surfaces against a declaration.
     const why = `resolve ${path}: yrd-issues-provider-failed: provider ended with exit 1`
-    const unresolved = await refusal(async () => ({ same: false, resolved: false, why }))
-    expect(unresolved).toContain("compares issue keys exactly")
-    expect(unresolved).toContain(why)
-    expect(unresolved).toMatch(/rewrite .*trailer/u)
+    expect(
+      await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, async () => ({
+        same: false,
+        resolved: false,
+        why,
+      })),
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
     const declaredUnresolved = await refusal(
       async (a, b) => ((await sameIssue(a, b)).same ? { same: true } : { same: false, resolved: false, why }),
       other,
     )
-    expect(declaredUnresolved).toContain("pass it exactly as bound: 26585")
+    expect(declaredUnresolved).toContain("compares issue keys exactly")
+    expect(declaredUnresolved).toContain("pass one exactly as bound")
     expect(declaredUnresolved).toContain(why)
   })
 
@@ -1359,6 +1375,7 @@ describe("event submit", () => {
       const headColon = (await w.git(["rev-parse", "HEAD"])).trim()
       expect(await issueOf(w.git, `task/colon-${slug}`, headColon, w.target)).toEqual({
         issue: `@yrd/29962-${slug}`,
+        issues: [`@yrd/29962-${slug}`],
         source: "binding",
         commit: headColon,
       })
@@ -1378,8 +1395,13 @@ describe("event submit", () => {
       const w = await world()
       await branchWithCommit(w, "task/conflict", "change.txt")
       await w.git(["checkout", "--quiet", "task/conflict"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", "first\n\nRefs: @ag/hab/25488-first"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", `second\n\n${key}: @ag/hab/25489-follow-up`])
+      await w.git([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        `one commit naming two issues\n\nRefs: @ag/hab/25488-first\n${key}: @ag/hab/25489-follow-up`,
+      ])
       const head = (await w.git(["rev-parse", "HEAD"])).trim()
       const error = await issueOf(w.git, "task/conflict", head, w.target).then(
         () => new Error("issueOf resolved despite conflicting issue bindings"),
@@ -1400,11 +1422,14 @@ describe("event submit", () => {
       const w = await world()
       await branchWithCommit(w, "task/bound", "change.txt")
       await w.git(["checkout", "--quiet", "task/bound"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind\n\nRefs: first-issue"])
+      await w.git([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        kind === "later binding" ? "bind\n\nRefs: first-issue\nResolves: other-issue" : "bind\n\nRefs: first-issue",
+      ])
       const first = (await w.git(["rev-parse", "HEAD"])).trim()
-      if (kind === "later binding") {
-        await w.git(["commit", "--quiet", "--allow-empty", "-m", "conflict\n\nResolves: other-issue"])
-      }
       const head = (await w.git(["rev-parse", "HEAD"])).trim()
       await w.git(["checkout", "--quiet", "main"])
       await w.git(["commit", "--quiet", "--allow-empty", "-m", "target advanced"])
@@ -1443,8 +1468,9 @@ describe("event submit", () => {
             message = cause instanceof Error ? cause.message : String(cause)
           }
           expect(message).toContain("Yrd compares issue keys exactly")
-          expect(message).toContain("omit --issue to use the binding")
-          expect(message).toContain("pass it exactly as bound: first-issue")
+          // #41245: the declared value may be any issue the branch binds; the exit is the first key or one as bound.
+          expect(message).toContain("omit --issue to use the first")
+          expect(message).toContain("pass one exactly as bound")
           expect(message).toContain(`fix trailer at ${first}`)
         }
       }

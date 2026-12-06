@@ -327,6 +327,12 @@ export type SameIssue = (a: string, b: string) => Promise<IssueSameness>
 
 export type IssueResolution = Readonly<{
   issue: string
+  /**
+   * Every issue the branch's commits bind, in history order, deduped by the sameness judge (#41245). A stack of
+   * linked changes on one branch binds one issue per commit; `issue` stays the first, so readers that know only one
+   * key keep working.
+   */
+  issues: readonly string[]
   source: "binding" | "declared"
   /** The first explicit binding's carrying commit, when source is binding. */
   commit?: string
@@ -1734,7 +1740,12 @@ export async function issueCandidatesOf(
   return candidates
 }
 
-export async function issueOf(
+/**
+ * Resolve the issues a branch binds: one per commit, in history order (#41245). A commit naming two different keys is
+ * still a refusal — one commit speaks for one issue — but different commits naming different keys are a stack, not a
+ * conflict, so linked changes can land on one branch and close their issues together.
+ */
+export async function issuesOf(
   git: Git,
   branch: string,
   head: string,
@@ -1751,53 +1762,92 @@ export async function issueOf(
     )
   }
   const candidates = await issueCandidatesOf(git, branch, head, targetHead)
-  let binding: IssueResolution | undefined
+  const same = async (left: string, right: string): Promise<boolean> => {
+    if (left === right) return true
+    if (sameIssue === undefined) return false
+    return (await sameIssue(left, right))?.same === true
+  }
+  // One commit speaks for one issue: a commit naming two keys the sameness judge cannot merge refuses here.
+  const perCommit: { commit: string; keys: string[]; trailer?: string }[] = []
   for (const candidate of candidates) {
     if (candidate.source !== "binding") continue
-    const issue = candidate.issue
-    const commit = candidate.commit
-    if (binding === undefined) binding = { issue, source: "binding", commit }
-    else if (binding.issue !== issue) {
-      const judged = sameIssue === undefined ? undefined : await sameIssue(binding.issue, issue)
-      // The first spelling stays the binding: a second spelling of one issue is no conflict (31060).
-      if (judged?.same === true) continue
+    const row = perCommit.find((each) => each.commit === candidate.commit)
+    if (row === undefined) {
+      perCommit.push({
+        commit: candidate.commit,
+        keys: [candidate.issue],
+        ...(candidate.trailer === undefined ? {} : { trailer: candidate.trailer }),
+      })
+    } else if (!(await same(row.keys[0] ?? candidate.issue, candidate.issue))) {
+      const first = row.keys[0] ?? candidate.issue
+      const answer = sameIssue === undefined ? undefined : await sameIssue(first, candidate.issue)
+      const judged = answer === undefined || answer.same ? undefined : answer
       const trailer = candidate.trailer ?? "Refs/Resolves"
       throw new Error(
-        `conflicting issue bindings for ${branch}: ${binding.issue} at ${binding.commit}; ${issue} at ${commit}; ` +
-          (judged?.resolved === true
-            ? `${binding.issue} and ${issue} resolve to different issues; `
+        `conflicting issue bindings for ${branch} at ${candidate.commit}: ${first} and ${candidate.issue}; ` +
+          (judged !== undefined && judged.resolved
+            ? `${first} and ${candidate.issue} resolve to different issues; `
             : `Yrd compares issue keys exactly, so it cannot tell whether two keys name one issue; ` +
               (judged === undefined ? "" : `${judged.why}; `)) +
-          `the second binding is a ${trailer} trailer, and a Refs or Resolves trailer always binds; ` +
-          `keep a follow-up link without binding it with a "Follow-up: ${issue}" line` +
-          (judged?.resolved === true
+          `one commit names one issue, and the second binding is a ${trailer} trailer; ` +
+          `keep a follow-up link without binding it with a "Follow-up: ${candidate.issue}" line` +
+          (judged !== undefined && judged.resolved
             ? "; "
             : `, or, if both keys name one issue, rewrite one trailer to the other key; ` +
               `a bind commit made by yrd env open carries the --issue value exactly as given, so a split between two spellings can start there; `) +
-          `then fix trailer at ${commit}`,
+          `to stack two real issues, put each on its own commit; then fix trailer at ${candidate.commit}`,
       )
     }
   }
-  if (binding !== undefined) {
-    if (declared !== undefined && declared !== binding.issue) {
-      const judged = sameIssue === undefined ? undefined : await sameIssue(declared, binding.issue)
-      if (judged?.same === true) return binding
-      throw new Error(
-        `declared issue ${declared} conflicts with ${binding.issue} bound at ${binding.commit} on ${branch}; ` +
-          (judged?.resolved === true
-            ? `${declared} and ${binding.issue} resolve to different issues; ` +
-              `omit --issue to use the binding, or fix trailer at ${binding.commit}`
-            : `Yrd compares issue keys exactly, so the declared value must equal the binding; ` +
-              (judged === undefined ? "" : `${judged.why}; `) +
-              `omit --issue to use the binding, or pass it exactly as bound: ${binding.issue}; ` +
-              `or fix trailer at ${binding.commit}`),
-      )
+  const stack: string[] = []
+  let firstCommit: string | undefined
+  for (const row of perCommit) {
+    const key = row.keys[0]
+    if (key === undefined) continue
+    let known = false
+    for (const existing of stack) {
+      if (await same(existing, key)) {
+        known = true
+        break
+      }
     }
-    return binding
+    if (known) continue
+    stack.push(key)
+    firstCommit ??= row.commit
   }
-  if (declared !== undefined) return { issue: declared, source: "declared" }
+  if (stack.length > 0) {
+    const first = stack[0] ?? ""
+    if (declared !== undefined) {
+      let matches = false
+      for (const key of stack) {
+        if (await same(declared, key)) {
+          matches = true
+          break
+        }
+      }
+      if (!matches) {
+        const answer = sameIssue === undefined ? undefined : await sameIssue(declared, first)
+        const judged = answer === undefined || answer.same ? undefined : answer
+        throw new Error(
+          `declared issue ${declared} conflicts with ${first} bound at ${firstCommit ?? ""} on ${branch}; ` +
+            (judged !== undefined && judged.resolved
+              ? `${declared} and ${first} resolve to different issues; ` +
+                `omit --issue to use the binding, or fix trailer at ${firstCommit ?? ""}`
+              : `Yrd compares issue keys exactly, so the declared value must equal one of the branch's bound issues (${stack.join(", ")}); ` +
+                (judged === undefined ? "" : `${judged.why}; `) +
+                `omit --issue to use the first, or pass one exactly as bound; ` +
+                `or fix trailer at ${firstCommit ?? ""}`),
+        )
+      }
+    }
+    return { issue: first, issues: stack, source: "binding", commit: firstCommit }
+  }
+  if (declared !== undefined) return { issue: declared, issues: [declared], source: "declared" }
   return undefined
 }
+
+/** @deprecated #41245: `issuesOf` owns the name; this alias keeps an older caller compiling until it moves. */
+export const issueOf = issuesOf
 
 /** Read all explicit bindings through the submit decoder, preserving Git's commit order. */
 export async function* issueBindingsOf(
