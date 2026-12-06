@@ -7,12 +7,13 @@
  * @reach   fs-walk <fixture-only: the journal file under its own fixture workdir>
  * @testonly none
  */
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
   appendPendingNotify,
+  notifyPendingBytes,
   notifyPendingPath,
   type PendingNotifyRow,
   pendingNotifies,
@@ -106,4 +107,26 @@ describe("the pending-notify journal", () => {
       /missing its key, branch, state, eventId, entry, targetSha or notice/u,
     )
   })
+
+  it("reports zero bytes only for a journal that does not exist, never for a stat it could not make", () => {
+    const dir = workdir()
+    // A journal that was never written is empty, not an error.
+    expect(notifyPendingBytes(dir)).toBe(0)
+  })
+
+  it.skipIf(process.getuid?.() === 0)(
+    "raises a stat error other than ENOENT, naming the journal, instead of calling it empty",
+    () => {
+      const dir = workdir()
+      mkdirSync(dir, { recursive: true })
+      writeFileSync(notifyPendingPath(dir), `${JSON.stringify(row("e1:recorder", "queued"))}\n`)
+      // A parent with no permissions makes stat fail with EACCES, a real defect an empty journal must not hide.
+      chmodSync(dir, 0o000)
+      try {
+        expect(() => notifyPendingBytes(dir)).toThrow(/cannot stat the notify-pending journal/u)
+      } finally {
+        chmodSync(dir, 0o755)
+      }
+    },
+  )
 })

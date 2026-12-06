@@ -68,10 +68,16 @@ export function notifyPendingPath(workdir: string): string {
 
 /** How many bytes the journal holds; the drain reports it so the append-only file's growth is visible. */
 export function notifyPendingBytes(workdir: string): number {
+  const path = notifyPendingPath(workdir)
   try {
-    return statSync(notifyPendingPath(workdir)).size
-  } catch {
-    return 0
+    return statSync(path).size
+  } catch (error) {
+    // Only a journal that does not exist yet holds zero bytes. Any other stat failure (a permission or I/O error)
+    // must not be reported as an empty journal, so it is raised naming the path rather than swallowed (#41244 review).
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0
+    throw new Error(
+      `${path}: cannot stat the notify-pending journal: ${error instanceof Error ? error.message : String(error)}`,
+    )
   }
 }
 
