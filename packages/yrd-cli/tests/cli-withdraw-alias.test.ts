@@ -195,13 +195,16 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10", "--json", "--reason", "superseded")
     expect(filed.exitCode, filed.report).toBe(0)
     const reply = JSON.parse(filed.stdout) as { state: string; id: string; file: string; branch: string; requester: string; reason: string; show: string }
-    expect(reply).toMatchObject({ state: "requested", branch: "task/one", requester: "@dev/10", reason: "superseded", show: "yrd show task/one" })
+    expect(reply).toMatchObject({ state: "requested", branch: "task/one", requester: "@dev/10", reason: "superseded", show: "yrd queue show task/one" })
+    // The named command is one the CLI runs (it once named `yrd show`, which does not exist).
+    const shown = await yrdServedBy(service, work, ...reply.show.split(" ").slice(1))
+    expect(shown.stderr, shown.report).not.toMatch(/unknown command/u)
     expect(JSON.parse(readFileSync(reply.file, "utf8"))).toMatchObject({ intent: "withdraw", branch: "task/one", requester: "@dev/10" })
     expect(reply.file).toContain(`withdraw-requests/${reply.id}.json`)
 
     const said = await yrdServedBy(service, work, "withdraw", "task/two", "--submitter", "@dev/10")
     expect(said.exitCode, said.report).toBe(0)
-    expect(said.stdout, said.report).toMatch(/^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd show task\/two\n$/u)
+    expect(said.stdout, said.report).toMatch(/^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd queue show task\/two\n$/u)
   })
 
   it("refuses by name when the service's intake cannot be written, and withdraws nothing", async () => {
