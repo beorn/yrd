@@ -244,7 +244,9 @@ function validateQueueIntent(value: unknown, file: string): asserts value is Sto
       (row.issue !== undefined && typeof row.issue !== "string") ||
       (row.supersededBy !== undefined && typeof row.supersededBy !== "string")
     ) {
-      throw new Error(`retire intent ${file} has invalid requester/reason/issue/supersededBy; inspect it before retrying`)
+      throw new Error(
+        `retire intent ${file} has invalid requester/reason/issue/supersededBy; inspect it before retrying`,
+      )
     }
   } else {
     if (typeof row.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row.head)) {
