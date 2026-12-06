@@ -254,32 +254,42 @@ const plannedCloses = (branches: readonly string[]): ReadonlyArray<Record<string
   }))
 
 /**
- * Settle each plan row from the pass's own rows, whether the queue's stop ended it, or the merged segment carrying no
- * closing trailer. A row that stays pending or not-attempted is what recovery carries (hh 41228).
+ * Settle each plan row from the close phase's own rows (hh 41228, @cto 797012b6/4fbe914e). A plan is done only when
+ * the close phase wrote its branch-level completion row — the one after the last segment — so a stop between two keys
+ * or a provider failure never reads as closed. A failed key row leaves the plan open as failed, and the next pass
+ * retries only the keys whose exactly-once effect is still missing. A row that stays pending or not-attempted is what
+ * recovery carries. An event write's row (`verb: "event"`) is a different write: it never proves or fails a close, so
+ * a failed event row is excluded even when a caller hands the combined attempt rows (@dev/13's fourth case).
  */
-const settlePlanned = (
+export const settlePlanned = (
   planned: ReadonlyArray<Record<string, unknown>>,
   outcomes: ReadonlyArray<Record<string, unknown>>,
   stopped: boolean,
 ): ReadonlyArray<Record<string, unknown>> =>
   planned.map((row) => {
     // Only the close phase settles a planned close: a merged item event for the same branch is a different write.
-    const rows = outcomes.filter(
-      (outcome) => outcome.branch === row.branch && (outcome.verb === "close" || outcome.verb === "resolve"),
-    )
+    const rows = outcomes.filter((outcome) => outcome.branch === row.branch && outcome.verb !== "event")
     const failed = rows.find((outcome) => failingStatus(outcome.status))
     if (failed !== undefined) {
       return { ...row, status: "failed", diagnostic: String(failed.diagnostic ?? "a close row for this branch failed") }
     }
-    if (rows.length > 0) return { ...row, status: "fulfilled" }
-    if (stopped) {
-      return {
-        ...row,
-        status: "not-attempted",
-        reason: "the queue's stop ended the pass before this branch's closing trailers were read",
-      }
+    // The branch loop writes one completion row after its last segment: it names no event and no provider id. A
+    // per-key success row is that key's exactly-once record, never proof that the whole branch finished.
+    const complete = rows.some(
+      (outcome) =>
+        outcome.mergedEvent === "" &&
+        outcome.mergeSha === "" &&
+        outcome.providerId === "" &&
+        outcome.status === "fulfilled",
+    )
+    if (complete) return { ...row, status: "fulfilled" }
+    return {
+      ...row,
+      status: "not-attempted",
+      reason: stopped
+        ? "the queue's stop ended the pass before this branch's closes finished"
+        : "the pass ended before this branch's close phase wrote its completion row",
     }
-    return { ...row, status: "fulfilled", reason: "the merged segment carries no closing trailer" }
   })
 
 const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
@@ -2143,6 +2153,8 @@ export function createPostMerge<C extends Context>(
       )
     })
     let issueActions: Array<Record<string, unknown>> = [...planned]
+    // The close phase's own rows, kept apart from the event phase's: settlement reads exactly these (@dev/13 4th case).
+    let closedOutcomes: Array<Record<string, unknown>> = []
     // 29630 (@cto 5a66fb46): no provider update runs here; Yrd's own closer below is the only issue writer.
     let settled: Record<string, unknown> =
       context.merged.length === 0 ? { status: "skipped", reason: "nothing merged this round" } : { status: "succeeded" }
@@ -2207,6 +2219,7 @@ export function createPostMerge<C extends Context>(
           launchEvent: options.launchEvent ?? launchIssueEvent,
           ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
         })
+        closedOutcomes = [...closed.outcomes]
         issueActions = [...issueActions, ...closed.outcomes]
         if (issueActions.some(({ recovery, status }) => recovery !== true && failingStatus(status))) {
           settled = { ...settled, status: "failed" }
@@ -2236,7 +2249,7 @@ export function createPostMerge<C extends Context>(
       // hh 41228 (@cto b606374b): a planned close the stop left unrun stays a row recovery carries, and the attempt is
       // never recorded succeeded while one is open. Settling before the write is what makes a graceful stop evidence.
       const attempted = issueActions.filter((row) => !planned.includes(row))
-      const settledPlanned = settlePlanned(planned, attempted, options.stop?.aborted === true)
+      const settledPlanned = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
       issueActions = [...settledPlanned, ...attempted]
       if (
         settled.status === "succeeded" &&

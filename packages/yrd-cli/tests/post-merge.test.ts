@@ -17,6 +17,7 @@ import {
   heldIssueEvents,
   issueIdOfReference,
   readPostMergeIssueDiagnostics,
+  settlePlanned,
 } from "../src/post-merge.ts"
 import { coreQueueCommand, readEventListing } from "../src/queue-core-commands.ts"
 import { launchIssueEvent, type IssueEventLaunch, type IssueEventLaunchInput } from "../src/issue-event-edge.ts"
@@ -1356,7 +1357,8 @@ it.each([
               }
             ).issueActions,
         )
-        .find((action) => action.branch === "task/first" && action.status === "failed")
+        // The branch's own plan row also settles failed here (hh 41228); the provider-keyed row is the retry's record.
+        .find((action) => action.branch === "task/first" && action.status === "failed" && action.providerId !== "")
       expect(failedAction).toBeDefined()
       expect(readPostMergeIssueDiagnostics(workdir)).toContainEqual(
         expect.objectContaining({
@@ -2863,6 +2865,230 @@ it("resumes every merged segment of a reused branch, and answers the older close
     "the newer segment closed exactly once",
   ).toHaveLength(1)
   expect(readPostMergeIssueDiagnostics(workdir).filter(({ diagnostic }) => /close/u.test(diagnostic))).toEqual([])
+}, 120000)
+
+/**
+ * @failure A plan settles as fulfilled from a per-key row or from nothing at all, so a provider failure or a stop
+ *   between two keys reads as closed (hh 41228, @cto 797012b6/4fbe914e, @dev/13's exact-function replay).
+ * @level l2 @consumer Yrd post-merge plan settlement @testonly none
+ */
+it("settles a planned close only on its branch completion row, never a per-key row, a failure, or a stop", () => {
+  const plan = (branch: string) => ({
+    verb: "close",
+    branch,
+    mergedEvent: "",
+    mergeSha: "",
+    providerId: "",
+    status: "pending",
+  })
+  const keyRow = (branch: string, key: string, status: string, diagnostic?: string) => ({
+    branch,
+    mergedEvent: "event",
+    mergeSha: "merge",
+    providerId: `provider-${key}`,
+    status,
+    ...(diagnostic === undefined ? {} : { diagnostic }),
+  })
+  const completeRow = (branch: string) => ({
+    branch,
+    mergedEvent: "",
+    mergeSha: "",
+    providerId: "",
+    status: "fulfilled",
+  })
+
+  // A stop after one branch's completion row keeps that branch done; the unrun branch stays carried.
+  expect(settlePlanned([plan("task/a"), plan("task/b")], [completeRow("task/a")], true)).toEqual([
+    expect.objectContaining({ branch: "task/a", status: "fulfilled" }),
+    expect.objectContaining({ branch: "task/b", status: "not-attempted" }),
+  ])
+  // A failed key row leaves the plan open as failed, even when the pass wrote its completion row.
+  expect(
+    settlePlanned(
+      [plan("task/a")],
+      [
+        keyRow("task/a", "issue-ok", "fulfilled"),
+        keyRow("task/a", "issue-bad", "failed", "refused"),
+        completeRow("task/a"),
+      ],
+      false,
+    ),
+  ).toEqual([expect.objectContaining({ branch: "task/a", status: "failed", diagnostic: "refused" })])
+  // A stop between two keys has no completion row: the whole branch is carried, never read as done.
+  expect(settlePlanned([plan("task/a")], [keyRow("task/a", "issue-first", "fulfilled")], true)).toEqual([
+    expect.objectContaining({ branch: "task/a", status: "not-attempted" }),
+  ])
+  // No completion row and no stop is still owed work, never a silent "nothing to close".
+  expect(settlePlanned([plan("task/a")], [], false)).toEqual([
+    expect.objectContaining({ branch: "task/a", status: "not-attempted" }),
+  ])
+  // An event write's failure is a different write (@dev/13's fourth case): it neither fails nor completes the close.
+  const eventRow = (branch: string) => ({
+    verb: "event",
+    branch,
+    mergedEvent: "",
+    mergeSha: "",
+    providerId: "yrd-merged",
+    status: "unavailable",
+    diagnostic: "merged events not recorded",
+  })
+  expect(settlePlanned([plan("task/a")], [eventRow("task/a"), completeRow("task/a")], false)).toEqual([
+    expect.objectContaining({ branch: "task/a", status: "fulfilled" }),
+  ])
+  expect(settlePlanned([plan("task/a")], [eventRow("task/a")], false)).toEqual([
+    expect.objectContaining({ branch: "task/a", status: "not-attempted" }),
+  ])
+  // A failed key row still governs a mixed list that also carries a failed event row.
+  expect(
+    settlePlanned([plan("task/a")], [eventRow("task/a"), keyRow("task/a", "issue-bad", "failed", "refused")], false),
+  ).toEqual([expect.objectContaining({ branch: "task/a", status: "failed", diagnostic: "refused" })])
+})
+
+/**
+ * @failure A provider failure on one key settles the plan fulfilled, so the failed issue is never retried (hh 41228,
+ *   @cto 4fbe914e).
+ * @level l2 @consumer Yrd post-merge retry after a provider refusal @testonly none
+ */
+it("leaves a plan open as failed when a key refuses, and the retry re-sends only that key", async () => {
+  const root = world()
+  const refused = join(root, "refused-once")
+  const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(root, "event-calls")),
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\n" "$1" >> "$4"; if [ "$1" = "issue-second" ] && [ ! -f "$5" ]; then touch "$5"; printf "fixture refused\\n" >&2; exit 17; fi; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+      refused,
+    ],
+  }))
+  const branch = "task/refused-key"
+  const land = async (label: string, issue: string) => {
+    await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+    writeFileSync(join(repo, `${label}-refused.txt`), label)
+    await git(["add", "."])
+    await git(["commit", "--quiet", "-m", `close the ${label} issue\n\nCloses: ${issue}`])
+    await submit(git, "origin", { branch, issue, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+    await git(["checkout", "--quiet", "main"])
+  }
+  const diagnostics: string[] = []
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  const directory = join(workdir, "post-merge")
+  const closeEffects = async () =>
+    Object.values((await readEventQueue(store, "main")).issueEffects).filter(
+      ({ effect }) => effect.trailer !== undefined,
+    )
+  // The rounds run back to back; a round whose provider refuses is carried into the next one, so the hook must return
+  // instead of waiting out a retry it would itself block. It ends the run once `enough` holds, and a run that never
+  // gets there fails loudly instead of spinning.
+  const round = async (enough: () => Promise<boolean>, what: string) => {
+    const stop = new AbortController()
+    let rounds = 0
+    try {
+      expect(
+        await coreQueueCommand(
+          repo,
+          fixtureIo(repo, diagnostics),
+          {
+            command: "up",
+            intervalSeconds: 0,
+            stop: stop.signal,
+            afterRound: async () => {
+              rounds += 1
+              if (await enough()) {
+                stop.abort()
+                return
+              }
+              if (rounds > 40) {
+                stop.abort()
+                throw new Error(`fixture spent ${rounds} rounds without ${what}:\n${diagnostics.join("")}`)
+              }
+            },
+          },
+          options,
+        ),
+        diagnostics.join(""),
+      ).toBe(0)
+    } finally {
+      stop.abort()
+    }
+  }
+
+  await land("first", "issue-first")
+  await round(async () => (await closeEffects()).length >= 1, "the first close")
+  const reading = await readBranchHistory(store, "main", branch)
+  const tip = reading.history?.state.tip
+  if (tip === undefined) throw new Error("fixture has no first segment")
+  const publish = store.backend.publish
+  if (publish === undefined) throw new Error("fixture cannot transfer event history to cold custody")
+  await publish(
+    store.repo,
+    [
+      { ref: `refs/yrd-archive/main/${branch}`, expect: "0".repeat(40), oid: tip },
+      { ref: reading.ref, expect: tip, oid: null },
+    ],
+    "origin",
+  )
+
+  // The second segment's key refuses once; the failed plan is carried and the retry re-sends only that key.
+  await land("second", "issue-second")
+  await round(async () => (await closeEffects()).length >= 2, "the refused key's retry")
+  const callsNow = readFileSync(calls, "utf8").trim().split("\n")
+  expect(
+    callsNow.filter((key) => key === "issue-first"),
+    "the closed key was never re-sent",
+  ).toHaveLength(1)
+  expect(
+    callsNow.filter((key) => key === "issue-second"),
+    "the refused key was retried",
+  ).toHaveLength(2)
+  const attempts = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .map(
+      (name) =>
+        JSON.parse(readFileSync(join(directory, name), "utf8")) as {
+          status: string
+          issueActions?: Array<Record<string, unknown>>
+        },
+    )
+  const failedAttempt = attempts.find(
+    (attempt) =>
+      attempt.status === "failed" &&
+      (attempt.issueActions ?? []).some((action) => action.verb === "close" && action.branch === branch),
+  )
+  if (failedAttempt === undefined) throw new Error("fixture recorded no failed post-merge attempt")
+  expect(
+    (failedAttempt.issueActions ?? [])
+      .filter((action) => action.verb === "close" && action.branch === branch)
+      .map((action) => action.status),
+    "a refused key never settles the plan fulfilled",
+  ).toEqual(["failed"])
+  // Rounds after the retry attempt name no branch: the last attempt that planned this close is the one that settles it.
+  const planStatuses = attempts
+    .map((attempt) =>
+      (attempt.issueActions ?? [])
+        .filter((action) => action.verb === "close" && action.branch === branch)
+        .map((action) => action.status),
+    )
+    .filter((statuses) => statuses.length > 0)
+  expect(planStatuses.at(-1), "the completion row settles the plan after the retry").toEqual(["fulfilled"])
+  expect(
+    planStatuses.filter((statuses) => statuses.includes("failed")),
+    "the refusal settles the plan failed",
+  ).toEqual([["failed"]])
+  expect(await closeEffects()).toHaveLength(2)
 }, 120000)
 
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
