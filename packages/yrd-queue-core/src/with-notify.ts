@@ -523,13 +523,23 @@ export async function notifyPostMergeAbandoned(
  * its notice), and one failed delivery never stops the rest. No notices is
  * no dispatch: nothing is prepared and nobody is owed a `none`.
  */
+/**
+ * Whether an entry subscribed to `on` hears `ending`. submit-refused is delivered to entries on failed or
+ * submit-refused (hh #41036, @cto 2c18e11f): a refusal at admission is a failure that happened before the queue
+ * held the change, and the submitter is the one who can act on it, so whoever hears `failed` hears it. An entry
+ * on both hears it once.
+ */
+export function hears(on: readonly string[], ending: Ending): boolean {
+  return on.includes(ending) || (ending === "submit-refused" && on.includes("failed"))
+}
+
 export async function dispatchNotifications(
   context: OutsideRound,
   ending: Ending,
   notices: readonly NotifyRecord[],
 ): Promise<readonly NotifyDelivery[]> {
   if (notices.length === 0) return []
-  const wanted = context.notify.filter((entry) => entry.on.includes(ending))
+  const wanted = context.notify.filter((entry) => hears(entry.on, ending))
   if (wanted.length === 0) return notices.map((notice) => ({ notice, delivery: "none" as const, name: NOBODY }))
   await using resources = new AsyncDisposableStack()
   const runner = context.process ?? resources.use(createProcess({ cwd: context.repo }))
