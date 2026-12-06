@@ -348,6 +348,7 @@ export type {
   WithdrawIntent,
   WithdrawOutcome,
 } from "./withdraw-intents.ts"
+export { missingVerdictReason, submittedPublicationPath } from "./publication-review.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"
 export type { PauseCause, PauseRecord, PauseKind, StopFact } from "./pause.ts"
 export {
