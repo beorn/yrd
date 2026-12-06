@@ -2273,7 +2273,9 @@ export async function eventQueueRun(
     }
     if (review?.kind === "go") {
       const equivalence =
-        review.approvedHead === head ? "" : `; approved ${review.approvedHead} ≡ submitted ${head} (tree, parents)`
+        review.approvedHead === head
+          ? ""
+          : `; approved ${review.approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`
       log.write({
         kind: "observation",
         subject: "publication-cto-verdict",

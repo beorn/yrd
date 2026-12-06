@@ -421,7 +421,9 @@ it.each([
       reason: expect.stringContaining(`verified CTO verdict ${verdict} from ${journalPath}`),
     })
     if (proveCarrier) {
-      expect(records[proof]?.reason).toContain(`approved ${approvedHead} ≡ submitted ${head} (tree, parents)`)
+      expect(records[proof]?.reason).toContain(
+        `approved ${approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`,
+      )
     }
     expect(proof).toBeLessThan(records.findIndex((record) => record.kind === "merge"))
   } else {
@@ -441,21 +443,75 @@ it.each([
   }
 })
 
-/** @failure Commit equivalence treats reordered parents or an ambiguous abbreviated name as approved.
+/** @failure 40998: a re-cut whose files are identical asks for a second review.
  * @level l2 @consumer The protected publication decision on the queue's Git objects.
  */
-it.each(["reordered parents", "ambiguous prefix"] as const)("refuses a carrier with %s", async (scenario) => {
+it("carries an approval across a re-cut whose files are identical", async () => {
   const w = await world()
   const content = await authorCommit(w, "task/carrier-content", "protected.txt")
   const otherParent = (await w.git(["commit-tree", `${w.target}^{tree}`, "-p", w.target, "-m", "other parent"])).trim()
   const tree = `${content}^{tree}`
   const head = (await w.git(["commit-tree", tree, "-p", w.target, "-p", otherParent, "-m", "submitted"])).trim()
   const approved = (await w.git(["commit-tree", tree, "-p", otherParent, "-p", w.target, "-m", "approved"])).trim()
+  const decision = await reviewPublication(
+    w.git,
+    {
+      publicationReviewPaths: ["protected.txt"],
+      readPublicationVerdict: async (_receipt, _head, proveEquivalent) => {
+        const proof = await proveEquivalent(approved.slice(0, 12))
+        return proof.kind === "refuse" ? proof : { kind: "go", journalPath: "test-journal", approvedHead: proof.head }
+      },
+    },
+    { head, candidate: head, targetParent: w.target, receipt: "verified-test-verdict" },
+  )
+  expect(decision).toMatchObject({ kind: "go", approvedHead: approved })
+})
+
+/** @failure 40998: a carried approval publishes a protected path the approved head's own diff never covered.
+ * @level l2 @consumer The protected publication decision on the queue's Git objects.
+ */
+it("refuses a carry when the candidate would publish a protected path the approval never covered", async () => {
+  const w = await world()
+  await w.git(["checkout", "--quiet", "-b", "task/carrier-rich", "main"])
+  mkdirSync(join(w.work, "secrets"), { recursive: true })
+  writeFileSync(join(w.work, "secrets", "key.txt"), "k\n")
+  writeFileSync(join(w.work, "protected.txt"), "p\n")
+  await w.git(["add", "-A"])
+  await w.git(["commit", "--quiet", "-m", "rich"])
+  const richTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  const head = await authorCommit(w, "task/carrier-content", "protected.txt")
+  const approved = (await w.git(["commit-tree", richTree, "-p", w.target, "-m", "approved"])).trim()
+  const candidate = (await w.git(["commit-tree", richTree, "-p", w.target, "-m", "candidate"])).trim()
+  const decision = await reviewPublication(
+    w.git,
+    {
+      publicationReviewPaths: ["protected.txt", "secrets/**"],
+      readPublicationVerdict: async (_receipt, _head, proveEquivalent) => {
+        const proof = await proveEquivalent(approved.slice(0, 12))
+        return proof.kind === "refuse" ? proof : { kind: "go", journalPath: "test-journal", approvedHead: proof.head }
+      },
+    },
+    { head, candidate, targetParent: w.target, receipt: "verified-test-verdict" },
+  )
+  expect(decision).toMatchObject({
+    kind: "refuse",
+    reason: expect.stringMatching(/secrets\/key\.txt.*review class changed/u),
+  })
+})
+
+/** @failure An ambiguous abbreviated commit name is treated as an approval.
+ * @level l2 @consumer The protected publication decision on the queue's Git objects.
+ */
+it("refuses a carrier whose approved prefix is ambiguous", async () => {
+  const w = await world()
+  const content = await authorCommit(w, "task/carrier-content", "protected.txt")
+  const tree = `${content}^{tree}`
+  const head = (await w.git(["commit-tree", tree, "-p", w.target, "-m", "submitted"])).trim()
+  const approved = (await w.git(["commit-tree", tree, "-p", w.target, "-m", "approved"])).trim()
   const name = approved.slice(0, 12)
   const git: Git = (args, input) =>
-    scenario === "ambiguous prefix" && args.includes(`--disambiguate=${name}`)
-      ? Promise.resolve(`${approved}\n${head}\n`)
-      : w.git(args, input)
+    args.includes(`--disambiguate=${name}`) ? Promise.resolve(`${approved}\n${head}\n`) : w.git(args, input)
   const decision = await reviewPublication(
     git,
     {
@@ -467,10 +523,7 @@ it.each(["reordered parents", "ambiguous prefix"] as const)("refuses a carrier w
     },
     { head, candidate: head, targetParent: w.target, receipt: "verified-test-verdict" },
   )
-  expect(decision).toMatchObject({
-    kind: "refuse",
-    reason: expect.stringContaining(scenario === "ambiguous prefix" ? "is ambiguous" : "different ordered parent list"),
-  })
+  expect(decision).toMatchObject({ kind: "refuse", reason: expect.stringContaining("is ambiguous") })
 })
 
 /** @failure Local retirement loses protected work or deletes before remote custody.
