@@ -53,8 +53,7 @@ export function inNixDevEnv(run: string): string {
     "key=$(printf '%s\\n' \"$inputs\" | sha256sum | cut -c1-32)",
     'entry="$dir/$key.sh"',
     'profile="$dir/$key.profile"',
-    // `-e` follows the link: a profile that is gone, or whose store path a collection removed, makes this a miss.
-    'if [ ! -s "$entry" ] || [ ! -e "$profile" ]; then',
+    "build() {",
     '  mkdir -p "$dir"',
     '  partial="$entry.$$.partial"',
     "  trap 'rm -f \"$partial\"' EXIT",
@@ -65,8 +64,13 @@ export function inNixDevEnv(run: string): string {
     "  find \"$dir\" -maxdepth 1 -name '*.sh' -mtime +7 | while IFS= read -r old; do",
     '    rm -f "$old" "${old%.sh}.profile" "${old%.sh}".profile-*-link',
     "  done",
-    "fi",
-    'touch "$entry"',
+    "}",
+    // `-e` follows the link: a profile that is gone, or whose store path a collection removed, makes this a miss.
+    'if [ ! -s "$entry" ] || [ ! -e "$profile" ]; then build; fi',
+    // `-c` never creates: an entry another process evicted since the check stays absent, and the re-check below
+    // rebuilds it rather than sourcing an empty file and running the line on the bare PATH (@dev/5 c15423a2).
+    'touch -c "$entry"',
+    'if [ ! -s "$entry" ]; then build; fi',
     `exec bash -c '. "$1" && eval "$2"' yrd-dev-env "$entry" ${quote(run)}`,
   ].join("\n")
 }

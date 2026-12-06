@@ -29,12 +29,25 @@ const LOCKFILE_NAMES: ReadonlySet<string> = new Set([
  * dev environment reads through it (`nix develop --command …` or `dev-env: nix`). A flake change can change the
  * tools an install runs with, so it is an install input too (queue-30s phase 0(c), @cto 13ab61c1).
  */
-const INSTALL_INPUT_NAMES: ReadonlySet<string> = new Set([...LOCKFILE_NAMES, "package.json", "flake.lock"])
+const INSTALL_INPUT_NAMES: ReadonlySet<string> = new Set([
+  ...LOCKFILE_NAMES,
+  "package.json",
+  "flake.lock",
+  // The installer's own settings: registry, scopes, hoisting, lifecycle scripts.
+  "bunfig.toml",
+  ".npmrc",
+])
 
-/** Whether one repository path is an install input by name: a lockfile, a manifest, `flake.lock` or any `*.nix`. */
+/**
+ * The endings an install input may have by kind rather than by name. A lockfile records a patched dependency's PATH,
+ * not the patch's content, so a change to the patch alone moves no other input (@dev/5 c15423a2).
+ */
+const INSTALL_INPUT_ENDINGS: readonly string[] = [".nix", ".patch"]
+
+/** Whether one repository path is an install input: a lockfile, a manifest, installer settings, a flake or a patch. */
 function isInstallInput(path: string): boolean {
   const name = nameOf(path)
-  return INSTALL_INPUT_NAMES.has(name) || name.endsWith(".nix")
+  return INSTALL_INPUT_NAMES.has(name) || INSTALL_INPUT_ENDINGS.some((ending) => name.endsWith(ending))
 }
 
 /** The last segment of one slash-separated repository path. */

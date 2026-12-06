@@ -35,6 +35,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
   type Dirent,
@@ -93,6 +94,20 @@ type SetupStamp = Readonly<{ commit: string; run: string; outside: readonly stri
 
 /** The stamp's file name under `git rev-parse --git-path`. */
 const SETUP_STAMP = "yrd-pool-setup.json"
+
+/** Parse a stamp file, refusing by name any text that is not exactly a stamp's shape (null, an array, a lost field). */
+function readStamp(text: string): SetupStamp {
+  const value: unknown = JSON.parse(text)
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`the stamp is not an object: ${text.trim().slice(0, 80)}`)
+  }
+  const { commit, run, outside } = value as Record<string, unknown>
+  if (typeof commit !== "string" || typeof run !== "string") throw new Error("the stamp lacks its commit or run")
+  if (!Array.isArray(outside) || !outside.every((path) => typeof path === "string")) {
+    throw new Error("the stamp's outside list is not a list of paths")
+  }
+  return { commit, run, outside }
+}
 
 export type WorktreePoolOptions = Readonly<{
   /** The run directory whose `worktrees/` holds the pool; `yrd check` never passes one. */
@@ -244,8 +259,8 @@ export class WorktreePool {
    * The commit the warm tree's last passing setup ran at, when that setup still holds for this borrow, else
    * `undefined` and setup runs. It holds only when all three are true: the `setup:` line is the same; that setup
    * wrote nothing the reset's clean deletes (so everything it made is still here, in `node_modules`); and the
-   * candidate moves none of the install inputs since that commit (`installInputPaths`: lockfiles, every
-   * `package.json`, every gitlink). A setup that writes elsewhere, such as links it fixes up, therefore runs every
+   * candidate moves none of the install inputs since that commit (`installInputPaths`: lockfiles, manifests,
+   * installer settings, flake files, patches and gitlinks). A setup that writes elsewhere, such as links it fixes up, therefore runs every
    * time, exactly as before. Anything unreadable makes setup run, and the round's note says why.
    */
   private async setupStillHolds(path: string, input: BorrowPooled, run: string): Promise<string | undefined> {
@@ -253,7 +268,7 @@ export class WorktreePool {
     if (!existsSync(file)) return undefined
     let stamp: SetupStamp
     try {
-      stamp = JSON.parse(readFileSync(file, "utf8")) as SetupStamp
+      stamp = readStamp(readFileSync(file, "utf8"))
     } catch (error) {
       this.note(
         input,
@@ -262,7 +277,7 @@ export class WorktreePool {
       // silent-fallback-allow: the note above writes why to the round log, and running setup is the safe answer
       return undefined
     }
-    if (stamp.run !== run || !Array.isArray(stamp.outside) || stamp.outside.length > 0) return undefined
+    if (stamp.run !== run || stamp.outside.length > 0) return undefined
     try {
       const moved = await installInputPaths(this.options.git, stamp.commit, input.commit)
       return moved.length === 0 ? stamp.commit : undefined
@@ -430,6 +445,10 @@ export class WorktreePool {
           input.reused?.({ since })
           return prepared
         }
+        // The stamp goes before setup starts, every time: a setup that is killed midway, or that passes and then
+        // fails to stamp, must leave no stamp a later borrow could read as a pass over its half-written install
+        // (@dev/5 c15423a2). A stamp that cannot be removed stops the borrow loudly.
+        rmSync(await this.stampPath(path), { force: true })
         await runSetup({
           cwd: path,
           tree,

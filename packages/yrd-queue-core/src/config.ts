@@ -345,9 +345,10 @@ export function parseConfig(
     ...(queueRoot === undefined ? {} : { queueRoot }),
     ...(eventActor === undefined ? {} : { eventActor }),
     blob,
-    // A check declared `run: "true"` is the declared-off form every reader matches literally, so it stays bare.
+    // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
+    // widest reader of it matches, so no spelling of it is wrapped into a line that reader no longer knows.
     checks: readChecks(declared.checks).map((check) =>
-      devEnv === undefined || check.run === "true" ? check : { ...check, run: inDevEnv(check.run) },
+      devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
     ),
     ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),

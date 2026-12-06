@@ -31,6 +31,7 @@ import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it } from "vitest"
 import type { Git } from "../src/git.ts"
 import { WorktreePool } from "../src/pool.ts"
+import { installInputPaths } from "../src/install-inputs.ts"
 import { SetupFailed } from "../src/worktree.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { gitSuperBin, gitSuperSha } from "../../../tests/support/git-super-bin.ts"
@@ -447,6 +448,76 @@ describe("setup once per change", () => {
     expect(setup.runs(two.path)).toBe(2)
     expect(existsSync(join(two.path, "generated-link"))).toBe(true)
     expect(reused).toEqual([])
+    await two.remove()
+  })
+
+  it("never reuses across a setup that did not finish: the stamp is gone before setup starts", async () => {
+    const { git, newPool, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    await newPool().give(one)
+
+    // Round C moves bun.lock, its install writes, and the round dies before the stamp (a queue restart): any
+    // throw that is not SetupFailed, so the warm tree is kept rather than discarded.
+    const moved = await commitFile(git, repo, "bun.lock", "lock-c\n")
+    await expect(
+      newPool().borrow({
+        commit: moved,
+        role: "candidate",
+        targetSha: first,
+        setup: setup.spec(),
+        record: () => {
+          throw new Error("round killed after install, before its stamp")
+        },
+      }),
+    ).rejects.toThrow("round killed after install, before its stamp")
+
+    // Round D has A's install inputs again. Its setup must run: the tree holds C's install, not A's.
+    await git(["rm", "--quiet", "bun.lock"])
+    await git(["commit", "--quiet", "-m", "back to A's install inputs"])
+    const back = (await git(["rev-parse", "HEAD"])).trim()
+    const reused: string[] = []
+    const three = await newPool().borrow({
+      commit: back,
+      role: "candidate",
+      targetSha: first,
+      setup: setup.spec(),
+      reused: ({ since }) => reused.push(since),
+    })
+    expect(three.path).toBe(one.path)
+    expect(reused).toEqual([])
+    expect(setup.runs(three.path)).toBe(3)
+    await three.remove()
+  })
+
+  it("counts a patch, bunfig.toml and .npmrc as install inputs, since a lockfile records a patch's path only", async () => {
+    const { git, repo } = await poolFixture()
+    const base = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const patch = await commitFile(git, repo, "patches/left-pad@1.3.0.patch", "--- a\n+++ b\n")
+    const bunfig = await commitFile(git, repo, "bunfig.toml", "[install]\n")
+    const npmrc = await commitFile(git, repo, "packages/web/.npmrc", "save-exact=true\n")
+    expect(await installInputPaths(git, base, patch)).toEqual(["patches/left-pad@1.3.0.patch"])
+    expect(await installInputPaths(git, patch, bunfig)).toEqual(["bunfig.toml"])
+    expect(await installInputPaths(git, bunfig, npmrc)).toEqual(["packages/web/.npmrc"])
+  })
+
+  it("runs setup, saying why, when the stamp holds valid JSON of the wrong shape", async () => {
+    const { git, newPool, notes, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    const stamp = (
+      await gitIn(one.path)(["rev-parse", "--path-format=absolute", "--git-path", "yrd-pool-setup.json"])
+    ).trim()
+    writeFileSync(stamp, "null\n")
+    await newPool().give(one)
+
+    const two = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    expect(setup.runs(two.path)).toBe(2)
+    expect(notes).toEqual([
+      "setup re-runs: the pooled candidate tree's setup stamp could not be read: the stamp is not an object: null",
+    ])
     await two.remove()
   })
 
