@@ -79,7 +79,8 @@ async function world() {
   )
   writeFileSync(
     join(work, ".yrd.yml"),
-    `train: 1\nnotify:\n  - recorder: {on: [conflict], run: "${process.execPath} ${probe} && cat >> ${records} && echo >> ${records}"}\n`,
+    `train: 1\nnotify:\n  - recorder: {on: [conflict], run: "${process.execPath} ${probe} && cat >> ${records} && echo >> ${records}"}\n` +
+      '  - broken: {on: [conflict], run: "cat > /dev/null; echo the test refuses this entry >&2; exit 1"}\n',
   )
   writeFileSync(join(work, "shared.txt"), "base\n")
   await git(["add", ".yrd.yml", "shared.txt"])
@@ -136,8 +137,8 @@ function heard(records: string): readonly Record<string, unknown>[] {
     .map((line) => JSON.parse(line) as Record<string, unknown>)
 }
 
-/** The timed `conflict-check` rows the after-round housekeeping journal holds, oldest first. */
-function conflictChecks(workdir: string): readonly Record<string, unknown>[] {
+/** The after-round housekeeping journal's rows with one subject, oldest first. */
+function housekeeping(workdir: string, subject: string): readonly Record<string, unknown>[] {
   const dir = join(workdir, "logs", "post-merge")
   if (!existsSync(dir)) return []
   return readdirSync(dir)
@@ -146,7 +147,12 @@ function conflictChecks(workdir: string): readonly Record<string, unknown>[] {
     .flatMap((name) => readFileSync(join(dir, name), "utf8").split("\n"))
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as Record<string, unknown>)
-    .filter((row) => row.subject === "conflict-check")
+    .filter((row) => row.subject === subject)
+}
+
+/** The timed `conflict-check` rows, oldest first. */
+function conflictChecks(workdir: string): readonly Record<string, unknown>[] {
+  return housekeeping(workdir, "conflict-check")
 }
 
 async function mainHead(w: Awaited<ReturnType<typeof world>>): Promise<string> {
@@ -177,17 +183,36 @@ describe("a round that moves main", () => {
     // Told after the round released its lock, and timed: two heads merged against main, one conflict.
     expect(readFileSync(w.lockStates, "utf8")).toBe("free\n")
     expect(conflictChecks(w.workdir)).toEqual([
-      expect.objectContaining({ kind: "observation", main: x, mergedBy: ["task/first"], heads: 2, conflicts: 1 }),
+      expect.objectContaining({
+        kind: "observation",
+        main: x,
+        mergedBy: ["task/first"],
+        heads: 2,
+        conflicts: 1,
+        gitlinkOnly: 0,
+      }),
     ])
     expect(conflictChecks(w.workdir)[0]?.ms).toEqual(expect.any(Number))
+    // An entry that fails is named with its reason, never dropped to a name and a word.
+    expect(housekeeping(w.workdir, "conflict-notice-undelivered")).toEqual([
+      expect.objectContaining({
+        kind: "warning",
+        change: `task/late@${late}`,
+        name: "broken",
+        reason: expect.stringContaining("the test refuses this entry"),
+      }),
+    ])
 
     // Main moves again while task/late still waits: a new main is a new record, because its files may differ.
     expect(await round(w)).toEqual(["task/clean"])
     const y = await mainHead(w)
     expect(y).not.toBe(x)
-    expect(heard(w.records).map((record) => [record.change, record.main, record.mergedBy])).toEqual([
-      [`task/late@${late}`, x, ["task/first"]],
-      [`task/late@${late}`, y, ["task/clean"]],
+    // One ball per head (@cto 50db367b): the second record names the first, so it updates that ball.
+    expect(
+      heard(w.records).map((record) => [record.change, record.main, record.mergedBy, record.firstEndingId]),
+    ).toEqual([
+      [`task/late@${late}`, x, ["task/first"], undefined],
+      [`task/late@${late}`, y, ["task/clean"], `conflict-${late}-${x}`],
     ])
 
     // Its own round fails on the conflict and main does not move: nobody is told again.

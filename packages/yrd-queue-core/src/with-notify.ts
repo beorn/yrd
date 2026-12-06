@@ -208,10 +208,15 @@ export type ConflictNotice = Readonly<{
   issue?: string
   /** The main the round published, which the waiting head no longer merges into cleanly. */
   main: string
-  /** The changes whose merges moved main to it, in merge order. */
+  /** The changes this round merged, which moved main to it, in merge order. */
   mergedBy: readonly string[]
-  /** The paths Git's merge left conflicted, sorted. */
+  /** The real (non-gitlink) paths Git's merge left conflicted, sorted. */
   files: readonly string[]
+  /**
+   * The ending of this head's first conflict notice, when one already reached its submitter: this notice then updates
+   * that ball instead of opening another (@cto 50db367b). Absent on a head's first notice.
+   */
+  firstEndingId?: string
 }>
 
 /** The least time between two `outbox` notices to one entry: a page inside two minutes, never a flood. */

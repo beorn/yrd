@@ -2470,11 +2470,21 @@ export async function coreQueueCommand(
         const cleanup = roundCleanup
         lock.release()
         lock = null
-        if (
-          outcome.merged.length > 0 &&
+        const checkConflicts =
+          (outcome.roundMerged?.length ?? 0) > 0 &&
           outcome.target !== outcome.base &&
           declared.config.notify.some((entry) => hears(entry.on, "conflict"))
-        ) {
+        if (checkConflicts && outcome.waiting === undefined) {
+          // A round scoped to one change (`yrd merge`) read no other change, so it has none to merge against main;
+          // said once here, and the next round that moves main checks every waiting head.
+          housekeepingFor().write({
+            kind: "observation",
+            subject: "conflict-check-skipped",
+            queueRun: outcome.run,
+            main: outcome.target,
+            reason: "a round scoped to one change reads no other waiting change",
+          })
+        } else if (checkConflicts && outcome.waiting !== undefined) {
           const started: Promise<void> = noticeConflicts(
             {
               ...outsideRoundOf({
@@ -2489,9 +2499,8 @@ export async function coreQueueCommand(
               }),
               reportGitAuthCure: io.reportGitAuthCure,
             },
-            eventStore,
-            config.target.branch,
-            outcome.merged,
+            outcome.waiting,
+            outcome.roundMerged ?? [],
             housekeepingFor(),
             outcome.run,
           ).finally(() => conflictNotices.delete(started))

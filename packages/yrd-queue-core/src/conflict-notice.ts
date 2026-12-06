@@ -1,104 +1,156 @@
 /**
- * The conflict notice (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b): after a round moves main,
- * every change still waiting in line is merged against the new main with Git's standard merge, in memory, and the
- * submitter of each head that conflicts is told which files, once per main move. A head that conflicts would fail its
- * own round later; told now, its author re-merges before that round, not after it. Nothing is stored and nothing
- * gates: the change keeps its place in line either way.
+ * The conflict notice (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2, f790215b and 50db367b): after a round moves
+ * main, every change that round left waiting is merged against the new main with Git's standard merge, in memory, and
+ * the submitter of each head that conflicts in a real file is told which files. A head that conflicts would fail its
+ * own round later; told now, its author re-merges before that round, not after it. Nothing gates: the change keeps
+ * its place in line either way.
+ *
+ * A gitlink is not a real file here: the queue composes diverged component pins through git-super, so two heads that
+ * moved one `vendor/*` pin apart still compose, and a plain merge-tree's "conflict" in that path would be a false page
+ * (@dev/5 2d75b1c7 point 1). Only a path with a non-gitlink side is named; a head whose only conflicts are gitlinks is
+ * counted, never told.
+ *
+ * One ball per head (@cto 50db367b): the first notice for a head opens its submitter's request; a later main move that
+ * still conflicts carries `firstEndingId`, and the notifier sends it as an update on that same ball. The heads already
+ * told are kept beside the queue's other state, one small file each, and dropped once their head stops waiting.
  */
-import { GitExit, mergeTreeWrite, type Git } from "./git.ts"
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { GitExit, type Git } from "./git.ts"
 import { changeName } from "./refs.ts"
-import { listChanges, type EventChange, type QueueLocation } from "./events.ts"
 import type { QueueRunLog } from "./log.ts"
+import type { WaitingChange } from "./run.ts"
 import { hears, notifyConflict, type ConflictNotice, type OutsideRound } from "./with-notify.ts"
 
-/** The paths Git's standard merge of `head` into `main` leaves conflicted, sorted; empty when it merges cleanly. */
-export async function conflictingFiles(git: Git, main: string, head: string): Promise<readonly string[]> {
-  const merged = await mergeTreeWrite(git, main, head)
-  if (merged.kind === "tree") return []
-  // The same merge again for its names: exit 1 is the conflict already read above, so its output is the answer.
-  // --name-only lists one conflicted path per stage line after the tree oid; --no-messages ends the list there.
+const GITLINK_MODE = "160000"
+
+/** What Git's standard merge of a head into main leaves conflicted: real files, and paths conflicted only as gitlinks. */
+export type MergeConflicts = Readonly<{ files: readonly string[]; gitlinks: readonly string[] }>
+
+/**
+ * The paths Git's standard merge of `head` into `main` leaves conflicted, each sorted; both empty when it merges
+ * cleanly. Read NUL-separated with each stage's mode, as git-super reads it, so a quoted or newline path stays whole.
+ */
+export async function conflictingFiles(git: Git, main: string, head: string): Promise<MergeConflicts> {
   let output: string
   try {
-    output = await git([
-      "-c",
-      "core.commitGraph=false",
-      "merge-tree",
-      "--write-tree",
-      "--name-only",
-      "--no-messages",
-      main,
-      head,
-    ])
+    await git(["-c", "core.commitGraph=false", "merge-tree", "--write-tree", "-z", "--no-messages", main, head])
+    return { files: [], gitlinks: [] }
   } catch (error) {
+    // Exit 1 is Git's "the merge has conflicts"; its stdout is the tree, then one `<mode> <oid> <stage>\t<path>` per
+    // conflicted stage, each NUL-terminated. Anything else is a failure the caller names.
     const stdout = error instanceof GitExit && error.exitCode === 1 ? error.evidence?.result?.stdout : undefined
     if (typeof stdout !== "string") throw error
     output = stdout
   }
-  const files = [
-    ...new Set(
-      output
-        .split("\n")
-        .slice(1)
-        .map((line) => line.trim())
-        .filter((line) => line !== ""),
-    ),
-  ].sort()
-  if (files.length === 0) {
-    throw new Error(`git merge-tree ${main} ${head} reported a conflict but named no conflicted file`)
+  const modes = new Map<string, Set<string>>()
+  for (const entry of output.split("\0").slice(1)) {
+    const tab = entry.indexOf("\t")
+    if (tab < 0) continue
+    const path = entry.slice(tab + 1)
+    const mode = entry.slice(0, tab).split(" ")[0] ?? ""
+    modes.set(path, (modes.get(path) ?? new Set()).add(mode))
   }
-  return files
+  if (modes.size === 0) {
+    throw new Error(`git merge-tree ${main} ${head} reported a conflict but named no conflicted path`)
+  }
+  const files: string[] = []
+  const gitlinks: string[] = []
+  for (const [path, seen] of modes) {
+    if ([...seen].every((mode) => mode === GITLINK_MODE)) gitlinks.push(path)
+    else files.push(path)
+  }
+  return { files: files.sort(), gitlinks: gitlinks.sort() }
 }
 
 /**
- * One conflict notice per waiting change whose head conflicts with `main`. `waiting` is every change the round left
- * queued; `mergedBy` the changes whose merges published `main`. A head that cannot be read is the caller's warning.
+ * One conflict notice per waiting change whose head conflicts with `main` in a real file. `mergedBy` is what this
+ * round merged; `told` maps a head already told to the ending of its first notice. A head that cannot be merged is
+ * the caller's warning.
  */
 export async function findConflicts(
   git: Git,
   main: string,
   mergedBy: readonly string[],
-  waiting: ReadonlyMap<string, EventChange>,
+  waiting: readonly WaitingChange[],
+  told: ReadonlyMap<string, string> = new Map(),
   at: Date = new Date(),
-): Promise<{ notices: ConflictNotice[]; failures: { branch: string; head: string; reason: string }[] }> {
+): Promise<{
+  notices: ConflictNotice[]
+  gitlinkOnly: number
+  failures: { branch: string; head: string; reason: string }[]
+}> {
   const notices: ConflictNotice[] = []
   const failures: { branch: string; head: string; reason: string }[] = []
-  for (const [branch, change] of waiting) {
-    const head = change.commit
-    if (change.status !== "queued" || head === undefined) continue
-    let files: readonly string[]
+  let gitlinkOnly = 0
+  for (const change of waiting) {
+    let conflicts: MergeConflicts
     try {
-      files = await conflictingFiles(git, main, head)
+      conflicts = await conflictingFiles(git, main, change.head)
     } catch (error) {
-      failures.push({ branch, head, reason: error instanceof Error ? error.message : String(error) })
+      failures.push({ ...pick(change), reason: error instanceof Error ? error.message : String(error) })
       continue
     }
-    if (files.length === 0) continue
+    if (conflicts.files.length === 0) {
+      if (conflicts.gitlinks.length > 0) gitlinkOnly += 1
+      continue
+    }
+    const first = told.get(change.head)
     notices.push({
       record: "conflict",
-      change: changeName({ branch, head }),
-      endingId: `conflict-${head}-${main}`,
+      change: changeName({ branch: change.branch, head: change.head }),
+      endingId: `conflict-${change.head}-${main}`,
       endedAt: at.toISOString(),
       ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
       ...(change.issue === undefined ? {} : { issue: change.issue }),
       main,
       mergedBy: [...mergedBy],
-      files,
+      files: conflicts.files,
+      ...(first === undefined ? {} : { firstEndingId: first }),
     })
   }
-  return { notices, failures }
+  return { notices, gitlinkOnly, failures }
+}
+
+function pick(change: WaitingChange): { branch: string; head: string } {
+  return { branch: change.branch, head: change.head }
+}
+
+/** Where the heads already told are kept: one file per head, naming its first notice's ending. */
+function toldDirectory(workdir: string): string {
+  return join(workdir, "state", "yrd", "conflict-notices")
+}
+
+/** The heads already told, by head, each with the ending of its first notice; an unreadable file is not told. */
+function readTold(workdir: string): Map<string, string> {
+  const told = new Map<string, string>()
+  let names: string[]
+  try {
+    names = readdirSync(toldDirectory(workdir))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return told
+    throw error
+  }
+  for (const name of names) {
+    if (!name.endsWith(".json")) continue
+    const parsed = JSON.parse(readFileSync(join(toldDirectory(workdir), name), "utf8")) as { endingId?: unknown }
+    if (typeof parsed.endingId === "string") told.set(name.slice(0, -".json".length), parsed.endingId)
+  }
+  return told
 }
 
 /**
  * The whole notice for one main move, run by the round-runner AFTER it releases the round lock (@cto b0d50293), so it
- * never holds the next round up. `outside.targetSha` is the main the round published and `mergedBy` the changes whose
- * merges moved it there. It writes one timed row, `conflict-check`, with the heads it merged against main, the
- * conflicts it found and its milliseconds (design section 7), one `conflict-noticed` row per notice with what each
- * entry answered, and a `conflict-check-failed` warning for anything it could not do. It never throws.
+ * never holds the next round up. `outside.targetSha` is the main the round published, `waiting` the changes that
+ * round left in line and `mergedBy` what it merged. It writes one timed row, `conflict-check`, with the heads it
+ * merged against main, the conflicts it found, the gitlink-only ones it did not tell, and its milliseconds (design
+ * section 7); one `conflict-noticed` row per notice; a `conflict-notice-undelivered` warning naming each entry that
+ * failed or refused with its reason; and a `conflict-check-failed` warning for anything else it could not do. It never
+ * throws.
  */
 export async function noticeConflicts(
   outside: OutsideRound,
-  store: QueueLocation,
-  queue: string,
+  waiting: readonly WaitingChange[],
   mergedBy: readonly string[],
   log: Pick<QueueRunLog, "write">,
   queueRun: string,
@@ -107,13 +159,33 @@ export async function noticeConflicts(
   if (!outside.notify.some((entry) => hears(entry.on, "conflict"))) return
   const started = performance.now()
   try {
-    const waiting = await listChanges(store, queue)
-    const { notices, failures } = await findConflicts(outside.git, main, mergedBy, waiting)
+    const told = readTold(outside.workdir)
+    const { notices, gitlinkOnly, failures } = await findConflicts(outside.git, main, mergedBy, waiting, told)
     for (const failure of failures) {
       log.write({ kind: "warning", subject: "conflict-check-failed", queueRun, main, ...failure })
     }
     const deliveries = notices.length === 0 ? [] : await notifyConflict(outside, notices)
+    const directory = toldDirectory(outside.workdir)
+    mkdirSync(directory, { recursive: true })
     for (const notice of notices) {
+      const mine = deliveries.filter((delivery) => delivery.notice === notice)
+      for (const delivery of mine) {
+        if (delivery.delivery !== "failed") continue
+        log.write({
+          kind: "warning",
+          subject: "conflict-notice-undelivered",
+          queueRun,
+          change: notice.change,
+          main,
+          name: delivery.name,
+          reason: delivery.failure ?? "the entry gave no reason",
+        })
+      }
+      const head = notice.change.slice(notice.change.lastIndexOf("@") + 1)
+      // The first notice that reached anyone opens the head's ball; a later one updates it.
+      if (notice.firstEndingId === undefined && mine.some((delivery) => delivery.delivery === "sent")) {
+        writeFileSync(join(directory, `${head}.json`), `${JSON.stringify({ endingId: notice.endingId, main })}\n`)
+      }
       log.write({
         kind: "observation",
         subject: "conflict-noticed",
@@ -122,10 +194,14 @@ export async function noticeConflicts(
         main,
         mergedBy: notice.mergedBy,
         files: notice.files,
-        deliveries: deliveries
-          .filter((delivery) => delivery.notice === notice)
-          .map((delivery) => `${delivery.name}:${delivery.delivery}`),
+        ...(notice.firstEndingId === undefined ? {} : { firstEndingId: notice.firstEndingId }),
+        deliveries: mine.map((delivery) => `${delivery.name}:${delivery.delivery}`),
       })
+    }
+    // A head that left the line is told nothing more; its record goes with it.
+    const still = new Set(waiting.map((change) => change.head))
+    for (const head of told.keys()) {
+      if (!still.has(head)) unlinkSync(join(directory, `${head}.json`))
     }
     log.write({
       kind: "observation",
@@ -133,8 +209,9 @@ export async function noticeConflicts(
       queueRun,
       main,
       mergedBy,
-      heads: [...waiting.values()].filter((change) => change.status === "queued" && change.commit !== undefined).length,
+      heads: waiting.length,
       conflicts: notices.length,
+      gitlinkOnly,
       unread: failures.length,
       ms: Math.round(performance.now() - started),
     })
