@@ -3338,6 +3338,7 @@ export async function eventQueueRun(
                 starting: ({ log: path, start }) => recordProgramStart({ log }, { ...setupAbout, start, log: path }),
                 record: ({ result: setupResult, start, end }) =>
                   recordProgramResult({ log }, { ...setupAbout, start, end }, setupResult),
+                reused: ({ since }) => log.write({ kind: "setup-reused", branch, head, phase, since }),
               }),
             )
           } catch (error) {

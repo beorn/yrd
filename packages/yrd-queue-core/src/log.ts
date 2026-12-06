@@ -177,6 +177,10 @@ export const LOG_KINDS = [
   // `threw` when it ended by throwing. Before these rows, a compose was one
   // 20 to 28 s silence between the queue read and the first `settle` row.
   "step",
+  // A setup the round did not run because the pooled tree's last passing one still holds (queue-30s phase 0(c)):
+  // same `setup:` line, nothing written outside node_modules, no install input moved since `since`. Never a
+  // setup `result` row: nothing ran, and a reused setup that left no row would read as one that was skipped.
+  "setup-reused",
   // A merge check an override held off for one change's merge (25296): one row
   // per skipped check, naming the override record, its actor and its window.
   // Never a `result` row: a skip is not a check that ran, and a skip counted
@@ -619,8 +623,9 @@ function openGitOutput(stdout: string, stderr: string, onClosed: (path: string) 
             errors.push(error)
           }
         }
-        if (errors.length > 0)
+        if (errors.length > 0) {
           throw new AggregateError(errors, `could not remove unkept raw Git output ${stdout}, ${stderr}`)
+        }
       }
       return settled()
     },

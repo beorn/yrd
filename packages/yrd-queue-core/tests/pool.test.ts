@@ -28,9 +28,10 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, join, resolve, sep } from "node:path"
 import { safeRemoveSync } from "removely"
-import { afterAll, expect, it } from "vitest"
+import { afterAll, describe, expect, it } from "vitest"
 import type { Git } from "../src/git.ts"
 import { WorktreePool } from "../src/pool.ts"
+import { installInputPaths } from "../src/install-inputs.ts"
 import { SetupFailed } from "../src/worktree.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { gitSuperBin, gitSuperSha } from "../../../tests/support/git-super-bin.ts"
@@ -342,4 +343,196 @@ it("holds a warm tree whose other writer's repository sits past the inspected de
   expect(kept).toHaveLength(1)
   expect(readFileSync(join(kept[0] ?? "", ...nested, "work.txt"), "utf8")).toBe("tracked by the other repository\n")
   await second.remove()
+})
+
+/**
+ * Queue-30s phase 0(c) (@cto 13ab61c1): a warm tree runs its setup again only when that setup could have a
+ * different result. A setup that wrote only into node_modules, under the same `setup:` line, with no install input
+ * moved since, still holds; everything else runs as before.
+ */
+describe("setup once per change", () => {
+  /** One setup spec whose every run appends a line to node_modules/runs, so a test can count runs. */
+  /** Each round writes its own log directory, as the queue's rounds do, so `spec()` hands out a new one per borrow. */
+  function countingSetup(extra = ""): {
+    spec: () => { run: string; logDir: string; tmpdir: string }
+    runs: (tree: string) => number
+  } {
+    const dir = mkdtempSync(join(tmpdir(), "yrd-pool-setup-"))
+    scratch.push(dir)
+    mkdirSync(join(dir, "tmp"))
+    let round = 0
+    return {
+      spec: () => {
+        round += 1
+        const logDir = join(dir, `round-${String(round)}`)
+        mkdirSync(logDir)
+        return {
+          run: `mkdir -p node_modules && echo ran >> node_modules/runs${extra}`,
+          logDir,
+          tmpdir: join(dir, "tmp"),
+        }
+      },
+      runs: (tree) =>
+        existsSync(join(tree, "node_modules", "runs"))
+          ? readFileSync(join(tree, "node_modules", "runs"), "utf8")
+              .trim()
+              .split("\n").length
+          : 0,
+    }
+  }
+
+  async function commitFile(git: Git, repo: string, path: string, body: string): Promise<string> {
+    mkdirSync(dirname(join(repo, path)), { recursive: true })
+    writeFileSync(join(repo, path), body)
+    await git(["add", path])
+    await git(["commit", "--quiet", "-m", `change ${path}`])
+    return (await git(["rev-parse", "HEAD"])).trim()
+  }
+
+  it("reuses a passing setup while no install input moves, and runs it again when a package.json moves", async () => {
+    const { git, newPool, notes, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    expect(setup.runs(one.path)).toBe(1)
+    await newPool().give(one)
+
+    // A source-only change: the next round's setup would install exactly what the first one did.
+    const source = await commitFile(git, repo, "src/app.ts", "export const app = 1\n")
+    const reused: string[] = []
+    const two = await newPool().borrow({
+      commit: source,
+      role: "candidate",
+      targetSha: first,
+      setup: setup.spec(),
+      reused: ({ since }) => reused.push(since),
+    })
+    expect(two.path).toBe(one.path)
+    expect(setup.runs(two.path)).toBe(1)
+    expect(reused).toEqual([first])
+    await newPool().give(two)
+
+    // A manifest moves: the install could differ, so setup runs.
+    const manifest = await commitFile(git, repo, "packages/web/package.json", '{"name":"web"}\n')
+    const three = await newPool().borrow({
+      commit: manifest,
+      role: "candidate",
+      targetSha: first,
+      setup: setup.spec(),
+      reused: ({ since }) => reused.push(since),
+    })
+    expect(setup.runs(three.path)).toBe(2)
+    expect(reused).toEqual([first])
+    expect(notes).toEqual([])
+    await three.remove()
+  })
+
+  it("runs every time a setup that writes outside node_modules, since the reset's clean deletes what it wrote", async () => {
+    const { git, newPool, repo } = await poolFixture()
+    const setup = countingSetup(" && echo link > generated-link")
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    await newPool().give(one)
+    const source = await commitFile(git, repo, "src/app.ts", "export const app = 1\n")
+    const reused: string[] = []
+    const two = await newPool().borrow({
+      commit: source,
+      role: "candidate",
+      targetSha: first,
+      setup: setup.spec(),
+      reused: ({ since }) => reused.push(since),
+    })
+
+    expect(setup.runs(two.path)).toBe(2)
+    expect(existsSync(join(two.path, "generated-link"))).toBe(true)
+    expect(reused).toEqual([])
+    await two.remove()
+  })
+
+  it("never reuses across a setup that did not finish: the stamp is gone before setup starts", async () => {
+    const { git, newPool, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    await newPool().give(one)
+
+    // Round C moves bun.lock, its install writes, and the round dies before the stamp (a queue restart): any
+    // throw that is not SetupFailed, so the warm tree is kept rather than discarded.
+    const moved = await commitFile(git, repo, "bun.lock", "lock-c\n")
+    await expect(
+      newPool().borrow({
+        commit: moved,
+        role: "candidate",
+        targetSha: first,
+        setup: setup.spec(),
+        record: () => {
+          throw new Error("round killed after install, before its stamp")
+        },
+      }),
+    ).rejects.toThrow("round killed after install, before its stamp")
+
+    // Round D has A's install inputs again. Its setup must run: the tree holds C's install, not A's.
+    await git(["rm", "--quiet", "bun.lock"])
+    await git(["commit", "--quiet", "-m", "back to A's install inputs"])
+    const back = (await git(["rev-parse", "HEAD"])).trim()
+    const reused: string[] = []
+    const three = await newPool().borrow({
+      commit: back,
+      role: "candidate",
+      targetSha: first,
+      setup: setup.spec(),
+      reused: ({ since }) => reused.push(since),
+    })
+    expect(three.path).toBe(one.path)
+    expect(reused).toEqual([])
+    expect(setup.runs(three.path)).toBe(3)
+    await three.remove()
+  })
+
+  it("counts a patch, bunfig.toml and .npmrc as install inputs, since a lockfile records a patch's path only", async () => {
+    const { git, repo } = await poolFixture()
+    const base = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const patch = await commitFile(git, repo, "patches/left-pad@1.3.0.patch", "--- a\n+++ b\n")
+    const bunfig = await commitFile(git, repo, "bunfig.toml", "[install]\n")
+    const npmrc = await commitFile(git, repo, "packages/web/.npmrc", "save-exact=true\n")
+    expect(await installInputPaths(git, base, patch)).toEqual(["patches/left-pad@1.3.0.patch"])
+    expect(await installInputPaths(git, patch, bunfig)).toEqual(["bunfig.toml"])
+    expect(await installInputPaths(git, bunfig, npmrc)).toEqual(["packages/web/.npmrc"])
+  })
+
+  it("runs setup, saying why, when the stamp holds valid JSON of the wrong shape", async () => {
+    const { git, newPool, notes, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    const stamp = (
+      await gitIn(one.path)(["rev-parse", "--path-format=absolute", "--git-path", "yrd-pool-setup.json"])
+    ).trim()
+    writeFileSync(stamp, "null\n")
+    await newPool().give(one)
+
+    const two = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    expect(setup.runs(two.path)).toBe(2)
+    expect(notes).toEqual([
+      "setup re-runs: the pooled candidate tree's setup stamp could not be read: the stamp is not an object: null",
+    ])
+    await two.remove()
+  })
+
+  it("runs setup again when the setup line itself changes", async () => {
+    const { git, newPool, repo } = await poolFixture()
+    const setup = countingSetup()
+    const first = await commitFile(git, repo, "package.json", '{"name":"fixture"}\n')
+
+    const one = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: setup.spec() })
+    await newPool().give(one)
+    const fresh = setup.spec()
+    const changedLine = { ...fresh, run: `${fresh.run} && true` }
+    const two = await newPool().borrow({ commit: first, role: "candidate", targetSha: first, setup: changedLine })
+
+    expect(setup.runs(two.path)).toBe(2)
+    await two.remove()
+  })
 })

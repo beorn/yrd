@@ -13,8 +13,12 @@
  * off and read HEAD back, clean every ignored and untracked file except
  * `node_modules` in the root and in every submodule, then re-sync the
  * submodules to the candidate's gitlinks through the materializer that made
- * them. Setup ALWAYS runs afterwards, because `node_modules` is the cache and
- * nothing else may be: a stale ignored artifact must never reach a judgment.
+ * them. Setup runs afterwards, because `node_modules` is the cache and nothing
+ * else may be: a stale ignored artifact must never reach a judgment. The one
+ * exception is a setup whose last pass on this tree still holds: same `setup:`
+ * line, nothing written outside `node_modules`, and no install input moved
+ * since (queue-30s phase 0(c), @cto 13ab61c1). Then everything that setup made
+ * is still in the cache, and running it again would only repeat it.
  *
  * The clean reads its own discard set first (`git clean -ffdxn`), because being
  * under a pooled path is containment evidence, not proof of who wrote the bytes:
@@ -24,13 +28,25 @@
  * `worktrees/pool/held/` when its slot is needed again (@cto 2026-11-22, #34952).
  */
 
-import { copyFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, type Dirent } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  type Dirent,
+} from "node:fs"
+import { basename, dirname, isAbsolute, join } from "node:path"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { createGitWorktreeStore } from "git-super/worktree"
 import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
 import { isRepositoryAt, walkRecordedClosure } from "./reference.ts"
 import { gitIn, seamProcess, type Git, type GitInvocationOptions, type GitSelection } from "./git.ts"
+import { installInputPaths } from "./install-inputs.ts"
 import {
   checkedTree,
   prepareWorktree,
@@ -63,7 +79,35 @@ export type BorrowPooled = Readonly<{
   starting?: (about: Readonly<{ start: string; log: string }>) => void
   /** Names a refused reuse on the round's own output; falls back to the pool's. */
   note?: (cause: string) => void
+  /**
+   * Told when the warm tree's last passing setup still holds and this borrow runs no setup: `since` is the
+   * commit that setup ran at. The round writes it as its own row, so a reused setup never reads as a silent one.
+   */
+  reused?: (about: Readonly<{ since: string }>) => void
 }>
+
+/**
+ * What a passing setup left, kept in the pooled tree's own git admin directory so a discard takes it along:
+ * the commit it ran at, the exact `setup:` line, and every path it wrote that the reset's clean would delete.
+ */
+type SetupStamp = Readonly<{ commit: string; run: string; outside: readonly string[] }>
+
+/** The stamp's file name under `git rev-parse --git-path`. */
+const SETUP_STAMP = "yrd-pool-setup.json"
+
+/** Parse a stamp file, refusing by name any text that is not exactly a stamp's shape (null, an array, a lost field). */
+function readStamp(text: string): SetupStamp {
+  const value: unknown = JSON.parse(text)
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`the stamp is not an object: ${text.trim().slice(0, 80)}`)
+  }
+  const { commit, run, outside } = value as Record<string, unknown>
+  if (typeof commit !== "string" || typeof run !== "string") throw new Error("the stamp lacks its commit or run")
+  if (!Array.isArray(outside) || !outside.every((path) => typeof path === "string")) {
+    throw new Error("the stamp's outside list is not a list of paths")
+  }
+  return { commit, run, outside }
+}
 
 export type WorktreePoolOptions = Readonly<{
   /** The run directory whose `worktrees/` holds the pool; `yrd check` never passes one. */
@@ -199,7 +243,7 @@ export class WorktreePool {
 
   /** A fresh tree, materialized and provisioned by the same code `yrd check` uses. */
   private async materialize(path: string, input: BorrowPooled): Promise<PreparedWorktree> {
-    return prepareWorktree(this.options.git, this.options.repo, input.commit, path, {
+    const prepared = await prepareWorktree(this.options.git, this.options.repo, input.commit, path, {
       targetSha: input.targetSha,
       queueRun: true,
       ...this.selectionOptions(),
@@ -207,6 +251,85 @@ export class WorktreePool {
       ...(input.record === undefined ? {} : { record: input.record }),
       ...(input.starting === undefined ? {} : { starting: input.starting }),
     })
+    if (input.setup !== undefined) await this.stampSetup(prepared.path, input, input.setup.run)
+    return prepared
+  }
+
+  /**
+   * The commit the warm tree's last passing setup ran at, when that setup still holds for this borrow, else
+   * `undefined` and setup runs. It holds only when all three are true: the `setup:` line is the same; that setup
+   * wrote nothing the reset's clean deletes (so everything it made is still here, in `node_modules`); and the
+   * candidate moves none of the install inputs since that commit (`installInputPaths`: lockfiles, manifests,
+   * installer settings, flake files, patches and gitlinks). A setup that writes elsewhere, such as links it fixes up, therefore runs every
+   * time, exactly as before. Anything unreadable makes setup run, and the round's note says why.
+   */
+  private async setupStillHolds(path: string, input: BorrowPooled, run: string): Promise<string | undefined> {
+    const file = await this.stampPath(path)
+    if (!existsSync(file)) return undefined
+    let stamp: SetupStamp
+    try {
+      stamp = readStamp(readFileSync(file, "utf8"))
+    } catch (error) {
+      this.note(
+        input,
+        `setup re-runs: the pooled ${input.role} tree's setup stamp could not be read: ${messageOf(error)}`,
+      )
+      // silent-fallback-allow: the note above writes why to the round log, and running setup is the safe answer
+      return undefined
+    }
+    if (stamp.run !== run || stamp.outside.length > 0) return undefined
+    try {
+      const moved = await installInputPaths(this.options.git, stamp.commit, input.commit)
+      return moved.length === 0 ? stamp.commit : undefined
+    } catch (error) {
+      this.note(
+        input,
+        `setup re-runs: install inputs since ${String(stamp.commit).slice(0, 12)} could not be read: ${messageOf(error)}`,
+      )
+      // silent-fallback-allow: the note above writes why to the round log, and running setup is the safe answer
+      return undefined
+    }
+  }
+
+  /** Record a passing setup in the tree's admin directory, written whole or not at all. */
+  private async stampSetup(path: string, input: BorrowPooled, run: string): Promise<void> {
+    try {
+      const stamp: SetupStamp = { commit: input.commit, run, outside: await this.setupOutputs(path) }
+      const file = await this.stampPath(path)
+      const partial = `${file}.${String(globalThis.process.pid)}.partial`
+      writeFileSync(partial, `${JSON.stringify(stamp)}\n`)
+      renameSync(partial, file)
+    } catch (error) {
+      // No stamp only costs the next borrow its setup; the round still says so.
+      this.note(input, `the pooled ${input.role} tree's setup stamp was not written: ${messageOf(error)}`)
+    }
+  }
+
+  private async stampPath(path: string): Promise<string> {
+    const named = (await this.gitAt(path)(["rev-parse", "--git-path", SETUP_STAMP])).trim()
+    return isAbsolute(named) ? named : join(path, named)
+  }
+
+  /** Every path in the root and its submodules that the reset's clean would delete: what a setup left outside `node_modules`. */
+  private async setupOutputs(path: string): Promise<string[]> {
+    const at = this.gitAt(path)
+    const submodules = await gitlinkPaths(at)
+    const outputs = [...(await this.wouldClean(at, submodules))]
+    for (const submodule of submodules) {
+      if (!existsSync(join(path, submodule, ".git"))) continue
+      for (const entry of await this.setupOutputs(join(path, submodule))) outputs.push(join(submodule, entry))
+    }
+    return outputs
+  }
+
+  /** The entries `git clean` would delete here, with the clean's own exclusions, read without deleting anything. */
+  private async wouldClean(at: Git, submodules: readonly string[]): Promise<readonly string[]> {
+    const exclusions = [...submodules, "node_modules"].flatMap((name) => ["-e", name])
+    return (await at(["clean", "-ffdxn", ...exclusions]))
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("Would remove "))
+      .map((line) => line.slice("Would remove ".length))
   }
 
   /**
@@ -272,12 +395,7 @@ export class WorktreePool {
   private async discardHolds(path: string): Promise<PooledHold[]> {
     const at = this.gitAt(path)
     const submodules = await gitlinkPaths(at)
-    const exclusions = [...submodules, "node_modules"].flatMap((name) => ["-e", name])
-    const listed = (await at(["clean", "-ffdxn", ...exclusions]))
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith("Would remove "))
-      .map((line) => line.slice("Would remove ".length))
+    const listed = await this.wouldClean(at, submodules)
     const holds: PooledHold[] = []
     for (const entry of listed) {
       const cause = holdCause(join(path, entry))
@@ -305,7 +423,7 @@ export class WorktreePool {
     }
   }
 
-  /** A warm tree's `checkedTree`, then the setup that always re-runs on it. */
+  /** A warm tree's `checkedTree`, then its setup, unless the last passing one still holds (`setupStillHolds`). */
   private async setupAt(path: string, base: string, input: BorrowPooled): Promise<PreparedWorktree> {
     try {
       const tree = await checkedTree(path, input.targetSha, this.options.process, this.options.selection, {
@@ -322,6 +440,15 @@ export class WorktreePool {
         tree,
       }
       if (input.setup !== undefined) {
+        const since = await this.setupStillHolds(path, input, input.setup.run)
+        if (since !== undefined) {
+          input.reused?.({ since })
+          return prepared
+        }
+        // The stamp goes before setup starts, every time: a setup that is killed midway, or that passes and then
+        // fails to stamp, must leave no stamp a later borrow could read as a pass over its half-written install
+        // (@dev/5 c15423a2). A stamp that cannot be removed stops the borrow loudly.
+        rmSync(await this.stampPath(path), { force: true })
         await runSetup({
           cwd: path,
           tree,
@@ -332,6 +459,7 @@ export class WorktreePool {
           ...(this.options.env === undefined ? {} : { env: this.options.env }),
           ...(this.options.process === undefined ? {} : { process: this.options.process }),
         })
+        await this.stampSetup(path, input, input.setup.run)
       }
       return prepared
     } catch (error) {

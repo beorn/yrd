@@ -18,6 +18,7 @@ import { parseDuration } from "./duration.ts"
 import { DEFAULT_STALL_AFTER_MS, STALL_AFTER_FLOOR_MS } from "./service-health.ts"
 import { formatQueueKey } from "./queue-key.ts"
 import type { CheckSpec } from "./check.ts"
+import { inNixDevEnv, readDevEnv, type DevEnv } from "./dev-env.ts"
 
 /**
  * A queue's target: the branch it merges on, and the remote that holds it,
@@ -207,6 +208,11 @@ export type QueueConfig = Readonly<{
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
   /**
+   * `dev-env: nix`: setup and every check run inside one cached Nix dev environment (dev-env.ts). The parsed
+   * `setup` and check `run` lines are already wrapped; this field only says that they are.
+   */
+  devEnv?: DevEnv
+  /**
    * One shell command the queue's compose runs in the merged worktree, after the gitlinks are settled and before
    * anything is verified, to regenerate files whose inputs are the merged gitlinks (see derive.ts). Only the queue
    * runs it: a submit-side compose has no final inputs.
@@ -336,13 +342,21 @@ export function parseConfig(
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
   const eventActor = readEventActor(declared["event-actor"])
+  // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
+  const devEnv = readDevEnv(declared["dev-env"])
+  const inDevEnv = (run: string): string => (devEnv === "nix" ? inNixDevEnv(run) : run)
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
     ...(queueRoot === undefined ? {} : { queueRoot }),
     ...(eventActor === undefined ? {} : { eventActor }),
     blob,
-    checks: readChecks(declared.checks),
+    // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
+    // widest reader of it matches, so no spelling of it is wrapped into a line that reader no longer knows.
+    checks: readChecks(declared.checks).map((check) =>
+      devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
+    ),
+    ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
@@ -352,7 +366,7 @@ export function parseConfig(
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
-    setup,
+    setup: setup === undefined ? undefined : inDevEnv(setup),
     ...(derive === undefined ? {} : { derive }),
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
     teardown,
@@ -670,6 +684,7 @@ const TOP_KEYS = [
   "checks",
   "derive",
   "derive-root-paths",
+  "dev-env",
   "environments",
   "event-actor",
   "fixes-main-markers",
