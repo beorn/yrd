@@ -225,6 +225,7 @@ import {
   relaunchStalledHealthDocument,
   roundHealthDocument,
   withHeldIssueEvents,
+  withMissingIssueVerbs,
   withLineFlow,
   type FlowReading,
   type LineFlow,
@@ -264,6 +265,7 @@ import {
   type LogRecord,
   type QueueConfig,
   type HeldIssueEvents,
+  type MissingIssueVerbs,
   type QueueHealthDocument,
   type ServiceExitFact,
   type ServiceIntentFact,
@@ -1829,11 +1831,16 @@ export async function coreQueueCommand(
   void housekeepingJournal
   /** What this process's startup recovery holds; every line health document it writes states it (hh 41164). */
   let heldIssueEvents: HeldIssueEvents | undefined
+  /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
+  let missingIssueVerbs: MissingIssueVerbs | undefined
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
           held: (held) => {
             heldIssueEvents = held
+          },
+          missing: (missing) => {
+            missingIssueVerbs = missing
           },
           workdir,
           cwd: repo,
@@ -4393,9 +4400,12 @@ export async function coreQueueCommand(
        * document is read every time anyone asks how this service is.
        */
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
-        const base = withHeldIssueEvents(
-          roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
-          heldIssueEvents,
+        const base = withMissingIssueVerbs(
+          withHeldIssueEvents(
+            roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
+            heldIssueEvents,
+          ),
+          missingIssueVerbs,
         )
         return {
           ...base,
