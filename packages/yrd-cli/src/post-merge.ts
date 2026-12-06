@@ -202,7 +202,13 @@ type IssueDiagnostic = Readonly<{
   diagnostic: string
 }>
 
-type StaleClose = Pick<IssueDiagnostic, "branch" | "mergedEvent" | "providerId">
+type StaleClose = Pick<IssueDiagnostic, "branch" | "mergedEvent" | "providerId"> & {
+  /**
+   * The abort named no close id (a resolve the queue's stop killed mid-flight, hh #41156): the branch resumes as a
+   * whole attempt instead of a replay scoped to a close this attempt never ran.
+   */
+  resume?: true
+}
 
 type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
   (
@@ -627,8 +633,10 @@ async function closeMergedIssues(
         if (mergedEvent === undefined || mergeSha === undefined) {
           throw new Error(`${branch}: merged segment ${segment.opened} has no actual merged event or merge SHA`)
         }
-        const selected = new Set(staleByEvent.get(mergedEvent.id)?.map(({ providerId }) => providerId))
-        const scoped = staleByEvent.size > 0
+        const entries = staleByEvent.get(mergedEvent.id) ?? []
+        const selected = new Set(entries.map(({ providerId }) => providerId))
+        // A resume entry names no close, so scoping the attempt to it would skip the close it exists to run.
+        const scoped = staleByEvent.size > 0 && entries.every((entry) => entry.resume !== true)
         if (scoped && selected.size === 0) continue
         try {
           const observed = trailer(mergedEvent, "Reason") === `observed on target at ${mergeSha}`
@@ -1570,6 +1578,12 @@ async function recoverSubmittedEvent(
   return { ...identity, ...outcome }
 }
 
+/**
+ * A provider call the queue's own stop signal aborted mid-flight, as runIssuesVerb writes it: the service was
+ * reloading, and `settle()` leaves such an attempt to the next service's startup catch-up (hh #41156, 41096).
+ */
+const STOP_ABORTED_PROVIDER_DIAGNOSTIC = /(?:^|: )stopped: AbortError\b/u
+
 /** Serial provider writes and serial cleanup have independent lifetimes; attempt evidence is never replay authority. */
 export function createPostMerge<C extends Context>(
   options: Readonly<{
@@ -1630,15 +1644,26 @@ export function createPostMerge<C extends Context>(
         }
         for (const action of actions) {
           const identity = issueActionIdentity(action)
+          // A provider call the queue's own stop aborted mid-flight is not carried by settle(), so recovery is the
+          // only path that retries the merge's close; without it the issue stays open while the merged notice said
+          // the trailer closed it (hh #41156, 41096).
+          const abortedMidFlight =
+            action.status === "failed" &&
+            action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: `) &&
+            STOP_ABORTED_PROVIDER_DIAGNOSTIC.test(action.diagnostic)
+          const resumeWholeAttempt =
+            abortedMidFlight && action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `)
           if (
             action.status === "failed" &&
-            action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
-            HOST_IDENTITY_STALE_DIAGNOSTIC.test(action.diagnostic)
+            ((action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
+              HOST_IDENTITY_STALE_DIAGNOSTIC.test(action.diagnostic)) ||
+              abortedMidFlight)
           ) {
             stale.set(identity, {
               branch: action.branch,
               mergedEvent: action.mergedEvent,
               providerId: action.providerId,
+              ...(resumeWholeAttempt ? { resume: true as const } : {}),
             })
           } else if (action.status !== "record-failed") {
             stale.delete(identity)

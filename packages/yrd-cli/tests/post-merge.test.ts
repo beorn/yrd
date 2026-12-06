@@ -2319,6 +2319,117 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
   60000,
 )
 
+/**
+ * @failure A provider call the queue's own stop aborted mid-flight leaves the merge's close owed, and the next
+ *   service's startup catch-up does not retry it: the issue stays open while the author was told the trailer closed
+ *   it (hh #41096 — its resolve was aborted at 2026-12-06T09:32:05Z and no second attempt existed 8 h later).
+ * @level l2
+ * @consumer Yrd post-merge recovery after a queue reload (41156)
+ */
+it("retries a merge close that the queue's own stop aborted, when the next runner starts", async () => {
+  const fixtureRoot = world()
+  const started = join(fixtureRoot, "resolve-started")
+  const live = join(fixtureRoot, "live-provider")
+  const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(fixtureRoot, "event-calls")),
+    // 41096's shape: resolve is in flight when the queue stops, so the provider call is aborted, never answered.
+    resolve: [
+      "sh",
+      "-c",
+      'if test -f "$2"; then printf \'{"keys":["issue-aborted"]}\\n\'; exit 0; fi; touch "$1"; sleep 30',
+      "resolve",
+      started,
+      live,
+    ],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const branch = "task/aborted-close"
+  await git(["checkout", "--quiet", "-b", branch, "origin/main"])
+  writeFileSync(join(repo, "aborted-close.txt"), "land this change")
+  await git(["add", "aborted-close.txt"])
+  await git(["commit", "--quiet", "-m", "land aborted close fixture\n\nCloses: issue-aborted"])
+  await submit(git, "origin", {
+    branch,
+    issue: "issue-aborted",
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+  const diagnostics: string[] = []
+  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const directory = join(workdir, "post-merge")
+
+  const firstStop = new AbortController()
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        fixtureIo(repo, diagnostics),
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: firstStop.signal,
+          afterRound: async () => {
+            await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 15000 })
+            firstStop.abort()
+          },
+        },
+        options,
+      ),
+      diagnostics.join(""),
+    ).toBe(0)
+  } finally {
+    firstStop.abort()
+  }
+  expect(readPostMergeIssueDiagnostics(workdir)).toContainEqual(
+    expect.objectContaining({ branch, diagnostic: expect.stringContaining("AbortError") }),
+  )
+  expect(existsSync(calls), "the aborted resolve never reached a close").toBe(false)
+
+  // The next service start: the provider is live, and only a startup catch-up can still own the owed close.
+  writeFileSync(live, "replacement provider is live")
+  const retiredAttempts = new Set(readdirSync(directory))
+  const secondStop = new AbortController()
+  try {
+    await coreQueueCommand(
+      repo,
+      fixtureIo(repo, diagnostics),
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: secondStop.signal,
+        afterRound: async () => {
+          await vi.waitFor(
+            () => {
+              const current = readdirSync(directory).filter(
+                (name) => name.endsWith(".json") && !retiredAttempts.has(name),
+              )
+              expect(current.some((name) => attemptAt(join(directory, name)).status !== "running")).toBe(true)
+            },
+            { timeout: 15000 },
+          )
+          secondStop.abort()
+        },
+      },
+      options,
+    )
+  } finally {
+    secondStop.abort()
+  }
+  expect(readFileSync(calls, "utf8"), "the startup catch-up reran the owed close").toContain("issue-aborted")
+  const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
+  expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(1)
+}, 60000)
+
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
 const eventActionsIn = (workdir: string): Array<Record<string, unknown>> =>
   readdirSync(join(workdir, "post-merge"))

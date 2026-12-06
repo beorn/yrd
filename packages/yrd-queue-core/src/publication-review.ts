@@ -251,6 +251,38 @@ async function publicationPath(
   return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
 }
 
+/** The gate's own words for a protected path that arrives with no verdict; submit says the same, earlier. */
+export const missingVerdictReason = (path: string): string =>
+  `${path} requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>`
+
+/**
+ * The first protected path a head's OWN change touches, read at submit before any candidate exists (hh 41086).
+ * Same globs and same complete diff as the gate. Each target is one local name for the queue's branch; a stale
+ * one puts the target's own later changes in the diff, so a path counts only when every readable target shows it.
+ * Returns undefined when no path is protected, and throws when no target shares history with the head.
+ */
+export async function submittedPublicationPath(
+  git: Git,
+  paths: readonly string[],
+  head: string,
+  targets: readonly string[],
+): Promise<string | undefined> {
+  const globs = paths.map((pattern) => new Bun.Glob(pattern))
+  let common: string[] | undefined
+  for (const target of targets) {
+    const bases = await mergeBases(git, head, target)
+    if (bases.length === 0) continue
+    const matched = new Set(
+      (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, head)))).flatMap((diff) =>
+        matchedPaths(diff, globs),
+      ),
+    )
+    common = common === undefined ? [...matched] : common.filter((path) => matched.has(path))
+  }
+  if (common === undefined) throw new Error("the submitted head has no readable merge base for review scope")
+  return common[0]
+}
+
 /**
  * REVIEW CLASS, for a carried verdict: the protected paths the round would publish under must be
  * the ones the approved head's own diff already covered. A protected path the target brought in
@@ -263,8 +295,9 @@ async function carriedReviewClass(
 ): Promise<{ kind: "ok" } | { kind: "refuse"; reason: string }> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
   const bases = await mergeBases(git, change.head, change.targetParent)
-  if (bases.length === 0)
+  if (bases.length === 0) {
     return { kind: "refuse", reason: "the submitted head has no readable merge base for review scope" }
+  }
   const reviewed = new Set(
     (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)))).flatMap((diff) =>
       matchedPaths(diff, globs),
@@ -292,10 +325,7 @@ export async function reviewPublication(
     const match = await publicationPath(git, options.publicationReviewPaths, change)
     if (match === undefined) return undefined
     if (change.receipt === undefined) {
-      return {
-        kind: "refuse",
-        reason: `${match} requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>`,
-      }
+      return { kind: "refuse", reason: missingVerdictReason(match) }
     }
     if (options.readPublicationVerdict === undefined) {
       return { kind: "refuse", reason: `${match}: the local Tribe verdict reader is unavailable` }

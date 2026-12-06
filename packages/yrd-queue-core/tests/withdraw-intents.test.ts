@@ -3,9 +3,9 @@
  *           branch it wants gone outlives the request and the queue never learns it; and an
  *           intent that IS filed must never be dropped silently when its merge already landed.
  * @level    l2 (hermetic queue workdir, real files)
- * @reach fs-walk <fixture-only: a temporary queue workdir whose intake directories the test lists>
  * @consumer queue operator, the round's withdraw seam, dark-work watchdog
  * @testonly none
+ * @reach fs-walk <fixture-only: reads the temporary queue workdir this test creates>
  */
 
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
