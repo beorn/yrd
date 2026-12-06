@@ -7317,9 +7317,15 @@ describe("withdraw intents", () => {
       },
     )
     fileWithdrawIntent(w, "task/intent-unreachable", head, "the remote went away")
+    // The timed-out read is retried once with an announcement on stderr (hh 41108): assert it, never leak it.
+    using announced = vi.spyOn(console, "error").mockImplementation(() => {})
 
     const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
 
+    expect(announced.mock.calls.map(([message]) => String(message))).toEqual([
+      expect.stringContaining(`git fetch origin "${branchRef}"`),
+      expect.stringContaining(`git fetch origin "${branchRef}"`),
+    ])
     expect(outcome).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [] })
     expect(logRecords(outcome)).toContainEqual(
       expect.objectContaining({
