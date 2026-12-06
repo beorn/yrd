@@ -15,12 +15,34 @@
  * and a crash leaves it in `.processing`, which the next round restores.
  */
 
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 
 export const WITHDRAW_INTENT_DIRNAME = "withdraw-requests"
+/**
+ * The file a filed request rewrites so the running queue starts its next round now instead of at its next interval
+ * (queue-30s phase 0(a), @cto design 2026-12-06). The loop compares its content with what it saw before the round;
+ * any change wakes it. The interval stays as the fallback heartbeat, so a lost wake costs one interval, never a request.
+ */
+export const QUEUE_WAKE_FILENAME = "wake"
+
+/** Wake the queue that serves `workdir`: a fresh nonce, so two wakes in one millisecond still differ. Throws on a failed write. */
+export function wakeQueue(workdir: string): void {
+  mkdirSync(workdir, { recursive: true, mode: 0o700 })
+  atomicWriteFileSync(join(workdir, QUEUE_WAKE_FILENAME), `${new Date().toISOString()} ${String(process.pid)} ${randomUUID()}\n`)
+}
+
+/** The wake file's content now, or undefined while no request has ever woken this queue. Any other read error throws. */
+export function queueWakeMark(workdir: string): string | undefined {
+  try {
+    return readFileSync(join(workdir, QUEUE_WAKE_FILENAME), "utf8")
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw cause
+  }
+}
 /**
  * Retire requests live in their OWN directory (hh 41081): a queue service still running a Yrd that predates them
  * reads every file in withdraw-requests/ and refuses an intent kind it does not know, which would stall its round.

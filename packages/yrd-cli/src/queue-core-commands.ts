@@ -296,6 +296,7 @@ import {
   holdQueueNotifyTree,
   removeWorktreeRunScaffold,
   type SubmitGitlink,
+  queueWakeMark,
 } from "@yrd/queue-core"
 import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
@@ -5001,6 +5002,8 @@ export async function coreQueueCommand(
         let retiredRootSaid: string | undefined
         let retiredRootNamed: string | undefined
         for (;;) {
+          // What the wake file said before this round: a request filed while the round runs wakes the next one at once.
+          const wakeSeen = readWakeMark(workdir, io)
           const conflict = runnerConflictExit()
           if (conflict !== undefined) return conflict
           // A carrier that needs a remote ref owns its own startup condition.
@@ -5465,9 +5468,7 @@ export async function coreQueueCommand(
           const after = await reload(outcome.target)
           if (after !== undefined) return after
           if (stopped()) return 0
-          await new Promise((resolve) => {
-            setTimeout(resolve, sleepMs)
-          })
+          await sleepUntilWoken(workdir, wakeSeen, sleepMs, io, request.stop)
           if (stopped()) return 0
         }
       } finally {
@@ -7826,6 +7827,50 @@ export async function roundPhase(
         phaseUnread: `the run journal could not be read: ${error instanceof Error ? error.message : String(error)}`,
       },
     }
+  }
+}
+
+/** How often the sleep between rounds looks at the wake file: a submit starts a round within this, not the interval. */
+export const WAKE_POLL_MS = 250
+
+/** The wake file's mark, or undefined; an unreadable file is said once per round and leaves only the interval. */
+function readWakeMark(workdir: string, io: YrdCliIO): string | undefined | typeof WAKE_UNREAD {
+  try {
+    return queueWakeMark(workdir)
+  } catch (error) {
+    io.stderr(
+      `yrd: the queue's wake file in ${workdir} could not be read (${error instanceof Error ? error.message : String(error)}); ` +
+        "this sleep waits the full interval\n",
+    )
+    return WAKE_UNREAD
+  }
+}
+const WAKE_UNREAD = Symbol("wake file unreadable")
+
+/**
+ * The sleep between rounds (queue-30s phase 0(a), @cto design 2026-12-06): until a filed request rewrites the wake
+ * file, or `ms` at most, the interval now being only the fallback heartbeat. `seen` is the mark read before the round.
+ */
+export async function sleepUntilWoken(
+  workdir: string,
+  seen: string | undefined | typeof WAKE_UNREAD,
+  ms: number,
+  io: YrdCliIO,
+  stop?: AbortSignal,
+): Promise<"woken" | "interval" | "stopped"> {
+  const until = Date.now() + ms
+  for (;;) {
+    if (stop?.aborted === true) return "stopped"
+    if (seen !== WAKE_UNREAD) {
+      const now = readWakeMark(workdir, io)
+      if (now === WAKE_UNREAD) seen = WAKE_UNREAD
+      else if (now !== seen) return "woken"
+    }
+    const left = until - Date.now()
+    if (left <= 0) return "interval"
+    await delay(seen === WAKE_UNREAD ? left : Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch((error: unknown) => {
+      if (stop?.aborted !== true) throw error
+    })
   }
 }
 
