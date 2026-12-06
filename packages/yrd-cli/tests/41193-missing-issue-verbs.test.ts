@@ -4,6 +4,7 @@
  * @level    l1 (pure grouping of a declaration read)
  * @consumer the queue service log, the health document's missingIssueVerbs fact
  * @testonly none
+ * @reach fs-walk <fixture-only: a fake GitRunner answers ls-tree; no real tree is read (41273)>
  */
 import { describe, expect, it } from "vitest"
 import { roundHealthDocument, withMissingIssueVerbs } from "@yrd/queue-core"
