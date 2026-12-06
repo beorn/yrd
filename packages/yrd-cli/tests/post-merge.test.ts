@@ -16,6 +16,7 @@ import {
   createPostMerge,
   heldIssueEvents,
   issueIdOfReference,
+  mergedIssueEventId,
   readPostMergeIssueDiagnostics,
   settlePlanned,
 } from "../src/post-merge.ts"
@@ -1879,6 +1880,55 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
  * @level l2
  * @consumer Yrd queue service recovering issue events after downtime
  */
+/**
+ * @failure Two branches settled as merged at ONE sha (a head main already held settles at main's tip) wrote their
+ * issue events under one id, `yrd-merged-<sha>`: the provider refused the second as another request's id, and its
+ * fallback too, so the issue never heard the second branch merged (Hightea #41085, 2026-12-06).
+ * @level l2 @consumer the issue a merged branch names
+ * Every other test here merges each branch at its own sha.
+ */
+it("writes each branch's merged issue event under its own id when two settle at one merge sha", async () => {
+  const fixture = await eventQueue((calls) => recoverableEvents(calls))
+  const { repo, workdir, store, git } = fixture
+  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
+  const launched: IssueEventLaunchInput[] = []
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: (input: IssueEventLaunchInput) => {
+      launched.push(input)
+      return testLauncher(input)
+    },
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  await submitChange(fixture, "task/first", "issue-shared", "first")
+  // A second branch at the very same head: once the first lands, main already holds it.
+  await git(["branch", "task/again", "task/first"])
+  await git(["push", "--quiet", "origin", "task/again"])
+  await submit(git, "origin", {
+    branch: "task/again",
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+    issue: "issue-shared",
+  })
+  expect(await coreQueueCommand(repo, io, { command: "merge", branch: "task/first", submitter: "fixture" }, options)).toBe(0)
+  expect(await coreQueueCommand(repo, io, { command: "merge", branch: "task/again", submitter: "fixture" }, options)).toBe(0)
+  const first = await readStatus(store, "main", "task/first")
+  const again = await readStatus(store, "main", "task/again")
+  expect(first.status).toBe("merged")
+  expect(again.status).toBe("merged")
+  expect(again.merge).toBe(first.merge)
+  const merged = launched.filter(({ kind }) => kind === "merged")
+  expect(merged.map(({ text }) => text).sort()).toEqual([
+    `task/again merged at ${first.merge}`,
+    `task/first merged at ${first.merge}`,
+  ])
+  // One id per event: the provider keys its replay record on it and refuses a second request under the same one.
+  expect(new Set(merged.map(({ opId }) => opId)).size).toBe(2)
+  for (const event of merged) expect(event.opId).toMatch(new RegExp(`^yrd-merged-${first.merge}-[0-9a-f]{12}$`, "u"))
+})
+
 // hh 41249: the last mode gives one pass a 1 ms budget for receipt reads, so each pass asks one event and holds the
 // rest as "recovery budget spent"; later passes, none of them the startup pass, continue until every event is settled.
 it.each(["absent", "applied", "refused", "active writer", "applied, one read a pass"] as const)(
@@ -1923,11 +1973,16 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
       expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
       const { merge } = await readStatus(store, "main", branch)
       if (merge === undefined) throw new Error(`fixture did not land ${label}`)
+      const mergedEvent = (await readBranchHistory(store, "main", branch)).history?.events.findLast(
+        ({ type }) => type === "merged",
+      )?.id
+      if (mergedEvent === undefined) throw new Error(`fixture has no merged event for ${label}`)
+      const mergedId = mergedIssueEventId(merge, mergedEvent)
       recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
-      recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
+      recordStoppedEventWriter(workdir, mergedId)
       expected.push(
         { kind: "submitted", opId: `yrd-submitted-${head}`, issue, text: `${branch} submitted at ${head}`, submitter },
-        { kind: "merged", opId: `yrd-merged-${merge}`, issue },
+        { kind: "merged", opId: mergedId, issue },
       )
       if (archive) {
         const reading = await readBranchHistory(store, "main", branch)

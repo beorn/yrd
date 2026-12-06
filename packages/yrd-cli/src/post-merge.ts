@@ -1462,6 +1462,19 @@ export function mergedEventOperationId(mergeSha: string): string {
   return issueEventOperationId("merged", mergeSha)
 }
 
+/**
+ * The replay key of one change's merged issue event: the merge sha AND the merged event it was read from (hh #41167,
+ * @cto cc54b0ee). The sha alone is not one change: every head whose content main already holds settles as merged at
+ * main's tip, so several branches carry one merge sha, and the provider refused each write after the first as "the
+ * id belongs to another request", and its `-failed` fallback with it. The event id is unique per chain event, so two
+ * branches at one head still differ. Events written before this carry the bare `yrd-merged-<sha>`; a recovery that
+ * asks for a receipt will not find those under this id, which costs nothing while no provider declares a receipt
+ * verb (#41167) and falls outside the read horizon before one does.
+ */
+export function mergedIssueEventId(mergeSha: string, mergedEvent: string): string {
+  return `${mergedEventOperationId(mergeSha)}-${mergedEvent.slice(0, 12)}`
+}
+
 /** The base every other one descends from, or undefined when two are unrelated: then none is earliest. */
 async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<string | undefined> {
   const distinct = [...new Set(bases)]
@@ -1643,7 +1656,7 @@ async function recordMergedEvents(
         record({ ...branchLevel, branch, diagnostic }, "no merge SHA")
         continue
       }
-      const providerId = mergedEventOperationId(mergeSha)
+      const providerId = mergedIssueEventId(mergeSha, mergedEvent.id)
       const identity = { branch, mergedEvent: mergedEvent.id, mergeSha, providerId }
       const observedAt = new Date(trailer(mergedEvent, "Time") ?? "")
       const recovering =
