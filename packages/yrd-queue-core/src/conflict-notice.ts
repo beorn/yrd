@@ -12,10 +12,12 @@
  *
  * One ball per head (@cto 50db367b): the first notice for a head opens its submitter's request; a later main move that
  * still conflicts carries `firstEndingId`, and the notifier sends it as an update on that same ball. The heads already
- * told are kept beside the queue's other state, one small file each, and dropped once their head stops waiting.
+ * told are kept beside the queue's other state, one small file each, written whole or not at all, and dropped once
+ * their head stops waiting. One pass runs at a time (`conflictPassLine`), so two passes never race on those files.
  */
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { atomicWriteFileSync } from "@bearly/durable-file"
 import { GitExit, type Git } from "./git.ts"
 import { changeName } from "./refs.ts"
 import type { QueueRunLog } from "./log.ts"
@@ -121,22 +123,66 @@ function toldDirectory(workdir: string): string {
   return join(workdir, "state", "yrd", "conflict-notices")
 }
 
-/** The heads already told, by head, each with the ending of its first notice; an unreadable file is not told. */
-function readTold(workdir: string): Map<string, string> {
+/**
+ * The heads already told, by head, each with the ending of its first notice. A file that cannot be read or names no
+ * ending is not told and is named in `unreadable` with its reason (@dev/5 9efad136 point 2): its head is told afresh,
+ * which rewrites it whole, so one torn file never stops a later pass.
+ */
+export function readTold(workdir: string): {
+  told: Map<string, string>
+  unreadable: { head: string; reason: string }[]
+} {
   const told = new Map<string, string>()
+  const unreadable: { head: string; reason: string }[] = []
   let names: string[]
   try {
     names = readdirSync(toldDirectory(workdir))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return told
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { told, unreadable }
     throw error
   }
   for (const name of names) {
     if (!name.endsWith(".json")) continue
-    const parsed = JSON.parse(readFileSync(join(toldDirectory(workdir), name), "utf8")) as { endingId?: unknown }
-    if (typeof parsed.endingId === "string") told.set(name.slice(0, -".json".length), parsed.endingId)
+    const head = name.slice(0, -".json".length)
+    try {
+      const parsed = JSON.parse(readFileSync(join(toldDirectory(workdir), name), "utf8")) as { endingId?: unknown }
+      if (typeof parsed.endingId !== "string") throw new Error("the file names no endingId")
+      told.set(head, parsed.endingId)
+    } catch (error) {
+      unreadable.push({ head, reason: error instanceof Error ? error.message : String(error) })
+    }
   }
-  return told
+  return { told, unreadable }
+}
+
+/**
+ * Runs conflict passes one at a time (@dev/5 9efad136 point 1). A pass asked for while one runs waits for it; a newer
+ * one replaces a pass still waiting, since the newer main's check covers the older, and `superseded` says so.
+ * `drained` resolves once nothing runs or waits.
+ */
+export function conflictPassLine(): {
+  start(pass: () => Promise<void>, superseded: () => void): void
+  drained(): Promise<void>
+} {
+  let running: Promise<void> | undefined
+  let waiting: { pass: () => Promise<void>; superseded: () => void } | undefined
+  return {
+    start(pass, superseded) {
+      waiting?.superseded()
+      waiting = { pass, superseded }
+      if (running !== undefined) return
+      running = (async () => {
+        while (waiting !== undefined) {
+          const now = waiting
+          waiting = undefined
+          await now.pass()
+        }
+      })().finally(() => {
+        running = undefined
+      })
+    },
+    drained: () => running ?? Promise.resolve(),
+  }
 }
 
 /**
@@ -159,7 +205,17 @@ export async function noticeConflicts(
   if (!outside.notify.some((entry) => hears(entry.on, "conflict"))) return
   const started = performance.now()
   try {
-    const told = readTold(outside.workdir)
+    const { told, unreadable } = readTold(outside.workdir)
+    for (const file of unreadable) {
+      log.write({
+        kind: "warning",
+        subject: "conflict-notice-unreadable",
+        queueRun,
+        main,
+        ...file,
+        next: "this head is told as if for the first time, which rewrites its file",
+      })
+    }
     const { notices, gitlinkOnly, failures } = await findConflicts(outside.git, main, mergedBy, waiting, told)
     for (const failure of failures) {
       log.write({ kind: "warning", subject: "conflict-check-failed", queueRun, main, ...failure })
@@ -184,7 +240,7 @@ export async function noticeConflicts(
       const head = notice.change.slice(notice.change.lastIndexOf("@") + 1)
       // The first notice that reached anyone opens the head's ball; a later one updates it.
       if (notice.firstEndingId === undefined && mine.some((delivery) => delivery.delivery === "sent")) {
-        writeFileSync(join(directory, `${head}.json`), `${JSON.stringify({ endingId: notice.endingId, main })}\n`)
+        atomicWriteFileSync(join(directory, `${head}.json`), `${JSON.stringify({ endingId: notice.endingId, main })}\n`)
       }
       log.write({
         kind: "observation",
@@ -200,8 +256,8 @@ export async function noticeConflicts(
     }
     // A head that left the line is told nothing more; its record goes with it.
     const still = new Set(waiting.map((change) => change.head))
-    for (const head of told.keys()) {
-      if (!still.has(head)) unlinkSync(join(directory, `${head}.json`))
+    for (const head of [...told.keys(), ...unreadable.map((file) => file.head)]) {
+      if (!still.has(head)) rmSync(join(directory, `${head}.json`), { force: true })
     }
     log.write({
       kind: "observation",
@@ -216,14 +272,23 @@ export async function noticeConflicts(
       ms: Math.round(performance.now() - started),
     })
   } catch (error) {
-    log.write({
-      kind: "warning",
-      subject: "conflict-check-failed",
-      queueRun,
-      main,
-      reason: error instanceof Error ? error.message : String(error),
-      ms: Math.round(performance.now() - started),
-      next: "the waiting changes still run in turn; a conflicting one fails its own round and returns to its submitter",
-    })
+    const reason = error instanceof Error ? error.message : String(error)
+    try {
+      log.write({
+        kind: "warning",
+        subject: "conflict-check-failed",
+        queueRun,
+        main,
+        reason,
+        ms: Math.round(performance.now() - started),
+        next: "the waiting changes still run in turn; a conflicting one fails its own round and returns to its submitter",
+      })
+    } catch (logError) {
+      // The journal itself refused (@dev/5 9efad136 point 3): said on stderr, never a rejection nobody handles.
+      const why = logError instanceof Error ? logError.message : String(logError)
+      process.stderr.write(
+        `yrd: conflict check for main ${main} (round ${queueRun}) failed: ${reason}; its journal refused the warning too: ${why}\n`,
+      )
+    }
   }
 }

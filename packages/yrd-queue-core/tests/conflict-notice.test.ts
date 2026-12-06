@@ -9,12 +9,13 @@
  * @testonly none
  */
 
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { conflictingFiles, findConflicts } from "../src/conflict-notice.ts"
+import { conflictingFiles, conflictPassLine, findConflicts, noticeConflicts, readTold } from "../src/conflict-notice.ts"
+import type { OutsideRound } from "../src/with-notify.ts"
 
 const roots: string[] = []
 afterAll(() => {
@@ -109,5 +110,90 @@ describe("conflictingFiles names only real files", () => {
       ["100644", "h.txt", "head\n"],
     ])
     expect(await conflictingFiles(git, main, head)).toEqual({ files: [], gitlinks: [] })
+  })
+})
+
+/** A promise and the hand that settles it. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve = (): void => undefined
+  const promise = new Promise<void>((settle) => {
+    resolve = settle
+  })
+  return { promise, resolve }
+}
+
+describe("the after-round conflict check runs safely beside the service (@dev/5 9efad136)", () => {
+  /** @failure Two passes overlapped: the second read the told files before the first wrote them and opened a second ball. */
+  it("runs one pass at a time, and a newer pass replaces one still waiting", async () => {
+    const line = conflictPassLine()
+    const order: string[] = []
+    let running = 0
+    let most = 0
+    const gate = deferred()
+    const pass = (name: string, wait?: Promise<void>) => async (): Promise<void> => {
+      running += 1
+      most = Math.max(most, running)
+      order.push(`start ${name}`)
+      await wait
+      order.push(`end ${name}`)
+      running -= 1
+    }
+    const superseded: string[] = []
+    line.start(pass("a", gate.promise), () => superseded.push("a"))
+    line.start(pass("b"), () => superseded.push("b"))
+    line.start(pass("c"), () => superseded.push("c"))
+    gate.resolve()
+    await line.drained()
+    expect(order).toEqual(["start a", "end a", "start c", "end c"])
+    expect(superseded).toEqual(["b"])
+    expect(most).toBe(1)
+  })
+
+  /** @failure A torn told-file threw on every later pass, so the check and its cleanup never ran again. */
+  it("counts an unreadable told-file as not told, naming it with its reason", () => {
+    const workdir = mkdtempSync(join(tmpdir(), "yrd-conflict-told-"))
+    roots.push(workdir)
+    const directory = join(workdir, "state", "yrd", "conflict-notices")
+    mkdirSync(directory, { recursive: true })
+    writeFileSync(join(directory, `${"a".repeat(40)}.json`), '{"endingId":"conflict-a-m"}\n')
+    writeFileSync(join(directory, `${"b".repeat(40)}.json`), '{"endingId":"confl')
+    const { told, unreadable } = readTold(workdir)
+    expect([...told]).toEqual([["a".repeat(40), "conflict-a-m"]])
+    expect(unreadable).toEqual([{ head: "b".repeat(40), reason: expect.any(String) }])
+  })
+
+  /** @failure "Never throws" was untrue: a journal that refused the failure warning rejected a promise nobody handled. */
+  it("never rejects, even when its journal refuses every row", async () => {
+    const workdir = mkdtempSync(join(tmpdir(), "yrd-conflict-throw-"))
+    roots.push(workdir)
+    const outside = {
+      git: async () => {
+        throw new Error("git is gone")
+      },
+      repo: workdir,
+      targetSha: "m".repeat(40),
+      workdir,
+      tempRoot: workdir,
+      notify: [{ name: "recorder", on: ["conflict"], run: "true" }],
+    } as unknown as OutsideRound
+    const journal = {
+      write: (): never => {
+        throw new Error("the journal is full")
+      },
+    }
+    const said: string[] = []
+    const write = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string) => {
+      said.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      await expect(
+        noticeConflicts(outside, [{ branch: "task/x", head: "h".repeat(40) }], ["task/first"], journal, "q-1"),
+      ).resolves.toBeUndefined()
+    } finally {
+      process.stderr.write = write
+    }
+    expect(said.join("")).toContain("its journal refused the warning too: the journal is full")
   })
 })
