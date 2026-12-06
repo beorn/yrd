@@ -3852,7 +3852,12 @@ export async function readEventQueueWithChanges(
 export async function listChangeHistories(
   store: QueueLocation,
   queue: string,
-  options: Readonly<{ branches: "all" | readonly string[]; knownQueue?: EventQueue }>,
+  options: Readonly<{
+    branches: "all" | readonly string[]
+    knownQueue?: EventQueue
+    /** The caller's own `refs/` listing of this store, for an "all" read: it selects the chains instead of a second listing. */
+    listed?: ReadonlyMap<string, Oid>
+  }>,
 ): Promise<ChangeHistories & Readonly<{ branches: "all" | readonly string[]; errors: ReadonlyMap<string, Error> }>> {
   if (options?.branches !== "all" && !Array.isArray(options?.branches)) {
     throw new TypeError('listChangeHistories requires explicit branches: "all" or a branch array')
@@ -3868,7 +3873,7 @@ export async function listChangeHistories(
   const prefixes = [`${queueRefPrefix(queue)}/changes/`, archivedChangesPrefix(queue)]
   const errors = new Map<string, Error>()
   if (options.branches === "all") {
-    const chains = await readEventChains(prefixes, store)
+    const chains = await readEventChains(prefixes, store, undefined, undefined, options.listed)
     return { branches: "all", ...projectChangeHistories(chains, prefixes, store.repo), errors }
   }
   const branches = [...new Set<string>(options.branches)]

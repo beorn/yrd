@@ -5086,6 +5086,46 @@ describe("the queue-format boundary", () => {
     }
   })
 
+  /** @failure queue-30s phase 0(g) slice 2: the round's pre-pick read listed every ref of the remote a second time,
+   * moments after the round's own opening listing, because a shared listing was refused on a remote store.
+   * @level l1 @consumer the queue round's pre-pick read (event-run.ts) and its 22 s of remote calls
+   * The listing tests above pass no listing on a remote store, and the stale arm exists nowhere.
+   */
+  it("selects a remote store's chains from the caller's listing, and lists afresh when that listing is stale", async () => {
+    const { store, location } = remoteMemStore("yrd-shared-listing")
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const head = (await target.transact(async (map) => map.set("base", "one"), "base")).oid
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const queueTip = await seedEventQueue(location, "lab", head, at)
+    const knownQueue = await readEventQueue(location, "lab")
+    const ref = changesRef("lab", "task/listed")
+    const chain = await openEvents({ ...store, ref })
+    await chain.append([changeInput("opened", { queueTip, at, commit: head, by: "fixture" })], { expect: null })
+    const stale = await location.backend.listRefs!(location.repo, "refs/")
+    const list = vi.spyOn(location.backend, "listRefs")
+    const fetch = vi.spyOn(location.backend, "fetchRefs")
+    try {
+      const fresh = await listChangeHistories(location, "lab", { branches: "all", knownQueue, listed: stale })
+      expect(fresh.histories.get("task/listed")?.state).toMatchObject({ status: "queued", commit: head })
+      // The listing was the advertisement: no listing of the remote, one fetch of the selected chains.
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toEqual([])
+      expect(fetch).toHaveBeenCalledTimes(1)
+
+      // Another writer moves the chain after the caller listed. The fetch sees a tip the listing did not name, and
+      // the read lists afresh instead of returning the older selection.
+      await chain.append([changeInput("merged", { queueTip, at, commit: head })], { expect: stale.get(ref)! })
+      list.mockClear()
+      fetch.mockClear()
+      const moved = await listChangeHistories(location, "lab", { branches: "all", knownQueue, listed: stale })
+      expect(moved.histories.get("task/listed")?.state).toMatchObject({ status: "merged", commit: head })
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toHaveLength(1)
+      expect(fetch).toHaveBeenCalledTimes(2)
+    } finally {
+      list.mockRestore()
+      fetch.mockRestore()
+    }
+  })
+
   it("reuses only a validated queue read from the same location", async () => {
     const first = remoteMemStore("yrd-event-first")
     const second = remoteMemStore("yrd-event-second")

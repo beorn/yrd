@@ -3631,6 +3631,9 @@ it("times every remote call outside a step, and lists the remote once for the wh
   }
   const sites = remote.map((row) => row.site)
   expect(sites.filter((site) => site === "roundListing")).toHaveLength(1)
+  // Slice 2: the pre-pick read is one call (the fetch of the change chains); it read the operational state a second
+  // time and listed every ref again before.
+  expect(sites.filter((site) => site === "prePick")).toHaveLength(1)
   // The listing answered each of these; a branch it did not hold would still be probed live.
   for (const gone of ["lineAdvertise", "targetRead", "branchHeadsRepair", "branchPresence"]) {
     expect(sites).not.toContain(gone)
@@ -5826,8 +5829,10 @@ it("settles a direct-merge notice on the queue chain across an empty journal", a
   ])
   // 29697 row 1: a round attributes its remote calls to a caller, and its bar is `unattributed`'s SHARE of
   // `remote_ms`, never the absence of a key (@cto c6505435). The positive anchor here is the round's own
-  // pre-pick read: 29729 leaves a quiet round naming no `seam.noticeOwed` at all, which is a fact about an
-  // absent read and cannot carry this row by itself (@cto 2005254e).
+  // opening read: 29729 leaves a quiet round naming no `seam.noticeOwed` at all, which is a fact about an
+  // absent read and cannot carry this row by itself (@cto 2005254e). The anchor was the pre-pick read until
+  // queue-30s phase 0(g) slice 2: with no change chain in the round's listing that read now asks the remote
+  // nothing, so this round names no `seam.prePick` either.
   const counted = logRecords(restarted).at(-1)
   const seamKeys = Object.keys(counted ?? {}).filter((key) => key.startsWith("seam."))
   const shares = JSON.stringify({
@@ -5835,7 +5840,11 @@ it("settles a direct-merge notice on the queue chain across an empty journal", a
     remote_ms: counted?.remote_ms,
     unattributed_ms: counted?.["seam.unattributed.remote_ms"],
   })
-  expect(seamKeys.filter((key) => key.startsWith("seam.prePick.")).length, shares).toBeGreaterThan(0)
+  expect(seamKeys.filter((key) => key.startsWith("seam.roundOpen.")).length, shares).toBeGreaterThan(0)
+  expect(
+    seamKeys.filter((key) => key.startsWith("seam.prePick.")),
+    shares,
+  ).toEqual([])
   expect(Number(counted?.["seam.unattributed.remote_ms"] ?? 0), JSON.stringify(seamKeys)).toBeLessThan(
     Number(counted?.remote_ms) * 0.05,
   )
