@@ -103,10 +103,11 @@ describe("a queue started by address on a host with no checkout", () => {
     await git(author, "config", "user.email", "author@example.invalid")
     await git(author, "checkout", "--quiet", "-b", "main")
     const delivered = join(root, "delivered.jsonl")
+    // Both entries read notify.sh and the setup's .ready from the target checkout, so they declare tree: true (#41244).
     writeFileSync(join(author, "notify.sh"), `test -f .ready || exit 41\ncat >> '${delivered}'\n`)
     writeFileSync(
       join(author, ".yrd.yml"),
-      'setup: "printf ready > .ready"\nnotify: [{first: {on: [merged], run: "sh notify.sh"}}, {second: {on: [merged], run: "sh notify.sh"}}]\n',
+      'setup: "printf ready > .ready"\nnotify: [{first: {on: [merged], run: "sh notify.sh", tree: true}}, {second: {on: [merged], run: "sh notify.sh", tree: true}}]\n',
     )
     await git(author, "add", ".yrd.yml", "notify.sh")
     await git(author, "commit", "--quiet", "-m", "declare main queue")
@@ -430,6 +431,21 @@ describe("a queue started by address on a host with no checkout", () => {
       const before = selected.readCalls().length
       const ended = await authorYrd(author, author, authorEnv, terminal, branch, "--queue", "main", "--json")
       expect(ended.code, `${terminal} ${branch}: ${ended.stderr}\n${ended.stdout}`).toBe(0)
+      // Since 2ad1c95f4 (hh 41034) a withdraw addressed to the author service's own queue files an intent and answers
+      // "requested"; the next round consumes it, so that round is where the candidate refs are read.
+      if ((JSON.parse(ended.stdout) as { state?: string }).state === "requested") {
+        const consumed = await authorYrd(
+          author,
+          outside,
+          { ...authorEnv, PATH: `${gitSuperBin}:${process.env.PATH ?? ""}` },
+          "queue",
+          "run",
+          "--queue",
+          address,
+          "--json",
+        )
+        expect(consumed.code, `${terminal} round: ${consumed.stderr}\n${consumed.stdout}`).toBe(0)
+      }
       expect(
         selected
           .readCalls()
