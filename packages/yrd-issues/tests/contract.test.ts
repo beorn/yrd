@@ -27,10 +27,11 @@ describe("@yrd/issues contract", () => {
     expect(isIssuesVerb("states")).toBe(false)
   })
 
-  it("requires exactly one original key for a read-only receipt", () => {
+  it("requires exactly one original key for a read-only receipt, and offers it the window (hh 41167)", () => {
     expect(ISSUES_WRITE_VERBS.has("receipt")).toBe(false)
-    expect(allowedPlaceholders("receipt")).toEqual(["key"])
+    expect(allowedPlaceholders("receipt")).toEqual(["key", "since", "through"])
     expect(checkIssuesArgv("receipt", ["provider", "<key>"])).toBeNull()
+    expect(checkIssuesArgv("receipt", ["provider", "<key>", "--since", "<since>", "--through", "<through>"])).toBeNull()
     expect(checkIssuesArgv("receipt", ["provider"])?.message).toContain("requires one <key>")
     expect(checkIssuesArgv("receipt", ["provider", "<key>", "<key>"])?.message).toContain("requires one <key>")
   })
