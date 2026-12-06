@@ -7,7 +7,17 @@
  * leaves a readable state rather than a torn rewrite; the key is `endingId:entry`, so a second round reading the
  * same ending cannot queue it twice.
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, truncateSync } from "node:fs"
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  truncateSync,
+} from "node:fs"
 import { dirname, join } from "node:path"
 import type { NotifyRecord } from "./with-notify.ts"
 
@@ -161,14 +171,32 @@ export function appendPendingNotify(workdir: string, row: PendingNotifyRow): voi
  * A killed append leaves a partial line with no trailing newline. Appending after it would glue that fragment to the
  * new row and corrupt a line in the MIDDLE of the journal, where the reader cannot tolerate it. Drop the partial back
  * to the last complete line first, so the only torn tail is the one no writer has followed yet.
+ *
+ * Everything here is BYTES (#41244 review): a decoded-string index and a byte truncate disagree once the journal holds
+ * any multibyte character (an em dash, an arrow, a check mark, all common in a failure reason), and a truncate at the
+ * smaller character index would cut into the last complete row.
  */
 function repairTornTail(path: string): void {
   if (!existsSync(path)) return
-  if (statSync(path).size === 0) return
-  const text = readFileSync(path, "utf8")
-  if (text.endsWith("\n")) return
-  const cut = text.lastIndexOf("\n")
+  const { size } = statSync(path)
+  if (size === 0) return
+  // Fast path: a healthy journal ends in a newline byte; only a torn tail pays for the scan below.
+  if (endsWithNewlineByte(path, size)) return
+  const buffer = readFileSync(path)
+  const cut = buffer.lastIndexOf(0x0a)
   truncateSync(path, cut + 1)
+}
+
+/** Whether the file's last byte is `\n`, without reading the whole (uncompacted) journal. */
+function endsWithNewlineByte(path: string, size: number): boolean {
+  const descriptor = openSync(path, "r")
+  try {
+    const byte = Buffer.allocUnsafe(1)
+    const read = readSync(descriptor, byte, 0, 1, size - 1)
+    return read === 1 && byte[0] === 0x0a
+  } finally {
+    closeSync(descriptor)
+  }
 }
 
 /** Every row's latest state, keyed, for an O(1) "is this ending:entry already queued" answer. */

@@ -282,6 +282,18 @@ describe("the notify drain", () => {
     expect((await drainPendingNotifies(f.context))?.delivered).toBe(1)
   })
 
+  it("repairs a torn tail by byte, so a multibyte row is never cut mid-character", async () => {
+    const f = await fixture()
+    // An em dash, check mark and arrow make the string index and the byte offset disagree.
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued", { reason: "refused — ✓ → keep going" }))
+    appendFileSync(join(f.workdir, "notify-pending.jsonl"), '{"key":"e2:recorder","state":"que')
+    // The next append repairs the torn tail first; a character-index truncate would cut e1's multibyte row.
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "queued"))
+    const rows = readPendingNotifies(f.workdir)
+    expect(rows.map((each) => each.key)).toEqual(["e1:recorder", "e2:recorder"])
+    expect(rows[0]?.reason).toBe("refused — ✓ → keep going")
+  })
+
   it("is loud when the lock cannot be opened, instead of reading it as another drain holding it", async () => {
     const f = await fixture()
     appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))

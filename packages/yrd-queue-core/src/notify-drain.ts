@@ -3,8 +3,9 @@
  *
  * One drain runs at a time: it takes `<workdir>/notify-drain.lock` and skips when another holds it, so a sweep at
  * round end and one at service start never deliver the same row twice. Rows are delivered in journal order, one
- * `ending:entry` at a time, and each state change is appended to the journal, so a drain killed mid-entry leaves a
- * `delivering` row the next sweep retries — once, because the row it retries is the one row it finds.
+ * `ending:entry` at a time, and each settled state is appended to the journal, so a drain killed mid-entry leaves its
+ * row still `queued` (only a settled row is written) and the next sweep retries it — once, because the row it retries
+ * is the one row it finds.
  */
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync } from "node:fs"
 import { dirname, join } from "node:path"
