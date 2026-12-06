@@ -208,6 +208,8 @@ import {
   type OverrideTable,
   type PinCarrierPin,
   type PreparedPinCarrier,
+  hears,
+  noticeConflicts,
   notifyOutsideRound,
   notifyRetiredRoot,
   notifyEnvRetired,
@@ -1889,6 +1891,18 @@ export async function coreQueueCommand(
           }) => context.cleanup(context.merged),
         })
       : undefined
+  /**
+   * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict notices a round that moved main started
+   * after it released the round lock. The next round never waits for one; the command waits for them only as it ends.
+   */
+  const conflictNotices = new Set<Promise<void>>()
+  await using conflictNoticesDrained = {
+    [Symbol.asyncDispose]: async (): Promise<void> => {
+      await Promise.all(conflictNotices)
+    },
+  }
+  // The binding IS the disposal slot; the object holds no state of its own.
+  void conflictNoticesDrained
   const oneRound = async (
     declared: CapturedDeclaration,
     only?: Change,
@@ -2456,6 +2470,33 @@ export async function coreQueueCommand(
         const cleanup = roundCleanup
         lock.release()
         lock = null
+        if (
+          outcome.merged.length > 0 &&
+          outcome.target !== outcome.base &&
+          declared.config.notify.some((entry) => hears(entry.on, "conflict"))
+        ) {
+          const started: Promise<void> = noticeConflicts(
+            {
+              ...outsideRoundOf({
+                config: declared.config,
+                git,
+                repo,
+                targetSha: outcome.target,
+                workdir,
+                tempRoot,
+                ...(env === undefined ? {} : { env }),
+                ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+              }),
+              reportGitAuthCure: io.reportGitAuthCure,
+            },
+            eventStore,
+            config.target.branch,
+            outcome.merged,
+            housekeepingFor(),
+            outcome.run,
+          ).finally(() => conflictNotices.delete(started))
+          conflictNotices.add(started)
+        }
         if (cleanup !== undefined) {
           postMerge?.nudge({
             code: codeIdentity,
