@@ -15,7 +15,7 @@ import { gitTransportEnvironment } from "@yrd/process"
 import { composeGitlinkCarrier } from "git-super/gitlink-carrier"
 import { createLocalGitProcess } from "git-super/process"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { applyQueueIdentity, declaredQueueIdentity } from "../src/queue-identity.ts"
+import { applyQueueIdentity, declaredQueueIdentity, type QueueIdentity } from "../src/queue-identity.ts"
 
 const roots: string[] = []
 // raw-delete-allow: this test's own mkdtemp roots under tmpdir(); vendor/yrd has no removely dependency (mirror.test.ts does the same)
@@ -58,12 +58,15 @@ function store(): Readonly<{ repo: string; base: string }> {
   return { repo, base: raw(repo, ["rev-parse", "HEAD"], fixture) }
 }
 
+/** The declared identity these rows commit as. */
+const YRD: QueueIdentity = { name: "yrd", email: "yrd@hab1" }
+
 const authorOf = (repo: string, commit: string) => raw(repo, ["log", "-1", "--format=%an <%ae>|%cn <%ce>", commit])
 
 describe("the queue commits as its declared event actor (hh #40878)", () => {
   it("a fresh store: the derive carrier and a merge commit both record the declared actor, never the caller's", async () => {
     const { repo, base } = store()
-    const applied = await applyQueueIdentity(gitIn(repo), declaredQueueIdentity("yrd", "hab1"))
+    const applied = await applyQueueIdentity(gitIn(repo), YRD)
     expect(applied.corrected).toEqual(["user.name", "user.email"])
 
     const carrier = await composeGitlinkCarrier({
@@ -112,11 +115,11 @@ describe("the queue commits as its declared event actor (hh #40878)", () => {
     const git = gitIn(repo)
     await git(["config", "--local", "user.name", "Someone Else"])
     await git(["config", "--local", "user.email", "yrd@hab1"])
-    const corrected = await applyQueueIdentity(git, declaredQueueIdentity("yrd", "hab1"))
+    const corrected = await applyQueueIdentity(git, YRD)
     expect(corrected.corrected).toEqual(["user.name"])
     expect(raw(repo, ["config", "--local", "--get", "user.name"])).toBe("yrd")
 
-    const again = await applyQueueIdentity(git, declaredQueueIdentity("yrd", "hab1"))
+    const again = await applyQueueIdentity(git, YRD)
     expect(again.corrected).toEqual([])
     expect(raw(repo, ["config", "--local", "--get-regexp", "^user\\."]).split("\n")).toEqual([
       "user.name yrd",
@@ -124,9 +127,8 @@ describe("the queue commits as its declared event actor (hh #40878)", () => {
     ])
   })
 
-  it("a declaration without event-actor refuses by name and file", () => {
-    for (const missing of [undefined, " "]) {
-      expect(() => declaredQueueIdentity(missing, "hab1")).toThrow(/\.yrd\.yml declares no event-actor/)
-    }
+  it("the declaration names the identity; an undeclared event-actor names none, so nothing is written", () => {
+    expect(declaredQueueIdentity("yrd", "hab1")).toEqual(YRD)
+    for (const missing of [undefined, " "]) expect(declaredQueueIdentity(missing, "hab1")).toBeUndefined()
   })
 })

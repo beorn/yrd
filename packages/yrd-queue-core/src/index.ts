@@ -463,7 +463,7 @@ export {
   refreshDeclaredMirrors,
   refreshMirror,
 } from "./mirror.ts"
-export { applyQueueIdentity, declaredQueueIdentity } from "./queue-identity.ts"
+export { applyQueueIdentity, declaredQueueIdentity, UNDECLARED_QUEUE_IDENTITY } from "./queue-identity.ts"
 export type { QueueIdentity } from "./queue-identity.ts"
 export type {
   MirrorLocation,

@@ -174,6 +174,7 @@ import {
   invalidateMirrorStamp,
   applyQueueIdentity,
   declaredQueueIdentity,
+  UNDECLARED_QUEUE_IDENTITY,
   refAt,
   readDrafts,
   submit,
@@ -5111,16 +5112,18 @@ export async function coreQueueCommand(
               await refreshStatusStore(declared.config.target)
               // hh #40878: every queue commit takes its author from this store's local config (the credential
               // policy cuts inherited GIT_* and global config), so the round writes the declared actor there
-              // first. A missing event-actor stops the round by name; a hand-set value is corrected.
-              const applied = await applyQueueIdentity(
-                gitIn(join(workdir, "repo"), undefined, selection, { env }),
-                declaredQueueIdentity(declared.config.eventActor, queueHost),
-              )
-              const identityLine = `queue identity ${applied.identity.name} <${applied.identity.email}>${
-                applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
-              }`
-              log?.info?.(identityLine, { ...applied.identity, corrected: applied.corrected })
-              if (applied.corrected.length > 0) io.stderr(`yrd: ${identityLine}\n`)
+              // first, correcting a hand-set value. An undeclared actor writes nothing and says so every round.
+              const identity = declaredQueueIdentity(declared.config.eventActor, queueHost)
+              if (identity === undefined) {
+                log?.warn?.(UNDECLARED_QUEUE_IDENTITY)
+              } else {
+                const applied = await applyQueueIdentity(gitIn(join(workdir, "repo"), undefined, selection, { env }), identity)
+                const identityLine = `queue identity ${identity.name} <${identity.email}>${
+                  applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
+                }`
+                log?.info?.(identityLine, { ...identity, corrected: applied.corrected })
+                if (applied.corrected.length > 0) io.stderr(`yrd: ${identityLine}\n`)
+              }
               // The round opens now, judged against the threshold THIS round's
               // declaration carries, so an edit to health.stallAfter is the next
               // round's, like every other key.

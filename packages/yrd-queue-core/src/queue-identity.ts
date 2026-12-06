@@ -6,20 +6,21 @@
  * commit. Every queue commit — the derive carrier, the merge, a composition — therefore takes its identity from
  * the queue-owned store's local config, which every queue worktree shares. This is the one place that config is
  * written, from the one declaration: `.yrd.yml` `event-actor`, with `<event-actor>@<host>` as the address. It runs
- * on every round, so a hand-set value never survives a round; a declaration without `event-actor` refuses by name.
+ * on every round, so a hand-set value never survives a round. A declaration without `event-actor` writes nothing
+ * and the round says so at warning level every time (@cto 45fcdfbb): Yrd stays generic, and under the policy a
+ * store with no local identity still fails its first commit loudly.
  */
 import type { Git } from "./git.ts"
 
 export type QueueIdentity = Readonly<{ name: string; email: string }>
 
-/** The identity a declaration names: the event actor, addressed at this host. Refuses when it names none. */
-export function declaredQueueIdentity(eventActor: string | undefined, host: string): QueueIdentity {
-  if (eventActor === undefined || eventActor.trim() === "") {
-    throw new Error(
-      "queue identity: .yrd.yml declares no event-actor, so queue commits have no declared author; " +
-        "declare `event-actor: <name>` in the target's committed .yrd.yml",
-    )
-  }
+/** What the round says when the declaration names no event actor: nothing is written, every round. */
+export const UNDECLARED_QUEUE_IDENTITY =
+  "queue identity: undeclared (.yrd.yml event-actor); git resolves the author from the store's local config"
+
+/** The identity a declaration names: the event actor, addressed at this host; undefined when it names none. */
+export function declaredQueueIdentity(eventActor: string | undefined, host: string): QueueIdentity | undefined {
+  if (eventActor === undefined || eventActor.trim() === "") return undefined
   if (host.trim() === "") throw new Error("queue identity: this host has no hostname to address the event actor at")
   return { name: eventActor, email: `${eventActor}@${host}` }
 }
