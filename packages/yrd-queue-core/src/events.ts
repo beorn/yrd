@@ -5,7 +5,7 @@ import { shellQuote } from "git-super/shell-command"
 import { Conflict, RetriesExhausted } from "./git.ts"
 import { dropTrackingRefs, retireOriginBranch } from "./origin-branch-retirement.ts"
 import { readCommitSubmodules, type CommitGitlink } from "git-super/commit-graph"
-import { listRefs, openEvents } from "./git.ts"
+import { listRefs, openEvents, trailers } from "./git.ts"
 import { publishWithTransientRetry } from "./transient-push.ts"
 import { readEventChain, readEventChains, readRetainedEvent, type RecentEventReadOptions } from "./event-read.ts"
 import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid, RefUpdate } from "./git.ts"
@@ -79,6 +79,7 @@ export const EVENT_TRAILERS = {
   recipient: "Recipient",
   commit: "Commit",
   issue: "Issue",
+  issues: "Issues",
   queue: "Queue",
   reason: "Reason",
   admissionOutput: "Admission-Output",
@@ -197,6 +198,8 @@ export type EventChange = Readonly<{
   /** The last verified composition, kept by its verifying event. */
   candidate?: string
   issue?: string
+  /** Every issue the opening row binds, in history order (#41245); rows written before it read as `[issue]`. */
+  issues?: readonly string[]
   submitter?: string
   /** Exact Tribe message ID offered by the author when opening this head. */
   ctoVerdict?: string
@@ -321,6 +324,8 @@ type ChangeInputDetails = Readonly<{
   at: Date
   commit?: string
   issue?: string
+  /** Every issue a row binds, in history order; `issue` stays the first so single-key readers keep working (#41245). */
+  issues?: readonly string[]
   by?: string
   recipient?: string
   reason?: string
@@ -591,6 +596,20 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
     throw new TypeError(`Commit: must name a commit oid, got ${details.commit}`)
   }
   if (details.issue !== undefined && details.issue.trim() === "") throw new TypeError("Issue: cannot be empty")
+  if (details.issues !== undefined) {
+    if (details.issues.length === 0) throw new TypeError("Issues: must name at least one issue")
+    if (details.issue !== details.issues[0]) {
+      throw new TypeError(`Issues: must start with the row's Issue: ${String(details.issue)}`)
+    }
+    const seen = new Set<string>()
+    for (const issue of details.issues) {
+      if (issue.trim() === "" || issue !== issue.trim() || /[\u0000-\u001f\u007f]/u.test(issue)) {
+        throw new TypeError("Issues: needs nonempty single-line values without surrounding whitespace")
+      }
+      if (seen.has(issue)) throw new TypeError(`Issues: repeats ${issue}`)
+      seen.add(issue)
+    }
+  }
   const policyOutput = type === "admission-warning" && details.warningKind !== "reverted-paths"
   if (details.reason !== undefined && (policyOutput ? details.reason.length === 0 : details.reason.trim() === "")) {
     throw new TypeError("Reason: cannot be empty")
@@ -625,6 +644,7 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
   ]
   if (details.commit !== undefined) props.push([EVENT_TRAILERS.commit, details.commit])
   if (details.issue !== undefined) props.push([EVENT_TRAILERS.issue, details.issue])
+  for (const issue of details.issues ?? []) props.push([EVENT_TRAILERS.issues, issue])
   if (details.by !== undefined) props.push([EVENT_TRAILERS.by, details.by])
   if (details.recipient !== undefined) props.push([EVENT_TRAILERS.recipient, details.recipient])
   if (details.reason !== undefined) {
@@ -728,6 +748,17 @@ function requiredProp(event: EventShape, key: string): string {
   const value = prop(event, key)
   if (value === undefined || value.trim() === "") throw new Error(`event ${event.id} (${event.type}) needs ${key}:`)
   return value
+}
+
+/** The flattened ordered issue stack a row records; rows written before #41245 carry only `Issue:`. */
+function stackedIssuesOf(event: EventShape): readonly string[] | undefined {
+  const stacked = trailers(event, EVENT_TRAILERS.issues)
+  const single = prop(event, EVENT_TRAILERS.issue)
+  if (stacked.length === 0) return single === undefined ? undefined : [single]
+  if (single === undefined || stacked[0] !== single) {
+    throw new Error(`event ${event.id} ${EVENT_TRAILERS.issues}: must start with its ${EVENT_TRAILERS.issue}:`)
+  }
+  return stacked
 }
 
 /** The supplied policy text; old records retain their original Reason semantics. */
@@ -1134,6 +1165,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         commit: keptCommit(event),
         candidate: undefined,
         issue: prop(event, EVENT_TRAILERS.issue),
+        issues: stackedIssuesOf(event),
         submitter,
         since: at,
         endedAt: undefined,

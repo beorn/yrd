@@ -794,6 +794,58 @@ describe("ADR-0016 event fold", () => {
     expect(resubmit[0]?.props).toContainEqual(["Time", at.toISOString()])
   })
 
+  it("writes a stack's issues in history order and reads a row without them as one (41245)", () => {
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const opened = changeInput("opened", {
+      queueTip: A,
+      at,
+      commit: B,
+      issue: "41245",
+      issues: ["41245", "41246"],
+      by: "@dev/2",
+    })
+    expect(opened.props?.filter(([key]) => key === "Issues")).toEqual([
+      ["Issues", "41245"],
+      ["Issues", "41246"],
+    ])
+    const stacked = evolve(
+      initial,
+      event(
+        "opened",
+        "5".repeat(40),
+        [
+          ["Commit", B],
+          ["Issue", "41245"],
+          ["Issues", "41245"],
+          ["Issues", "41246"],
+        ],
+        [B],
+      ),
+    )
+    expect(stacked.issue).toBe("41245")
+    expect(stacked.issues).toEqual(["41245", "41246"])
+    const single = evolve(
+      initial,
+      event(
+        "opened",
+        "6".repeat(40),
+        [
+          ["Commit", A],
+          ["Issue", "25040"],
+        ],
+        [A],
+      ),
+    )
+    expect(single.issue).toBe("25040")
+    expect(single.issues).toEqual(["25040"])
+    expect(() =>
+      changeInput("opened", { queueTip: A, at, commit: B, issue: "b", issues: ["a", "b"], by: "@dev/2" }),
+    ).toThrow(/Issues: must start with/)
+    expect(() =>
+      changeInput("opened", { queueTip: A, at, commit: B, issue: "a", issues: ["a", "a"], by: "@dev/2" }),
+    ).toThrow(/Issues: repeats/)
+  })
+
   it("keeps typed check evidence on the deciding event and refuses a false passing marker", () => {
     const at = new Date("2026-09-22T14:00:00.000Z")
     const run = { name: "unit", result: "fail" as const, exit: 1, durationMs: 42, log: "/tmp/removed/unit.log" }
