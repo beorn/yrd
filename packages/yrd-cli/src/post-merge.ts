@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { createProcess } from "@yrd/process"
 import {
+  auditIssueReferencesOf,
   changesRef,
   closingReferencesOf,
   enumerateChangeSegments,
@@ -553,6 +554,25 @@ async function* componentClosingReferences(
   }
 }
 
+/**
+ * Trailer-shaped closing lines Git did not treat as trailers (hh 41103, first seen as hightea #41065): a `Closes:`
+ * line is a trailer only inside Git's final trailer block, so a later paragraph such as `Co-Authored-By:` leaves it as
+ * body text the closing reader never sees. Reading it here never authorizes a write; it names the line so a landing
+ * that closed nothing cannot be reported fulfilled.
+ */
+async function orphanClosingLines(
+  git: GitRunner,
+  revisions: readonly string[],
+  branch: string,
+): Promise<Array<{ commit: string; trailer: string; value: string }>> {
+  const lines: Array<{ commit: string; trailer: string; value: string }> = []
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
+    lines.push({ commit: reference.commit, trailer: reference.trailer, value: reference.value })
+  }
+  return lines
+}
+
 async function closeMergedIssues(
   input: Readonly<{
     branches: readonly string[]
@@ -694,7 +714,9 @@ async function closeMergedIssues(
           const refs = references()
           // One raw value is resolved once per landing, wherever it appears (root or component, @cto 5a66fb46).
           const resolvedRaw = new Set<string>()
+          let closingReferences = 0
           for await (const reference of refs) {
+            closingReferences++
             if (input.stop?.aborted) return { outcomes, queue: completed }
             if ("unread" in reference) {
               outcomes.push({
@@ -1051,7 +1073,40 @@ async function closeMergedIssues(
             }
           }
           if (input.stop?.aborted) return { outcomes, queue: completed }
-          outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId: "", status: "fulfilled" })
+          // A closing line Git did not treat as a trailer is body text `closingReferencesOf` cannot read, so this
+          // landing yields no reference at all. Saying so is the difference between "closed" and "nobody closed it"
+          // (hh 41103, first seen as hightea #41065: the issue stayed todo while the merge said succeeded).
+          const stranded =
+            closingReferences === 0
+              ? [
+                  ...(await orphanClosingLines(input.git, [`${base}..${observed ? segment.head : mergeSha}`], branch)),
+                  ...(observed && mergeSha !== segment.head
+                    ? await orphanClosingLines(input.git, ["-1", mergeSha], branch)
+                    : []),
+                ]
+              : []
+          if (stranded.length > 0) {
+            const diagnostic =
+              `${branch}@${mergeSha}: closer did not run: ` +
+              stranded
+                .map(
+                  ({ commit, trailer, value }) => `${trailer}: ${value} at ${commit} is outside the Git trailer block`,
+                )
+                .join("; ") +
+              " (a later paragraph, often Co-Authored-By, ends the block); the issue is left open. " +
+              "CURE: put Closes: in the same last paragraph as Co-Authored-By, with no blank line between them."
+            outcomes.push({
+              branch,
+              mergedEvent: mergedEvent.id,
+              mergeSha,
+              providerId: "",
+              status: "failed",
+              diagnostic,
+            })
+            input.report(diagnostic)
+          } else {
+            outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId: "", status: "fulfilled" })
+          }
         } catch (error) {
           const diagnostic = String(error)
           outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId: "", status: "failed", diagnostic })
