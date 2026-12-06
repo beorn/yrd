@@ -25,6 +25,7 @@ import {
   type EventQueue,
   type GitRunner,
   type HeldIssueEvents,
+  type MissingIssueVerbs,
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
@@ -1142,6 +1143,61 @@ async function declaresEvent(git: GitRunner, commit: string): Promise<boolean> {
 }
 
 /**
+ * The verbs the `issues.yml` at `commit` declares; undefined when the repository declares none. A queue with no
+ * declaration does not use the issues interface (hh 41193's ruling reads "each issues.yml"), so absence is no gap.
+ */
+async function declaredIssueVerbs(git: GitRunner, commit: string): Promise<ReadonlySet<string> | undefined> {
+  const blob = (await git(["ls-tree", "--format=%(objectname)", commit, "--", ISSUES_DECLARATION_PATH])).trim()
+  if (blob === "") return undefined
+  const text = await git(["cat-file", "blob", blob])
+  const declaration = parseIssuesDeclaration(text, `${commit}:${ISSUES_DECLARATION_PATH}`)
+  return new Set(Object.keys(declaration).filter((key) => key !== "createOptional"))
+}
+
+/**
+ * The verbs Yrd's own queue calls on every change, and what a missing one costs (hh 41193, @cto 6f03b379). The
+ * list is the ruling's: `event` loses merged and submitted events, `receipt` only holds startup recovery.
+ */
+const CALLED_ISSUE_VERBS: ReadonlyArray<Readonly<{ verb: string; cause: string; cure: string; losesEvents: boolean }>> =
+  [
+    {
+      verb: "event",
+      cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
+      cure: "declare event with the km event add argv; hh-dev's issues.yml is the reference shape",
+      losesEvents: true,
+    },
+    {
+      verb: "receipt",
+      cause:
+        "the issues provider declares no receipt verb, so startup recovery holds events it cannot confirm or replay",
+      cure: "hh 41167: km answers the receipt envelope and issues.yml declares receipt",
+      losesEvents: false,
+    },
+  ]
+
+/** Every verb Yrd calls that `declared` omits, one cause each. Undefined when the declaration carries them all. */
+export function missingIssueVerbs(
+  declared: ReadonlySet<string>,
+  repository: string,
+  now: Date = new Date(),
+): MissingIssueVerbs | undefined {
+  const causes = CALLED_ISSUE_VERBS.filter((row) => !declared.has(row.verb)).map((row) => ({ ...row, repository }))
+  if (causes.length === 0) return undefined
+  return { at: now.toISOString(), causes }
+}
+
+/** One line for the service log in place of a diagnostic per event: each missing verb, its repository, and its cure. */
+export function missingIssueVerbsLine(missing: MissingIssueVerbs): string {
+  const causes = missing.causes
+    .map(
+      (row) =>
+        `${row.verb} in ${row.repository} because ${row.cause} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})${row.losesEvents ? "" : ", holds events only"}`,
+    )
+    .join("; ")
+  return `issues declaration: ${String(missing.causes.length)} verb(s) Yrd calls are not declared: ${causes}`
+}
+
+/**
  * The `source` a `merged` event carries: the repository as the queue's name spells it, at the merge's 40-hex sha, e.g.
  * `github.com/beorn/hh-dev@<sha>` (operator ruling absorbed in #31194). km reads it with `parseEventRef`, the one
  * parser; #31194 acceptance row 6 holds the test that proves this form against it.
@@ -1604,6 +1660,11 @@ export function createPostMerge<C extends Context>(
     launchEvent?: IssueEventLauncher
     /** Told what the startup recovery holds, undefined when it holds nothing, once that pass has read its events. */
     held?: (held: HeldIssueEvents | undefined) => void
+    /**
+     * Told what the start-time declaration read found missing, undefined when issues.yml declares every verb Yrd
+     * calls (hh 41193, @cto 6f03b379). Reported once at start, never per event.
+     */
+    missing?: (missing: MissingIssueVerbs | undefined) => void
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
   }>,
@@ -1851,6 +1912,17 @@ export function createPostMerge<C extends Context>(
     /** Set when the failure names no branch: the attempt as a whole (37513). */
     let failedWhole = false
     try {
+      if (context.startupEvents !== undefined && options.git !== undefined) {
+        try {
+          const declared = await declaredIssueVerbs(options.git, context.startupEvents.target)
+          const missing =
+            declared === undefined ? undefined : missingIssueVerbs(declared, context.projectRoot ?? options.cwd)
+          options.missing?.(missing)
+          if (missing !== undefined) options.report(missingIssueVerbsLine(missing))
+        } catch (error) {
+          options.report(`issues declaration unreadable at ${context.startupEvents.target}: ${String(error)}`)
+        }
+      }
       // Before the update and the close, so an issue reads merged, then closed. Never needs --project-root.
       const events = await mergedEvents(context, bases)
       issueActions = events.actions

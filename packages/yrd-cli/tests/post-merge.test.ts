@@ -2270,10 +2270,25 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
       /issue-event recovery: \d+ event\(s\) held, neither confirmed nor replayed: \d+ because the issues provider declares no receipt verb \(cure: hh 41167: /u,
     )
     expect(said).not.toMatch(/not recorded: [^\n]*receipt is not declared/u)
+    // hh 41193: the start-time declaration read names the missing receipt ONCE, as a holds-only gap that keeps health.
+    const missingLines = said.split("\n").filter((line) => line.includes("verb(s) Yrd calls are not declared:"))
+    expect(missingLines, said).toHaveLength(1)
+    expect(missingLines[0]).toContain("receipt in ")
+    expect(missingLines[0]).toContain("holds events only")
+    expect(missingLines[0]).not.toContain("event in ")
     const health = JSON.parse(readFileSync(join(workdir, "service-health.json"), "utf8")) as {
       state: string
-      facts: { heldIssueEvents?: { count: number; causes: Array<{ cause: string; count: number; cure?: string }> } }
+      facts: {
+        heldIssueEvents?: { count: number; causes: Array<{ cause: string; count: number; cure?: string }> }
+        missingIssueVerbs?: {
+          causes: Array<{ verb: string; repository: string; cure?: string; losesEvents: boolean }>
+        }
+      }
     }
+    expect(health.state).toBe("healthy")
+    expect(health.facts.missingIssueVerbs?.causes).toEqual([
+      expect.objectContaining({ verb: "receipt", cure: expect.stringContaining("41167"), losesEvents: false }),
+    ])
     expect(health.facts.heldIssueEvents?.count, JSON.stringify(health)).toBeGreaterThan(0)
     expect(health.facts.heldIssueEvents?.causes).toEqual([
       expect.objectContaining({

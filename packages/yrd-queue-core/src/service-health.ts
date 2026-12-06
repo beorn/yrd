@@ -492,6 +492,62 @@ export type HeldIssueEvents = Readonly<{
 export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
 
 /**
+ * A verb Yrd calls that a repository's `issues.yml` does not declare (hh 41193, @cto 6f03b379). Missing `event` loses
+ * merged and submitted events; a verb that only holds events (`receipt`) is named once without degrading the line.
+ */
+export type MissingIssueVerb = Readonly<{
+  verb: string
+  /** The repository whose declaration was read, as the queue names it. */
+  repository: string
+  /** What the absence causes, in one sentence. */
+  cause: string
+  /** The cure in flight, or undefined when nobody owns it. */
+  cure?: string
+  /** True when the absence loses provider writes; false when it only holds recovery. */
+  losesEvents: boolean
+}>
+
+/** Every verb a start-time declaration read found missing, named once each (hh 41193). */
+export type MissingIssueVerbs = Readonly<{
+  /** When the start-time read that found them ran. */
+  at: string
+  causes: readonly MissingIssueVerb[]
+}>
+
+export const MISSING_ISSUE_VERBS_CODE = "queue-issue-verbs-missing"
+
+/**
+ * The missing verbs as a fact every reader of the health document sees. A missing verb that loses events marks the
+ * line unhealthy; one that only holds events (receipt) stays healthy, the way 41164's cured holds do. A line fault
+ * already on the document keeps its own page.
+ */
+export function withMissingIssueVerbs(
+  document: QueueHealthDocument,
+  missing: MissingIssueVerbs | undefined,
+): QueueHealthDocument {
+  if (missing === undefined || missing.causes.length === 0) return document
+  const facts = { ...document.facts, missingIssueVerbs: missing }
+  const losing = missing.causes.filter((row) => row.losesEvents)
+  if (losing.length === 0 || document.error !== undefined) return { ...document, facts }
+  const named = losing.map((row) => `${row.verb} in ${row.repository}`).join("; ")
+  const cures = losing.flatMap((row) => (row.cure === undefined ? [] : [row.cure]))
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: MISSING_ISSUE_VERBS_CODE,
+      cause: `a verb Yrd calls is missing from an issues declaration, so its provider writes are lost: ${named}`,
+      resolution: [
+        "Declare the verb with the argv Yrd calls; hh-dev's issues.yml is the reference shape.",
+        ...cures,
+        "The line keeps landing; this page clears at the next start that finds no event-losing verb missing.",
+      ],
+    },
+  }
+}
+
+/**
  * The held events as a fact every reader of the health document sees. The line stays healthy while every cause
  * names its cure; a cause with no cure pages, unless a line fault already does.
  */
