@@ -12,6 +12,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
+  appendChangeEvent,
   createEventQueue,
   createEventStore,
   fixesMainMarkDirectory,
@@ -19,6 +20,7 @@ import {
   fixesMainMarkJournal,
   readConfig,
   readFixesMainMark,
+  readStatus,
   submit,
 } from "@yrd/queue-core"
 import * as removely from "removely"
@@ -241,6 +243,50 @@ describe("a mark around an earlier ending and an unreadable file", () => {
     expect(cleared.stdout).toMatch(/moved an unreadable fixes-main mark aside to .*\.unreadable/u)
     expect(existsSync(fixesMainMarkFile(w.workdir, "main"))).toBe(false)
     expect(markJournal(w.workdir)).toEqual([expect.objectContaining({ subject: "fixes-main-set-aside", by: "@chief" })])
+  }, 120_000)
+})
+
+// @dev/5 249a5ef4 residual (c), @cto 6951057c: the two guards in event-run.ts that keep a mark out of rounds it
+// does not belong to. Neither round may read, apply or settle it; the mark is still standing afterwards.
+describe("rounds that leave the mark alone", () => {
+  const FIXES_MAIN_SUBJECTS = ["first", "waiting", "settled", "unsettled", "settle-failed", "unreadable"]
+  function untouched(w: { workdir: string }, cure: string): void {
+    expect(readFixesMainMark(w.workdir, "main")).toMatchObject({ branch: "task/cure", head: cure })
+    for (const subject of FIXES_MAIN_SUBJECTS) expect(journal(w.workdir, `fixes-main-${subject}`)).toEqual([])
+    expect(settled(w.workdir)).toEqual([])
+  }
+
+  it("a standing stuck change stops the round before the mark is read", async () => {
+    const w = await world(MARKERS, "task/stuck", "task/cure")
+    const cure = w.heads.get("task/cure")!
+    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", cure, "--fixes-main", "red main", "--submitter", "@chief")
+    expect(marked.exitCode, marked.report).toBe(0)
+    const store = createEventStore(w.work, "origin", w.git.selection)
+    const stuck = await readStatus(store, "main", "task/stuck")
+    if (stuck.tip === undefined) throw new Error("the submitted change has no event tip")
+    await appendChangeEvent(store, "main", "task/stuck", stuck.tip, { type: "stuck", at: new Date(), reason: "repair needed" })
+
+    expect(await round(w.work, w.workdir, 2)).toEqual([])
+    untouched(w, cure)
+  }, 120_000)
+
+  it("a yrd merge round for another change merges only that change", async () => {
+    const w = await world(MARKERS, "task/older", "task/cure")
+    const cure = w.heads.get("task/cure")!
+    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", cure, "--fixes-main", "red main", "--submitter", "@chief")
+    expect(marked.exitCode, marked.report).toBe(0)
+    const run = capture(w.work)
+    const exit = await coreQueueCommand(
+      w.work,
+      run.io,
+      { command: "merge", branch: "task/older", submitter: "@chief" },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, `${run.stdout()}\n${run.stderr()}`).toBe(0)
+    expect((await readStatus(createEventStore(w.work, "origin", w.git.selection), "main", "task/cure")).status).toBe("queued")
+    untouched(w, cure)
+    // The next ordinary round still applies it.
+    expect(await round(w.work, w.workdir)).toEqual(["task/cure"])
   }, 120_000)
 })
 
