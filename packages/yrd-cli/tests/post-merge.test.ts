@@ -1503,9 +1503,12 @@ it.each([
       .filter((n) => n.endsWith(".json"))
       .map((n) => attemptAt(join(workdir, "post-merge", n)))
     expect(attempts.length).toBeGreaterThan(0)
-    // A round that merged nothing settles as skipped; no attempt fails.
+    // A round that merged nothing settles as skipped, and a stop that ends a pass before its planned closes settles
+    // interrupted (hh 41228); no attempt fails.
     expect(
-      attempts.every((attempt) => attempt.status === "succeeded" || attempt.status === "skipped"),
+      attempts.every(
+        (attempt) => attempt.status === "succeeded" || attempt.status === "skipped" || attempt.status === "interrupted",
+      ),
       JSON.stringify(attempts),
     ).toBe(true)
     expect(attempts.some((attempt) => attempt.status === "succeeded")).toBe(true)
@@ -2517,6 +2520,219 @@ it("retries a merge close that the queue's own stop aborted, when the next runne
   expect(readFileSync(calls, "utf8"), "the startup catch-up reran the owed close").toContain("issue-aborted")
   const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
   expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(1)
+}, 60000)
+
+/**
+ * @failure A pass the queue's stop ends before its first close recorded succeeded with no close row, so the next
+ *   startup had nothing to retry and three merged closing trailers closed nothing (hh 41228, @cto b606374b).
+ * @level l2 @consumer Yrd post-merge recovery after a queue stop @testonly none
+ */
+it.each(["stop", "kill"] as const)(
+  "plans one close row per merged branch before the loop and closes once on the next start (%s)",
+  async (ending) => {
+    const fixtureRoot = world()
+    const live = join(fixtureRoot, "live-provider")
+    const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+      ...eventDeclared(join(fixtureRoot, "event-calls")),
+      resolve: ["sh", "-c", 'printf \'{"keys":["issue-planned"]}\\n\'', "resolve", "<raw>"],
+      // Before the restart the close cannot finish, so a stop that reaches it still leaves the issue open.
+      close: [
+        "sh",
+        "-c",
+        'if ! test -f "$5"; then sleep 30; exit 1; fi; printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+        "close",
+        "<key>",
+        "<reason>",
+        "<id>",
+        providerCalls,
+        live,
+      ],
+    }))
+    const branch = "task/planned-close"
+    await git(["checkout", "--quiet", "-b", branch, "origin/main"])
+    writeFileSync(join(repo, "planned-close.txt"), "land this change")
+    await git(["add", "planned-close.txt"])
+    await git(["commit", "--quiet", "-m", "land a planned close fixture\n\nCloses: issue-planned"])
+    await submit(git, "origin", {
+      branch,
+      issue: "issue-planned",
+      submitter: "fixture",
+      target: { remote: "origin", branch: "main" },
+    })
+    await git(["checkout", "--quiet", "main"])
+    const diagnostics: string[] = []
+    const options = {
+      workdir,
+      json: true as const,
+      projectRoot: repo,
+      launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
+    }
+    const directory = join(workdir, "post-merge")
+    const firstStop = new AbortController()
+    try {
+      expect(
+        await coreQueueCommand(
+          repo,
+          fixtureIo(repo, diagnostics),
+          {
+            command: "up",
+            intervalSeconds: 0,
+            stop: firstStop.signal,
+            afterRound: async () => {
+              firstStop.abort()
+            },
+          },
+          options,
+        ),
+        diagnostics.join(""),
+      ).toBe(0)
+    } finally {
+      firstStop.abort()
+    }
+    const attempts = () =>
+      readdirSync(directory)
+        .filter((name) => name.endsWith(".json"))
+        .map((name) => ({ path: join(directory, name), ...attemptAt(join(directory, name)) }))
+        .sort((left, right) => left.path.localeCompare(right.path))
+    const stopped = attempts().at(-1)
+    if (stopped === undefined) throw new Error("fixture recorded no post-merge attempt")
+    expect(stopped.status, JSON.stringify(stopped)).toBe("interrupted")
+    const actions =
+      (JSON.parse(readFileSync(stopped.path, "utf8")) as { issueActions?: Array<Record<string, unknown>> })
+        .issueActions ?? []
+    expect(
+      actions.filter((action) => action.verb === "close" && action.branch === branch).map((action) => action.status),
+      "the pass named this branch's close before it read any history",
+    ).not.toEqual([])
+    expect(existsSync(calls), "no close finished before the stop").toBe(false)
+    if (ending === "kill") {
+      // A hard kill leaves the plan row as written: no final attempt write settles it.
+      const { endedAt: _endedAt, ...running } = JSON.parse(readFileSync(stopped.path, "utf8")) as Record<
+        string,
+        unknown
+      >
+      writeFileSync(
+        stopped.path,
+        JSON.stringify({
+          ...running,
+          status: "running",
+          issueActions: (running.issueActions as Array<Record<string, unknown>>).map((action) => ({
+            ...action,
+            status: "pending",
+          })),
+        }) + "\n",
+      )
+    }
+
+    // The next service start closes it once, off the carried plan row.
+    writeFileSync(live, "close provider is live")
+    const secondStop = new AbortController()
+    try {
+      await coreQueueCommand(
+        repo,
+        fixtureIo(repo, diagnostics),
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: secondStop.signal,
+          afterRound: async () => {
+            await vi.waitFor(() => expect(existsSync(calls)).toBe(true), { timeout: 20000 })
+            secondStop.abort()
+          },
+        },
+        options,
+      )
+    } finally {
+      secondStop.abort()
+    }
+    expect(readFileSync(calls, "utf8").trim().split("\n"), "the issue is closed exactly once").toHaveLength(1)
+    const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
+    expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(1)
+    expect(readPostMergeIssueDiagnostics(workdir).filter(({ diagnostic }) => /close/u.test(diagnostic))).toEqual([])
+  },
+  120000,
+)
+
+/**
+ * @failure A pass whose stop is already signalled when it would start leaves no evidence, so the next start cannot
+ *   know a merged branch still owes its close (hh 41228).
+ * @level l2 @consumer Yrd post-merge recovery after a stop or kill @testonly none
+ */
+it("records a planned close for a pass the stop ends before it starts, and recovery carries the settled and killed row", async () => {
+  const root = world()
+  const { repo, workdir, git, store } = await eventQueue(() => ({
+    ...eventDeclared(join(root, "event-calls")),
+    resolve: [process.execPath, join(import.meta.dirname, "support", "fake-issues-provider.ts"), "resolve", "<raw>"],
+  }))
+  const branch = "task/planned-close"
+  const context = {
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target: "target-oid",
+    merged: [branch],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+  }
+  const stop = new AbortController()
+  stop.abort()
+  await using stopped = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    stop: stop.signal,
+    launchEvent: testLauncher,
+    report: () => {},
+    cleanup: async () => {},
+  })
+  stopped.nudge(context)
+  await stopped[Symbol.asyncDispose]()
+  const directory = join(workdir, "post-merge")
+  const names = readdirSync(directory).filter((name) => name.endsWith(".json"))
+  expect(names).toHaveLength(1)
+  const path = join(directory, names[0]!)
+  const attempt = JSON.parse(readFileSync(path, "utf8")) as {
+    status: string
+    issueActions?: Array<Record<string, unknown>>
+  }
+  expect(attempt.status, "a pass the stop ends never records succeeded").toBe("interrupted")
+  expect(attempt.issueActions).toEqual([
+    expect.objectContaining({
+      verb: "close",
+      branch,
+      mergedEvent: "",
+      providerId: "",
+      status: "not-attempted",
+      reason: expect.stringContaining("the queue's stop ended the pass"),
+    }),
+  ])
+  expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
+
+  // A kill writes nothing more: the plan row stays pending, and the next start carries it all the same.
+  const { endedAt: _endedAt, ...running } = attempt as Record<string, unknown>
+  writeFileSync(
+    path,
+    JSON.stringify({
+      ...running,
+      status: "running",
+      issueActions: (attempt.issueActions ?? []).map((action) => ({ ...action, status: "pending" })),
+    }) + "\n",
+  )
+  await using restarted = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    report: () => {},
+    cleanup: async () => {},
+  })
+  expect(restarted.recover()).toEqual([{ branch, mergedEvent: "", providerId: "", resume: true }])
+  await restarted[Symbol.asyncDispose]()
 }, 60000)
 
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
