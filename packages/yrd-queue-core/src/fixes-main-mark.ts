@@ -14,14 +14,18 @@
  *   SELF-DECLARED (`--submitter` or the launch identity), so the key is an ordering rule and the journal line naming
  *   the seat is the audit record, not an access control.
  * - When the change ends, moves, or the mark is cleared, the request settles to a `.settled` file carrying the outcome.
+ * - A mark whose branch has no change in line for FIXES_MAIN_MARK_EXPIRY_MS settles "expired" (@cto 14ce3e60), so a
+ *   mark on a branch that never enters the line cannot block the next mark forever.
  */
 import { randomUUID } from "node:crypto"
-import { linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { appendFileSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 export const FIXES_MAIN_MARK_DIRNAME = "mark-requests"
 /** The declaration key naming who may mark; read by config.ts. */
 export const FIXES_MAIN_MARKERS_KEY = "fixes-main-markers"
+/** How long a mark may wait with no change of its own in line before it settles "expired". */
+export const FIXES_MAIN_MARK_EXPIRY_MS = 2 * 60 * 60 * 1000
 
 export type FixesMainMark = Readonly<{
   kind: "fixes-main"
@@ -36,7 +40,7 @@ export type FixesMainMark = Readonly<{
   at: string
 }>
 
-export type FixesMainMarkOutcome = "merged" | "ended" | "superseded" | "cleared" | "refused"
+export type FixesMainMarkOutcome = "merged" | "ended" | "superseded" | "cleared" | "refused" | "expired"
 
 export type FixesMainMarkSettled = FixesMainMark & Readonly<{ outcome: FixesMainMarkOutcome; settledAt: string; detail: string }>
 
@@ -50,6 +54,19 @@ const FULL_HEAD = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
 
 export function fixesMainMarkDirectory(workdir: string): string {
   return join(workdir, "state", "yrd", FIXES_MAIN_MARK_DIRNAME)
+}
+
+/** The append-only journal of what `yrd queue mark` did (marked, cleared, set aside); rounds journal in their own log. */
+export function fixesMainMarkJournal(workdir: string): string {
+  return join(fixesMainMarkDirectory(workdir), "journal.jsonl")
+}
+
+/** Append one row to the mark journal: the audit record of a CLI mark or clear, beside the rounds' own lines. */
+export function appendFixesMainMarkJournal(workdir: string, row: Readonly<Record<string, unknown>>): void {
+  mkdirSync(fixesMainMarkDirectory(workdir), { recursive: true, mode: 0o700 })
+  appendFileSync(fixesMainMarkJournal(workdir), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`, {
+    mode: 0o600,
+  })
 }
 
 export function fixesMainMarkFile(workdir: string, queue: string): string {
@@ -99,6 +116,22 @@ export function readFixesMainMark(workdir: string, queue: string): FixesMainMark
     })
   }
   return validMark(parsed, file)
+}
+
+/**
+ * Move an unreadable mark file aside (`yrd queue mark --clear` on a mark this Yrd cannot read), so the queue can be
+ * marked again. Returns the path it moved to, or undefined when no file stood.
+ */
+export function setAsideUnreadableFixesMainMark(workdir: string, queue: string): string | undefined {
+  const file = fixesMainMarkFile(workdir, queue)
+  const aside = `${file.replace(/\.json$/u, "")}.${new Date().toISOString().replace(/[:.]/gu, "-")}.${randomUUID().slice(0, 8)}.unreadable`
+  try {
+    renameSync(file, aside)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw error
+  }
+  return aside
 }
 
 /**
@@ -162,8 +195,9 @@ export function settleFixesMainMark(
   }
   const moved = validMark(JSON.parse(readFileSync(settled, "utf8")), settled)
   if (moved.branch !== expected.branch || moved.head !== expected.head || moved.at !== expected.at) {
-    // Not the mark this caller decided on: put it back where it stood (nothing else can stand there meanwhile, since
-    // only one mark stands at a time and this one was it).
+    // Not the mark this caller decided on: put it back where it stood. A mark filed in the instant between the rename
+    // and this link makes the link throw EEXIST; the caller (the round) catches that as a warning, and the moved mark
+    // stays readable at the path the warning names.
     linkSync(settled, file)
     unlinkSync(settled)
     return undefined
@@ -182,6 +216,7 @@ export function decideFixesMainMark(
   markers: readonly string[] | undefined,
   change: Readonly<{ status: string; commit?: string }> | undefined,
   waiting: boolean,
+  now: number = Date.now(),
 ): FixesMainMarkDecision {
   if (markers === undefined || !markers.includes(mark.by)) {
     return {
@@ -193,7 +228,27 @@ export function decideFixesMainMark(
           : `${mark.by} is not in the target's .yrd.yml ${FIXES_MAIN_MARKERS_KEY} (${markers.join(", ") || "empty"})`,
     }
   }
-  if (change === undefined) return { kind: "wait", detail: `${mark.branch} has no change in line yet` }
+  const ended = change !== undefined && (change.status === "merged" || change.status === "failed" || change.status === "cancelled")
+  // No change of its own in line: none at all, or only an earlier change that ended at another head (the marked head
+  // is not submitted yet, @dev/5 0b70278f). That waits, until the expiry.
+  const notInLine =
+    change === undefined
+      ? `${mark.branch} has no change in line yet`
+      : ended && change.commit !== undefined && change.commit !== mark.head
+        ? `${mark.branch}'s last change ended ${change.status} at ${change.commit.slice(0, 12)}; the marked head ${mark.head.slice(0, 12)} is not submitted yet`
+        : undefined
+  if (notInLine !== undefined) {
+    const markedAt = Date.parse(mark.at)
+    if (!Number.isNaN(markedAt) && now - markedAt > FIXES_MAIN_MARK_EXPIRY_MS) {
+      return {
+        kind: "settle",
+        outcome: "expired",
+        detail: `${notInLine}, ${String(FIXES_MAIN_MARK_EXPIRY_MS / 3_600_000)} h after the mark; it no longer holds the queue's one mark`,
+      }
+    }
+    return { kind: "wait", detail: notInLine }
+  }
+  if (change === undefined) throw new Error("unreachable: a missing change is not in line")
   if (change.commit !== undefined && change.commit !== mark.head) {
     return {
       kind: "settle",

@@ -352,13 +352,17 @@ export type {
   WithdrawOutcome,
 } from "./withdraw-intents.ts"
 export {
+  appendFixesMainMarkJournal,
+  fixesMainMarkJournal,
   decideFixesMainMark,
   FIXES_MAIN_MARK_DIRNAME,
+  FIXES_MAIN_MARK_EXPIRY_MS,
   FIXES_MAIN_MARKERS_KEY,
   fixesMainMarkDirectory,
   fixesMainMarkFile,
   fixesMainMarkLine,
   readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
   settleFixesMainMark,
   writeFixesMainMark,
 } from "./fixes-main-mark.ts"

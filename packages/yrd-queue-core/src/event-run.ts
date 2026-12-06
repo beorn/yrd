@@ -2102,7 +2102,12 @@ export async function eventQueueRun(
     try {
       mark = readFixesMainMark(options.workdir, queue)
     } catch (error) {
-      log.write({ kind: "warning", subject: "fixes-main-unreadable", error: messageOf(error) })
+      log.write({
+        kind: "warning",
+        subject: "fixes-main-unreadable",
+        error: messageOf(error),
+        next: "the round goes on unmarked; `yrd queue mark --clear` moves the unreadable mark aside",
+      })
     }
     if (mark !== undefined) {
       const marked = mark
@@ -2115,20 +2120,37 @@ export async function eventQueueRun(
       )
       const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
       if (decision.kind === "apply" && waiting !== undefined) {
-        markedFirst = [waiting, ...remaining.filter((change) => change !== waiting)]
+        // A change already merging (left in the line by the orphan check) keeps its place ahead of the mark.
+        const merging = remaining.filter((change) => change.status === "merging" && change !== waiting)
+        markedFirst = [...merging, waiting, ...remaining.filter((change) => change !== waiting && !merging.includes(change))]
         log.write({ kind: "observation", subject: "fixes-main-first", ...said })
       } else if (decision.kind === "wait") {
         log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
       } else if (decision.kind === "settle") {
-        const settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
-        log.write({
+        let settled: string | undefined
+        try {
+          settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
+        } catch (error) {
+          // A mark never stalls a round (@cto d3797538, @dev/5 0b70278f): the failed settle is said and retried next round.
+          log.write({
+            kind: "warning",
+            subject: "fixes-main-settle-failed",
+            ...said,
+            outcome: decision.outcome,
+            error: messageOf(error),
+            next: "the next round decides again; `yrd queue mark` shows what stands",
+          })
+          settled = undefined
+        }
+        if (settled !== undefined) log.write({
           kind: "observation",
           subject: "fixes-main-settled",
           ...said,
           outcome: decision.outcome,
           detail: decision.detail,
-          ...(settled === undefined ? { unsettled: "another hand settled or replaced the mark first" } : { file: settled }),
+          file: settled,
         })
+        else log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled, replaced or could not settle the mark first" })
       }
     }
   }

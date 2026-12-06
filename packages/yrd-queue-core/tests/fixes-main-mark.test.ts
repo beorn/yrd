@@ -10,10 +10,15 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
+import { writeFileSync } from "node:fs"
 import {
+  appendFixesMainMarkJournal,
   decideFixesMainMark,
+  FIXES_MAIN_MARK_EXPIRY_MS,
   fixesMainMarkFile,
+  fixesMainMarkJournal,
   readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
   settleFixesMainMark,
   writeFixesMainMark,
   type FixesMainMark,
@@ -81,8 +86,52 @@ describe("the fixes-main mark file", () => {
   })
 })
 
+describe("an unreadable mark and the mark journal", () => {
+  it("is moved aside, named, never deleted, and the journal appends one row per act", () => {
+    const dir = workdir()
+    writeFixesMainMark(dir, mark())
+    writeFileSync(fixesMainMarkFile(dir, "main"), "not json")
+    expect(() => readFixesMainMark(dir, "main")).toThrow(/is not JSON/u)
+    const aside = setAsideUnreadableFixesMainMark(dir, "main")
+    expect(aside).toMatch(/\.unreadable$/u)
+    expect(readFileSync(aside!, "utf8")).toBe("not json")
+    expect(readFixesMainMark(dir, "main")).toBeUndefined()
+    expect(setAsideUnreadableFixesMainMark(dir, "main")).toBeUndefined()
+    appendFixesMainMarkJournal(dir, { subject: "fixes-main-cleared", by: "@chief" })
+    appendFixesMainMarkJournal(dir, { subject: "fixes-main-marked", by: "@dev/fixer" })
+    const rows = readFileSync(fixesMainMarkJournal(dir), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    expect(rows).toEqual([
+      expect.objectContaining({ subject: "fixes-main-cleared", by: "@chief", at: expect.any(String) }),
+      expect.objectContaining({ subject: "fixes-main-marked", by: "@dev/fixer" }),
+    ])
+  })
+})
+
 describe("what a round does with the standing mark", () => {
   const markers = ["@chief", "@dev/fixer"]
+  const at = Date.parse(mark().at)
+  // @dev/5 0b70278f: an EARLIER change on the branch that ended at another head is not a new head of the marked one.
+  it("waits when the branch's last change ended at another head: the marked head is not submitted yet", () => {
+    for (const status of ["failed", "merged", "cancelled"]) {
+      expect(decideFixesMainMark(mark(), markers, { status, commit: OTHER }, false, at)).toMatchObject({
+        kind: "wait",
+        detail: expect.stringContaining("is not submitted yet"),
+      })
+    }
+  })
+  // @cto 14ce3e60: a mark with no change of its own in line does not hold the queue's one mark forever.
+  it("expires 2 h after the mark while no change of its own is in line, and never while it is", () => {
+    const later = at + FIXES_MAIN_MARK_EXPIRY_MS + 1
+    expect(decideFixesMainMark(mark(), markers, undefined, false, at + FIXES_MAIN_MARK_EXPIRY_MS)).toMatchObject({ kind: "wait" })
+    expect(decideFixesMainMark(mark(), markers, undefined, false, later)).toMatchObject({ kind: "settle", outcome: "expired" })
+    expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: OTHER }, false, later)).toMatchObject({
+      outcome: "expired",
+    })
+    expect(decideFixesMainMark(mark(), markers, { status: "queued", commit: HEAD }, true, later)).toEqual({
+      kind: "apply",
+      branch: "task/cure",
+    })
+  })
   it("applies it to the waiting change at the head it names", () => {
     expect(decideFixesMainMark(mark(), markers, { status: "queued", commit: HEAD }, true)).toEqual({
       kind: "apply",

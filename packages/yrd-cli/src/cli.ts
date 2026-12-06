@@ -55,7 +55,9 @@ import {
   wakeQueue,
   FIXES_MAIN_MARKERS_KEY,
   fixesMainMarkLine,
+  appendFixesMainMarkJournal,
   readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
   settleFixesMainMark,
   writeFixesMainMark,
   writeQueueIntent,
@@ -2656,11 +2658,31 @@ async function queueMarkCommand(
   const say = (json: object, line: string): void => {
     io.stdout(options.json === true ? `${JSON.stringify(json)}\n` : `${line}\n`)
   }
+  // The audit record of what this command did (@cto 940eedfc). The act already happened, so a failed append is said.
+  const journal = (row: Readonly<Record<string, unknown>>): void => {
+    try {
+      appendFixesMainMarkJournal(workdir, { queue, by, ...row })
+    } catch (cause) {
+      io.stderr(`yrd: queue mark could not write its journal line ${JSON.stringify(row)}: ${cause instanceof Error ? cause.message : String(cause)}\n`)
+    }
+  }
   if (options.clear === true) {
     if (branch !== undefined || options.head !== undefined || options.fixesMain !== undefined) {
       throw new Error("queue mark --clear takes no branch, --head or --fixes-main: it withdraws the one standing mark")
     }
-    const standing = readFixesMainMark(workdir, queue)
+    let standing
+    try {
+      standing = readFixesMainMark(workdir, queue)
+    } catch (cause) {
+      // A mark this Yrd cannot read still holds the queue's one mark; clearing moves it aside, named, never deleted.
+      const aside = setAsideUnreadableFixesMainMark(workdir, queue)
+      journal({ subject: "fixes-main-set-aside", file: aside ?? null, error: cause instanceof Error ? cause.message : String(cause) })
+      say(
+        { cleared: true, queue, by, unreadable: cause instanceof Error ? cause.message : String(cause), file: aside ?? null },
+        `moved an unreadable fixes-main mark aside to ${aside ?? "(it was already gone)"} (by ${by}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+      return 0
+    }
     if (standing === undefined) {
       say({ cleared: false, queue }, `no fixes-main mark stands on queue ${queue}; nothing was cleared`)
       return 0
@@ -2671,6 +2693,7 @@ async function queueMarkCommand(
         `queue mark --clear: ${fixesMainMarkLine(standing)} was settled or replaced while this ran; read it again with yrd queue mark`,
       )
     }
+    journal({ subject: "fixes-main-cleared", branch: standing.branch, head: standing.head, markedBy: standing.by, cures: standing.cures, file: settled })
     say({ cleared: true, queue, by, mark: standing, file: settled }, `cleared by ${by}: ${fixesMainMarkLine(standing)}`)
     return 0
   }
@@ -2716,6 +2739,9 @@ async function queueMarkCommand(
     by,
     at: new Date().toISOString(),
   })
+  if (!filed.alreadyStood) {
+    journal({ subject: "fixes-main-marked", branch, head: filed.mark.head, cures: filed.mark.cures, file: filed.file })
+  }
   try {
     wakeQueue(workdir)
   } catch (cause) {

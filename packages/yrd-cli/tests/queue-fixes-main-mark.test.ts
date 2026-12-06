@@ -15,6 +15,8 @@ import {
   createEventQueue,
   createEventStore,
   fixesMainMarkDirectory,
+  fixesMainMarkFile,
+  fixesMainMarkJournal,
   readConfig,
   readFixesMainMark,
   submit,
@@ -112,11 +114,11 @@ async function commitAndSubmit(git: ReturnType<typeof gitIn>, work: string, bran
   return head
 }
 
-/** One round, as the service runs it; returns the branches it merged. */
-async function round(work: string, workdir: string): Promise<readonly string[]> {
+/** One round, as the service runs it; returns the branches it merged. Exit 1 is a change that failed its checks. */
+async function round(work: string, workdir: string, expectedExit: YrdCliExitCode = 0): Promise<readonly string[]> {
   const run = capture(work)
   const exit = await coreQueueCommand(work, run.io, { command: "run" }, { json: true, workdir })
-  expect(exit, `${run.stdout()}\n${run.stderr()}`).toBe(0)
+  expect(exit, `${run.stdout()}\n${run.stderr()}`).toBe(expectedExit)
   const record = run
     .stdout()
     .split("\n")
@@ -134,6 +136,16 @@ function journal(workdir: string, subject: string): readonly Record<string, unkn
     .filter((name) => name.endsWith(".jsonl"))
     .flatMap((name) => readFileSync(join(logs, name), "utf8").split("\n"))
     .filter((line) => line.includes(`"subject":"${subject}"`))
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+}
+
+/** The rows `yrd queue mark` appended to its own journal. */
+function markJournal(workdir: string): readonly Record<string, unknown>[] {
+  const file = fixesMainMarkJournal(workdir)
+  if (!existsSync(file)) return []
+  return readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
     .map((line) => JSON.parse(line) as Record<string, unknown>)
 }
 
@@ -189,6 +201,49 @@ describe("a change marked fixes-main", () => {
   }, 120_000)
 })
 
+describe("a mark around an earlier ending and an unreadable file", () => {
+  // @dev/5 0b70278f: the fixer marks the new head before submitting it, while the branch's last change failed at an
+  // older head. The round must wait for the marked head, not settle the mark as moved.
+  it("waits for a marked head not yet submitted after an earlier failure, then puts it first", async () => {
+    const w = await world(`${MARKERS}checks:\n  - clean:\n      run: test ! -f broken.txt\n`)
+    const failedHead = await commitAndSubmit(w.git, w.work, "task/cure", "broken.txt")
+    expect(await round(w.work, w.workdir, 1)).toEqual([])
+    await w.git(["checkout", "--quiet", "task/cure"])
+    await w.git(["rm", "--quiet", "broken.txt"])
+    await w.git(["commit", "--quiet", "-m", "task/cure: the fix"])
+    const fixed = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    expect(fixed).not.toBe(failedHead)
+    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", fixed, "--fixes-main", "red main", "--submitter", "@chief")
+    expect(marked.exitCode, marked.report).toBe(0)
+
+    expect(await round(w.work, w.workdir)).toEqual([])
+    expect(readFixesMainMark(w.workdir, "main")).toMatchObject({ branch: "task/cure", head: fixed })
+    expect(journal(w.workdir, "fixes-main-waiting").at(-1)).toMatchObject({
+      detail: expect.stringContaining("is not submitted yet"),
+    })
+
+    await commitAndSubmit(w.git, w.work, "task/older", "older.txt")
+    await submit(w.git, "origin", { branch: "task/cure", submitter: "fixture", target: { remote: "origin", branch: "main" } })
+    expect(await round(w.work, w.workdir)).toEqual(["task/cure"])
+  }, 180_000)
+
+  it("is a warning the round goes past, and --clear moves it aside with a journal line", async () => {
+    const w = await world(MARKERS, "task/older")
+    mkdirSync(fixesMainMarkDirectory(w.workdir), { recursive: true })
+    writeFileSync(fixesMainMarkFile(w.workdir, "main"), "{ not a mark")
+    expect(await round(w.work, w.workdir)).toEqual(["task/older"])
+    expect(journal(w.workdir, "fixes-main-unreadable")).toEqual([
+      expect.objectContaining({ next: expect.stringContaining("yrd queue mark --clear") }),
+    ])
+    const cleared = await yrd(w.work, "queue", "mark", "--clear", "--submitter", "@chief")
+    expect(cleared.exitCode, cleared.report).toBe(0)
+    expect(cleared.stdout).toMatch(/moved an unreadable fixes-main mark aside to .*\.unreadable/u)
+    expect(existsSync(fixesMainMarkFile(w.workdir, "main"))).toBe(false)
+    expect(markJournal(w.workdir)).toEqual([expect.objectContaining({ subject: "fixes-main-set-aside", by: "@chief" })])
+  }, 120_000)
+})
+
 describe("yrd queue mark refuses", () => {
   it("every marker when the target declares no fixes-main-markers, naming the key", async () => {
     const w = await world("train: 1\n", "task/cure")
@@ -216,5 +271,9 @@ describe("yrd queue mark refuses", () => {
     expect(cleared.exitCode, cleared.report).toBe(0)
     expect(readFixesMainMark(w.workdir, "main")).toBeUndefined()
     expect(settled(w.workdir)).toEqual([expect.objectContaining({ outcome: "cleared", detail: "cleared by @chief" })])
+    expect(markJournal(w.workdir)).toEqual([
+      expect.objectContaining({ subject: "fixes-main-marked", by: "@chief", branch: "task/cure" }),
+      expect.objectContaining({ subject: "fixes-main-cleared", by: "@chief", markedBy: "@chief", branch: "task/cure" }),
+    ])
   }, 60_000)
 })
