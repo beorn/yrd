@@ -172,6 +172,8 @@ import {
   mirrorReadInstant,
   refreshQueueStatusStore,
   invalidateMirrorStamp,
+  applyQueueIdentity,
+  declaredQueueIdentity,
   refAt,
   readDrafts,
   submit,
@@ -4855,6 +4857,8 @@ export async function coreQueueCommand(
          * pages nobody.
          */
         let lockWaitStated = false
+        // hh #40878 (@cto 5e313b8c): read once per run; it addresses the declared event actor in every round.
+        const queueHost = hostname()
         const requiredRunIndex = runIndexRef(config.target.branch)
         let runIndexReady = false
         let runIndexWaitAnnounced = false
@@ -5105,6 +5109,18 @@ export async function coreQueueCommand(
             tier: upRoundTier,
             before: async (declared) => {
               await refreshStatusStore(declared.config.target)
+              // hh #40878: every queue commit takes its author from this store's local config (the credential
+              // policy cuts inherited GIT_* and global config), so the round writes the declared actor there
+              // first. A missing event-actor stops the round by name; a hand-set value is corrected.
+              const applied = await applyQueueIdentity(
+                gitIn(join(workdir, "repo"), undefined, selection, { env }),
+                declaredQueueIdentity(declared.config.eventActor, queueHost),
+              )
+              const identityLine = `queue identity ${applied.identity.name} <${applied.identity.email}>${
+                applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
+              }`
+              log?.info?.(identityLine, { ...applied.identity, corrected: applied.corrected })
+              if (applied.corrected.length > 0) io.stderr(`yrd: ${identityLine}\n`)
               // The round opens now, judged against the threshold THIS round's
               // declaration carries, so an edit to health.stallAfter is the next
               // round's, like every other key.
