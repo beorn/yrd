@@ -7,6 +7,7 @@
  * @level    l2 (hermetic git repositories)
  * @consumer queue operator, CTO review seam, every component change under a protected path
  * @testonly none
+ * @reach    fs-walk <fixture-only: every git call reads a mkdtemp fixture repository, never the real tree>
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
