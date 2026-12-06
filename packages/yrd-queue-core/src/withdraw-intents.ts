@@ -66,6 +66,8 @@ export type WithdrawOutcome =
   // The withdrawer named head X and a NEW head Y was submitted: a new head is a new
   // submission, so the intent is settled rather than left standing to wedge Y forever.
   | Readonly<{ kind: "superseded"; intentHead: string; queueHead: string; at: string }>
+  // The queue holds no change of that name (P0 86e06524): nothing to end, so the intent settles rather than wedging the line.
+  | Readonly<{ kind: "refused"; reason: string; at: string }>
 
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
 export type StoredQueueIntent = StoredWithdrawIntent | (SubmitIntent & Readonly<{ outcome?: SubmitOutcome }>)
@@ -298,6 +300,8 @@ export function withdrawRequestLine(reading: WithdrawRequestReading): string {
       return `withdraw request settled at ${outcome.at}: the change had already ended ${outcome.status} ${id}`
     case "superseded":
       return `withdraw request superseded at ${outcome.at}: it named ${outcome.intentHead}, and ${outcome.queueHead} was submitted after it ${id}`
+    case "refused":
+      return `withdraw refused at ${outcome.at}: ${outcome.reason}; nothing was withdrawn ${id}`
   }
 }
 

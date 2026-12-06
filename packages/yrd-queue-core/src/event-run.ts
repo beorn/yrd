@@ -1479,7 +1479,23 @@ export async function eventQueueRun(
           outcome: outcome.kind,
           ...(outcome.kind === "too-late" ? { mergedAs: outcome.mergedAs } : {}),
           ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
+          ...(outcome.kind === "refused" ? { reason: outcome.reason } : {}),
         })
+      }
+      // P0 @chief 86e06524: a branch with no change chain is no change to withdraw. Reading its status throws
+      // "missing event chain", which aborted the round with the intent staged, and the next round restored and
+      // retried it forever: one mistaken request stopped the whole line. It settles as refused, by name.
+      let chain: string | undefined
+      try {
+        chain = (await refsList(ref)).get(ref)
+      } catch (error) {
+        unstageWithdrawIntent(staged, file)
+        log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
+        continue
+      }
+      if (chain === undefined) {
+        settle({ kind: "refused", reason: `no such change ${branch}`, at: new Date().toISOString() })
+        continue
       }
       if (intent.head !== undefined) {
         // A NEW head is a NEW submission (@cto 9cab4601): the intent named one head, and
