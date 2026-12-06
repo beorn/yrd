@@ -68,9 +68,28 @@ async function readRootDiff(git: Git, base: string, submitted: string): Promise<
   })
 }
 
-/** The equivalence prover `readPublicationVerdict` calls for every commit a verdict names. */
-export function proveCommitEquivalence(git: Git, submitted: string, base: string): ProveEquivalent {
-  let submittedIdentity: ReturnType<typeof readCommitIdentity> | undefined
+/**
+ * The equivalence prover `readPublicationVerdict` calls for every commit a verdict names.
+ *
+ * A verdict binds one commit. 40127 accepted that commit or one with the same tree AND the same
+ * ordered parent list; a re-cut keeps the files and changes the parent, so the queue asked again
+ * for a review whose files were identical. 40998: the question that decides publication is "is
+ * the tree that would land the tree the CTO approved?" — `candidate` is the round's prepared
+ * merge, so comparing it with the approved commit answers that directly, whatever the parents are.
+ *
+ * The four conditions a carry must meet, each named in a refusal:
+ *  - FILES: `tree(approved) === tree(candidate)` for a root carrier; for a component carrier the
+ *    candidate's one gitlink `M` must satisfy `tree(M) === tree(approved)`.
+ *  - TARGET MAKE-UP: the candidate is composed onto this round's target, and a target that moved
+ *    content of its own changes `tree(candidate)`, so it refuses on FILES and names the paths.
+ *  - REVIEW CLASS: `reviewPublication` checks it once a carry is proposed — the protected paths
+ *    the candidate would publish under must be the ones the approved head's own diff covered.
+ *  - EVIDENCE SCOPE: the verified @cto GO names `name` first and no later NO-GO revokes it
+ *    (tools/yrd-cto-verdict.ts, unchanged).
+ */
+export function proveCommitEquivalence(git: Git, submitted: string, base: string, candidate: string): ProveEquivalent {
+  let submittedDiff: ReturnType<typeof readRootDiff> | undefined
+  let candidateIdentity: ReturnType<typeof readCommitIdentity> | undefined
   return async (name) => {
     if (!/^[0-9a-f]{12,64}$/u.test(name)) return { kind: "refuse", reason: `invalid commit name ${name}` }
     const matches = (await git([...localObjects, "rev-parse", `--disambiguate=${name}`]))
@@ -78,26 +97,11 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
       .split(/\s+/u)
       .filter(Boolean)
     const [head] = matches
-    // A protected COMPONENT change is reviewed at its component commit, which the round's root git can
-    // never hold. The carrier is the submitted root head's OWN diff from its base: exactly one moved
-    // gitlink, whose new value is the reviewed sha. Anything else — a stale pin left in place beside a
-    // root edit, a rider on a protected file, a second component — is not what that verdict covered, so
-    // it needs a root-carrier GO instead (@cto 221b7a57 revise of a4a80725).
     if (head === undefined) {
-      // The base is the commit the queue merges onto (the round's captured target parent), never the head's
-      // parent: a change of several commits must have its WHOLE diff judged, or a rider hides in commit one
-      // (@cto 74bdbbb0).
-      const ancestor = await git([...localObjects, "merge-base", "--is-ancestor", base, submitted]).then(
-        () => true,
-        () => false,
-      )
-      if (!ancestor) {
-        return {
-          kind: "refuse",
-          reason: `${base} is not an ancestor of ${submitted}; cannot judge a component verdict over this change`,
-        }
-      }
-      const diff = await readRootDiff(git, base, submitted)
+      // The approved commit is not an object of this repository, so no tree can be read for it.
+      // The only proof left is the change's own root diff: exactly one moved gitlink whose new
+      // value IS the approved sha.
+      const diff = await (submittedDiff ??= readRootDiff(git, base, submitted))
       const [only] = diff
       if (
         diff.length === 1 &&
@@ -114,9 +118,9 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
       return {
         kind: "refuse",
         reason:
-          `commit ${name} is not in the root repository, and the change is not one gitlink moved to it: ` +
-          `component verdict covers only a change that moves one gitlink to it; this change also touches ` +
-          `${others.length === 0 ? "(no path)" : others.join(", ")}: needs a root-carrier GO`,
+          `commit ${name} is not readable here, so its files cannot be compared with the change's: ` +
+          `a component verdict carries only when the queue can read both commits and their trees match; ` +
+          `this change also touches ${others.length === 0 ? "(no path)" : others.join(", ")}`,
       }
     }
     if (matches.length !== 1) {
@@ -124,17 +128,64 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
     }
     const approved = await readCommitIdentity(git, head)
     if (approved === undefined) return { kind: "refuse", reason: `object ${name} does not resolve to a commit` }
-    const candidate = await (submittedIdentity ??= readCommitIdentity(git, submitted))
-    if (candidate === undefined) return { kind: "refuse", reason: `submitted commit ${submitted} is unavailable` }
-    if (approved.tree !== candidate.tree) return { kind: "refuse", reason: `commit ${head} has a different tree` }
+    const landing = await (candidateIdentity ??= readCommitIdentity(git, candidate))
+    if (landing === undefined) return { kind: "refuse", reason: `the candidate ${candidate} is unavailable` }
+    // FILES + TARGET MAKE-UP, root carrier: the round's prepared merge publishes exactly the
+    // approved tree, so every path, every blob and the target's contribution are the approved ones.
+    if (approved.tree === landing.tree) return { kind: "equivalent", head }
+    // A protected COMPONENT change is reviewed at its component commit. Its carrier is the
+    // submitted root head's OWN diff from its base: exactly one moved gitlink and nothing else —
+    // a stale pin left beside a root edit, a rider on a protected file or a second component is
+    // not what the verdict covered and needs a root-carrier GO (@cto 221b7a57 revise of a4a80725).
+    // The base is the commit the queue merges onto, never the head's parent: a change of several
+    // commits must have its WHOLE diff judged, or a rider hides in commit one (@cto 74bdbbb0).
+    const change = await (submittedDiff ??= readRootDiff(git, base, submitted))
+    const [moved] = change
+    const composed = await readRootDiff(git, base, candidate)
+    const [publishing] = composed
     if (
-      approved.parents.length !== candidate.parents.length ||
-      approved.parents.some((parent, index) => parent !== candidate.parents[index])
+      change.length === 1 &&
+      composed.length === 1 &&
+      moved !== undefined &&
+      publishing !== undefined &&
+      moved.path === publishing.path &&
+      (moved.oldMode === "160000" || moved.oldMode === "000000") &&
+      moved.newMode === "160000" &&
+      publishing.newMode === "160000"
     ) {
-      return { kind: "refuse", reason: `commit ${head} has a different ordered parent list` }
+      // FILES, component carrier: the gitlink the round would publish is the approved component
+      // commit, or the queue's re-cut of it (24977) whose tree is identical.
+      if (publishing.newSha.startsWith(name)) return { kind: "equivalent", head: publishing.newSha }
+      const recut = await readCommitIdentity(git, publishing.newSha).catch(() => undefined)
+      if (recut !== undefined && recut.tree === approved.tree) {
+        return { kind: "equivalent", head: publishing.newSha }
+      }
+      return {
+        kind: "refuse",
+        reason:
+          `commit ${head} approved ${moved.path} at ${name}, but this change would publish ` +
+          `${publishing.newSha}, whose files are not the approved ones` +
+          `${recut === undefined ? " (and it is not readable here, so no equality can be proven)" : ""}`,
+      }
     }
-    return { kind: "equivalent", head }
+    const others = change
+      .filter((entry) => !(entry.oldMode === "160000" && entry.newMode === "160000" && entry.newSha.startsWith(name)))
+      .map((entry) => entry.path)
+    return {
+      kind: "refuse",
+      reason:
+        `commit ${head} has a different tree: the approved files are not the files that would publish; ` +
+        `this change touches ${others.length === 0 ? "(no path)" : others.join(", ")}`,
+    }
   }
+}
+
+/** The protected paths a diff publishes under. */
+function matchedPaths(
+  diff: Awaited<ReturnType<typeof readCompleteGitSuperDiff>>,
+  globs: readonly Bun.Glob[],
+): string[] {
+  return diff.paths.filter((path) => globs.some((glob) => glob.match(path)))
 }
 
 export async function singletonPublicationPath(
@@ -160,6 +211,36 @@ async function publicationPath(
   return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
 }
 
+/**
+ * REVIEW CLASS, for a carried verdict: the protected paths the round would publish under must be
+ * the ones the approved head's own diff already covered. A protected path the target brought in
+ * since the review is not covered by it, and is named.
+ */
+async function carriedReviewClass(
+  git: Git,
+  paths: readonly string[],
+  change: Omit<ReviewInput, "receipt">,
+): Promise<{ kind: "ok" } | { kind: "refuse"; reason: string }> {
+  const globs = paths.map((pattern) => new Bun.Glob(pattern))
+  const bases = await mergeBases(git, change.head, change.targetParent)
+  if (bases.length === 0)
+    return { kind: "refuse", reason: "the submitted head has no readable merge base for review scope" }
+  const reviewed = new Set(
+    (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)))).flatMap((diff) =>
+      matchedPaths(diff, globs),
+    ),
+  )
+  const publishing = matchedPaths(await readCompleteGitSuperDiff(git, change.targetParent, change.candidate), globs)
+  const uncovered = publishing.filter((path) => !reviewed.has(path))
+  if (uncovered.length === 0) return { kind: "ok" }
+  return {
+    kind: "refuse",
+    reason:
+      `the round would publish protected ${uncovered.join(", ")}, which the approved head's own diff ` +
+      `never covered (${reviewed.size === 0 ? "no protected path" : [...reviewed].join(", ")}): the review class changed`,
+  }
+}
+
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
@@ -182,9 +263,13 @@ export async function reviewPublication(
     const verdict = await options.readPublicationVerdict(
       change.receipt,
       change.head,
-      proveCommitEquivalence(git, change.head, change.targetParent),
+      proveCommitEquivalence(git, change.head, change.targetParent, change.candidate),
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
+    if (verdict.approvedHead !== change.head) {
+      const carried = await carriedReviewClass(git, options.publicationReviewPaths, change)
+      if (carried.kind === "refuse") return { kind: "refuse", reason: `${match}: ${carried.reason}` }
+    }
     return { ...verdict, receipt: change.receipt }
   } catch (error) {
     return {

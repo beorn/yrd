@@ -63,7 +63,7 @@ describe("proveCommitEquivalence", () => {
     const { git, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
     await movePin(git, "vendor/fake", COMPONENT)
     const head = await commitStaged(git, "move the pin")
-    const prove = proveCommitEquivalence(git, head, base)
+    const prove = proveCommitEquivalence(git, head, base, head)
     expect(await prove(COMPONENT)).toEqual({ kind: "equivalent", head: COMPONENT })
     expect(await prove(COMPONENT.slice(0, 12))).toEqual({ kind: "equivalent", head: COMPONENT })
   })
@@ -71,10 +71,10 @@ describe("proveCommitEquivalence", () => {
   it("refuses a stale pin still in the tree beside a root edit", async () => {
     const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: COMPONENT }])
     const head = await commit(git, root, "edit a protected root file")
-    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base, head)(COMPONENT)
     expect(refused).toMatchObject({
       kind: "refuse",
-      reason: expect.stringMatching(/component verdict covers only a change that moves one gitlink to it/u),
+      reason: expect.stringMatching(/is not readable here/u),
     })
     expect(refused).toMatchObject({ reason: expect.stringMatching(/edit-a-protected-root-file\.txt/u) })
   })
@@ -83,7 +83,7 @@ describe("proveCommitEquivalence", () => {
     const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
     await movePin(git, "vendor/fake", COMPONENT)
     const head = await commit(git, root, "rider on a root file")
-    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base, head)(COMPONENT)
     expect(refused).toMatchObject({ kind: "refuse" })
     expect(refused).toMatchObject({ reason: expect.stringMatching(/rider-on-a-root-file\.txt/u) })
   })
@@ -96,17 +96,17 @@ describe("proveCommitEquivalence", () => {
     await movePin(git, "vendor/fake", COMPONENT)
     await movePin(git, "vendor/other", OLD_PIN)
     const head = await commitStaged(git, "two components")
-    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base, head)(COMPONENT)
     expect(refused).toMatchObject({ kind: "refuse" })
     expect(refused).toMatchObject({
-      reason: expect.stringMatching(/component verdict covers only a change that moves one gitlink/u),
+      reason: expect.stringMatching(/this change also touches/u),
     })
   })
 
   it("keeps the root-commit form: a real commit with a different tree is still refused", async () => {
     const { git, root, base } = await carrierRepo([])
     const head = await commit(git, root, "later")
-    expect(await proveCommitEquivalence(git, head, base)(base)).toMatchObject({
+    expect(await proveCommitEquivalence(git, head, base, head)(base)).toMatchObject({
       kind: "refuse",
       reason: expect.stringMatching(/different tree/u),
     })
@@ -117,8 +117,58 @@ describe("proveCommitEquivalence", () => {
     await commit(git, root, "first commit edits a root file")
     await movePin(git, "vendor/fake", COMPONENT)
     const head = await commitStaged(git, "second commit moves the pin")
-    const refused = await proveCommitEquivalence(git, head, base)(COMPONENT)
+    const refused = await proveCommitEquivalence(git, head, base, head)(COMPONENT)
     expect(refused).toMatchObject({ kind: "refuse" })
     expect(refused).toMatchObject({ reason: expect.stringMatching(/first-commit-edits-a-root-file\.txt/u) })
+  })
+
+  it("carries an approval across a re-cut whose files are identical (40998)", async () => {
+    const { git, root } = await carrierRepo([])
+    const approved = await commit(git, root, "reviewed")
+    const tree = `${approved}^{tree}`
+    // The target moves under the change; the re-cut keeps every file and gains one parent.
+    const moved = await commit(git, root, "target moved")
+    const recut = (await git(["commit-tree", tree, "-p", moved, "-m", "recut"])).trim()
+    expect(await proveCommitEquivalence(git, recut, moved, recut)(approved)).toEqual({
+      kind: "equivalent",
+      head: approved,
+    })
+  })
+
+  it("refuses the same re-cut when a single file differs (40998)", async () => {
+    const { git, root } = await carrierRepo([])
+    const approved = await commit(git, root, "reviewed")
+    const moved = await commit(git, root, "target moved")
+    const other = await commit(git, root, "different files")
+    const recut = (await git(["commit-tree", `${other}^{tree}`, "-p", moved, "-m", "recut"])).trim()
+    expect(await proveCommitEquivalence(git, recut, moved, recut)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/different tree/u),
+    })
+  })
+
+  it("carries a component approval across the queue's re-cut of an identical component tree (40998)", async () => {
+    const { git, base } = await carrierRepo([
+      { path: "vendor/fake", sha: OLD_PIN },
+      { path: "vendor/other", sha: OTHER_PIN },
+    ])
+    // Two component commits with the same tree, one parent apart: exactly the 24977 re-cut shape,
+    // and both readable here because the queue's own clone is handed every submodule store.
+    const componentTree = (await git(["rev-parse", `${base}^{tree}`])).trim()
+    const reviewed = (await git(["commit-tree", componentTree, "-p", base, "-m", "component reviewed"])).trim()
+    const main = (await git(["commit-tree", componentTree, "-p", base, "-m", "component main moved"])).trim()
+    const recut = (
+      await git(["commit-tree", componentTree, "-p", reviewed, "-p", main, "-m", "component recut"])
+    ).trim()
+    await movePin(git, "vendor/fake", recut)
+    const head = await commitStaged(git, "carry the re-cut pin")
+    expect(await proveCommitEquivalence(git, head, base, head)(reviewed)).toEqual({
+      kind: "equivalent",
+      head: recut,
+    })
+    expect(await proveCommitEquivalence(git, head, base, head)(reviewed.slice(0, 12))).toEqual({
+      kind: "equivalent",
+      head: recut,
+    })
   })
 })
