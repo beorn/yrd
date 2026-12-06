@@ -7471,6 +7471,7 @@ function runOptions(
   return {
     checks: config.checks,
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
+    ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),
     configBlob: config.blob,
     env,
     populateReference,

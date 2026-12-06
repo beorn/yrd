@@ -53,6 +53,13 @@ import {
   submittedPublicationPath,
   unreadableQueueHealthDocument,
   wakeQueue,
+  FIXES_MAIN_MARKERS_KEY,
+  fixesMainMarkLine,
+  appendFixesMainMarkJournal,
+  readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
+  settleFixesMainMark,
+  writeFixesMainMark,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
 } from "@yrd/queue-core"
@@ -1042,6 +1049,25 @@ function buildProgram(
           },
         ),
       )
+    })
+  queue
+    .command("mark [branch]")
+    .description(
+      "mark one change fixes-main so the next round takes it first among the waiting changes (a round already " +
+        "running finishes first). Only for a change that cures a broken main: a red, a Worker that will not boot, a " +
+        "failed deploy. At most one stands at a time, bound to the exact --head: a new head clears it. Only a seat the " +
+        "target's .yrd.yml lists under fixes-main-markers may mark; absent, nobody can. The seat is self-declared " +
+        "(--submitter or the launch identity), so the journal line naming it is the audit record, not an access " +
+        "control. With no branch it shows the standing mark; --clear withdraws it",
+    )
+    .option("--json", "emit stable JSON")
+    .option("--queue <value>", QUEUE_HELP)
+    .option("--head <sha>", "the exact head the mark names, in full (yrd queue show <branch> prints it)")
+    .option("--fixes-main <cure>", "the red or outage this change cures, on one line")
+    .option("--clear", "withdraw the standing mark")
+    .option("--submitter <seat>", "who marks or clears; the mark and the journal record it")
+    .action(async (branch: string | undefined, options) => {
+      setExit(await queueMarkCommand(cwd(), branch, options as QueueMarkOptions, env, io))
     })
   queue
     .command("override")
@@ -2601,6 +2627,159 @@ async function targetHoldsJudge(
   const argv = config?.retention?.holds
   if (argv === undefined) return undefined
   return holdsJudgeCommand({ argv, cwd: location.repo, env, roots: roots.map((root) => root.path) })
+}
+
+type QueueMarkOptions = Readonly<{
+  json?: boolean
+  queue?: string
+  head?: string
+  fixesMain?: string
+  clear?: boolean
+  submitter?: string
+}>
+
+/**
+ * `yrd queue mark` (queue-30s phase 0(e), @cto d3797538): files, shows or clears the one `fixes-main` mark in the queue
+ * workdir (fixes-main-mark.ts) and wakes the running queue. Who may mark is read from the local copy of the target
+ * branch's `.yrd.yml`, so a refusal is immediate; the round checks the declaration it runs again and settles an
+ * unlisted mark as refused, so a stale local copy can delay a refusal but never grant one.
+ */
+async function queueMarkCommand(
+  here: string,
+  branch: string | undefined,
+  options: QueueMarkOptions,
+  env: NodeJS.ProcessEnv,
+  io: YrdCliIO,
+): Promise<YrdCliExitCode> {
+  const { workdir, address } = await resolveQueueWorkdir(here, options.queue, env, io.ownLocation)
+  const queue = address.queue
+  if (queue === undefined) throw new Error("queue mark: the queue has no target branch; pass --queue")
+  const by = resolveSubmitter(options.submitter, env)
+  const say = (json: object, line: string): void => {
+    io.stdout(options.json === true ? `${JSON.stringify(json)}\n` : `${line}\n`)
+  }
+  // The audit record of what this command did (@cto 940eedfc). The act already happened, so a failed append is said.
+  const journal = (row: Readonly<Record<string, unknown>>): void => {
+    try {
+      appendFixesMainMarkJournal(workdir, { queue, by, ...row })
+    } catch (cause) {
+      io.stderr(`yrd: queue mark could not write its journal line ${JSON.stringify(row)}: ${cause instanceof Error ? cause.message : String(cause)}\n`)
+    }
+  }
+  if (options.clear === true) {
+    if (branch !== undefined || options.head !== undefined || options.fixesMain !== undefined) {
+      throw new Error("queue mark --clear takes no branch, --head or --fixes-main: it withdraws the one standing mark")
+    }
+    let standing
+    try {
+      standing = readFixesMainMark(workdir, queue)
+    } catch (cause) {
+      // A mark this Yrd cannot read still holds the queue's one mark; clearing moves it aside, named, never deleted.
+      const aside = setAsideUnreadableFixesMainMark(workdir, queue)
+      journal({ subject: "fixes-main-set-aside", file: aside ?? null, error: cause instanceof Error ? cause.message : String(cause) })
+      say(
+        { cleared: true, queue, by, unreadable: cause instanceof Error ? cause.message : String(cause), file: aside ?? null },
+        `moved an unreadable fixes-main mark aside to ${aside ?? "(it was already gone)"} (by ${by}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+      return 0
+    }
+    if (standing === undefined) {
+      say({ cleared: false, queue }, `no fixes-main mark stands on queue ${queue}; nothing was cleared`)
+      return 0
+    }
+    const settled = settleFixesMainMark(workdir, standing, "cleared", `cleared by ${by}`)
+    if (settled === undefined) {
+      throw new Error(
+        `queue mark --clear: ${fixesMainMarkLine(standing)} was settled or replaced while this ran; read it again with yrd queue mark`,
+      )
+    }
+    journal({ subject: "fixes-main-cleared", branch: standing.branch, head: standing.head, markedBy: standing.by, cures: standing.cures, file: settled })
+    say({ cleared: true, queue, by, mark: standing, file: settled }, `cleared by ${by}: ${fixesMainMarkLine(standing)}`)
+    return 0
+  }
+  if (branch === undefined) {
+    if (options.head !== undefined || options.fixesMain !== undefined) {
+      throw new Error("queue mark: --head and --fixes-main mark a branch; name it: yrd queue mark <branch> --head <sha> --fixes-main <cure>")
+    }
+    const standing = readFixesMainMark(workdir, queue)
+    say(
+      { queue, mark: standing ?? null },
+      standing === undefined ? `no fixes-main mark stands on queue ${queue}` : fixesMainMarkLine(standing),
+    )
+    return 0
+  }
+  if (options.head === undefined || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
+    throw new Error(
+      `queue mark ${branch}: --head <full sha> names the exact head it marks (yrd queue show ${branch} prints it); a mark never carries to another head`,
+    )
+  }
+  if (options.fixesMain === undefined || options.fixesMain.trim() === "") {
+    throw new Error(`queue mark ${branch}: --fixes-main "<the red or outage it cures>" is required; nothing was marked`)
+  }
+  const declared = await localFixesMainMarkers(here, queue, env, io)
+  if (declared !== undefined) {
+    const at = declared.at.slice(0, 12)
+    if (declared.markers === undefined) {
+      throw new Error(
+        `queue mark ${branch}: the target's .yrd.yml at ${at} declares no ${FIXES_MAIN_MARKERS_KEY}, so nobody can mark; nothing was marked`,
+      )
+    }
+    if (!declared.markers.includes(by)) {
+      throw new Error(
+        `queue mark ${branch}: ${by} is not in the target's .yrd.yml ${FIXES_MAIN_MARKERS_KEY} (${declared.markers.join(", ") || "empty"}) at ${at}; nothing was marked`,
+      )
+    }
+  }
+  const filed = writeFixesMainMark(workdir, {
+    kind: "fixes-main",
+    queue,
+    branch,
+    head: options.head,
+    cures: options.fixesMain.trim(),
+    by,
+    at: new Date().toISOString(),
+  })
+  if (!filed.alreadyStood) {
+    journal({ subject: "fixes-main-marked", branch, head: filed.mark.head, cures: filed.mark.cures, file: filed.file })
+  }
+  try {
+    wakeQueue(workdir)
+  } catch (cause) {
+    io.stderr(
+      `yrd: the mark on ${branch} stands (${filed.file}) but the queue at ${workdir} could not be woken: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}; its next interval round reads it\n`,
+    )
+  }
+  say(
+    { marked: true, alreadyStood: filed.alreadyStood, queue, mark: filed.mark, file: filed.file },
+    `${filed.alreadyStood ? "already marked" : "marked"}: ${fixesMainMarkLine(filed.mark)}; the next round takes it first among the waiting changes`,
+  )
+  return 0
+}
+
+/** The target's `fixes-main-markers` from the local copy of the target branch, or undefined (said) when there is none. */
+async function localFixesMainMarkers(
+  here: string,
+  queue: string,
+  env: NodeJS.ProcessEnv,
+  io: YrdCliIO,
+): Promise<Readonly<{ at: string; markers?: readonly string[] }> | undefined> {
+  const repo = repositoryHere(here)
+  if (repo !== undefined) {
+    const selection = await resolveGitSelection(repo, { env })
+    const git = gitIn(repo, undefined, selection, { env })
+    for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
+      const at = await refAt(git, ref)
+      if (at === undefined) continue
+      const config = await readConfig(git, at, { branch: queue, remote: "origin" })
+      return { at, ...(config?.fixesMainMarkers === undefined ? {} : { markers: config.fixesMainMarkers }) }
+    }
+  }
+  io.stderr(
+    `yrd: ${here} holds no local ${queue} (origin/${queue} or ${queue}), so who may mark was not checked here; ` +
+      `the round checks the target's ${FIXES_MAIN_MARKERS_KEY} and settles an unlisted mark as refused\n`,
+  )
+  return undefined
 }
 
 export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Promise<YrdCliExitCode> {

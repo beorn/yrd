@@ -107,6 +107,7 @@ import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
 import { withRemoteSeam, withRemoteSeamGap } from "./remote-calls.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
+import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
 import { WorktreePool } from "./pool.ts"
 import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
@@ -2109,8 +2110,73 @@ export async function eventQueueRun(
       })
     }
   }
+  // queue-30s phase 0(e), @cto design section 9: a change marked `fixes-main` goes next among the waiting changes,
+  // after a standing stuck change and after the round already running (this round reads the mark at its start). The
+  // mark binds to the head it names; every round that reads it says what it did in the journal, which is the audit
+  // record of the self-declared marker. A one-change `yrd merge` round leaves the mark for the line.
+  let markedFirst = remaining
+  if (options.only === undefined) {
+    let mark: FixesMainMark | undefined
+    try {
+      mark = readFixesMainMark(options.workdir, queue)
+    } catch (error) {
+      log.write({
+        kind: "warning",
+        subject: "fixes-main-unreadable",
+        error: messageOf(error),
+        next: "the round goes on unmarked; `yrd queue mark --clear` moves the unreadable mark aside",
+      })
+    }
+    if (mark !== undefined) {
+      const marked = mark
+      const waiting = remaining.find((change) => change.branch === marked.branch)
+      const decision = decideFixesMainMark(
+        marked,
+        options.fixesMainMarkers,
+        changes.get(marked.branch),
+        waiting !== undefined,
+      )
+      const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
+      if (decision.kind === "apply" && waiting !== undefined) {
+        // A change already merging (left in the line by the orphan check) keeps its place ahead of the mark.
+        const merging = remaining.filter((change) => change.status === "merging" && change !== waiting)
+        markedFirst = [...merging, waiting, ...remaining.filter((change) => change !== waiting && !merging.includes(change))]
+        log.write({ kind: "observation", subject: "fixes-main-first", ...said })
+      } else if (decision.kind === "wait") {
+        log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
+      } else if (decision.kind === "settle") {
+        // A string is the settled file; undefined, another hand got there first; null, the settle failed (warned above).
+        let settled: string | undefined | null
+        try {
+          settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
+        } catch (error) {
+          // A mark never stalls a round (@cto d3797538, @dev/5 0b70278f): the failed settle is said and retried next round.
+          log.write({
+            kind: "warning",
+            subject: "fixes-main-settle-failed",
+            ...said,
+            outcome: decision.outcome,
+            error: messageOf(error),
+            next: "the next round decides again; `yrd queue mark` shows what stands",
+          })
+          settled = null
+        }
+        if (typeof settled === "string") log.write({
+          kind: "observation",
+          subject: "fixes-main-settled",
+          ...said,
+          outcome: decision.outcome,
+          detail: decision.detail,
+          file: settled,
+        })
+        else if (settled === undefined) {
+          log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled or replaced the mark first" })
+        }
+      }
+    }
+  }
   const line =
-    standing === undefined ? remaining : [standing, ...remaining.filter((change) => change.branch !== standing.branch)]
+    standing === undefined ? markedFirst : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,

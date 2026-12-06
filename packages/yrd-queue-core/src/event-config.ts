@@ -23,6 +23,8 @@ const QUEUE_KEYS = {
   publicationReviewPaths: "supported",
   // The installed host launcher consumes this before the event runner loads.
   githubCredentialHelper: "supported",
+  // queue-30s phase 0(e): the round reads it to order a marked change first (fixes-main-mark.ts).
+  fixesMainMarkers: "supported",
   blob: "supported",
   notify: "supported",
   queueRoot: "supported",
