@@ -1009,7 +1009,7 @@ export async function coreQueueCommand(
       maxEvents: 50,
     }
     io.stdout(
-      `# Yrd change history\n\n\`\`\`json\n${JSON.stringify(scope, null, 2)}\n\`\`\`\n\n## Changes\n\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\`\n`,
+      `# Yrd change history\n\n${jsonFence(JSON.stringify(scope, null, 2))}\n\n## Changes\n\n${jsonFence(JSON.stringify(rows, null, 2))}\n`,
     )
     return 0
   }
@@ -5125,7 +5125,10 @@ export async function coreQueueCommand(
               if (identity === undefined) {
                 log?.warn?.(UNDECLARED_QUEUE_IDENTITY)
               } else {
-                const applied = await applyQueueIdentity(gitIn(join(workdir, "repo"), undefined, selection, { env }), identity)
+                const applied = await applyQueueIdentity(
+                  gitIn(join(workdir, "repo"), undefined, selection, { env }),
+                  identity,
+                )
                 const identityLine = `queue identity ${identity.name} <${identity.email}>${
                   applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
                 }`
@@ -9440,4 +9443,14 @@ function formatDryRunGitlinks(gitlinks: readonly SubmitGitlink[] | undefined): s
       return `\ncomponent ${row.path}: author head ${authorHead}, landing pin ${landingPin}${note}`
     })
     .join("")
+}
+
+/**
+ * A Markdown JSON block whose fence is one backtick longer than the longest backtick run in its content (at least
+ * three), so an authored reason holding ``` cannot close the block early (hh 41078).
+ */
+function jsonFence(content: string): string {
+  const longest = Math.max(0, ...[...content.matchAll(/`+/gu)].map((run) => run[0].length))
+  const fence = "`".repeat(Math.max(3, longest + 1))
+  return `${fence}json\n${content}\n${fence}`
 }
