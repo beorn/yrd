@@ -6,7 +6,13 @@
  * @testonly none
  */
 import { describe, expect, it } from "vitest"
-import { conflictingSubmittedHeads, heldIssueEvents, heldIssueEventsLine } from "../src/post-merge.ts"
+import {
+  conflictingSubmittedHeads,
+  heldIssueEvents,
+  heldIssueEventsLine,
+  ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS,
+  stampProviderOutage,
+} from "../src/post-merge.ts"
 
 const NOW = new Date("2026-12-06T10:24:07.000Z")
 const sha = (c: string): string => c.repeat(40)
@@ -91,6 +97,46 @@ describe("held issue events, by cause (hh 41164)", () => {
       expect.stringContaining("none needed: the next recovery asks once"),
       expect.stringContaining("none needed: the next recovery asks again"),
     ])
+  })
+
+  /**
+   * @failure km was down for one recovery pass, six receipt reads ended "provider failed" with no cure, queue health
+   *          turned unhealthy and the Trial host restarted a serving queue (hh 41283, 2026-12-06 10:22 PST).
+   */
+  it("holds a provider outage under a named cure for 30 minutes, then pages, and forgets it when km answers", () => {
+    const key = `yrd-merged-${sha("c")}`
+    const down = held(
+      key,
+      "yrd-issues-provider-failed: receipt /bin/km --repo /pm receipt <key>: provider ended with exit 1: error: the daemon is not running; evidence /q/e3",
+    )
+    const since = new Map<string, number>()
+    const first = stampProviderOutage(since, key, down, NOW.getTime())
+    expect(first.heldSince).toBe(NOW.toISOString())
+    // One pass with km down: a named cure, so health stays healthy.
+    expect(heldIssueEvents([first], NOW)?.causes).toEqual([
+      {
+        cause: "the issues provider was unreachable for the receipt read",
+        count: 1,
+        cure: "none needed: the next pass asks again; held this way for 30 minutes, it pages",
+      },
+    ])
+    // Still down later: the first instant is kept, and past the limit the cure is gone and the provider is named.
+    const later = new Date(NOW.getTime() + ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS)
+    const again = stampProviderOutage(since, key, down, later.getTime())
+    expect(again.heldSince).toBe(NOW.toISOString())
+    expect(heldIssueEvents([again], new Date(later.getTime() - 1))?.causes[0]?.cure).toBeDefined()
+    expect(heldIssueEvents([again, { ...again, providerId: "other" }], later)?.causes).toEqual([
+      { cause: "the issues provider /bin/km has been unreachable for over 30 minutes", count: 2 },
+    ])
+    // km is back: any other answer forgets the instant, and a fulfilled row is not held at all.
+    const back = stampProviderOutage(since, key, { status: "fulfilled" }, later.getTime())
+    expect(back).toEqual({ status: "fulfilled" })
+    expect(since.has(key)).toBe(false)
+    expect(heldIssueEvents([{ recovery: true, providerId: key, ...back }], later)).toBeUndefined()
+    // A different hold (the verb is missing) is never stamped.
+    expect(
+      stampProviderOutage(since, key, held(key, "yrd-issues-verb-unsupported: receipt: x"), 1).heldSince,
+    ).toBeUndefined()
   })
 
   it("answers undefined when recovery held nothing", () => {

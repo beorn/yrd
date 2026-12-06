@@ -275,7 +275,7 @@ export async function recoverIssueEvent(
       status: "ended",
       outcome: receipt.outcome,
       ...answered,
-      note: `the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} at the provider; nothing to close: ${receipt.reason}`,
+      note: `the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} at the provider; nothing to close: ${receipt.reason}; evidence ${log}`,
     }
   }
   if (receipt.status === "applied") return { status: "fulfilled", ...answered }
