@@ -336,7 +336,9 @@ async function authorCommit(w: World, branch: string, file: string): Promise<str
   const path = join(w.work, file)
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, `${file}\n`)
-  await w.git(["add", file])
+  // The fixture names the exact file it commits; a host-wide ignore rule (for example
+  // **/.claude/settings.local.json in ~/.config/git/ignore) must not refuse it (hh 41089).
+  await w.git(["add", "--force", file])
   await w.git(["commit", "--quiet", "-m", file])
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   await w.git(["checkout", "--quiet", "main"])
