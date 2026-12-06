@@ -244,7 +244,9 @@ function validateQueueIntent(value: unknown, file: string): asserts value is Sto
       (row.issue !== undefined && typeof row.issue !== "string") ||
       (row.supersededBy !== undefined && typeof row.supersededBy !== "string")
     ) {
-      throw new Error(`retire intent ${file} has invalid requester/reason/issue/supersededBy; inspect it before retrying`)
+      throw new Error(
+        `retire intent ${file} has invalid requester/reason/issue/supersededBy; inspect it before retrying`,
+      )
     }
   } else {
     if (typeof row.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row.head)) {
@@ -569,7 +571,7 @@ function keepEarlierReceipt(settled: string): void {
     const at = row.outcome?.at ?? row.at
     if (typeof at === "string" && at.length > 0) when = at.replace(/[^0-9A-Za-z.-]/gu, "-")
   } catch {
-    // An unreadable receipt is still evidence: it is kept under "unreadable", never dropped.
+    // silent-fallback-allow: an unreadable receipt is still evidence: it is kept under "unreadable", never dropped.
   }
   const directory = join(dirname(settled), ".earlier")
   mkdirSync(directory, { recursive: true, mode: 0o700 })
