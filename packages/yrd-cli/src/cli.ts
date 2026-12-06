@@ -559,7 +559,10 @@ function buildProgram(
         ? undefined
         : subject.command === "withdraw" && subject.retire === undefined
           ? ("withdraw" as const)
-          : subject.command === "drop" && subject.retire !== undefined && subject.retire.dryRun !== true && subject.retire.discard !== true
+          : subject.command === "drop" &&
+              subject.retire !== undefined &&
+              subject.retire.dryRun !== true &&
+              subject.retire.discard !== true
             ? ("retire" as const)
             : undefined
     if (requestKind !== undefined && (subject.command === "withdraw" || subject.command === "drop")) {
@@ -590,7 +593,9 @@ function buildProgram(
         const at = new Date().toISOString()
         const retire = subject.retire
         if (verb === "retire" && (options.reason === undefined || options.reason.trim() === "")) {
-          throw new Error(`drop ${subject.branch} --retire needs --reason <why>: the request records why the branch goes`)
+          throw new Error(
+            `drop ${subject.branch} --retire needs --reason <why>: the request records why the branch goes`,
+          )
         }
         const intent =
           verb === "retire" && retire !== undefined && options.reason !== undefined
