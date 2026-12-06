@@ -379,8 +379,13 @@ export function observedEntryHeld(
 
 type SettledNotice = Readonly<{ result: "delivered" | "refused" | "failed"; reason?: string }>
 
-/** One retry budget and one journal shape for branch and direct event notices. */
-async function settleEventNotice(
+/**
+ * One retry budget and one journal shape for branch and direct event notices, and #41244's one dispatch per ending:
+ * every owed entry travels in a single dispatch, so the one environment (a checkout only when an entry declares
+ * `tree: true`) is prepared and returned once, entries still run in declaration order, and a failed entry is retried
+ * alone without re-preparing it. The timing fields name what the notify step cost, which the round journal never did.
+ */
+async function settleEventNotices(
   context: Readonly<{
     options: QueueRunOptions
     git: Git
@@ -389,56 +394,70 @@ async function settleEventNotice(
     url: string
     queue: string
   }>,
-  entry: NonNullable<QueueRunOptions["notify"]>[number],
+  entries: NonNullable<QueueRunOptions["notify"]>,
   kind: Parameters<typeof dispatchNotifications>[1],
   record: Parameters<typeof dispatchNotifications>[2][number],
   message: Readonly<{ about: string; branch: string; head: string; id: string; text: string }>,
-): Promise<SettledNotice> {
+): Promise<Map<string, SettledNotice>> {
   const { options, git, target, log, url, queue } = context
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const delivered = (
-      await dispatchNotifications(
-        {
-          git,
-          repo: options.repo,
-          targetSha: target,
-          workdir: options.workdir,
-          tempRoot: options.tempRoot,
-          notify: [entry],
-          setup: options.setup,
-          env: options.env,
-          populateReference: options.populateReference,
-          reportGitAuthCure: options.reportGitAuthCure,
-          process: options.process,
-        },
-        kind,
-        [record],
-      )
-    )[0]
-    if (delivered === undefined || delivered.delivery === "none") {
-      throw new Error(
-        `event queue ${url}#${queue}: ${message.branch} expected notify recipient ${entry.name}, got none`,
-      )
-    }
-    log.write({
-      kind: "message",
-      ...message,
-      says: kind,
-      to: entry.name,
-      delivered: delivered.delivery === "sent",
-      ...(delivered.failure === undefined ? {} : { error: delivered.failure }),
-      ...(delivered.refused === undefined ? {} : { refused: delivered.refused }),
-    })
-    if (delivered.delivery === "sent") return { result: "delivered" }
-    if (delivered.refused !== undefined) return { result: "refused", reason: trailerReason(delivered.refused) }
-    if (attempt === 2) {
-      return {
-        result: "failed",
-        reason: trailerReason(delivered.failure ?? `notify ${entry.name} gave no delivery receipt`),
+  const settled = new Map<string, SettledNotice>()
+  let pending = entries.map((entry) => entry.name)
+  for (let attempt = 1; attempt <= 2 && pending.length > 0; attempt++) {
+    const delivering = entries.filter((entry) => pending.includes(entry.name))
+    const deliveries = await dispatchNotifications(
+      {
+        git,
+        repo: options.repo,
+        targetSha: target,
+        workdir: options.workdir,
+        tempRoot: options.tempRoot,
+        notify: delivering,
+        setup: options.setup,
+        env: options.env,
+        populateReference: options.populateReference,
+        reportGitAuthCure: options.reportGitAuthCure,
+        process: options.process,
+      },
+      kind,
+      [record],
+    )
+    const answered = new Set<string>()
+    for (const delivered of deliveries) {
+      answered.add(delivered.name)
+      log.write({
+        kind: "message",
+        ...message,
+        says: kind,
+        to: delivered.name,
+        delivered: delivered.delivery === "sent",
+        ...(delivered.failure === undefined ? {} : { error: delivered.failure }),
+        ...(delivered.refused === undefined ? {} : { refused: delivered.refused }),
+        ...(delivered.prepareMs === undefined ? {} : { prepareMs: Math.round(delivered.prepareMs) }),
+        ...(delivered.entryMs === undefined ? {} : { entryMs: Math.round(delivered.entryMs) }),
+        ...(delivered.returnMs === undefined ? {} : { returnMs: Math.round(delivered.returnMs) }),
+      })
+      if (delivered.delivery === "sent") {
+        settled.set(delivered.name, { result: "delivered" })
+      } else if (delivered.refused !== undefined) {
+        settled.set(delivered.name, { result: "refused", reason: trailerReason(delivered.refused) })
+      } else if (attempt === 2) {
+        settled.set(delivered.name, {
+          result: "failed",
+          reason: trailerReason(delivered.failure ?? `notify ${delivered.name} gave no delivery receipt`),
+        })
+      } else {
+        continue
       }
+      pending = pending.filter((name) => name !== delivered.name)
+    }
+    const silent = pending.filter((name) => !answered.has(name))
+    if (silent.length > 0) {
+      throw new Error(
+        `event queue ${url}#${queue}: ${message.branch} expected notify recipient ${silent.join(", ")}, got none`,
+      )
     }
   }
-  throw new Error(`event queue ${url}#${queue}: ${message.branch} notice ${entry.name} has no final result`)
+  return settled
 }
 
 /**
@@ -1086,38 +1105,51 @@ export async function eventQueueRun(
     let resubmitted: string | undefined
     // Non-merged endings written by this round cannot carry migration provenance.
     // Existing endings and merged notices use the actual event.
-    for (const entry of options.notify ?? []) {
-      if (!entry.on.includes(kind)) continue
-      if (!eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name))) continue
+    const owed = (options.notify ?? []).filter(
+      (entry) => entry.on.includes(kind) && eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name)),
+    )
+    // #41244: every owed entry of this ending travels in ONE dispatch, in declaration order, so the environment is
+    // prepared and returned once.
+    const finals =
+      owed.length === 0
+        ? new Map<string, SettledNotice>()
+        : await settleEventNotices(
+            { options, git, target, log, url, queue },
+            owed,
+            kind,
+            {
+              record: kind,
+              change: changeName({ branch, head }),
+              endingId: eventId,
+              endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
+              ...(change.issue === undefined ? {} : { issue: change.issue }),
+              ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+              ...(kind === "merged"
+                ? { merge }
+                : {
+                    reason: kind === "cancelled" ? "branch absent from remote" : (change.reason ?? kind),
+                    log: log.path,
+                  }),
+              ...(kind === "failed"
+                ? {
+                    failures,
+                    ...(priorReason === undefined ? {} : { priorReason }),
+                    ...(detail === undefined ? {} : { detail }),
+                    ...(priorDetail === undefined ? {} : { priorDetail }),
+                  }
+                : {}),
+              ...(kind === "deferred"
+                ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs }
+                : {}),
+            },
+            { about: branch, branch, head, id: eventId, text },
+          )
+    for (const entry of owed) {
+      const final = finals.get(entry.name)
+      if (final === undefined) {
+        throw new Error(`event queue ${url}#${queue}: ${branch} notice ${entry.name} has no final result`)
+      }
       const key = `${eventId}:${entry.name}`
-      const final = await settleEventNotice(
-        { options, git, target, log, url, queue },
-        entry,
-        kind,
-        {
-          record: kind,
-          change: changeName({ branch, head }),
-          endingId: eventId,
-          endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
-          ...(change.issue === undefined ? {} : { issue: change.issue }),
-          ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
-          ...(kind === "merged"
-            ? { merge }
-            : { reason: kind === "cancelled" ? "branch absent from remote" : (change.reason ?? kind), log: log.path }),
-          ...(kind === "failed"
-            ? {
-                failures,
-                ...(priorReason === undefined ? {} : { priorReason }),
-                ...(detail === undefined ? {} : { detail }),
-                ...(priorDetail === undefined ? {} : { priorDetail }),
-              }
-            : {}),
-          ...(kind === "deferred"
-            ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs }
-            : {}),
-        },
-        { about: branch, branch, head, id: eventId, text },
-      )
       if (resubmitted === undefined) {
         try {
           tip = await appendOwnedChange("noticeWrite", store, queue, branch, tip, {
@@ -1231,18 +1263,29 @@ export async function eventQueueRun(
         )
       }
       if (!eventNoticeOwed(observed, knownQueue.notices, entry.name, floorFor(entry.name))) continue
-      const final = await settleEventNotice(
-        { options, git, target, log, url, queue },
-        entry,
-        "merged-direct",
-        {
-          record: "merged-direct",
-          change: commit,
-          endingId: eventId,
-          endedAt: endingTime(observed, `event queue ${url}#${queue}`),
-        },
-        { about: queue, branch: queue, head: commit, id: eventId, text: `direct merge ${commit} observed on ${queue}` },
-      )
+      const final = (
+        await settleEventNotices(
+          { options, git, target, log, url, queue },
+          [entry],
+          "merged-direct",
+          {
+            record: "merged-direct",
+            change: commit,
+            endingId: eventId,
+            endedAt: endingTime(observed, `event queue ${url}#${queue}`),
+          },
+          {
+            about: queue,
+            branch: queue,
+            head: commit,
+            id: eventId,
+            text: `direct merge ${commit} observed on ${queue}`,
+          },
+        )
+      ).get(entry.name)
+      if (final === undefined) {
+        throw new Error(`event queue ${url}#${queue}: direct notice for ${entry.name} has no final result`)
+      }
       // The write's own result is the tip the round believes it is writing on next: on an append it is the
       // new tip; on a no-op a rival wrote that exact key first, and the round keeps what the write returned.
       const written = await runTransaction("notified", knownQueue.tip, () =>

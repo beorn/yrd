@@ -259,6 +259,23 @@ describe("the queue declaration grammar", () => {
     expect(config.notify).toEqual([{ name: "sweeper", on: ["retired-root-written"], run: "bun tools/yrd-notify.ts" }])
   })
 
+  // #41244: an entry declares that it reads the target checkout; absent, it runs outside every repository.
+  it("reads tree: true on a notify entry and refuses a non-boolean", () => {
+    const config = parseConfig(
+      "notify:\n  - release:\n      on: [merged]\n      tree: true\n      run: bash deploy/release.sh\n" +
+        "  - plain:\n      run: bun tools/yrd-notify.ts\n",
+      SOURCE,
+    )
+    expect(config.notify).toEqual([
+      { name: "release", on: ["merged"], run: "bash deploy/release.sh", tree: true },
+      { name: "plain", on: expect.any(Array), run: "bun tools/yrd-notify.ts" },
+    ])
+    expect(config.notify[1]).not.toHaveProperty("tree")
+    expect(() =>
+      parseConfig("notify:\n  - bad:\n      tree: yes\n      run: bun tools/yrd-notify.ts\n", SOURCE),
+    ).toThrow(/tree: must be true or false/)
+  })
+
   it.each([
     [
       "positive retention is halted",

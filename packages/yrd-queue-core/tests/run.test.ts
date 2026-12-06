@@ -295,7 +295,9 @@ async function world(
         FAKE_HOLD: check.hold ?? "",
         PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
       },
-      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier }],
+      // #41244: the recorder's command is absolute, but these tests assert the notify SETUP and its tree, so the
+      // entry declares that it reads the checkout.
+      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier, tree: true }],
       // What the CLI passes for a queue-owned clone (`QueueLocation.owned`).
       // A run against a seat's checkout leaves that tree alone instead, which
       // is the other branch and lives in reference.test.ts.
@@ -1085,7 +1087,7 @@ it("keeps nonempty queue and notify parents after their worktrees close", async 
   const options = {
     ...(await w.options({ exit: 0, setup: "touch ../keep" })),
     checks: [],
-    notify: [{ name: "marker", on: ["merged" as const], run: "touch ../keep" }],
+    notify: [{ name: "marker", on: ["merged" as const], run: "touch ../keep", tree: true }],
   }
 
   const warnings: string[] = []
