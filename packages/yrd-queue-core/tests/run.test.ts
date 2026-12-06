@@ -4016,6 +4016,84 @@ it("defers a conflict against an unchecked predecessor and can land its successo
   expect(await queueRun(options)).toMatchObject({ exitCode: 0, merged: [later], failed: [] })
 }, 60_000)
 
+/** Commits `shared.txt` holding the branch's own name, so any two such branches conflict. */
+async function submitShared(w: World, branch: string): Promise<void> {
+  await w.git(["switch", "--quiet", "-c", branch, "main"])
+  writeFileSync(join(w.work, "shared.txt"), `${branch}\n`)
+  await w.git(["add", "shared.txt"])
+  await w.git(["commit", "--quiet", "-m", branch])
+  await w.git(["switch", "--quiet", "main"])
+  await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+}
+
+/** @failure queue phase 0 (h)+(i) (@dev/5, @cto 21284e14): a leading member that fails while the members behind it
+ * merge in the combined check must still be named failed, with the round's exit 1 a failed change has always given.
+ * @level l3 @consumer The dev queue's round outcome, and the submitter of the failed change.
+ */
+it("names a leading member that failed while the train behind it merges, and exits 1", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const failing = "task/train-bad-config"
+  await w.git(["checkout", "--quiet", "-b", failing, "main"])
+  writeFileSync(join(w.work, ".yrd.yml"), "notAKey: true\n")
+  await w.git(["add", ".yrd.yml"])
+  await w.git(["commit", "--quiet", "-m", "a key no parser knows"])
+  await w.git(["checkout", "--quiet", "main"])
+  await submit(w.git, "origin", { branch: failing, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+  const passing = ["task/train-after-0", "task/train-after-1"]
+  for (const [index, branch] of passing.entries()) await submitCommit(w, branch, `after-${index}.txt`)
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 1, merged: passing, failed: [failing], deferred: [] })
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ subject: "train-member-dropped", branch: failing }),
+  )
+  const checks = readFileSync(w.checkLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line.startsWith("check "))
+  expect(checks).toEqual([expect.stringContaining(`candidate=${outcome.target} base=${w.target}`)])
+}, 60_000)
+
+/** @failure queue phase 0 (h)+(i): a train member that does not compose on its predecessor ends the train, so the
+ * independent members behind it wait a whole round and the members before it are checked one at a time.
+ * @level l3 @consumer The dev queue's train, and every submitter queued behind a conflicting change.
+ */
+it.each([
+  { case: "a dropped middle member", order: ["shared", "shared", "independent"], merged: [0, 2], dropped: 1 },
+  { case: "a dropped last member", order: ["shared", "independent", "shared"], merged: [0, 1], dropped: 2 },
+])(
+  "trains the members around $case in one combined check",
+  async ({ order, merged, dropped }) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const branches = order.map((_, index) => `task/train-drop-${index}`)
+    for (const [index, kind] of order.entries()) {
+      if (kind === "shared") await submitShared(w, branches[index]!)
+      else await submitCommit(w, branches[index]!, `independent-${index}.txt`)
+    }
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+    expect(outcome).toMatchObject({
+      exitCode: 0,
+      merged: merged.map((index) => branches[index]),
+      failed: [],
+      deferred: [branches[dropped]],
+    })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "train-member-dropped", branch: branches[dropped] }),
+    )
+    expect((await readStatus(store, "main", branches[dropped]!)).status).toBe("queued")
+    const checks = readFileSync(w.checkLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line.startsWith("check "))
+    expect(checks).toEqual([expect.stringContaining(`candidate=${outcome.target} base=${w.target}`)])
+  },
+  60_000,
+)
+
 it.each([
   { transient: false, exitCode: 2, code: "yrd-publication-rejected" },
   { transient: true, exitCode: 0, code: "yrd-publication-5xx" },
