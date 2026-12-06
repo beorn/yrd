@@ -107,6 +107,7 @@ import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
 import { withRemoteSeam, withRemoteSeamGap } from "./remote-calls.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
+import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
 import { WorktreePool } from "./pool.ts"
 import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
@@ -2091,8 +2092,48 @@ export async function eventQueueRun(
       })
     }
   }
+  // queue-30s phase 0(e), @cto design section 9: a change marked `fixes-main` goes next among the waiting changes,
+  // after a standing stuck change and after the round already running (this round reads the mark at its start). The
+  // mark binds to the head it names; every round that reads it says what it did in the journal, which is the audit
+  // record of the self-declared marker. A one-change `yrd merge` round leaves the mark for the line.
+  let markedFirst = remaining
+  if (options.only === undefined) {
+    let mark: FixesMainMark | undefined
+    try {
+      mark = readFixesMainMark(options.workdir, queue)
+    } catch (error) {
+      log.write({ kind: "warning", subject: "fixes-main-unreadable", error: messageOf(error) })
+    }
+    if (mark !== undefined) {
+      const marked = mark
+      const waiting = remaining.find((change) => change.branch === marked.branch)
+      const decision = decideFixesMainMark(
+        marked,
+        options.fixesMainMarkers,
+        changes.get(marked.branch),
+        waiting !== undefined,
+      )
+      const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
+      if (decision.kind === "apply" && waiting !== undefined) {
+        markedFirst = [waiting, ...remaining.filter((change) => change !== waiting)]
+        log.write({ kind: "observation", subject: "fixes-main-first", ...said })
+      } else if (decision.kind === "wait") {
+        log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
+      } else if (decision.kind === "settle") {
+        const settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
+        log.write({
+          kind: "observation",
+          subject: "fixes-main-settled",
+          ...said,
+          outcome: decision.outcome,
+          detail: decision.detail,
+          ...(settled === undefined ? { unsettled: "another hand settled or replaced the mark first" } : { file: settled }),
+        })
+      }
+    }
+  }
   const line =
-    standing === undefined ? remaining : [standing, ...remaining.filter((change) => change.branch !== standing.branch)]
+    standing === undefined ? markedFirst : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,

@@ -51,6 +51,8 @@ export type QueueRunOptions = Readonly<{
   only?: Change
   /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
   train?: number
+  /** The target's `fixes-main-markers:`: who may mark a change to go first (fixes-main-mark.ts). Absent, nobody. */
+  fixesMainMarkers?: readonly string[]
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
   /** Target-declared paths whose publication requires a review by the host authority. */

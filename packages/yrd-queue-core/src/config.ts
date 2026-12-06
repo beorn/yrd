@@ -198,6 +198,11 @@ export type QueueConfig = Readonly<{
   publicationReviewPaths?: readonly string[]
   /** Host authentication command read from the installed landing's committed declaration. */
   githubCredentialHelper?: readonly string[]
+  /**
+   * `fixes-main-markers:` the seats that may mark a change `fixes-main` (fixes-main-mark.ts). Absent, nobody can.
+   * The seat is self-declared, so this is an ordering rule whose journal line is the audit record, not access control.
+   */
+  fixesMainMarkers?: readonly string[]
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
@@ -326,6 +331,7 @@ export function parseConfig(
   const admission = readAdmission(declared.admission)
   const publicationReviewPaths = readPublicationReviewPaths(declared["publication-review-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
+  const fixesMainMarkers = readFixesMainMarkers(declared["fixes-main-markers"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
@@ -342,6 +348,7 @@ export function parseConfig(
     ...(admission === undefined ? {} : { admission }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
+    ...(fixesMainMarkers === undefined ? {} : { fixesMainMarkers }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
@@ -352,6 +359,19 @@ export function parseConfig(
     target,
     train: readTrainWidth(declared.train),
   }
+}
+
+function readFixesMainMarkers(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (
+    !Array.isArray(value) ||
+    value.some((seat) => typeof seat !== "string" || seat.trim() === "" || /[\s\0]/u.test(seat))
+  ) {
+    throw new Error(
+      `.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`,
+    )
+  }
+  return value as readonly string[]
 }
 
 function readTrainWidth(value: unknown): number {
@@ -652,6 +672,7 @@ const TOP_KEYS = [
   "derive-root-paths",
   "environments",
   "event-actor",
+  "fixes-main-markers",
   "github-credential-helper",
   "health",
   "ignore",

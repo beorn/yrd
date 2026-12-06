@@ -351,6 +351,23 @@ export type {
   WithdrawIntent,
   WithdrawOutcome,
 } from "./withdraw-intents.ts"
+export {
+  decideFixesMainMark,
+  FIXES_MAIN_MARK_DIRNAME,
+  FIXES_MAIN_MARKERS_KEY,
+  fixesMainMarkDirectory,
+  fixesMainMarkFile,
+  fixesMainMarkLine,
+  readFixesMainMark,
+  settleFixesMainMark,
+  writeFixesMainMark,
+} from "./fixes-main-mark.ts"
+export type {
+  FixesMainMark,
+  FixesMainMarkDecision,
+  FixesMainMarkOutcome,
+  FixesMainMarkSettled,
+} from "./fixes-main-mark.ts"
 export { missingVerdictReason, submittedPublicationPath } from "./publication-review.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"
 export type { PauseCause, PauseRecord, PauseKind, StopFact } from "./pause.ts"
