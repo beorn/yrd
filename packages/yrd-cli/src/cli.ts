@@ -39,6 +39,7 @@ import {
   gitIn,
   isQueueEventShapeUnreadable,
   lookupRunIndex,
+  missingVerdictReason,
   parseDuration,
   readConfig,
   readRemoteCommits,
@@ -49,6 +50,7 @@ import {
   runIndexPath,
   runIndexRef,
   RUN_INDEX_CODES,
+  submittedPublicationPath,
   unreadableQueueHealthDocument,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
@@ -811,6 +813,31 @@ function buildProgram(
     }
     if (typeof process.getuid !== "function") {
       throw new Error("local submit cannot read the caller's uid on this platform")
+    }
+    if (options.ctoVerdict === undefined) {
+      // The gate's own list and matcher, asked before the change is queued: the merge gate still decides (41086).
+      const targets: string[] = []
+      for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
+        const at = await refAt(git, ref)
+        if (at !== undefined && !targets.includes(at)) targets.push(at)
+      }
+      const [declaredAt] = targets
+      if (declaredAt === undefined) {
+        io.stderr(
+          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
+        )
+      } else {
+        const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+        const gated =
+          declared?.publicationReviewPaths === undefined
+            ? undefined
+            : await submittedPublicationPath(git, declared.publicationReviewPaths, head, targets)
+        if (gated !== undefined) {
+          throw new Error(
+            `${missingVerdictReason(gated)}; nothing was submitted (the queue's .yrd.yml at ${declaredAt.slice(0, 12)} gates this path)`,
+          )
+        }
+      }
     }
     const intent = {
       intent: "submit" as const,
