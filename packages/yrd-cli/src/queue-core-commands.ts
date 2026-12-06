@@ -209,6 +209,7 @@ import {
   type PinCarrierPin,
   type PreparedPinCarrier,
   hears,
+  conflictPassLine,
   noticeConflicts,
   notifyOutsideRound,
   notifyRetiredRoot,
@@ -1892,13 +1893,14 @@ export async function coreQueueCommand(
         })
       : undefined
   /**
-   * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict notices a round that moved main started
-   * after it released the round lock. The next round never waits for one; the command waits for them only as it ends.
+   * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict checks a round that moved main started
+   * after it released the round lock, one at a time (@dev/5 9efad136). The next round never waits for one; the command
+   * waits for them only as it ends.
    */
-  const conflictNotices = new Set<Promise<void>>()
+  const conflictPasses = conflictPassLine()
   await using conflictNoticesDrained = {
     [Symbol.asyncDispose]: async (): Promise<void> => {
-      await Promise.all(conflictNotices)
+      await conflictPasses.drained()
     },
   }
   // The binding IS the disposal slot; the object holds no state of its own.
@@ -2485,26 +2487,33 @@ export async function coreQueueCommand(
             reason: "a round scoped to one change reads no other waiting change",
           })
         } else if (checkConflicts && outcome.waiting !== undefined) {
-          const started: Promise<void> = noticeConflicts(
-            {
-              ...outsideRoundOf({
-                config: declared.config,
-                git,
-                repo,
-                targetSha: outcome.target,
-                workdir,
-                tempRoot,
-                ...(env === undefined ? {} : { env }),
-                ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+          // Everything the pass reads is fixed now: it may start after a later round has begun.
+          const round = outcome
+          const journal = housekeepingFor()
+          const outside = {
+            ...outsideRoundOf({
+              config: declared.config,
+              git,
+              repo,
+              targetSha: round.target,
+              workdir,
+              tempRoot,
+              ...(env === undefined ? {} : { env }),
+              ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+            }),
+            reportGitAuthCure: io.reportGitAuthCure,
+          }
+          conflictPasses.start(
+            () => noticeConflicts(outside, round.waiting ?? [], round.roundMerged ?? [], journal, round.run),
+            () =>
+              journal.write({
+                kind: "observation",
+                subject: "conflict-check-superseded",
+                queueRun: round.run,
+                main: round.target,
+                reason: "a newer round moved main before this check started; the newer check covers it",
               }),
-              reportGitAuthCure: io.reportGitAuthCure,
-            },
-            outcome.waiting,
-            outcome.roundMerged ?? [],
-            housekeepingFor(),
-            outcome.run,
-          ).finally(() => conflictNotices.delete(started))
-          conflictNotices.add(started)
+          )
         }
         if (cleanup !== undefined) {
           postMerge?.nudge({
