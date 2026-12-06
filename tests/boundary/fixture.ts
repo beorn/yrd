@@ -29,6 +29,10 @@ export const FAKE_CHECK = join(import.meta.dirname, "fake-check.sh")
 
 const roots: string[] = []
 
+/** The installed service repository of the boundary built last (hh 41009, @cto fe104d14): local intake and the runner
+ * must match its yrd.workdir, so every in-process call names it rather than the Yrd checkout these tests run from. */
+let boundaryService: string | undefined
+
 /** Every temporary root this file handed out, removed. Call from `afterEach`. */
 export async function removeTemporaryRoots(): Promise<void> {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
@@ -179,8 +183,15 @@ export async function submitFromBay(repo: string, bayPath: string): Promise<Subm
   let id: string | undefined
   let branch: string | undefined
   try {
-    const opened = JSON.parse(submitted.stdout()) as { branch?: string; opened?: string }
-    id = opened.opened
+    // Since 468ffe134 submit files a local request and the next `queue run` admits it under the round lock, so the
+    // receipt is the request id; every caller runs that round before reading what the queue recorded (@cto 05c6a288).
+    const opened = JSON.parse(submitted.stdout()) as {
+      branch?: string
+      opened?: string
+      requested?: boolean
+      id?: string
+    }
+    id = opened.opened ?? (opened.requested === true ? opened.id : undefined)
     branch = opened.branch
   } catch {
     // silent-fallback-allow: non-JSON test output leaves id/branch absent; exit code and full stdout/stderr remain in report.
@@ -250,6 +261,32 @@ export async function queueRunOnce(repo: string): Promise<QueueRunResult> {
     stderr: run.stderr(),
     report: `queue run --once exited ${String(exitCode)}\n--- stdout ---\n${run.stdout()}\n--- stderr ---\n${run.stderr()}`,
   }
+}
+
+/**
+ * Leave the changes `submitSubjects` submits admitted but not yet checked, through one real round (@cto 05c6a288):
+ * a lead change heads a one-change train (build the repository with `train: 1`), so the round admits every pending
+ * request and checks and merges the lead alone. Intake admits pending requests in file-name order (`listQueueIntents`
+ * sorts), so the lead's branch is named to sort before every subject.
+ */
+export async function queuedBehindLead<T>(repo: string, submitSubjects: () => Promise<T>): Promise<T> {
+  await submitOneCommit(repo, "0-lead")
+  const subjects = await submitSubjects()
+  const run = await queueRunOnce(repo)
+  if (run.exitCode !== 0) throw new Error(`the lead's round did not pass\n${run.report}`)
+  return subjects
+}
+
+/**
+ * The settled local submit request a round recorded, read from the receipt path the round printed. Since local
+ * intake (468ffe134) a request the round refuses never becomes a change, so this file is the round's record of it.
+ */
+export async function settledRequest(run: QueueRunResult, id: string): Promise<Readonly<Record<string, unknown>>> {
+  const receipt = [...run.stderr.matchAll(/receipt (\S+\.json)/gu)]
+    .map((match) => match[1] ?? "")
+    .find((path) => path.endsWith(`/.settled/${id}.json`))
+  if (receipt === undefined) throw new Error(`the round printed no settled receipt for ${id}\n${run.report}`)
+  return JSON.parse(await readFile(receipt, "utf8")) as Readonly<Record<string, unknown>>
 }
 
 /**
@@ -378,6 +415,7 @@ function capture(cwd: string): { io: YrdCliIO; stdout(): string; stderr(): strin
     io: {
       localBranchProtections: null,
       cwd,
+      ...(boundaryService === undefined ? {} : { ownLocation: boundaryService }),
       color: false,
       stdout(text) {
         stdout += text
@@ -645,6 +683,10 @@ async function buildBoundaryRepository(planOf: (checkLog: string) => BoundaryPla
   await git(repo, "config", "user.name", "Yrd Boundary")
   await git(repo, "config", "user.email", "yrd@example.invalid")
   await git(repo, "remote", "add", "origin", origin)
+  // The fixture is its own service repository (f33d23932 service intake): it declares the suite's YRD_WORKDIR when one
+  // is set, so a caller override agrees with the declaration, else a state root under this fixture.
+  await git(repo, "config", "--local", "yrd.workdir", process.env.YRD_WORKDIR ?? join(root, "yrd-workdir"))
+  boundaryService = repo
   await installDeclaredYrdEntry(repo)
   await writeFile(join(repo, "README.md"), "main\n")
 
@@ -666,6 +708,8 @@ async function buildBoundaryRepository(planOf: (checkLog: string) => BoundaryPla
   await git(repo, "add", "README.md", ".yrd.yml", "bin/yrd", ...extra.map(([path]) => path))
   await git(repo, "commit", "-qm", "main")
   await git(repo, "push", "-q", "-u", "origin", "main")
+  // A repository that pushed into an empty bare remote records no origin/HEAD, and queue reads never ask the network.
+  await git(repo, "remote", "set-head", "origin", "main")
   await birthEventQueue(repo)
   return { repo, origin, checkLog, hookLog }
 }
