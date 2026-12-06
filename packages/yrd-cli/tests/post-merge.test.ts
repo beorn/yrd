@@ -14,6 +14,7 @@ import { afterEach, expect, it, vi } from "vitest"
 import {
   chargedBranches,
   createPostMerge,
+  heldIssueEvents,
   issueIdOfReference,
   readPostMergeIssueDiagnostics,
 } from "../src/post-merge.ts"
@@ -1826,13 +1827,16 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
  * @level l2
  * @consumer Yrd queue service recovering issue events after downtime
  */
-it.each(["absent", "applied", "refused", "active writer"] as const)(
+// hh 41249: the last mode gives one pass a 1 ms budget for receipt reads, so each pass asks one event and holds the
+// rest as "recovery budget spent"; later passes, none of them the startup pass, continue until every event is settled.
+it.each(["absent", "applied", "refused", "active writer", "applied, one read a pass"] as const)(
   "recovers original submitted and merged issue events from retired and reopened branches (%s)",
   async (mode) => {
+    const onePerPass = mode === "applied, one read a pass"
     const fixture = await eventQueue((calls) =>
       recoverableEvents(
         calls,
-        mode === "applied" ? "applied" : "absent",
+        mode === "applied" || onePerPass ? "applied" : "absent",
         mode === "refused" ? 'printf "fixture event provider refused\\n" >&2; exit 17' : undefined,
       ),
     )
@@ -1849,7 +1853,7 @@ it.each(["absent", "applied", "refused", "active writer"] as const)(
       json: true as const,
       projectRoot: repo,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
+      issueEventClock: onePerPass ? { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 } : NO_ATTEMPT_WINDOW,
     }
     const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
     const expected: Array<Pick<IssueEventLaunchInput, "kind" | "opId" | "issue"> & Partial<IssueEventLaunchInput>> = []
@@ -1898,7 +1902,8 @@ it.each(["absent", "applied", "refused", "active writer"] as const)(
     using active =
       mode === "active writer" ? tryAcquireFlock(join(workdir, "logs", "issue-events", `${first.opId}.lock`)) : null
     if (mode === "active writer" && active === null) throw new Error(`fixture could not hold ${first.opId}`)
-    const launches = mode === "applied" ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
+    const launches =
+      mode === "applied" || onePerPass ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
     const replay: IssueEventLaunchInput[] = []
     const stop = new AbortController()
     expect(
@@ -1915,9 +1920,10 @@ it.each(["absent", "applied", "refused", "active writer"] as const)(
               await vi.waitFor(
                 () => {
                   const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-                  expect(actions).toHaveLength(expected.length)
+                  const settled = onePerPass ? actions.filter(({ status }) => status === "fulfilled") : actions
+                  expect(settled).toHaveLength(expected.length)
                 },
-                { timeout: 15000 },
+                { timeout: onePerPass ? 45000 : 15000 },
               )
             } finally {
               stop.abort()
@@ -1938,7 +1944,26 @@ it.each(["absent", "applied", "refused", "active writer"] as const)(
     expect(replay).toHaveLength(launches.length)
     expect(replay).toEqual(expect.arrayContaining(launches.map((event) => expect.objectContaining(event))))
     const held = readPostMergeIssueDiagnostics(workdir)
-    if (mode === "active writer") {
+    if (onePerPass) {
+      const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+      // Every event was confirmed exactly once across the passes: a settled event is never asked again.
+      expect(
+        actions
+          .filter(({ status }) => status === "fulfilled")
+          .map(({ providerId }) => providerId)
+          .sort(),
+      ).toEqual(expected.map(({ opId }) => opId).sort())
+      // Six events, one read a pass: the passes held 5, 4, 3, 2 and 1 behind the budget.
+      const spent = actions.filter(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))
+      expect(spent).toHaveLength(15)
+      expect(heldIssueEvents(spent)?.causes).toEqual([
+        {
+          cause: "recovery budget spent; the next pass continues",
+          count: 15,
+          cure: expect.stringContaining("the next pass continues oldest first"),
+        },
+      ])
+    } else if (mode === "active writer") {
       expect(held).toEqual([
         expect.objectContaining({
           providerId: first.opId,
