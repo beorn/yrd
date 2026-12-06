@@ -210,6 +210,9 @@ export const LOG_KINDS = [
   // A notice delivered for an ending after a resubmission opened a new change above it (26989): the `opened`
   // clears the ending's notices, so its `notified` cannot be recorded. Names the delivery and the `opened` event.
   "notice-unrecorded",
+  // A merged notice the round queued instead of delivering (#41244): the journal key, the ending, the entry and the
+  // head. The detached drain journals its outcome; the merge step no longer waits for the entry.
+  "notice-queued",
   // The round's remote calls, counted from git's trace2 log when the round ends (25570 row 3): processes,
   // ssh_children (an upper bound on logins), remote_ms, unreadable lines and one field per remote verb. The
   // capture_* / beyond_refresh_* fields reconcile those raw totals by ownership (34390): owned children count

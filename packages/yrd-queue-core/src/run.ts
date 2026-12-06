@@ -76,6 +76,8 @@ export type QueueRunOptions = Readonly<{
   configBlob: string
   /** The queue workdir: its logs, its worktrees and its durable stores; on the root filesystem. */
   workdir: string
+  /** #41244: how a round-end sweep starts the detached notify drain; production leaves it absent. */
+  spawnDrain?: (input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }>) => void
   /**
    * The one generic temp root the round narrows every check child to (27721). Resolved ONCE by the command
    * entry from an ordinary supplied `TMPDIR`, and `<workdir>/tmp` when none was supplied; the queue core

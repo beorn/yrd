@@ -558,3 +558,25 @@ export { isLocal, localAbsent, localCollectionAnswer, localSourceState, localVal
 export type { Local, LocalSource, LocalSourceState } from "./local.ts"
 export { executionAnswer, executionOf, publishedChange, SCHEMA_VERSION } from "./read-model.ts"
 export type { Execution, PublishedChange } from "./read-model.ts"
+
+export {
+  notifyDrainDue,
+  notifyDrainLock,
+  notifyDrainLogPath,
+  notifyDrainRunning,
+  drainPendingNotifies,
+  recordNotifyReceipt,
+  sweepNotifyDrain,
+} from "./notify-drain.ts"
+export type { DrainLaunch, DrainLogRow, DrainSummary } from "./notify-drain.ts"
+export { selfInvocation } from "./self-invocation.ts"
+export {
+  appendPendingNotify,
+  notifiesAwaitingDrain,
+  notifyPendingBytes,
+  notifyPendingPath,
+  pendingNotifies,
+  pendingStates,
+  readPendingNotifies,
+} from "./notify-pending.ts"
+export type { PendingNotifyReceipt, PendingNotifyRow, PendingNotifyState } from "./notify-pending.ts"
