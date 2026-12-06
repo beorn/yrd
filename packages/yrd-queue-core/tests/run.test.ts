@@ -888,7 +888,7 @@ it("merged local retirement reports only changed component branches without owne
  * Backend retry tests cannot observe either round-owned store's journal wiring.
  * Uses the existing real-remote fixture and existing Gitomic fault boundary; no production test seam.
  */
-it.each([CHANGES, "refs/heads/main"])("journals one recovered remote read retry for %s", async (refs) => {
+it.each([CHANGES, "refs/"])("journals one recovered remote read retry for %s", async (refs) => {
   const w = await world()
   await createWorldEventQueue(w)
   const options = { ...(await w.options({ exit: 0 })), checks: [], notify: undefined }
@@ -928,7 +928,7 @@ it.each([CHANGES, "refs/heads/main"])("journals one recovered remote read retry 
  * @level l3 @consumer queue operator reading acquisition failure and the durable journal
  * Backend-only tests cannot prove that the round refrains from a third read.
  */
-it.each([CHANGES, "refs/heads/main"])("stops after two exhausted acquisition reads for %s", async (refs) => {
+it.each([CHANGES, "refs/"])("stops after two exhausted acquisition reads for %s", async (refs) => {
   const w = await world()
   await createWorldEventQueue(w)
   const options = { ...(await w.options({ exit: 0 })), checks: [], notify: undefined }
@@ -1813,7 +1813,8 @@ it.each([false, true])("leaves an unconfirmed change open with a ready batch pre
     [
       "#!/bin/sh",
       'case " $* " in',
-      '  *"ls-remote"*"refs/heads/*"*)',
+      // The round's one opening listing (queue-30s phase 0(g)) omits the branch; the exact probe below fails.
+      '  *"ls-remote"*"refs/*"*)',
       '    output=$(git "$@") || exit $?',
       '    printf "%s\\n" "$output" | sed "/refs\\/heads\\/task\\/unconfirmed$/d"',
       "    exit 0;;",
@@ -3601,6 +3602,45 @@ it("keeps a local post-append error loud after an event ending lands", async () 
   ).rejects.toThrow(/local post-append witness/u)
   expect((await readStatus(store, "main", "task/own-append")).status).toBe("failed")
 })
+
+/** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
+ * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
+ * three times at its start and once more per train member.
+ * @level l3 @consumer the queue operator reading where a round's minutes went
+ * No narrower test sees the round's own journal rows or how many listings one round asks for.
+ */
+it("times every remote call outside a step, and lists the remote once for the whole train", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const members = ["task/timed-0", "task/timed-1"]
+  for (const [index, branch] of members.entries()) await submitCommit(w, branch, `timed-${index}.txt`)
+
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: members })
+  const remote = logRecords(outcome).filter((row) => row.kind === "remote")
+  expect(remote.length).toBeGreaterThan(0)
+  for (const row of remote) {
+    expect(row).toMatchObject({ site: expect.any(String), start: expect.any(String), ms: expect.any(Number) })
+    expect(Number.isNaN(Date.parse(String(row.start)))).toBe(false)
+    expect(Number(row.ms)).toBeGreaterThanOrEqual(0)
+  }
+  const sites = remote.map((row) => row.site)
+  expect(sites.filter((site) => site === "roundListing")).toHaveLength(1)
+  // The listing answered each of these; a branch it did not hold would still be probed live.
+  for (const gone of ["lineAdvertise", "targetRead", "branchHeadsRepair", "branchPresence"]) {
+    expect(sites).not.toContain(gone)
+  }
+
+  const other = await world()
+  await createWorldEventQueue(other)
+  const failing = "task/timed-fails"
+  await submitCommit(other, failing, "one.txt")
+  const failed = await queueRun(await other.options({ exit: 1 }))
+  expect(failed).toMatchObject({ exitCode: 1, failed: [failing] })
+  expect(logRecords(failed).filter((row) => row.kind === "remote" && row.site === "notify.failed")).toEqual([
+    expect.objectContaining({ branch: failing, ms: expect.any(Number) }),
+  ])
+}, 60_000)
 
 /** @failure A local failure after the merged event was mistaken for a rival tip move. And (queue-30s phase 0(b)):
  *  the merged notice ran before the merge's own record, 50 to 70 s on the way to it; now the record comes first,

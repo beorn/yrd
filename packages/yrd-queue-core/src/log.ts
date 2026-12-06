@@ -213,6 +213,10 @@ export const LOG_KINDS = [
   // beyond_refresh_verdict `unproven`, and the raw beyond_refresh_ssh_children stays as observed. Readers match
   // kinds by equality, so this closing row breaks none of them.
   "remote-calls",
+  // One remote call the round made outside a timed step (queue-30s phase 0(d)): its calling site, `start`, `ms`,
+  // and `threw` when it ended by throwing. One row per call, written as it ends. Timed at Yrd's own call, so it
+  // holds on every transport; `remote-calls` above counts ssh children and reads 0 on an HTTPS remote.
+  "remote",
 ] as const
 
 export type LogKind = (typeof LOG_KINDS)[number]
@@ -619,8 +623,9 @@ function openGitOutput(stdout: string, stderr: string, onClosed: (path: string) 
             errors.push(error)
           }
         }
-        if (errors.length > 0)
+        if (errors.length > 0) {
           throw new AggregateError(errors, `could not remove unkept raw Git output ${stdout}, ${stderr}`)
+        }
       }
       return settled()
     },
