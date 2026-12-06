@@ -24,6 +24,7 @@ import { readEventChain, readRetainedEvent } from "./event-read.ts"
 import {
   appendChangeEvent,
   appendNumberedChangeEvent,
+  type RoundChains,
   changesRef,
   enumerateChangeSegments,
   expireQueueOverrides,
@@ -692,12 +693,12 @@ export async function eventQueueRun(
     if (runNumber !== undefined) {
       return {
         oid: await withRemoteSeamGap(site, () =>
-          appendChangeEvent(args[0], args[1], args[2], args[3], write, onPrepared),
+          appendChangeEvent(args[0], args[1], args[2], args[3], write, onPrepared, roundChains),
         ),
       }
     }
     const written = await withRemoteSeamGap(site, () =>
-      appendNumberedChangeEvent(args[0], args[1], args[2], args[3], write, runIdentity, onPrepared),
+      appendNumberedChangeEvent(args[0], args[1], args[2], args[3], write, runIdentity, onPrepared, roundChains),
     )
     recordRunNumber(written.number)
     return { oid: written.event, number: written.number }
@@ -840,6 +841,9 @@ export async function eventQueueRun(
   const listedAtOpen = await withRemoteSeamGap("roundListing", () => refsList("refs/"))
   // Set by the round's first append to a change chain: from then on the opening listing no longer describes them.
   let changeRefWrittenThisRound = false
+  // 41283 slice 2B: what this round holds of the chains it writes, so an append is one leased push (see RoundChains).
+  const roundHeld: { queueTip: string | undefined } = { queueTip: undefined }
+  const roundChains: RoundChains = { queueTip: () => roundHeld.queueTip, chains: new Map() }
   const listedUnder = (under: string): Map<string, string> =>
     new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
   const advertised = listedUnder(prefix)
@@ -1051,7 +1055,7 @@ export async function eventQueueRun(
         submitter?: string
         issue?: string
       }>[]
-    | undefined
+    | undefined = undefined
   const result = (
     exitCode: 0 | 1 | 2,
     merged: string[] = [],
@@ -1492,6 +1496,7 @@ export async function eventQueueRun(
   // written none of them; the fetch compares every selected tip with that listing and lists afresh on a difference.
   if (operational.overrides.entries.length > 0) operational = await withRemoteSeam("prePick", () => readOps())
   let queueState = operational.queue
+  roundHeld.queueTip = operational.queue.tip
   const { histories, invalid } = await withRemoteSeam("prePick", () =>
     listChangeHistories(store, queue, {
       branches: "all",

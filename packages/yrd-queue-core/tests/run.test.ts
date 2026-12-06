@@ -3608,6 +3608,30 @@ it("keeps a local post-append error loud after an event ending lands", async () 
   expect((await readStatus(store, "main", "task/own-append")).status).toBe("failed")
 })
 
+/** @failure 41283 slice 2B: a round held each change chain from its own last append and still read the queue ref
+ * and fetched the chain before every later append, three remote round trips for one leased push.
+ * @level l3 @consumer the queue operator's round time: state writes were 33 s of a 145 s round
+ * The events tests prove an append on a held chain is one push; only a round shows it hands its held chains over.
+ */
+it("fetches a change's chain for the round's first append and not again for the appends that follow it", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/held", "held.txt")
+  const hot = changesRef("main", "task/held")
+  let fetches = 0
+  using _backend = beforeGitomicPublish(
+    async () => {},
+    async (_repo, refs) => {
+      if (Array.isArray(refs) && refs[0] === hot) fetches++
+    },
+  )
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/held"] })
+  // One merged change: the first append's read, then the status reads around publication. Each later append of the
+  // round (checking, merging) fetched this chain once more before.
+  expect(fetches).toBe(4)
+})
+
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
  * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
  * three times at its start and once more per train member.

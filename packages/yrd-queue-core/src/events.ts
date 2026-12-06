@@ -2733,9 +2733,68 @@ export async function appendChangeEvent(
   selectedTip: string,
   write: ChangeWrite,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
+  held?: RoundChains,
 ): Promise<string> {
   assertChangeWriter(queue, write)
-  return (await appendDecision(store, queue, branch, selectedTip, write, onPrepared)).event
+  return (await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared)).event
+}
+
+/**
+ * What one round already holds of the chains it writes (41283 slice 2B): the queue tip it read, and each change chain
+ * as its own last append left it. An append whose selected tip is the held chain's last event stages on that
+ * reading and goes out as its one leased push, with no queue read and no chain fetch before it. The lease is the
+ * fence: a foreign event on the chain refuses the push, the held chain is dropped, and the refusal is the same
+ * `Conflict` a fresh reading gives. `Queue:` on these events names a tip of the queue chain and nothing reads it
+ * as the newest one; a `stuck` event, whose `Queue:` IS leased, always reads the queue afresh.
+ */
+export type RoundChains = Readonly<{
+  queueTip: () => Oid | undefined
+  chains: Map<string, HeldChain>
+}>
+type HeldChain = Readonly<{ ref: string; events: readonly Event[] }>
+
+async function appendHeld(
+  held: RoundChains | undefined,
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  write: ChangeWrite,
+  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  numbered?: RunIndexIdentity,
+): Promise<Readonly<{ event: string; number?: number }>> {
+  if (held === undefined) return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered)
+  const chain = held.chains.get(branch)
+  const queueTip = held.queueTip()
+  // The numbered append leases the run index beside the queue tip it read, and `stuck` leases the queue ref itself.
+  const kept =
+    chain !== undefined &&
+    queueTip !== undefined &&
+    chain.events.at(-1)?.id === selectedTip &&
+    numbered === undefined &&
+    write.type !== "stuck"
+      ? { ...chain, queueTip }
+      : undefined
+  try {
+    const written = await appendDecision(
+      store,
+      queue,
+      branch,
+      selectedTip,
+      write,
+      onPrepared,
+      numbered,
+      undefined,
+      kept,
+    )
+    held.chains.set(branch, written.chain)
+    return written
+  } catch (error) {
+    held.chains.delete(branch)
+    // The lease refused a held reading: say it as the fresh reading does, naming the ref and the tip it moved to.
+    if (kept !== undefined && error instanceof Conflict) await readSelectedHistory(store, queue, branch, selectedTip)
+    throw error
+  }
 }
 
 function assertChangeWriter(queue: string, write: ChangeWrite): void {
@@ -2758,9 +2817,10 @@ export async function appendNumberedChangeEvent(
   write: ChangeWrite,
   identity: RunIndexIdentity,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
+  held?: RoundChains,
 ): Promise<Readonly<{ event: string; number: number }>> {
   assertChangeWriter(queue, write)
-  const result = await appendDecision(store, queue, branch, selectedTip, write, onPrepared, identity)
+  const result = await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared, identity)
   if (result.number === undefined) throw new Error(`${runIndexRef(queue)}: numbered publication returned no run number`)
   return { event: result.event, number: result.number }
 }
@@ -3044,10 +3104,11 @@ async function appendDecision(
   onPrepared?: (oid: Oid, runNumber?: number) => void,
   numbered?: RunIndexIdentity,
   retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
-): Promise<Readonly<{ event: string; number?: number }>> {
+  kept?: HeldChain & Readonly<{ queueTip: Oid }>,
+): Promise<Readonly<{ event: string; number?: number; chain: HeldChain }>> {
   const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
-  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
+  const queueTip = kept?.queueTip ?? (await readEventQueue(indexRead?.store ?? store, queue)).tip
+  const { ref, events: history } = kept ?? (await readSelectedHistory(store, queue, branch, selectedTip))
   const planned = decide(history, changeWriteInput(queueTip, write))
   if (planned.length !== 1) {
     throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${planned.length} events`)
@@ -3095,7 +3156,7 @@ async function appendDecision(
       }
       throw error
     }
-    return { event: staged.head, number: index.number }
+    return { event: staged.head, number: index.number, chain: { ref, events: [...history, ...staged.events] } }
   }
   // A transport error can arrive after the atomic push landed. The merge
   // publisher needs the exact event OID before that call so its remote read can
@@ -3112,7 +3173,7 @@ async function appendDecision(
         })()
   const written = result.events.findLast((event) => event.type === write.type)?.id
   if (written === undefined) throw new Error(`${ref} in ${store.repo}: ${write.type} event was not written`)
-  return { event: written }
+  return { event: written, chain: { ref, events: [...history, ...result.events] } }
 }
 
 /** End a branch and publish its disposition atomically: remote deletion, or the event that keeps a local tip. */
