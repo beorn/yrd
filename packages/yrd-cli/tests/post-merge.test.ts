@@ -2262,6 +2262,25 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
         diagnostic: expect.stringContaining("receipt is not declared"),
       }),
     )
+    // hh 41164: the held events are counted by cause on ONE line, and the health document carries the count.
+    const said = reports.join("")
+    const heldLines = said.split("\n").filter((line) => line.includes("issue-event recovery:"))
+    expect(heldLines, said).toHaveLength(1)
+    expect(heldLines[0]).toMatch(
+      /issue-event recovery: \d+ event\(s\) held, neither confirmed nor replayed: \d+ because the issues provider declares no receipt verb \(cure: hh 41167: /u,
+    )
+    expect(said).not.toMatch(/not recorded: [^\n]*receipt is not declared/u)
+    const health = JSON.parse(readFileSync(join(workdir, "service-health.json"), "utf8")) as {
+      state: string
+      facts: { heldIssueEvents?: { count: number; causes: Array<{ cause: string; count: number; cure?: string }> } }
+    }
+    expect(health.facts.heldIssueEvents?.count, JSON.stringify(health)).toBeGreaterThan(0)
+    expect(health.facts.heldIssueEvents?.causes).toEqual([
+      expect.objectContaining({
+        cause: "the issues provider declares no receipt verb",
+        cure: expect.stringContaining("41167"),
+      }),
+    ])
     const remaining = diagnosticsAfterRestart.filter((diagnostic) => !receiptsHeld.includes(diagnostic))
     if (ending === "orphaned") {
       expect(remaining.map(({ branch, mergedEvent }) => [branch, mergedEvent])).toEqual([

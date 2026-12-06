@@ -10,11 +10,13 @@ import {
   QUEUE_HEALTH_SCHEMA,
   queueHealthExitCode,
   DEFAULT_STALL_AFTER_MS,
+  HELD_ISSUE_EVENTS_CODE,
   lineStall,
   roundHealthDocument,
   STALLED_LINE_CODE,
   STUCK_RECORD_CODE,
   unreadableHealthDocument,
+  withHeldIssueEvents,
   withLineFlow,
 } from "../src/service-health.ts"
 import type { PauseRecord } from "../src/pause.ts"
@@ -107,6 +109,41 @@ describe("the health document", () => {
     })
     expect(doc.facts?.stuckRounds).toBeUndefined()
     expect(queueHealthExitCode(doc.state)).toBe(2)
+  })
+
+  // hh 41164: startup recovery held 214 issue events in a day on one queue and health said nothing.
+  test("held issue events are a fact; the line stays healthy while every cause names its cure", () => {
+    const held = {
+      count: 3,
+      at: NOW.toISOString(),
+      causes: [{ cause: "the issues provider declares no receipt verb", count: 3, cure: "hh 41167" }],
+    }
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), held)
+    expect(doc.state).toBe("healthy")
+    expect(doc.error).toBeUndefined()
+    expect(doc.facts?.heldIssueEvents).toEqual(held)
+    const none = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined)
+    expect(none.facts?.heldIssueEvents).toBeUndefined()
+  })
+
+  test("a held cause with no named cure pages, and never hides a line fault", () => {
+    const held = {
+      count: 5,
+      at: NOW.toISOString(),
+      causes: [
+        { cause: "the issues provider declares no receipt verb", count: 3, cure: "hh 41167" },
+        { cause: "provider answered nonsense", count: 2 },
+      ],
+    }
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), held)
+    expect(doc.state).toBe("unhealthy")
+    expect(doc.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
+    expect(doc.error?.cause).toContain("2 held because provider answered nonsense")
+    expect(doc.error?.cause).not.toContain("receipt verb")
+    expect(queueHealthExitCode(doc.state)).toBe(2)
+    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), held)
+    expect(stuck.error?.code).toBe("queue-round-stuck")
+    expect(stuck.facts?.heldIssueEvents).toEqual(held)
   })
 
   test("a remote read failure remains visible beneath an existing stuck record", () => {

@@ -478,6 +478,48 @@ export function withLineFlow(
   )
 }
 
+/**
+ * Issue events that startup recovery could neither confirm nor replay, grouped by why (hh 41164). Each cause names
+ * the cure in flight for it; a cause with none is an unowned gap.
+ */
+export type HeldIssueEvents = Readonly<{
+  count: number
+  /** When the startup recovery that counted them ended. */
+  at: string
+  causes: readonly Readonly<{ cause: string; count: number; cure?: string }>[]
+}>
+
+export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
+
+/**
+ * The held events as a fact every reader of the health document sees. The line stays healthy while every cause
+ * names its cure; a cause with no cure pages, unless a line fault already does.
+ */
+export function withHeldIssueEvents(
+  document: QueueHealthDocument,
+  held: HeldIssueEvents | undefined,
+): QueueHealthDocument {
+  if (held === undefined || held.count === 0) return document
+  const facts = { ...document.facts, heldIssueEvents: held }
+  const unowned = held.causes.filter((row) => row.cure === undefined)
+  if (unowned.length === 0 || document.error !== undefined) return { ...document, facts }
+  const named = unowned.map((row) => `${String(row.count)} held because ${row.cause}`).join("; ")
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: HELD_ISSUE_EVENTS_CODE,
+      cause: `startup recovery holds issue events for a cause with no named cure: ${named}`,
+      resolution: [
+        "Read facts.heldIssueEvents and the newest post-merge record for the held events and their diagnostics.",
+        "Cure the cause, or file its cure and name it in Yrd's table of held causes.",
+        "The line keeps landing; this page clears at the next startup that holds none for an unowned cause.",
+      ],
+    },
+  }
+}
+
 /** One more condition on the existing line-health rail, without claiming an unknown waiting count. */
 function withRoundReadFailure(
   document: QueueHealthDocument,

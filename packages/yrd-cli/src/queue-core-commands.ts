@@ -224,6 +224,7 @@ import {
   ROUND_LOCK,
   relaunchStalledHealthDocument,
   roundHealthDocument,
+  withHeldIssueEvents,
   withLineFlow,
   type FlowReading,
   type LineFlow,
@@ -262,6 +263,7 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
+  type HeldIssueEvents,
   type QueueHealthDocument,
   type ServiceExitFact,
   type ServiceIntentFact,
@@ -1822,9 +1824,14 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void housekeepingJournal
+  /** What this process's startup recovery holds; every line health document it writes states it (hh 41164). */
+  let heldIssueEvents: HeldIssueEvents | undefined
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
+          held: (held) => {
+            heldIssueEvents = held
+          },
           workdir,
           cwd: repo,
           env,
@@ -2095,7 +2102,9 @@ export async function coreQueueCommand(
       const intent = readQueueIntent(staged)
       if (intent?.intent !== "retire" || intent.queue !== queue) continue
       if (!unstageQueueIntent(staged, retireIntentFile(workdir, intent.queue, intent.branch))) {
-        throw new Error(`retire request ${staged} could not be restored: a standing request occupies its slot; inspect both`)
+        throw new Error(
+          `retire request ${staged} could not be restored: a standing request occupies its slot; inspect both`,
+        )
       }
     }
     for (const file of listRetireIntents(workdir)) {
@@ -2113,7 +2122,9 @@ export async function coreQueueCommand(
         }
         if (remoteHead !== intent.head) {
           settleQueueIntent(staged, { kind: "moved", intentHead: intent.head, remoteHead, requester, at: at() })
-          io.stderr(`yrd: retire request ${file}: ${intent.branch} is at ${remoteHead}, not the requested ${intent.head}; nothing removed\n`)
+          io.stderr(
+            `yrd: retire request ${file}: ${intent.branch} is at ${remoteHead}, not the requested ${intent.head}; nothing removed\n`,
+          )
           continue
         }
         let said = ""
@@ -4378,7 +4389,10 @@ export async function coreQueueCommand(
        * document is read every time anyone asks how this service is.
        */
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
-        const base = roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck)
+        const base = withHeldIssueEvents(
+          roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
+          heldIssueEvents,
+        )
         return {
           ...base,
           facts: {

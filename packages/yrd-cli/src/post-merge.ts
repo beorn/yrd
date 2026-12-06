@@ -24,6 +24,7 @@ import {
   type AppliedIssueEffect,
   type EventQueue,
   type GitRunner,
+  type HeldIssueEvents,
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
@@ -1146,6 +1147,63 @@ export function mergedEventSource(url: string, mergeSha: string): string {
  * named after the id, one ref segment with no colon, so the ruled `yrd:<kind>:<sha>` (@cto 721b42d7 condition 2) is
  * spelled with dashes; #31194 acceptance row 4 holds the test that proves this id against km's rule.
  */
+/**
+ * Why startup recovery holds an event, and the cure in flight for it (hh 41164, @cto 64e0fb67). A cause that is
+ * not in this table has no named cure, and the queue's health says so.
+ */
+const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: string }>> = [
+  {
+    match: /yrd-issues-verb-unsupported: receipt\b/u,
+    cause: "the issues provider declares no receipt verb",
+    cure: "hh 41167: km answers the receipt envelope and issues.yml declares receipt",
+  },
+  {
+    match: /retained openings describe different requests for this original operation key/u,
+    cause: "one head was submitted twice for a different issue or by a different author",
+    cure: "hh 41168: the submitted key cannot tell the two requests apart; withdraw one and submit a new head",
+  },
+]
+
+/** Group the recovery actions that were held, by cause. Undefined when recovery held nothing. */
+export function heldIssueEvents(
+  actions: readonly Record<string, unknown>[],
+  now: Date = new Date(),
+): HeldIssueEvents | undefined {
+  const rows = new Map<string, { cause: string; count: number; cure?: string }>()
+  let count = 0
+  for (const action of actions) {
+    if (action.recovery !== true || (action.status !== "unavailable" && action.status !== "failed")) continue
+    count++
+    const diagnostic = typeof action.diagnostic === "string" ? action.diagnostic : ""
+    const known = HELD_CAUSES.find((row) => row.match.test(diagnostic))
+    // An unknown cause keeps its own words, without the one event's key, shas and evidence path.
+    const cause =
+      known?.cause ??
+      (diagnostic
+        .replace(typeof action.providerId === "string" && action.providerId !== "" ? `${action.providerId}: ` : "", "")
+        .replace(/; (?:evidence|no local writer lock at) .*$/u, "")
+        .replace(/\b[0-9a-f]{40}\b/gu, "<commit>")
+        .slice(0, 200) ||
+        "no diagnostic was recorded")
+    const row = rows.get(cause) ?? { cause, count: 0, ...(known === undefined ? {} : { cure: known.cure }) }
+    row.count++
+    rows.set(cause, row)
+  }
+  if (count === 0) return undefined
+  return { count, at: now.toISOString(), causes: [...rows.values()].sort((a, b) => b.count - a.count) }
+}
+
+/** One line for the service log in place of every held event's own diagnostic. */
+export function heldIssueEventsLine(held: HeldIssueEvents): string {
+  const causes = held.causes
+    .map(
+      (row) =>
+        `${String(row.count)} because ${row.cause} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})`,
+    )
+    .join("; ")
+  return `issue-event recovery: ${String(held.count)} event(s) held, neither confirmed nor replayed: ${causes}; each one's diagnostic is in this startup's post-merge record`
+}
+
 export function mergedEventOperationId(mergeSha: string): string {
   return issueEventOperationId("merged", mergeSha)
 }
@@ -1209,7 +1267,8 @@ async function recordMergedEvents(
     outcomes.push({ verb: "event", ...outcome })
     const at =
       outcome.mergeSha === "" ? String(outcome.branch) : `${String(outcome.branch)}@${String(outcome.mergeSha)}`
-    if (why !== undefined) unrecorded.push(`${at} (${why})`)
+    // A held recovery is counted by cause below; its own diagnostic stays in the post-merge record (41164).
+    if (why !== undefined && outcome.recovery !== true) unrecorded.push(`${at} (${why})`)
   }
   // A branch-level outcome keeps its own id, so the close path's branch rows (providerId "") never clear it.
   const branchLevel = { mergedEvent: "", mergeSha: "", providerId: "yrd-merged", status: "unavailable" } as const
@@ -1407,11 +1466,19 @@ async function recordMergedEvents(
   if (unrecorded.length > 0) {
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
+  const held = heldIssueEvents(outcomes)
+  if (held !== undefined) input.report(heldIssueEventsLine(held))
   return outcomes
 }
 
-/** A legacy per-head key cannot distinguish two retained openings carrying different requests. */
-function conflictingSubmittedHeads(
+/**
+ * The per-head key cannot distinguish two retained openings of one head that carry different requests.
+ *
+ * A request is the head, its branch, Issue, By and provenance. Base is where the target stood at that submit: a
+ * fact about the moment, recorded on the opening and never compared, so a head submitted again after the target
+ * moved is the same request (hh 41168, @cto 036481e5).
+ */
+export function conflictingSubmittedHeads(
   retained: ReadonlyMap<string, ReturnType<typeof enumerateChangeSegments>>,
 ): Set<string> {
   const signatures = new Map<string, string>()
@@ -1423,7 +1490,7 @@ function conflictingSubmittedHeads(
       const head = trailer(opening, "Commit") ?? segment.head
       const signature = JSON.stringify([
         branch,
-        ...["Issue", "Base", "By", "Submitter-Provenance"].map((field) => trailer(opening, field)),
+        ...["Issue", "By", "Submitter-Provenance"].map((field) => trailer(opening, field)),
       ])
       const previous = signatures.get(head)
       if (previous === undefined) signatures.set(head, signature)
@@ -1517,6 +1584,8 @@ export function createPostMerge<C extends Context>(
      * recorder so a unit test proves the launch without spawning one.
      */
     launchEvent?: IssueEventLauncher
+    /** Told what the startup recovery holds, undefined when it holds nothing, once that pass has read its events. */
+    held?: (held: HeldIssueEvents | undefined) => void
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
   }>,
@@ -1757,6 +1826,7 @@ export function createPostMerge<C extends Context>(
       const events = await mergedEvents(context, bases)
       issueActions = events.actions
       eventsFailed = events.failed
+      if (context.startupEvents !== undefined) options.held?.(heldIssueEvents(events.actions))
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
         events.failed &&
