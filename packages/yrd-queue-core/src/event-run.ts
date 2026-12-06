@@ -715,6 +715,7 @@ export async function eventQueueRun(
   // staged event, so the retry neither fails the lease nor appends a second event.
   // Exhaustion is a HOLD, mapped once in the change loop's catch, never exit 2.
   const appendOwnedChange = async (site: string, ...args: Parameters<typeof appendChangeEvent>): Promise<string> => {
+    changeRefWrittenThisRound = true
     const [, evQueue, evBranch, evMarker] = args
     const ref = changesRef(evQueue, evBranch)
     let staged: StagedEvent
@@ -837,6 +838,8 @@ export async function eventQueueRun(
   // answers are slices of this one advertisement. Every read that guards a write, confirms a deletion or follows
   // a lost lease stays live below; only inventory reads take the listing.
   const listedAtOpen = await withRemoteSeamGap("roundListing", () => refsList("refs/"))
+  // Set by the round's first append to a change chain: from then on the opening listing no longer describes them.
+  let changeRefWrittenThisRound = false
   const listedUnder = (under: string): Map<string, string> =>
     new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
   const advertised = listedUnder(prefix)
@@ -1448,10 +1451,20 @@ export async function eventQueueRun(
       }
     }
   }
-  operational = await withRemoteSeam("prePick", () => readOps())
+  // The pre-pick read was four to five remote calls, 22 s of the first measured round (queue-30s phase 0(g) slice 2,
+  // @cto 279ce54c): the operational state read again, the queue format and the queue read once more with the answer
+  // thrown away, a second listing of every ref, then the one fetch of the change chains. Only that fetch is left.
+  // The operational state is read again only when the override clock ran, which is the one thing between the two
+  // reads that writes the queue. The chains are selected from the round's opening listing while this round has
+  // written none of them; the fetch compares every selected tip with that listing and lists afresh on a difference.
+  if (operational.overrides.entries.length > 0) operational = await withRemoteSeam("prePick", () => readOps())
   let queueState = operational.queue
   const { histories, invalid } = await withRemoteSeam("prePick", () =>
-    listChangeHistories(store, queue, { branches: "all" }),
+    listChangeHistories(store, queue, {
+      branches: "all",
+      knownQueue: operational.queue,
+      ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
+    }),
   )
   // 27198: ONE queue-level `notify-floors` snapshot per run, before any ending
   // delivery. The first snapshot is a migration: it mints every declared name at
@@ -2197,7 +2210,11 @@ export async function eventQueueRun(
       if (decision.kind === "apply" && waiting !== undefined) {
         // A change already merging (left in the line by the orphan check) keeps its place ahead of the mark.
         const merging = remaining.filter((change) => change.status === "merging" && change !== waiting)
-        markedFirst = [...merging, waiting, ...remaining.filter((change) => change !== waiting && !merging.includes(change))]
+        markedFirst = [
+          ...merging,
+          waiting,
+          ...remaining.filter((change) => change !== waiting && !merging.includes(change)),
+        ]
         log.write({ kind: "observation", subject: "fixes-main-first", ...said })
       } else if (decision.kind === "wait") {
         log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
@@ -2218,22 +2235,30 @@ export async function eventQueueRun(
           })
           settled = null
         }
-        if (typeof settled === "string") log.write({
-          kind: "observation",
-          subject: "fixes-main-settled",
-          ...said,
-          outcome: decision.outcome,
-          detail: decision.detail,
-          file: settled,
-        })
-        else if (settled === undefined) {
-          log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled or replaced the mark first" })
+        if (typeof settled === "string") {
+          log.write({
+            kind: "observation",
+            subject: "fixes-main-settled",
+            ...said,
+            outcome: decision.outcome,
+            detail: decision.detail,
+            file: settled,
+          })
+        } else if (settled === undefined) {
+          log.write({
+            kind: "observation",
+            subject: "fixes-main-unsettled",
+            ...said,
+            detail: "another hand settled or replaced the mark first",
+          })
         }
       }
     }
   }
   const line =
-    standing === undefined ? markedFirst : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
+    standing === undefined
+      ? markedFirst
+      : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,
