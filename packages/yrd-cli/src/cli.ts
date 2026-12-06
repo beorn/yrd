@@ -52,6 +52,7 @@ import {
   RUN_INDEX_CODES,
   submittedPublicationPath,
   unreadableQueueHealthDocument,
+  wakeQueue,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
 } from "@yrd/queue-core"
@@ -866,6 +867,16 @@ function buildProgram(
     }
     const { file } = writeQueueIntent(location.workdir, intent)
     const id = basename(file, ".json")
+    // The running queue starts its next round now, not at its next interval (queue-30s phase 0(a)). The request is
+    // already recorded, so a wake that fails costs one interval: said, never thrown and never silent.
+    try {
+      wakeQueue(location.workdir)
+    } catch (cause) {
+      io.stderr(
+        `yrd: submit ${requestedBranch} is requested (${id}) but the queue at ${location.workdir} could not be woken: ` +
+          `${cause instanceof Error ? cause.message : String(cause)}; its next interval round picks the request up\n`,
+      )
+    }
     io.stdout(
       options.json === true
         ? `${JSON.stringify({ ...intent, requested: true, id, file })}\n`

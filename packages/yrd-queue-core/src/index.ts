@@ -338,6 +338,9 @@ export {
   type RetireRequestReading,
   withdrawRequestLine,
   type WithdrawRequestReading,
+  QUEUE_WAKE_FILENAME,
+  queueWakeMark,
+  wakeQueue,
 } from "./withdraw-intents.ts"
 export type {
   QueueIntent,
