@@ -9,9 +9,9 @@
  *           cures, which name withdraw first · the /yrd skill, which keeps
  *           `yrd queue withdraw` working
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { submit } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
@@ -30,9 +30,15 @@ type Ran = Readonly<{ exitCode: YrdCliExitCode; stdout: string; stderr: string; 
 
 /** The CLI as the shell runs it: argv in, exit code and both streams out. */
 async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
+  return yrdServedBy(undefined, cwd, ...args)
+}
+
+/** The same CLI, shipped from `ownLocation`: the repository whose `yrd.workdir` is the installed service's. */
+async function yrdServedBy(ownLocation: string | undefined, cwd: string, ...args: string[]): Promise<Ran> {
   let stdout = ""
   let stderr = ""
   const io: YrdCliIO = {
+    ...(ownLocation === undefined ? {} : { ownLocation }),
     localBranchProtections: null,
     color: false,
     cwd,
@@ -158,5 +164,61 @@ describe("`yrd withdraw` is `yrd queue withdraw`", () => {
     expect(help.exitCode, help.report).toBe(0)
     const aliases = help.stdout.slice(help.stdout.indexOf("Aliases:"), help.stdout.indexOf("Examples:"))
     expect(aliases).toMatch(/yrd withdraw\s+yrd queue withdraw/u)
+  })
+})
+
+/**
+ * hh 41034 (@cto b9d987b0): a withdraw addressed to the installed service's own queue is a request the queue round
+ * runs under its own credential, as a local submit is, so a seat with no GitHub credential can end a change. A
+ * caller-selected root keeps the direct withdraw every test above exercises.
+ */
+describe("`yrd withdraw` on a queue the installed service runs", () => {
+  /** A service repository declaring the same state root the work clone reads. */
+  async function servedQueue(...branches: readonly string[]) {
+    const work = await queueWithChanges(...branches)
+    // The root this queue resolves to, as birthEventQueue declares it.
+    const declared = process.env.YRD_WORKDIR ?? join(dirname(work), "queue")
+    // A real clone records origin/HEAD; this one was cut from an empty remote, so name it as clone would have.
+    await gitIn(work)(["remote", "set-head", "origin", "main"])
+    const service = join(dirname(work), "service")
+    mkdirSync(service)
+    const git = gitIn(service)
+    await git(["init", "--quiet", "--initial-branch=main"])
+    await git(["config", "--local", "yrd.workdir", declared])
+    return { work, service }
+  }
+
+  it("files a request and says so, with the remote unreachable", async () => {
+    const { work, service } = await servedQueue("task/one", "task/two")
+    renameSync(join(dirname(work), "remote.git"), join(dirname(work), "remote.git.gone"))
+
+    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10", "--json", "--reason", "superseded")
+    expect(filed.exitCode, filed.report).toBe(0)
+    const reply = JSON.parse(filed.stdout) as { state: string; id: string; file: string; branch: string; requester: string; reason: string; show: string }
+    expect(reply).toMatchObject({ state: "requested", branch: "task/one", requester: "@dev/10", reason: "superseded", show: "yrd show task/one" })
+    expect(JSON.parse(readFileSync(reply.file, "utf8"))).toMatchObject({ intent: "withdraw", branch: "task/one", requester: "@dev/10" })
+    expect(reply.file).toContain(`withdraw-requests/${reply.id}.json`)
+
+    const said = await yrdServedBy(service, work, "withdraw", "task/two", "--submitter", "@dev/10")
+    expect(said.exitCode, said.report).toBe(0)
+    expect(said.stdout, said.report).toMatch(/^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd show task\/two\n$/u)
+  })
+
+  it("refuses by name when the service's intake cannot be written, and withdraws nothing", async () => {
+    const { work, service } = await servedQueue("task/one", "task/two")
+    const first = await yrdServedBy(service, work, "withdraw", "task/two", "--submitter", "@dev/10", "--json")
+    expect(first.exitCode, first.report).toBe(0)
+    const intake = dirname((JSON.parse(first.stdout) as { file: string }).file)
+    chmodSync(intake, 0o500)
+    try {
+      const refused = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10")
+      expect(refused.exitCode, refused.report).not.toBe(0)
+      expect(refused.stderr, refused.report).toContain(`the queue service's intake`)
+      expect(refused.stderr, refused.report).toContain("nothing was withdrawn and no direct withdraw was tried")
+    } finally {
+      chmodSync(intake, 0o700)
+    }
+    expect(existsSync(join(intake, "task%2Fone.json"))).toBe(false)
+    expect(await stateOf(work, "task/one")).not.toBe("cancelled")
   })
 })

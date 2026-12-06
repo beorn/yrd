@@ -74,6 +74,7 @@ import {
 } from "./log-retention.ts"
 import {
   hostWorkdirHere,
+  installedServiceRoot,
   originHead,
   resolveDeclaredQueueLocations,
   resolveQueueLocation as resolveQueueLocationWithReport,
@@ -83,7 +84,7 @@ import {
   type WorkdirResolution,
 } from "./queue-location.ts"
 import { retireRetiredRoot } from "./retire-root.ts"
-import { formatQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
+import { formatQueueAddress, parseQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
 import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
@@ -290,7 +291,9 @@ function buildProgram(
     "reports whether Yrd removed the remote branch. After withdrawal, resubmitting the branch re-opens it. " +
     "Withdrawing the change a stuck stop names lifts that stop, and the line behind it runs again. The " +
     "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
-    "content sticks on the same ground."
+    "content sticks on the same ground. On a queue the installed Yrd service runs, withdraw files a request " +
+    "instead (as a local submit does) and says 'withdraw requested locally': the queue's next round ends the change " +
+    "under its own credential, so the caller needs none; `yrd show <branch>` reads the outcome."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -531,6 +534,52 @@ function buildProgram(
     // resolved from it; the drop is aimed at the store itself (30094).
     const retainedStore =
       options.queue === undefined && command === "drop" ? retainedComponentStoreHere(cwd()) : undefined
+    // hh 41034 (@cto b9d987b0): a withdraw addressed to the installed service's own queue is a REQUEST, as a local
+    // submit is: the queue round ends the change under its own credential, so a seat needs none. A queue under a
+    // caller-selected root (no service there) is withdrawn directly, as before. An unwritable intake refuses by name;
+    // it never falls back to the direct path, which would need the GitHub credential this removes.
+    // Resolved offline (no clone, no remote read): a seat without a GitHub credential reaches its answer.
+    if (subject.command === "withdraw" && subject.retire === undefined && retainedStore === undefined) {
+      const service = await installedServiceRoot(env, io.ownLocation)
+      // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
+      // service's, so the request rule does not apply; the direct path resolves it and names its own failure.
+      const location =
+        service === undefined
+          ? undefined
+          : await resolveQueueWorkdir(cwd(), options.queue, env, io.ownLocation).catch(() => undefined)
+      if (service !== undefined && location !== undefined && location.workdir === queueRoot(service, location.address)) {
+        if (typeof process.getuid !== "function") throw new Error("withdraw request cannot read the caller's uid on this platform")
+        const queue = location.address.queue
+        if (queue === undefined) throw new Error(`withdraw ${subject.branch}: the queue has no target branch; pass --queue`)
+        const intent = {
+          intent: "withdraw" as const,
+          queue,
+          branch: subject.branch,
+          requester: resolveSubmitter(options.submitter, env),
+          uid: process.getuid(),
+          at: new Date().toISOString(),
+          ...(options.reason === undefined ? {} : { reason: options.reason }),
+        }
+        let filed: ReturnType<typeof writeQueueIntent>
+        try {
+          filed = writeQueueIntent(location.workdir, intent)
+        } catch (cause) {
+          throw new Error(
+            `withdraw ${subject.branch}: the queue service's intake ${location.workdir} refused the request: ${cause instanceof Error ? cause.message : String(cause)}; nothing was withdrawn and no direct withdraw was tried`,
+            { cause },
+          )
+        }
+        const id = basename(filed.file, ".json")
+        const show = `yrd show ${subject.branch}`
+        io.stdout(
+          options.json === true
+            ? `${JSON.stringify({ ...intent, state: "requested", id, file: filed.file, alreadyStood: filed.alreadyStood, show })}\n`
+            : `withdraw requested locally (request ${id}); not withdrawn yet: the queue's next round ends it. See: ${show}\n`,
+        )
+        setExit(0)
+        return
+      }
+    }
     const location = retainedStore === undefined ? await resolveQueueLocation(cwd(), options.queue, env) : undefined
     const selection = location?.selection ?? (await resolveGitSelection(cwd(), { env }))
     if (retainedStore !== undefined) {
