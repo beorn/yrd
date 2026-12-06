@@ -34,6 +34,7 @@ describe("the journal record-kind vocabulary", () => {
       "descent",
       "discarded",
       "step",
+      "setup-reused",
       "skipped",
       "override",
       "branch-deleted",

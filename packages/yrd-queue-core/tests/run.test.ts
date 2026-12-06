@@ -2303,7 +2303,12 @@ it("runs submit and merge checks with setup before each phase and retains both v
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/two-phases"] })
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
-  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(3)
+  // Submit, then notify; the merge phase reuses the submit phase's setup in the same pooled tree, because
+  // the composed merge moves no install input past it (queue-30s phase 0(c)), and says so in its own row.
+  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(2)
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ kind: "setup-reused", branch: "task/two-phases", phase: "merge" }),
+  )
   expect(checkLines.find((line) => /^setup cwd=.*\/notify repo=/u.test(line))).toMatch(/ queue=1$/u)
   expect(checkLines).toEqual(
     expect.arrayContaining([
@@ -7003,7 +7008,12 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
       notify: undefined,
     })
     expect(outcome.merged).toEqual(["task/manifest"])
-    expect(setupPhases(outcome)).toEqual(["submit", "merge"])
+    // Setup runs at submit, where the manifest first moves; the merge phase reuses that pass, since nothing
+    // setup reads moved after it (queue-30s phase 0(c)), and its own row says so.
+    expect(setupPhases(outcome)).toEqual(["submit"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "setup-reused", branch: "task/manifest", phase: "merge" }),
+    )
   })
 
   it("prepares the combined merge tree when an earlier batch member moves install inputs", async () => {
