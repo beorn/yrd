@@ -171,7 +171,21 @@ export type QueueRunOutcome = Readonly<{
   line?: RoundLine
   /** Present and true when this round ran with --no-check. */
   noCheck?: boolean
+  /**
+   * hh #41283 phase 0(k): the changes this round itself merged, in order, without the ones it only observed already
+   * on the target (`merged` holds both). Absent on a round that ended before it read the line.
+   */
+  roundMerged?: readonly string[]
+  /**
+   * hh #41283 phase 0(k): the queued changes this round read and left waiting (not merged, failed or stuck by it),
+   * so the after-lock conflict notice reads no change chain again. Absent on a round scoped to one change
+   * (`yrd merge`), which reads only its own, and on a round that ended before it read the line.
+   */
+  waiting?: readonly WaitingChange[]
 }>
+
+/** One change a round left waiting, as the conflict notice needs it (hh #41283 phase 0(k)). */
+export type WaitingChange = Readonly<{ branch: string; head: string; submitter?: string; issue?: string }>
 
 /** True when every declared check is off (--no-check, or all checks declared run "true") (25716 row 5). When no checks are declared, returns false so any declared setup can still run. */
 export function allDeclaredChecksOff(options: QueueRunOptions): boolean {

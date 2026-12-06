@@ -1037,6 +1037,18 @@ export async function eventQueueRun(
       log.write({ kind: "change", branch, head: change.commit, decision: want, reason })
     }
   }
+  // hh #41283 phase 0(k): what this round merged itself, and the line it read, for the outcome's `roundMerged` and
+  // `waiting`. The line is set once it is read; a round that ends before that carries neither.
+  const roundMerges: string[] = []
+  let roundRead:
+    | readonly Readonly<{
+        branch: string
+        status: string
+        commit?: string
+        submitter?: string
+        issue?: string
+      }>[]
+    | undefined
   const result = (
     exitCode: 0 | 1 | 2,
     merged: string[] = [],
@@ -1059,6 +1071,26 @@ export async function eventQueueRun(
     deferred: [...new Set([...deferredChanges, ...deferred])],
     directMerges,
     ...(read.line === undefined ? {} : { line: read.line }),
+    ...(roundRead === undefined ? {} : { roundMerged: [...roundMerges] }),
+    ...(roundRead === undefined || options.only !== undefined
+      ? {}
+      : {
+          waiting: roundRead
+            .filter(
+              (change) =>
+                change.status === "queued" &&
+                change.commit !== undefined &&
+                !merged.includes(change.branch) &&
+                !failed.includes(change.branch) &&
+                !stuck.includes(change.branch),
+            )
+            .map((change) => ({
+              branch: change.branch,
+              head: change.commit ?? "",
+              ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+              ...(change.issue === undefined ? {} : { issue: change.issue }),
+            })),
+        }),
     ...(branches.length === 0 ? {} : { branches: [...branches] }),
     ...(stopped === undefined ? {} : { stopped }),
   })
@@ -1289,6 +1321,7 @@ export async function eventQueueRun(
     const detail = recovered === true ? { reason: "landed after unknown publication response" } : {}
     log.write({ kind: "merge", ...change, commit: candidate, ref, marker, ...detail })
     log.write({ kind: "change", ...change, decision: "merged", ...detail })
+    roundMerges.push(mergedBranch)
     await deleteMergedBranch(mergedBranch, head)
     // The merge's own record and its branch come first; the notice is never on the way to them.
     const notice = { ...change, ending, ...(freshNotice === undefined ? {} : { freshNotice }) }
@@ -2234,6 +2267,7 @@ export async function eventQueueRun(
   }
   const line =
     standing === undefined ? markedFirst : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
+  roundRead = line
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,
