@@ -103,10 +103,11 @@ describe("a queue started by address on a host with no checkout", () => {
     await git(author, "config", "user.email", "author@example.invalid")
     await git(author, "checkout", "--quiet", "-b", "main")
     const delivered = join(root, "delivered.jsonl")
+    // Both entries read notify.sh and the setup's .ready from the target checkout, so they declare tree: true (#41244).
     writeFileSync(join(author, "notify.sh"), `test -f .ready || exit 41\ncat >> '${delivered}'\n`)
     writeFileSync(
       join(author, ".yrd.yml"),
-      'setup: "printf ready > .ready"\nnotify: [{first: {on: [merged], run: "sh notify.sh"}}, {second: {on: [merged], run: "sh notify.sh"}}]\n',
+      'setup: "printf ready > .ready"\nnotify: [{first: {on: [merged], run: "sh notify.sh", tree: true}}, {second: {on: [merged], run: "sh notify.sh", tree: true}}]\n',
     )
     await git(author, "add", ".yrd.yml", "notify.sh")
     await git(author, "commit", "--quiet", "-m", "declare main queue")
