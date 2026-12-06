@@ -211,12 +211,21 @@ describe("notify tree reuse across dispatches (34755)", () => {
     return { ...fixture, first: fixture.context.targetSha, second }
   }
 
-  it("runs each dispatch at its own target in one pooled tree, re-running setup each time", async () => {
+  it("runs each dispatch at its own target in one pooled tree, re-running setup only when it no longer holds", async () => {
     const { context, records, workdir, first, second } = await twoCommitFixture(
       (file) => `cat >/dev/null; printf '%s %s\\n' "$(git rev-parse HEAD)" "$(pwd -P)" >> ${file}`,
     )
     const one = await notifyEnvRetired({ ...context, targetSha: first }, [envRetired("/w/env-a")])
-    const two = await notifyEnvRetired({ ...context, targetSha: second }, [envRetired("/w/env-b")])
+    const said: string[] = []
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+      said.push(String(chunk))
+      return true
+    })
+    const two = await notifyEnvRetired({ ...context, targetSha: second }, [envRetired("/w/env-b")]).finally(() =>
+      stderr.mockRestore(),
+    )
+    expect(said).toHaveLength(1)
+    expect(said[0]).toMatch(/^yrd notify: setup not re-run: its last pass at [0-9a-f]{12} still holds\n$/u)
     expect([...one, ...two].map((each) => each.delivery)).toEqual(["sent", "sent"])
     const rows = readFileSync(records, "utf8")
       .trim()
@@ -229,8 +238,9 @@ describe("notify tree reuse across dispatches (34755)", () => {
     expect(rows[0]?.[1]).toBe(join(workdir, "worktrees", "pool", "outside-round", "notify"))
     // The checkout outlives the dispatch, so the next one only writes what changed.
     expect(readdirSync(join(workdir, "worktrees", "pool", "outside-round", "notify"))).toContain("file.txt")
-    // Setup is not a cache: it ran once per dispatch, each with its own stamp.
-    expect(readdirSync(join(workdir, "checks", "notify"))).toHaveLength(2)
+    // The second dispatch moves no install input past the first one's passing setup, so that setup still holds
+    // and runs once (queue-30s phase 0(c)); the reuse is said on stderr, never silent.
+    expect(readdirSync(join(workdir, "checks", "notify"))).toHaveLength(1)
   })
 
   it("waits while another process holds the notify tree, then delivers once that holder dies", async () => {

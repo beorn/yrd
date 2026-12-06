@@ -24,8 +24,18 @@ const LOCKFILE_NAMES: ReadonlySet<string> = new Set([
   "yarn.lock",
 ])
 
-/** Every file name `setup:` may read: the lockfiles and the manifests. */
-const INSTALL_INPUT_NAMES: ReadonlySet<string> = new Set([...LOCKFILE_NAMES, "package.json"])
+/**
+ * Every file name `setup:` may read: the lockfiles and the manifests, and the Nix flake files a setup that runs in a
+ * dev environment reads through it (`nix develop --command …` or `dev-env: nix`). A flake change can change the
+ * tools an install runs with, so it is an install input too (queue-30s phase 0(c), @cto 13ab61c1).
+ */
+const INSTALL_INPUT_NAMES: ReadonlySet<string> = new Set([...LOCKFILE_NAMES, "package.json", "flake.lock"])
+
+/** Whether one repository path is an install input by name: a lockfile, a manifest, `flake.lock` or any `*.nix`. */
+function isInstallInput(path: string): boolean {
+  const name = nameOf(path)
+  return INSTALL_INPUT_NAMES.has(name) || name.endsWith(".nix")
+}
 
 /** The last segment of one slash-separated repository path. */
 function nameOf(path: string): string {
@@ -39,7 +49,7 @@ function nameOf(path: string): string {
  */
 export async function installInputPaths(git: Git, from: string, to: string): Promise<readonly string[]> {
   return (await treeDiffRows(git, from, to))
-    .filter((row) => row.oldMode === "160000" || row.newMode === "160000" || INSTALL_INPUT_NAMES.has(nameOf(row.path)))
+    .filter((row) => row.oldMode === "160000" || row.newMode === "160000" || isInstallInput(row.path))
     .map((row) => row.path)
 }
 

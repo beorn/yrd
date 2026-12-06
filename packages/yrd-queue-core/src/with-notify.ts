@@ -642,6 +642,9 @@ export async function dispatchNotifications(
                 tmpdir: join(context.tempRoot, "notify", stamp),
               },
             }),
+        // Said where this dispatch says everything else, so a setup it did not run is never a silent one.
+        reused: ({ since }) =>
+          process.stderr.write(`yrd notify: setup not re-run: its last pass at ${since.slice(0, 12)} still holds\n`),
       })
       // Registered after the hold, so it runs before the release. A failed return never undoes a
       // delivery already made; the next borrow resets and cleans again, so it is reported, not thrown.
