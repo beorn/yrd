@@ -7,9 +7,9 @@
  * @testonly none
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
   listQueueIntents,
@@ -187,6 +187,34 @@ describe("withdraw intents", () => {
       outcome: { kind: "too-late", mergedAs: "79acd0cd50bd6f3021e9eebeef7e29216a64b0d4" },
     })
     expect(withdrawIntentFile(dir, "main", "task/40637-diagnostics")).toBe(first.file)
+  })
+
+  /** @failure 2026-12-06 @dev/1, @chief 65383697: every settled receipt for a branch used one filename, so a retry's
+   *          receipt overwrote the refusal before it; "what became of my first request" had no answer left on disk.
+   * @level l1 @consumer a seat reading why an earlier request for the same branch was refused
+   */
+  it("keeps an earlier settled receipt when the same branch settles again", () => {
+    const dir = workdir()
+    const refusedAt = "2026-12-06T07:40:00.000Z"
+    const first = settleQueueIntent(stageQueueIntent(writeQueueIntent(dir, intent()).file), {
+      kind: "already-ended",
+      status: "failed",
+      at: refusedAt,
+    })
+    const second = settleQueueIntent(stageQueueIntent(writeQueueIntent(dir, intent()).file), {
+      kind: "too-late",
+      mergedAs: "79acd0cd50bd6f3021e9eebeef7e29216a64b0d4",
+      at: "2026-12-06T07:54:00.000Z",
+    })
+    expect(second).toBe(first)
+    expect(JSON.parse(readFileSync(second, "utf8"))).toMatchObject({ outcome: { kind: "too-late" } })
+    const earlier = join(dirname(second), ".earlier")
+    const kept = readdirSync(earlier)
+    expect(kept).toHaveLength(1)
+    expect(JSON.parse(readFileSync(join(earlier, kept[0]!), "utf8"))).toMatchObject({
+      branch: "task/40637-diagnostics",
+      outcome: { kind: "already-ended", status: "failed", at: refusedAt },
+    })
   })
 
   /** @failure @cto ad1865f6: a local read could not tell which branch a standing intent covers, and
