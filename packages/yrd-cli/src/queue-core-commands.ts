@@ -91,6 +91,11 @@ import {
   isQueueEventShapeUnreadable,
   supersededWithdrawals,
   withdrawRequestFor,
+  listRetireIntents,
+  listStagedRetireIntents,
+  retireIntentFile,
+  retireRequestFor,
+  retireRequestLine,
   withdrawRequestLine,
   checksOf,
   claimWorktrees,
@@ -2078,6 +2083,74 @@ export async function coreQueueCommand(
     }
   }
 
+  /**
+   * hh 41081 (@cto 26ed4b36, 4286f8d5): a seat's retire request, run under the round lock by the service with the ONE
+   * `drop --retire` path, the requester as By:, and today's custody rules unchanged. A tip the branch no longer has
+   * settles `moved` naming both and removes nothing; a branch already gone settles `absent`; any refusal of the
+   * drop path is recorded word for word as `refused`. Every outcome names who asked.
+   */
+  const consumeRetireIntents = async (declared: CapturedDeclaration): Promise<void> => {
+    const queue = declared.config.target.branch
+    for (const staged of listStagedRetireIntents(workdir)) {
+      const intent = readQueueIntent(staged)
+      if (intent?.intent !== "retire" || intent.queue !== queue) continue
+      if (!unstageQueueIntent(staged, retireIntentFile(workdir, intent.queue, intent.branch))) {
+        throw new Error(`retire request ${staged} could not be restored: a standing request occupies its slot; inspect both`)
+      }
+    }
+    for (const file of listRetireIntents(workdir)) {
+      const intent = readQueueIntent(file)
+      if (intent?.intent !== "retire" || intent.queue !== queue) continue
+      const staged = stageQueueIntent(file)
+      const requester = intent.requester
+      const at = (): string => new Date().toISOString()
+      try {
+        const remoteHead = await readRemoteCommit(git, declared.config.target.remote, `refs/heads/${intent.branch}`)
+        if (remoteHead === undefined) {
+          settleQueueIntent(staged, { kind: "absent", requester, at: at() })
+          io.stderr(`yrd: retire request ${file}: ${intent.branch} is already gone\n`)
+          continue
+        }
+        if (remoteHead !== intent.head) {
+          settleQueueIntent(staged, { kind: "moved", intentHead: intent.head, remoteHead, requester, at: at() })
+          io.stderr(`yrd: retire request ${file}: ${intent.branch} is at ${remoteHead}, not the requested ${intent.head}; nothing removed\n`)
+          continue
+        }
+        let said = ""
+        const code = await coreQueueCommand(
+          repo,
+          { ...io, stdout: () => {}, stderr: (text) => (said += text) },
+          {
+            command: "drop",
+            branch: intent.branch,
+            by: requester,
+            reason: intent.reason,
+            retire: {
+              tip: intent.head,
+              ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+              ...(intent.supersededBy === undefined ? {} : { supersededBy: intent.supersededBy }),
+            },
+          },
+          { ...options, json: true },
+        )
+        if (code === 0) {
+          settleQueueIntent(staged, { kind: "retired", head: intent.head, requester, at: at() })
+          io.stderr(`yrd: retired ${intent.branch} at ${intent.head} for ${requester} from local request ${file}\n`)
+        } else {
+          const reason = said.trim().replace(/^yrd: /u, "") || `drop --retire exited ${String(code)} with no reason`
+          settleQueueIntent(staged, { kind: "refused", reason, requester, at: at() })
+          io.stderr(`yrd: retire request ${file} for ${intent.branch} refused: ${reason}\n`)
+        }
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        if (readQueueIntent(staged) === undefined) throw cause
+        settleQueueIntent(staged, { kind: "refused", reason, requester, at: at() })
+        io.stderr(`yrd: retire request ${file} for ${intent.branch} refused: ${reason}\n`)
+        if (isQueueEventShapeUnreadable(cause)) throw cause
+      }
+    }
+  }
+
   /** Local intent is consumed under the round lock; only this queue-owned clone publishes. */
   const consumeSubmitIntents = async (declared: CapturedDeclaration): Promise<void> => {
     const queue = declared.config.target.branch
@@ -2330,6 +2403,7 @@ export async function coreQueueCommand(
       const before = await round.before?.(declared)
       if (before !== undefined) return before
       if (round.only === undefined) await consumeSubmitIntents(declared)
+      if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
       try {
         outcome = await oneRound(
@@ -6565,6 +6639,12 @@ export async function coreQueueCommand(
         // with no fetch sees the request and its outcome rather than a stale "no change".
         const withdrawRequest =
           request.branch === undefined ? undefined : withdrawRequestFor(workdir, config.target.branch, request.branch)
+        const retireRequest =
+          request.branch === undefined ? undefined : retireRequestFor(workdir, config.target.branch, request.branch)
+        const requestLines = [
+          ...(withdrawRequest === undefined ? [] : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
+          ...(retireRequest === undefined ? [] : [`${request.branch}: ${retireRequestLine(retireRequest)}`]),
+        ]
         void journalDir
         void journalMalformed
         const execution =
@@ -6594,17 +6674,16 @@ export async function coreQueueCommand(
             execution,
             localRunner: localValue(await readRunnerFacts(workdir)),
             ...(withdrawRequest === undefined ? {} : { withdrawRequest: localValue(withdrawRequest) }),
+            ...(retireRequest === undefined ? {} : { retireRequest: localValue(retireRequest) }),
             observation: reading.observation,
             scope,
           },
-          histories.length === 0 && withdrawRequest !== undefined
-            ? `${request.branch}: ${withdrawRequestLine(withdrawRequest)}`
+          histories.length === 0 && requestLines.length > 0
+            ? requestLines.join("\n")
             : histories.length === 0
               ? `no change for ${request.branch} on ${name}. ${scope}`
               : [
-                  ...(withdrawRequest === undefined
-                    ? []
-                    : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
+                  ...requestLines,
                   histories
                     .map((history, index) => {
                       const { events, ...row } = history

@@ -550,7 +550,18 @@ function buildProgram(
     if (options.head !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
       throw new Error(`withdraw: --head ${options.head} is not a full commit id; name the submitted head in full`)
     }
-    if (subject.command === "withdraw" && subject.retire === undefined && retainedStore === undefined) {
+    // hh 41081 (@cto 26ed4b36, 4286f8d5): `drop --retire` follows the same rule. Its request carries the exact tip and
+    // the reason; the service runs the one drop --retire path with the requester as By:. A dry run stays direct.
+    const requestKind =
+      retainedStore !== undefined
+        ? undefined
+        : subject.command === "withdraw" && subject.retire === undefined
+          ? ("withdraw" as const)
+          : subject.command === "drop" && subject.retire !== undefined && subject.retire.dryRun !== true && subject.retire.discard !== true
+            ? ("retire" as const)
+            : undefined
+    if (requestKind !== undefined && (subject.command === "withdraw" || subject.command === "drop")) {
+      const verb = requestKind
       const service = await installedServiceRoot(env, io.ownLocation)
       // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
       // service's, so the request rule does not apply; the direct path resolves it.
@@ -567,37 +578,58 @@ function buildProgram(
         location.workdir === queueRoot(service, location.address)
       ) {
         if (typeof process.getuid !== "function") {
-          throw new Error("withdraw request cannot read the caller's uid on this platform")
+          throw new Error(`${verb} request cannot read the caller's uid on this platform`)
         }
         const queue = location.address.queue
         if (queue === undefined) {
-          throw new Error(`withdraw ${subject.branch}: the queue has no target branch; pass --queue`)
+          throw new Error(`${verb} ${subject.branch}: the queue has no target branch; pass --queue`)
         }
-        const intent = {
-          intent: "withdraw" as const,
-          queue,
-          branch: subject.branch,
-          ...(options.head === undefined ? {} : { head: options.head }),
-          requester: resolveSubmitter(options.submitter, env),
-          uid: process.getuid(),
-          at: new Date().toISOString(),
-          ...(options.reason === undefined ? {} : { reason: options.reason }),
+        const requester = resolveSubmitter(options.submitter, env)
+        const at = new Date().toISOString()
+        const retire = subject.retire
+        if (verb === "retire" && (options.reason === undefined || options.reason.trim() === "")) {
+          throw new Error(`drop ${subject.branch} --retire needs --reason <why>: the request records why the branch goes`)
         }
+        const intent =
+          verb === "retire" && retire !== undefined && options.reason !== undefined
+            ? {
+                intent: "retire" as const,
+                queue,
+                branch: subject.branch,
+                head: retire.tip,
+                requester,
+                uid: process.getuid(),
+                at,
+                reason: options.reason,
+                ...(retire.issue === undefined ? {} : { issue: retire.issue }),
+                ...(retire.supersededBy === undefined ? {} : { supersededBy: retire.supersededBy }),
+              }
+            : {
+                intent: "withdraw" as const,
+                queue,
+                branch: subject.branch,
+                ...(options.head === undefined ? {} : { head: options.head }),
+                requester,
+                uid: process.getuid(),
+                at,
+                ...(options.reason === undefined ? {} : { reason: options.reason }),
+              }
+        const done = verb === "retire" ? "retired" : "withdrawn"
         let filed: ReturnType<typeof writeQueueIntent>
         try {
           filed = writeQueueIntent(location.workdir, intent)
         } catch (cause) {
           throw new Error(
-            `withdraw ${subject.branch}: the queue service's intake ${location.workdir} refused the request: ${cause instanceof Error ? cause.message : String(cause)}; nothing was withdrawn and no direct withdraw was tried`,
+            `${verb} ${subject.branch}: the queue service's intake ${location.workdir} refused the request: ${cause instanceof Error ? cause.message : String(cause)}; nothing was ${done} and no direct ${verb} was tried`,
             { cause },
           )
         }
-        const id = basename(filed.file, ".json")
+        const id = verb === "retire" ? `retire-${basename(filed.file, ".json")}` : basename(filed.file, ".json")
         const show = `yrd queue show ${subject.branch}`
         io.stdout(
           options.json === true
             ? `${JSON.stringify({ ...intent, state: "requested", id, file: filed.file, alreadyStood: filed.alreadyStood, show })}\n`
-            : `withdraw requested locally (request ${id}); not withdrawn yet: the queue's next round ends it. See: ${show}\n`,
+            : `${verb} requested locally (request ${id}); not ${done} yet: the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`,
         )
         setExit(0)
         return

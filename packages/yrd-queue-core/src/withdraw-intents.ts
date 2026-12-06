@@ -21,6 +21,12 @@ import { basename, dirname, isAbsolute, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 
 export const WITHDRAW_INTENT_DIRNAME = "withdraw-requests"
+/**
+ * Retire requests live in their OWN directory (hh 41081): a queue service still running a Yrd that predates them
+ * reads every file in withdraw-requests/ and refuses an intent kind it does not know, which would stall its round.
+ * Here an older service never sees one; the request stands, readable as "requested", until a service that knows it runs.
+ */
+export const RETIRE_INTENT_DIRNAME = "retire-requests"
 
 export type WithdrawIntent = Readonly<{
   intent: "withdraw"
@@ -49,7 +55,32 @@ export type SubmitIntent = Readonly<{
   at: string
 }>
 
-export type QueueIntent = WithdrawIntent | SubmitIntent
+/**
+ * A local request to retire an ended change's origin branch at its exact tip (hh 41081, @cto 26ed4b36, 4286f8d5): the
+ * queue service runs the one `drop --retire` path under its own credential, with the requester as By:, and today's
+ * custody rules unchanged. `head` is the tip to retire, never guessed.
+ */
+export type RetireIntent = Readonly<{
+  intent: "retire"
+  queue: string
+  branch: string
+  head: string
+  requester: string
+  uid: number
+  at: string
+  reason: string
+  issue?: string
+  supersededBy?: string
+}>
+
+export type QueueIntent = WithdrawIntent | SubmitIntent | RetireIntent
+
+/** What a retire request settles as; each names who asked. */
+export type RetireOutcome =
+  | Readonly<{ kind: "retired"; head: string; requester: string; at: string }>
+  | Readonly<{ kind: "refused"; reason: string; requester: string; at: string }>
+  | Readonly<{ kind: "moved"; intentHead: string; remoteHead: string; requester: string; at: string }>
+  | Readonly<{ kind: "absent"; requester: string; at: string }>
 
 export type SubmitOutcome =
   | Readonly<{ kind: "submitted"; head: string; at: string }>
@@ -68,7 +99,11 @@ export type WithdrawOutcome =
   | Readonly<{ kind: "superseded"; intentHead: string; queueHead: string; at: string }>
 
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
-export type StoredQueueIntent = StoredWithdrawIntent | (SubmitIntent & Readonly<{ outcome?: SubmitOutcome }>)
+export type StoredRetireIntent = RetireIntent & Readonly<{ outcome?: RetireOutcome }>
+export type StoredQueueIntent =
+  | StoredWithdrawIntent
+  | (SubmitIntent & Readonly<{ outcome?: SubmitOutcome }>)
+  | StoredRetireIntent
 
 /** A different intent already stands in this slot. Nothing was written; the standing file is named. */
 export class QueueIntentConflictError extends Error {
@@ -94,8 +129,17 @@ export function withdrawIntentFile(workdir: string, queue: string, branch: strin
   return join(withdrawIntentDirectory(workdir), `${basename(branch)}-${digest}.json`)
 }
 
+export function retireIntentDirectory(workdir: string): string {
+  return join(workdir, "state", "yrd", RETIRE_INTENT_DIRNAME)
+}
+
+export function retireIntentFile(workdir: string, queue: string, branch: string): string {
+  return join(retireIntentDirectory(workdir), basename(withdrawIntentFile(workdir, queue, branch)))
+}
+
 export function queueIntentFile(workdir: string, intent: QueueIntent): string {
   const withdrawal = withdrawIntentFile(workdir, intent.queue, intent.branch)
+  if (intent.intent === "retire") return retireIntentFile(workdir, intent.queue, intent.branch)
   return intent.intent === "withdraw" ? withdrawal : join(dirname(withdrawal), `submit-${basename(withdrawal)}`)
 }
 
@@ -128,6 +172,11 @@ export function writeQueueIntent(
       standing.branch !== intent.branch ||
       standing.head !== intent.head ||
       (standing.intent === "withdraw" && intent.intent === "withdraw" && standing.reason !== intent.reason) ||
+      (standing.intent === "retire" &&
+        intent.intent === "retire" &&
+        (standing.reason !== intent.reason ||
+          standing.issue !== intent.issue ||
+          standing.supersededBy !== intent.supersededBy)) ||
       (standing.intent === "submit" &&
         intent.intent === "submit" &&
         (standing.authorPath !== intent.authorPath ||
@@ -166,7 +215,7 @@ function validateQueueIntent(value: unknown, file: string): asserts value is Sto
   }
   const row = value as Record<string, unknown>
   if (
-    (row.intent !== "withdraw" && row.intent !== "submit") ||
+    (row.intent !== "withdraw" && row.intent !== "submit" && row.intent !== "retire") ||
     typeof row.queue !== "string" ||
     row.queue.length === 0 ||
     typeof row.branch !== "string" ||
@@ -180,6 +229,20 @@ function validateQueueIntent(value: unknown, file: string): asserts value is Sto
   if (row.intent === "withdraw") {
     if (typeof row.requester !== "string") {
       throw new Error(`withdraw intent ${file} is missing requester; inspect it before retrying`)
+    }
+  } else if (row.intent === "retire") {
+    if (typeof row.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row.head)) {
+      throw new Error(`retire intent ${file} needs the full tip to retire; inspect it before retrying`)
+    }
+    if (
+      typeof row.requester !== "string" ||
+      row.requester.trim().length === 0 ||
+      typeof row.reason !== "string" ||
+      row.reason.trim().length === 0 ||
+      (row.issue !== undefined && typeof row.issue !== "string") ||
+      (row.supersededBy !== undefined && typeof row.supersededBy !== "string")
+    ) {
+      throw new Error(`retire intent ${file} has invalid requester/reason/issue/supersededBy; inspect it before retrying`)
     }
   } else {
     if (typeof row.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(row.head)) {
@@ -278,6 +341,77 @@ export function withdrawRequestFor(workdir: string, queue: string, branch: strin
     }
   }
   return undefined
+}
+
+/** Every standing retire request, in a stable order (its own directory: see RETIRE_INTENT_DIRNAME). */
+export function listRetireIntents(workdir: string): readonly string[] {
+  return listJson(retireIntentDirectory(workdir))
+}
+
+/** Retire requests a crashed consumer left staged; the next round restores them. */
+export function listStagedRetireIntents(workdir: string): readonly string[] {
+  return listJson(join(retireIntentDirectory(workdir), ".processing"))
+}
+
+function listJson(directory: string): readonly string[] {
+  let names: string[]
+  try {
+    names = readdirSync(directory)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return []
+    throw new Error(`queue intent directory ${directory} could not be read: ${String(cause)}`, { cause })
+  }
+  return names
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .map((name) => join(directory, name))
+}
+
+/** One branch's retire request on this host, standing or settled: `yrd queue show` reads it (hh 41081). */
+export type RetireRequestReading = Readonly<{
+  id: string
+  file: string
+  requester: string
+  requestedAt: string
+  head: string
+  outcome?: RetireOutcome
+}>
+
+export function retireRequestFor(workdir: string, queue: string, branch: string): RetireRequestReading | undefined {
+  const file = retireIntentFile(workdir, queue, branch)
+  const name = basename(file)
+  for (const candidate of [file, join(dirname(file), ".processing", name), join(dirname(file), ".settled", name)]) {
+    const intent = readQueueIntent(candidate)
+    if (intent?.intent !== "retire" || intent.queue !== queue || intent.branch !== branch) continue
+    return {
+      id: `retire-${basename(name, ".json")}`,
+      file: candidate,
+      requester: intent.requester,
+      requestedAt: intent.at,
+      head: intent.head,
+      ...(intent.outcome === undefined ? {} : { outcome: intent.outcome }),
+    }
+  }
+  return undefined
+}
+
+/** The one line `yrd queue show` prints for a local retire request. */
+export function retireRequestLine(reading: RetireRequestReading): string {
+  const id = `(request ${reading.id})`
+  const outcome = reading.outcome
+  if (outcome === undefined) {
+    return `retire requested at ${reading.requestedAt} by ${reading.requester} for tip ${reading.head} ${id}; the queue's next round runs it`
+  }
+  switch (outcome.kind) {
+    case "retired":
+      return `retired at ${outcome.at} by the queue service for ${outcome.requester}, tip ${outcome.head} ${id}`
+    case "refused":
+      return `retire refused: ${outcome.reason} (asked by ${outcome.requester} at ${outcome.at}) ${id}`
+    case "moved":
+      return `retire request settled at ${outcome.at}: it named tip ${outcome.intentHead}, and the branch is at ${outcome.remoteHead}; nothing was removed (asked by ${outcome.requester}) ${id}`
+    case "absent":
+      return `retire request settled at ${outcome.at}: the branch was already gone (asked by ${outcome.requester}) ${id}`
+  }
 }
 
 /** The one line `yrd queue show` prints for a local withdraw request. */
@@ -397,7 +531,7 @@ export function unstageQueueIntent(staged: string, file: string): boolean {
  * silent drop is exactly what the ruling forbids. The settled file lives under
  * `.settled/` so it is never consumed again.
  */
-export function settleQueueIntent(staged: string, outcome: WithdrawOutcome | SubmitOutcome): string {
+export function settleQueueIntent(staged: string, outcome: WithdrawOutcome | SubmitOutcome | RetireOutcome): string {
   const settled = join(dirname(dirname(staged)), ".settled", basename(staged))
   try {
     mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
