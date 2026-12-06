@@ -11,12 +11,14 @@ import {
   queueHealthExitCode,
   DEFAULT_STALL_AFTER_MS,
   HELD_ISSUE_EVENTS_CODE,
+  MISSING_ISSUE_VERBS_CODE,
   lineStall,
   roundHealthDocument,
   STALLED_LINE_CODE,
   STUCK_RECORD_CODE,
   unreadableHealthDocument,
   withHeldIssueEvents,
+  withMissingIssueVerbs,
   withLineFlow,
 } from "../src/service-health.ts"
 import type { PauseRecord } from "../src/pause.ts"
@@ -144,6 +146,52 @@ describe("the health document", () => {
     const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), held)
     expect(stuck.error?.code).toBe("queue-round-stuck")
     expect(stuck.facts?.heldIssueEvents).toEqual(held)
+  })
+
+  // hh 41193 (@cto 6f03b379): a verb Yrd calls that issues.yml omits is one fact, one line, one cause.
+  test("a missing event degrades the line; a missing holds-only receipt stays healthy", () => {
+    const receiptOnly = {
+      at: NOW.toISOString(),
+      causes: [
+        {
+          verb: "receipt",
+          repository: "/hh/hightea",
+          cause:
+            "the issues provider declares no receipt verb, so startup recovery holds events it cannot confirm or replay",
+          cure: "hh 41167",
+          losesEvents: false,
+        },
+      ],
+    }
+    const healthy = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), receiptOnly)
+    expect(healthy.state).toBe("healthy")
+    expect(healthy.error).toBeUndefined()
+    expect(healthy.facts?.missingIssueVerbs).toEqual(receiptOnly)
+    expect(
+      withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined).facts?.missingIssueVerbs,
+    ).toBeUndefined()
+
+    const losing = {
+      at: NOW.toISOString(),
+      causes: [
+        {
+          verb: "event",
+          repository: "/hh/hightea",
+          cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
+          cure: "declare event with the km event add argv",
+          losesEvents: true,
+        },
+      ],
+    }
+    const degraded = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), losing)
+    expect(degraded.state).toBe("unhealthy")
+    expect(degraded.error?.code).toBe(MISSING_ISSUE_VERBS_CODE)
+    expect(degraded.error?.cause).toContain("event in /hh/hightea")
+    expect(degraded.error?.resolution).toContain("declare event with the km event add argv")
+    expect(queueHealthExitCode(degraded.state)).toBe(2)
+    const stuck = withMissingIssueVerbs(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), losing)
+    expect(stuck.error?.code).toBe("queue-round-stuck")
+    expect(stuck.facts?.missingIssueVerbs).toEqual(losing)
   })
 
   test("a remote read failure remains visible beneath an existing stuck record", () => {
