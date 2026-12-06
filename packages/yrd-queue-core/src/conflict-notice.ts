@@ -7,8 +7,9 @@
  */
 import { GitExit, mergeTreeWrite, type Git } from "./git.ts"
 import { changeName } from "./refs.ts"
-import type { EventChange } from "./events.ts"
-import type { ConflictNotice } from "./with-notify.ts"
+import { listChanges, type EventChange, type QueueLocation } from "./events.ts"
+import type { QueueRunLog } from "./log.ts"
+import { hears, notifyConflict, type ConflictNotice, type OutsideRound } from "./with-notify.ts"
 
 /** The paths Git's standard merge of `head` into `main` leaves conflicted, sorted; empty when it merges cleanly. */
 export async function conflictingFiles(git: Git, main: string, head: string): Promise<readonly string[]> {
@@ -85,4 +86,67 @@ export async function findConflicts(
     })
   }
   return { notices, failures }
+}
+
+/**
+ * The whole notice for one main move, run by the round-runner AFTER it releases the round lock (@cto b0d50293), so it
+ * never holds the next round up. `outside.targetSha` is the main the round published and `mergedBy` the changes whose
+ * merges moved it there. It writes one timed row, `conflict-check`, with the heads it merged against main, the
+ * conflicts it found and its milliseconds (design section 7), one `conflict-noticed` row per notice with what each
+ * entry answered, and a `conflict-check-failed` warning for anything it could not do. It never throws.
+ */
+export async function noticeConflicts(
+  outside: OutsideRound,
+  store: QueueLocation,
+  queue: string,
+  mergedBy: readonly string[],
+  log: Pick<QueueRunLog, "write">,
+  queueRun: string,
+): Promise<void> {
+  const main = outside.targetSha
+  if (!outside.notify.some((entry) => hears(entry.on, "conflict"))) return
+  const started = performance.now()
+  try {
+    const waiting = await listChanges(store, queue)
+    const { notices, failures } = await findConflicts(outside.git, main, mergedBy, waiting)
+    for (const failure of failures) {
+      log.write({ kind: "warning", subject: "conflict-check-failed", queueRun, main, ...failure })
+    }
+    const deliveries = notices.length === 0 ? [] : await notifyConflict(outside, notices)
+    for (const notice of notices) {
+      log.write({
+        kind: "observation",
+        subject: "conflict-noticed",
+        queueRun,
+        change: notice.change,
+        main,
+        mergedBy: notice.mergedBy,
+        files: notice.files,
+        deliveries: deliveries
+          .filter((delivery) => delivery.notice === notice)
+          .map((delivery) => `${delivery.name}:${delivery.delivery}`),
+      })
+    }
+    log.write({
+      kind: "observation",
+      subject: "conflict-check",
+      queueRun,
+      main,
+      mergedBy,
+      heads: [...waiting.values()].filter((change) => change.status === "queued" && change.commit !== undefined).length,
+      conflicts: notices.length,
+      unread: failures.length,
+      ms: Math.round(performance.now() - started),
+    })
+  } catch (error) {
+    log.write({
+      kind: "warning",
+      subject: "conflict-check-failed",
+      queueRun,
+      main,
+      reason: error instanceof Error ? error.message : String(error),
+      ms: Math.round(performance.now() - started),
+      next: "the waiting changes still run in turn; a conflicting one fails its own round and returns to its submitter",
+    })
+  }
 }

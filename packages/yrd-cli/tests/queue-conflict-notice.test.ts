@@ -8,10 +8,10 @@
  * @testonly none
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createEventQueue, createEventStore, readConfig, submit } from "@yrd/queue-core"
+import { createEventQueue, createEventStore, readConfig, ROUND_LOCK, submit } from "@yrd/queue-core"
 import * as removely from "removely"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
@@ -48,7 +48,10 @@ function capture(cwd: string): { io: YrdCliIO; stdout(): string; stderr(): strin
   }
 }
 
-/** A bare remote whose main declares a train of one and a notify entry that appends every conflict record it hears. */
+/**
+ * A bare remote whose main declares a train of one and a notify entry that appends every conflict record it hears,
+ * after a probe writes whether the queue's round lock was held while the entry ran (@cto b0d50293: never inside it).
+ */
 async function world() {
   const root = mkdtempSync(join(tmpdir(), "yrd-conflict-notice-"))
   roots.push(root)
@@ -65,9 +68,18 @@ async function world() {
   mkdirSync(host)
   await git(["config", "yrd.workdir", host])
   await git(["checkout", "--quiet", "-b", "main"])
+  const { workdir } = await resolveQueueWorkdir(work, "main", process.env)
+  const lockStates = join(root, "lock-states.txt")
+  const probe = join(root, "lock-probe.ts")
+  writeFileSync(
+    probe,
+    `import { isFlockHeld } from ${JSON.stringify(import.meta.resolve("@bearly/flock"))}\n` +
+      `import { appendFileSync } from "node:fs"\n` +
+      `appendFileSync(${JSON.stringify(lockStates)}, isFlockHeld(${JSON.stringify(join(workdir, ROUND_LOCK))}) ? "held\\n" : "free\\n")\n`,
+  )
   writeFileSync(
     join(work, ".yrd.yml"),
-    `train: 1\nnotify:\n  - recorder: {on: [conflict], run: "cat >> ${records} && echo >> ${records}"}\n`,
+    `train: 1\nnotify:\n  - recorder: {on: [conflict], run: "${process.execPath} ${probe} && cat >> ${records} && echo >> ${records}"}\n`,
   )
   writeFileSync(join(work, "shared.txt"), "base\n")
   await git(["add", ".yrd.yml", "shared.txt"])
@@ -78,8 +90,7 @@ async function world() {
   const config = await readConfig(git, target, { branch: "main", remote: "origin" })
   if (config === undefined) throw new Error("the fixture target lost its declaration")
   await createEventQueue(createEventStore(work, "origin", git.selection), "main", target, config, new Date())
-  const { workdir } = await resolveQueueWorkdir(work, "main", process.env)
-  return { git, work, workdir, records }
+  return { git, work, workdir, records, lockStates }
 }
 
 /** One branch from main that writes `text` to `file`, submitted by `submitter`; returns its head. */
@@ -125,6 +136,19 @@ function heard(records: string): readonly Record<string, unknown>[] {
     .map((line) => JSON.parse(line) as Record<string, unknown>)
 }
 
+/** The timed `conflict-check` rows the after-round housekeeping journal holds, oldest first. */
+function conflictChecks(workdir: string): readonly Record<string, unknown>[] {
+  const dir = join(workdir, "logs", "post-merge")
+  if (!existsSync(dir)) return []
+  return readdirSync(dir)
+    .filter((name) => name.endsWith(".jsonl"))
+    .sort()
+    .flatMap((name) => readFileSync(join(dir, name), "utf8").split("\n"))
+    .filter((line) => line.trim() !== "")
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.subject === "conflict-check")
+}
+
 async function mainHead(w: Awaited<ReturnType<typeof world>>): Promise<string> {
   await w.git(["fetch", "--quiet", "origin", "main"])
   return (await w.git(["rev-parse", "origin/main"])).trim()
@@ -150,6 +174,12 @@ describe("a round that moves main", () => {
         endingId: `conflict-${late}-${x}`,
       }),
     ])
+    // Told after the round released its lock, and timed: two heads merged against main, one conflict.
+    expect(readFileSync(w.lockStates, "utf8")).toBe("free\n")
+    expect(conflictChecks(w.workdir)).toEqual([
+      expect.objectContaining({ kind: "observation", main: x, mergedBy: ["task/first"], heads: 2, conflicts: 1 }),
+    ])
+    expect(conflictChecks(w.workdir)[0]?.ms).toEqual(expect.any(Number))
 
     // Main moves again while task/late still waits: a new main is a new record, because its files may differ.
     expect(await round(w)).toEqual(["task/clean"])
@@ -164,5 +194,10 @@ describe("a round that moves main", () => {
     expect(await round(w, 1)).toEqual([])
     expect(await mainHead(w)).toBe(y)
     expect(heard(w.records)).toHaveLength(2)
+    expect(readFileSync(w.lockStates, "utf8")).toBe("free\nfree\n")
+    expect(conflictChecks(w.workdir).map((row) => [row.main, row.heads, row.conflicts])).toEqual([
+      [x, 2, 1],
+      [y, 1, 1],
+    ])
   }, 180_000)
 })

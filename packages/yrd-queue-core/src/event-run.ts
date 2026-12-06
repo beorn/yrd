@@ -29,7 +29,6 @@ import {
   expireQueueOverrides,
   EVENT_TRAILERS,
   listChangeHistories,
-  listChanges,
   publishedBatchDecision,
   publishedMergeDecision,
   readChangeEvents,
@@ -109,7 +108,6 @@ import { withRemoteSeam, withRemoteSeamGap } from "./remote-calls.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
 import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
-import { findConflicts } from "./conflict-notice.ts"
 import { WorktreePool } from "./pool.ts"
 import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
@@ -124,8 +122,6 @@ import {
 } from "./run.ts"
 import {
   dispatchNotifications,
-  hears,
-  notifyConflict,
   isChargedFailure,
   messageFor,
   notifyOutsideRound,
@@ -503,97 +499,17 @@ function roundHeaderPid(
   return { kind: "pid", ...(typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}) }
 }
 
-type PreparedRound = Readonly<{
-  git: Git
-  gitOptions: GitInvocationOptions
-  hooksPath: string
-  log: QueueRunLog
-  selected: GitRunner
-  url: string
-}>
-
-export async function eventQueueRun(options: QueueRunOptions, prepared: PreparedRound): Promise<QueueRunOutcome> {
-  const outcome = await eventQueueRound(options, prepared)
-  if (outcome.merged.length > 0 && outcome.target !== options.targetSha) {
-    await noticeConflicts(options, prepared, outcome.target, outcome.merged)
-  }
-  return outcome
-}
-
-/**
- * hh #41283 queue-30s phase 0(k) (@cto 03d45610 B.2, f790215b): this round moved main to `main`; tell the submitter
- * of every change still waiting whose head no longer merges cleanly into it, naming the files. Once per main move by
- * construction: only the round that moved main asks, and each notice is keyed on its head and that main. It never
- * gates and never ends the round: every failure here is a warning row naming what it could not do.
- */
-async function noticeConflicts(
+export async function eventQueueRun(
   options: QueueRunOptions,
-  prepared: PreparedRound,
-  main: string,
-  merged: readonly string[],
-): Promise<void> {
-  const { git, log } = prepared
-  const queue = options.target.branch
-  if (!(options.notify ?? []).some((entry) => hears(entry.on, "conflict"))) return
-  try {
-    const store = createEventStore(
-      options.repo,
-      options.target.remote,
-      options.selection ?? selectionFor(prepared.selected),
-      prepared.selected.backend,
-    )
-    const { notices, failures } = await findConflicts(git, main, merged, await listChanges(store, queue))
-    for (const failure of failures) {
-      log.write({
-        kind: "warning",
-        subject: "conflict-check-failed",
-        branch: failure.branch,
-        head: failure.head,
-        main,
-        reason: failure.reason,
-      })
-    }
-    if (notices.length === 0) return
-    const deliveries = await notifyConflict(
-      {
-        git,
-        repo: options.repo,
-        targetSha: main,
-        workdir: options.workdir,
-        tempRoot: options.tempRoot,
-        notify: options.notify ?? [],
-        ...(options.setup === undefined ? {} : { setup: options.setup }),
-        ...(options.env === undefined ? {} : { env: options.env }),
-        ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
-        ...(options.reportGitAuthCure === undefined ? {} : { reportGitAuthCure: options.reportGitAuthCure }),
-        ...(options.process === undefined ? {} : { process: options.process }),
-      },
-      notices,
-    )
-    for (const notice of notices) {
-      const sent = deliveries.filter((delivery) => delivery.notice === notice)
-      log.write({
-        kind: "observation",
-        subject: "conflict-noticed",
-        change: notice.change,
-        main,
-        mergedBy: notice.mergedBy,
-        files: notice.files,
-        deliveries: sent.map((delivery) => `${delivery.name}:${delivery.delivery}`),
-      })
-    }
-  } catch (error) {
-    log.write({
-      kind: "warning",
-      subject: "conflict-check-failed",
-      main,
-      reason: error instanceof Error ? error.message : String(error),
-      next: "the waiting changes still run in turn; a conflicting one fails its own round and returns to its submitter",
-    })
-  }
-}
-
-async function eventQueueRound(options: QueueRunOptions, prepared: PreparedRound): Promise<QueueRunOutcome> {
+  prepared: Readonly<{
+    git: Git
+    gitOptions: GitInvocationOptions
+    hooksPath: string
+    log: QueueRunLog
+    selected: GitRunner
+    url: string
+  }>,
+): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
   const store = {
     ...createEventStore(
@@ -2245,30 +2161,22 @@ async function eventQueueRound(options: QueueRunOptions, prepared: PreparedRound
           })
           settled = null
         }
-        if (typeof settled === "string")
-          log.write({
-            kind: "observation",
-            subject: "fixes-main-settled",
-            ...said,
-            outcome: decision.outcome,
-            detail: decision.detail,
-            file: settled,
-          })
+        if (typeof settled === "string") log.write({
+          kind: "observation",
+          subject: "fixes-main-settled",
+          ...said,
+          outcome: decision.outcome,
+          detail: decision.detail,
+          file: settled,
+        })
         else if (settled === undefined) {
-          log.write({
-            kind: "observation",
-            subject: "fixes-main-unsettled",
-            ...said,
-            detail: "another hand settled or replaced the mark first",
-          })
+          log.write({ kind: "observation", subject: "fixes-main-unsettled", ...said, detail: "another hand settled or replaced the mark first" })
         }
       }
     }
   }
   const line =
-    standing === undefined
-      ? markedFirst
-      : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
+    standing === undefined ? markedFirst : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,

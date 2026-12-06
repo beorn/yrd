@@ -421,7 +421,7 @@ export type {
   RetiredRootNotice,
 } from "./with-notify.ts"
 
-export { conflictingFiles, findConflicts } from "./conflict-notice.ts"
+export { conflictingFiles, findConflicts, noticeConflicts } from "./conflict-notice.ts"
 export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
 export { preflightGitProcess } from "./preflight-git-process.ts"
 
