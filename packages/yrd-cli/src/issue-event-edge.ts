@@ -236,6 +236,7 @@ export async function recoverIssueEvent(
   Readonly<
     | { status: "fulfilled"; receiptDeclaredAt?: string }
     | { status: "unavailable" | "failed"; diagnostic: string; receiptDeclaredAt?: string }
+    | { status: "ended"; outcome: IssueEventEndedOutcome; note: string; receiptDeclaredAt?: string }
   >
 > {
   const writerPath = issueEventEvidencePath(input, "lock")
@@ -268,13 +269,13 @@ export async function recoverIssueEvent(
   const receipt = await readIssueEventReceipt(input, window, signal)
   const answered = receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
   if (receipt.status === "ended") {
-    // Terminal, and nobody's to retry: no cure is named for it, so the queue's health says a person must settle it.
+    // hh 41283 (@cto 7e954129): settled, not a fault. The write ended at the provider, so there is nothing to replay
+    // and nothing to close; the row is information and never counts as held, in this service or after a restart.
     return {
-      status: "failed",
+      status: "ended",
+      outcome: receipt.outcome,
       ...answered,
-      diagnostic:
-        `${input.opId}: the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} ` +
-        `at the provider and never landed; it is never replayed; a restart within 24 h reports it again: ${receipt.reason}; evidence ${log}`,
+      note: `the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} at the provider; nothing to close: ${receipt.reason}`,
     }
   }
   if (receipt.status === "applied") return { status: "fulfilled", ...answered }

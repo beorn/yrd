@@ -230,7 +230,7 @@ describe("yrd issues", () => {
    */
   it.each([
     ["refused", "unavailable", 0],
-    ["ended", "failed", 0],
+    ["ended", "ended", 0],
     ["applied", "fulfilled", 0],
     ["absent", "fulfilled", 1],
   ] as const)("a %s answer ends %s after %i redispatch(es)", async (answer, status, redispatches) => {
@@ -256,18 +256,28 @@ describe("yrd issues", () => {
       expect(held?.causes).toEqual([expect.objectContaining({ count: 1, cure: expect.stringContaining("asks again") })])
     }
     if (answer === "ended") {
-      // Terminal: it names the event, the issue and the outcome, and no cure is named, which turns the queue unhealthy.
+      // hh 41283: settled, not a fault. It names the event, the issue and the outcome, and is never counted as held,
+      // so health stays healthy; a second service lifetime reads the same answer and counts it zero times again.
       expect(outcome).toMatchObject({
-        diagnostic: expect.stringContaining(
-          `the merged event ${key} for issue issue-held ended as conflict at the provider and never landed`,
+        outcome: "conflict",
+        note: expect.stringContaining(
+          `the merged event ${key} for issue issue-held ended as conflict at the provider; nothing to close`,
         ),
       })
-      expect(held?.causes).toEqual([
-        { cause: expect.stringContaining("for issue issue-held ended as conflict"), count: 1 },
-      ])
+      expect(held).toBeUndefined()
+      const again = await recoverIssueEvent(recovering(root, workdir, key), new Date(Date.now() - 120_000), () => {
+        throw new Error("an ended event is never replayed")
+      })
+      expect(again.status).toBe("ended")
+      expect(
+        heldIssueEvents([
+          { recovery: true, providerId: key, ...outcome },
+          { recovery: true, providerId: key, ...again },
+        ]),
+      ).toBeUndefined()
     }
     expect(launches).toHaveLength(redispatches)
-    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1)
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(answer === "ended" ? 2 : 1)
   })
 
   /**

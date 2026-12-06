@@ -41,6 +41,7 @@ import {
   issueEventSource,
   launchIssueEvent,
   recoverIssueEvent,
+  ISSUE_EVENT_EDGE_TIMEOUT_MS,
   ISSUE_EVENT_RECOVERY_BUDGET_SPENT,
   ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS,
   submittedIssueEvent,
@@ -1279,7 +1280,7 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
   // hh 41249 (@cto 0837277b): a slow provider is not a fault of the event either; both are asked again next pass.
   {
     match: /receipt read timed out after /u,
-    cause: "receipt read timed out after 60 s (km slow)",
+    cause: `receipt read timed out after ${ISSUE_EVENT_EDGE_TIMEOUT_MS / 1000} s (km slow)`,
     cure: "none needed: the next pass asks again; hh 41212 owns km's read latency",
   },
   {
@@ -1482,7 +1483,7 @@ async function recordMergedEvents(
       at: number
       branch: string
       merged: boolean
-      run: () => Promise<(Record<string, unknown> & { status: string; diagnostic?: string }) | undefined>
+      run: () => Promise<(Record<string, unknown> & { status: string; diagnostic?: unknown }) | undefined>
     }>
   > = []
   for (const branch of new Set([...retained.keys(), ...liveBranches])) {
@@ -1624,6 +1625,7 @@ async function recordMergedEvents(
   const progress = input.recovery ?? { settled: new Set<string>(), asked: new Map<string, number>() }
   const asked = (key: string): number => progress.asked.get(key) ?? 0
   const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
+  const tick = input.issueEventClock?.now ?? Date.now
   let spentMs = 0
   for (const item of recoveries
     .filter(({ key }) => !progress.settled.has(key))
@@ -1634,9 +1636,9 @@ async function recordMergedEvents(
       record({ ...branchLevel, branch: item.branch, providerId: item.key, recovery: true, diagnostic }, diagnostic)
       continue
     }
-    const started = Date.now()
+    const started = tick()
     const action = await item.run()
-    spentMs += Date.now() - started
+    spentMs += tick() - started
     progress.asked.set(item.key, asked(item.key) + 1)
     // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
     if (action?.status !== "unavailable") progress.settled.add(item.key)
@@ -1644,8 +1646,11 @@ async function recordMergedEvents(
     if (action.status === "fulfilled") {
       if (item.merged) recorded++
       record(action)
+    } else if (action.status === "ended") {
+      // Information: the provider settled it (hh 41283). It is neither recorded nor held.
+      record(action)
     } else {
-      record(action, action.diagnostic)
+      record(action, typeof action.diagnostic === "string" ? action.diagnostic : undefined)
     }
   }
   if (unrecorded.length > 0) {
