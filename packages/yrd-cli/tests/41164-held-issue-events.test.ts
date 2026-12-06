@@ -72,6 +72,27 @@ describe("held issue events, by cause (hh 41164)", () => {
     expect(heldIssueEventsLine(result!)).toContain("NO CURE NAMED")
   })
 
+  // @failure hh 41167: an answer that is only not provable yet reads as a cause with no cure, and the queue turns unhealthy.
+  it("names a not-yet-provable answer as curing itself at the next recovery", () => {
+    const result = heldIssueEvents(
+      [
+        held(
+          `yrd-merged-${sha("d")}`,
+          "not yet provable: the original write's attempt window ends at 2026-12-06T13:00:00.000Z; the receipt is asked after it, at the next recovery; evidence /q/l",
+        ),
+        held(
+          `yrd-merged-${sha("e")}`,
+          "provider refused the receipt: fold has not crossed 2026-12-06T13:00:00.000Z; evidence /q/l",
+        ),
+      ],
+      NOW,
+    )
+    expect(result?.causes.map((row) => row.cure)).toEqual([
+      expect.stringContaining("none needed: the next recovery asks once"),
+      expect.stringContaining("none needed: the next recovery asks again"),
+    ])
+  })
+
   it("answers undefined when recovery held nothing", () => {
     expect(heldIssueEvents([{ verb: "event", recovery: true, status: "recorded" }], NOW)).toBeUndefined()
   })

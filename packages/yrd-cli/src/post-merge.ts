@@ -43,6 +43,7 @@ import {
   type IssueEventLaunch,
   type IssueEventLaunchInput,
   type IssueEventLauncher,
+  type IssueEventRecoveryClock,
 } from "./issue-event-edge.ts"
 
 // Real public Km CLI trial (2026-10-16, km-cli-trial.json): 1.246s for one
@@ -1170,6 +1171,17 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
     cause: "one head was submitted twice for a different issue or by a different author",
     cure: "hh 41168: the submitted key cannot tell the two requests apart; withdraw one and submit a new head",
   },
+  // hh 41167 (@cto 3f599708): neither of these is a fault. The answer is not provable yet, and the next recovery asks.
+  {
+    match: /not yet provable: the original write's attempt window ends at /u,
+    cause: "the event's write could still be inside its attempt window",
+    cure: "none needed: the next recovery asks once the window has ended",
+  },
+  {
+    match: /provider refused the receipt: /u,
+    cause: "the issues provider could not yet prove the event applied or absent",
+    cure: "none needed: the next recovery asks again; each diagnostic names the bound that was not proven",
+  },
 ]
 
 /** Group the recovery actions that were held, by cause. Undefined when recovery held nothing. */
@@ -1265,6 +1277,7 @@ async function recordMergedEvents(
     /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
     eventActor?: string
     launchEvent: IssueEventLauncher
+    issueEventClock?: IssueEventRecoveryClock
     report: (message: string) => void
     stop?: AbortSignal
   }>,
@@ -1453,7 +1466,7 @@ async function recordMergedEvents(
         fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
       }
       if (recovering) {
-        const outcome = await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop)
+        const outcome = await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, input.issueEventClock)
         if (outcome.status === "fulfilled") {
           recorded++
           record({ ...identity, issue, recovery: true, ...outcome })
@@ -1574,6 +1587,7 @@ async function recoverSubmittedEvent(
     observedAt,
     input.launchEvent,
     input.stop,
+    input.issueEventClock,
   )
   return { ...identity, ...outcome }
 }
@@ -1602,6 +1616,8 @@ export function createPostMerge<C extends Context>(
      * recorder so a unit test proves the launch without spawning one.
      */
     launchEvent?: IssueEventLauncher
+    /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
+    issueEventClock?: IssueEventRecoveryClock
     /** Told what the startup recovery holds, undefined when it holds nothing, once that pass has read its events. */
     held?: (held: HeldIssueEvents | undefined) => void
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
@@ -1813,6 +1829,7 @@ export function createPostMerge<C extends Context>(
         env: options.env,
         ...(eventActor === undefined ? {} : { eventActor }),
         launchEvent: options.launchEvent ?? launchIssueEvent,
+        ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
         report: options.report,
         stop: options.stop,
       })
@@ -1890,6 +1907,7 @@ export function createPostMerge<C extends Context>(
           knownQueue: completedQueue?.branch === context.queueBranch ? completedQueue.value : undefined,
           ...(context.remote === undefined ? {} : { remote: context.remote }),
           launchEvent: options.launchEvent ?? launchIssueEvent,
+          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
         })
         issueActions = [...issueActions, ...closed.outcomes]
         if (issueActions.some(({ recovery, status }) => recovery !== true && failingStatus(status))) {

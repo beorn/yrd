@@ -346,6 +346,7 @@ import {
   launchIssueEvent,
   submittedIssueEvent,
   type IssueEventLauncher,
+  type IssueEventRecoveryClock,
   type IssueEventSubmitter,
 } from "./issue-event-edge.ts"
 
@@ -866,6 +867,8 @@ export async function coreQueueCommand(
      * A test names its own launcher so a merge round is proven without spawning a CLI.
      */
     launchEvent?: IssueEventLauncher
+    /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
+    issueEventClock?: IssueEventRecoveryClock
     /**
      * Whether `repo` is the queue's own clone (`QueueLocation.owned`). Only
      * then may a compose populate the submodule stores it borrows from;
@@ -1841,6 +1844,7 @@ export async function coreQueueCommand(
           store: eventStore,
           // hh #38766: production launches the detached child; a caller may name its own launcher, as the fixtures do.
           ...(options.launchEvent === undefined ? {} : { launchEvent: options.launchEvent }),
+          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
           report: (message) => io.stderr("yrd: " + message + "\n"),
           // A branch whose issue update failed every carried attempt reaches a reader over the notify rail
           // (37513, @cto 68bee3e1): the declaration's post-merge-abandoned entry decides who.

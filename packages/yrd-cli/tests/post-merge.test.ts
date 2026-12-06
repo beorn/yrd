@@ -86,6 +86,7 @@ it.each(["drain", "stop"] as const)(
     const runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       ...(ending === "stop" ? { stop: stop.signal } : {}),
       cleanup: async (c) => {
@@ -151,6 +152,7 @@ it.each(["drain", "stop", "close", "abort"] as const)(
     await using runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       // Only the first round reads Git: its merged-event write is the hold. Later rounds name no queueBranch.
       git: holdingGit(fixtureGit, context.target, ready, release.promise),
@@ -215,6 +217,7 @@ it("labels interrupted evidence and starts a fresh catch-up without consulting o
     await using runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       cleanup: async (c) => {
         cleaned.push(c.target)
@@ -234,6 +237,7 @@ it("labels interrupted evidence and starts a fresh catch-up without consulting o
   await using restarted = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -254,6 +258,7 @@ it("records every missing input for explicitly enabled automatic issue closing",
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -282,6 +287,7 @@ it("attempts the issue close and cleanup even when its derived artifact director
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -697,6 +703,7 @@ it.each([
             workdir,
             json: true,
             launchEvent: testLauncher,
+            issueEventClock: NO_ATTEMPT_WINDOW,
             ...(reconcileAfterQueue ? {} : { projectRoot: repo }),
           },
         ),
@@ -717,6 +724,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -755,6 +763,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -805,6 +814,7 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
+          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git: retry === 0 ? faultGit : git,
           store: retry === 0 ? faultStore : store,
@@ -852,6 +862,7 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
+          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -931,6 +942,7 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
+          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -961,6 +973,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -996,6 +1009,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1037,6 +1051,7 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
+          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -1077,6 +1092,7 @@ it.each([
       await using restart = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1120,6 +1136,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1207,6 +1224,7 @@ it.each([
       await using first = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1216,6 +1234,7 @@ it.each([
       await using second = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1288,6 +1307,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store: faultStore,
@@ -1404,7 +1424,7 @@ it.each([
               retryStop.abort()
             },
           },
-          { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
+          { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
         ),
         diagnostics.join(" "),
       ).toBe(0)
@@ -1439,7 +1459,7 @@ it.each([
                 localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
               },
               { command: "list" },
-              { workdir, json: true, launchEvent: testLauncher },
+              { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW },
             ),
             unread.join(" "),
           ).toBe(0)
@@ -1458,7 +1478,7 @@ it.each([
               localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
             },
             { command: "merge", branch: "task/after-corrupt", submitter: "fixture" },
-            { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
+            { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
           ),
           unread.join(" "),
         ).toBe(0)
@@ -1629,7 +1649,7 @@ it.each([
             replayStop.abort()
           },
         },
-        { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
+        { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
       ),
       diagnostics.join(" "),
     ).toBe(0)
@@ -1682,6 +1702,7 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
+        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1709,6 +1730,9 @@ it.each([
 /** Appends a provider call's five operands to its sixth, one line per call. */
 const EVENT_WRITE = 'printf "%s\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" "$5" >> "$6"; '
 /** `event` declared through a provider that logs each call to `calls`, then answers `reply`. */
+/** These fixtures recover events seconds after writing them; the 60 s the service waits before asking is its own test. */
+const NO_ATTEMPT_WINDOW = { budgetMs: 0 } as const
+
 const eventDeclared = (calls: string, reply = "printf '{\"applied\":true}\\n'") => ({
   event: ["sh", "-c", EVENT_WRITE + reply, "event", "<raw>", "<kind>", "<source>", "<text>", "<id>", calls],
 })
@@ -1820,7 +1844,13 @@ it.each(["absent", "applied", "refused", "active writer"] as const)(
       stderr: (message: string) => diagnostics.push(message),
       localBranchProtections: null,
     }
-    const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+    const options = {
+      workdir,
+      json: true as const,
+      projectRoot: repo,
+      launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
+    }
     const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
     const expected: Array<Pick<IssueEventLaunchInput, "kind" | "opId" | "issue"> & Partial<IssueEventLaunchInput>> = []
     const publish = store.backend.publish
@@ -1950,7 +1980,13 @@ it("waits for each startup issue event while a live merge goes through", async (
     stderr: (message: string) => diagnostics.push(message),
     localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
   }
-  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
   const startupCommits = new Map<string, string>()
   const environments = join(workdir, "environments")
   mkdirSync(environments, { recursive: true })
@@ -2031,7 +2067,13 @@ it("keeps a startup issue writer in custody through stop and restart", async () 
     stderr: (message: string) => diagnostics.push(message),
     localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
   }
-  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
   const branch = "task/replay-stopped"
   await submitChange(fixture, branch, "issue-stopped", "stopped")
   expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
@@ -2178,6 +2220,7 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
         events.push(input.kind)
         return testLauncher(input)
       },
+      issueEventClock: NO_ATTEMPT_WINDOW,
     }
     expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
     const merged = await readStatus(store, "main", branch)
@@ -2365,7 +2408,13 @@ it("retries a merge close that the queue's own stop aborted, when the next runne
   })
   await git(["checkout", "--quiet", "main"])
   const diagnostics: string[] = []
-  const options = { workdir, json: true as const, projectRoot: repo, launchEvent: testLauncher }
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
   const directory = join(workdir, "post-merge")
 
   const firstStop = new AbortController()
@@ -2558,7 +2607,7 @@ it("never runs a retired issuesProvider.update on a merge, says so on stderr, an
         localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
       },
       { command: "merge", branch, submitter: "fixture" },
-      { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
+      { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
     ),
     stderr.join(""),
   ).toBe(0)
@@ -2644,6 +2693,7 @@ it("carries a failed attempt's branches into the next attempt, and names them af
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async () => {},
     report: (message) => reports.push(message),
@@ -2705,6 +2755,7 @@ it("keeps a still-owed branch's earlier round base when it merges again, and sta
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async () => {},
     report: () => {},

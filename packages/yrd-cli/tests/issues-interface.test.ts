@@ -9,7 +9,7 @@
  * @testonly none
  * @consumer Yrd's issue reads (slice Y1, in-process) · Tent, staffing and tools through the CLI
  */
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -17,7 +17,12 @@ import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { readIssueEventReceipt, recoverIssueEvent } from "../src/issue-event-edge.ts"
+import {
+  ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  issueEventReceiptWindow,
+  readIssueEventReceipt,
+  recoverIssueEvent,
+} from "../src/issue-event-edge.ts"
 import { tryAcquireFlock } from "@bearly/flock"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
@@ -110,13 +115,14 @@ const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
   /**
-   * @failure A receipt snapshot predating current writer custody authorizes replay of an operation that might have landed since.
+   * @failure An absence that ends before the original write's attempt window authorizes replay of a write that might still have landed.
    * @level l2
    * @consumer Yrd startup issue-event recovery
    */
-  it("holds a certified absence older than the current writer lock", async () => {
+  it("holds a certified absence that ends before the write's attempt window", async () => {
     const key = `yrd-merged-${"c".repeat(40)}`
-    const asOf = new Date(Date.now() - 60_000).toISOString()
+    // The event is 120 s old, so its window ended 60 s ago; this absence stops 30 s short of that.
+    const asOf = new Date(Date.now() - 90_000).toISOString()
     const root = project({
       "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, status: "absent", asOf }), "<key>") }),
     })
@@ -145,9 +151,129 @@ describe("yrd issues", () => {
     )
     expect(outcome).toMatchObject({
       status: "unavailable",
-      diagnostic: expect.stringContaining("current absent receipt"),
+      diagnostic: expect.stringContaining("or an absence through "),
     })
     expect(launches).toEqual([])
+  })
+
+  /** A provider that answers as km does: it names the window it was asked for, and records each ask. */
+  const windowed = (calls: string, status: "absent" | "applied" | "refused") => [
+    BUN,
+    "-e",
+    'const [calls,status,key,since,through]=process.argv.slice(-5); require("node:fs").appendFileSync(calls, [key,since,through].join(" ")+"\\n"); console.log(JSON.stringify(status==="applied"?{key,status,at:since}:status==="absent"?{key,status,asOf:through,since,through}:{key,status,reason:"fold has not crossed "+through}))',
+    calls,
+    status,
+    "<key>",
+    "<since>",
+    "<through>",
+  ]
+  const recovering = (root: string, workdir: string, key: string) => ({
+    kind: "merged" as const,
+    issue: "issue-held",
+    source: "repo@head",
+    text: "original merge",
+    opId: key,
+    projectRoot: root,
+    cwd: root,
+    env: GIT_ENV,
+    workdir,
+  })
+  const stoppedWriter = (workdir: string, key: string): void => {
+    const previous = tryAcquireFlock(join(workdir, "logs", "issue-events", `${key}.lock`))
+    if (previous === null) throw new Error("fixture writer lock was already held")
+    previous.release()
+  }
+
+  /**
+   * @failure Yrd asks while the original write can still land, takes the provider's "nothing yet" as absence and writes the event twice (hh 41167).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("never asks for a receipt before the write's attempt window has ended", async () => {
+    const key = `yrd-merged-${"d".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const since = new Date("2026-12-04T16:05:04.000Z")
+    const through = since.getTime() + ISSUE_EVENT_EDGE_TIMEOUT_MS
+    const launch = (input: { opId: string }) => {
+      launches.push(input.opId)
+      return { launched: true as const, log: "fixture", exited: Promise.resolve(0) }
+    }
+    const early = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => through - 1,
+    })
+    expect(early).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining(
+        "not yet provable: the original write's attempt window ends at 2026-12-04T16:06:04.000Z",
+      ),
+    })
+    expect(existsSync(calls)).toBe(false)
+    expect(launches).toEqual([])
+    // At the window's end the same event is asked, with its own time and that end, and the proven absence replays it.
+    const due = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => through,
+    })
+    expect(due).toEqual({ status: "fulfilled" })
+    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:06:04.000Z\n`)
+    expect(launches).toEqual([key])
+  })
+
+  /**
+   * @failure A provider that cannot yet prove its bounds is read as absent (a second write) or as a failure (an alarm for a state that cures itself).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it.each([
+    ["refused", "unavailable", 0],
+    ["applied", "fulfilled", 0],
+    ["absent", "fulfilled", 1],
+  ] as const)("a %s answer ends %s after %i redispatch(es)", async (answer, status, redispatches) => {
+    const key = `yrd-merged-${"e".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, answer) }) })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const outcome = await recoverIssueEvent(recovering(root, workdir, key), new Date(Date.now() - 120_000), (input) => {
+      launches.push(input.opId)
+      return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+    })
+    expect(outcome.status).toBe(status)
+    if (answer === "refused") {
+      expect(outcome).toMatchObject({
+        diagnostic: expect.stringContaining("provider refused the receipt: fold has not crossed "),
+      })
+    }
+    expect(launches).toHaveLength(redispatches)
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1)
+  })
+
+  /**
+   * @failure An event retained before the project declared `receipt` can never be confirmed, so every such event stays held forever (hh 41164: 182 on hh-dev).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("reads the receipt from the current target when the event's own declaration predates the verb", async () => {
+    const key = `yrd-submitted-${"f".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare(ALL_READS) })
+    const before = git(root, "rev-parse", "HEAD")
+    writeFileSync(join(root, "issues.yml"), declare({ ...ALL_READS, receipt: windowed(calls, "applied") }))
+    git(root, "commit", "--quiet", "-am", "declare receipt")
+    const target = git(root, "rev-parse", "HEAD")
+    const window = issueEventReceiptWindow(new Date("2026-12-04T16:05:04Z"))
+    const ask = (commit: string) =>
+      readIssueEventReceipt(
+        { opId: key, projectRoot: root, cwd: root, env: GIT_ENV, declaration: { repository: root, commit, target } },
+        window,
+      )
+    expect(await ask(before)).toEqual({ status: "applied", declaredAt: target })
+    // An event whose own declaration has the verb is answered there, and names no other commit.
+    expect(await ask(target)).toEqual({ status: "applied" })
   })
 
   /**
@@ -157,9 +283,9 @@ describe("yrd issues", () => {
    */
   it.each([
     ["applied", { status: "applied", at: "2026-12-04T16:05:05Z" }, "applied"],
-    ["absent", { status: "absent", asOf: "2026-12-04T16:05:06Z" }, "absent"],
-    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:05:06Z" }, "held"],
-    ["stale absence", { status: "absent", asOf: "2026-12-04T16:05:03Z" }, "held"],
+    ["absent", { status: "absent", asOf: "2026-12-04T16:06:04Z" }, "absent"],
+    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:06:04Z" }, "held"],
+    ["absence short of the window", { status: "absent", asOf: "2026-12-04T16:06:03Z" }, "held"],
     ["missing timestamp", { status: "absent" }, "held"],
     ["conflict", { status: "refused", reason: "conflicting answers" }, "held"],
     ["busy", { status: "refused", reason: "provider busy" }, "held"],
@@ -168,8 +294,8 @@ describe("yrd issues", () => {
     const root = project({
       "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, ...reply }), "<key>") }),
     })
-    const observedAt = new Date("2026-12-04T16:05:04Z")
-    const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, observedAt)
+    const window = issueEventReceiptWindow(new Date("2026-12-04T16:05:04Z"))
+    const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, window)
     expect(receipt.status).toBe(status)
     if (receipt.status === "held") {
       expect(receipt.reason).toContain(key)
@@ -184,7 +310,10 @@ describe("yrd issues", () => {
       [{ receipt: provider("text", "<key>") }, "stdout is not JSON"],
     ] as const) {
       const root = project({ "issues.yml": declare(declaration) })
-      const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, new Date())
+      const receipt = await readIssueEventReceipt(
+        { opId: key, projectRoot: root, cwd: root, env: GIT_ENV },
+        issueEventReceiptWindow(new Date()),
+      )
       expect(receipt).toMatchObject({ status: "held", reason: expect.stringContaining(expected) })
     }
   })

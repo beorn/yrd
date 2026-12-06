@@ -15,6 +15,7 @@ import { adoptInheritedFlock, tryAcquireFlock, type FlockHandle } from "@bearly/
 import { normalizedRemote } from "@yrd/queue-core"
 import type { ISSUES_EVENT_KINDS } from "@yrd/issues"
 import { resolveExecutable } from "@yrd/process"
+import { ISSUES_CODES } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
 
 /** The bound the detached child hands its provider: generous, because the submit never waits for it. */
@@ -97,32 +98,65 @@ export type IssueEventLaunchInput = Readonly<{
   readonly spawn?: (argv: readonly string[], options: Record<string, unknown>) => unknown
 }>
 
-type IssueEventReceipt = Readonly<{ status: "applied" | "absent" }> | Readonly<{ status: "held"; reason: string }>
+/** `declaredAt` is the commit whose issues.yml answered, named only when it is not the event's own. */
+type IssueEventReceipt =
+  | Readonly<{ status: "applied" | "absent"; declaredAt?: string }>
+  | Readonly<{ status: "held"; reason: string }>
 
-/** Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay. */
+/** The window one receipt read covers: the retained event's own time, to the end of its write's attempt budget. */
+export type IssueEventReceiptWindow = Readonly<{ since: Date; through: Date }>
+
+export const issueEventReceiptWindow = (
+  since: Date,
+  budgetMs: number = ISSUE_EVENT_EDGE_TIMEOUT_MS,
+): IssueEventReceiptWindow => ({ since, through: new Date(since.getTime() + budgetMs) })
+
+/** What a test replaces in {@link recoverIssueEvent}: the write's attempt budget and the clock. */
+export type IssueEventRecoveryClock = Readonly<{ budgetMs?: number; now?: () => number }>
+
+/**
+ * Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay.
+ *
+ * hh 41167 (@cto 3f599708, 64e0fb67): the ask carries the window, and an absence counts only when it reaches the
+ * `through` that was sent. For this READ alone, a declaration that predates the verb falls back to the current
+ * target's: a receipt verb added later can still answer for an event retained before it, and the answer says so.
+ */
 export async function readIssueEventReceipt(
   input: Pick<IssueEventLaunchInput, "opId" | "projectRoot" | "declaration" | "cwd" | "env">,
-  notBefore: Date,
+  window: IssueEventReceiptWindow,
   signal?: AbortSignal,
 ): Promise<IssueEventReceipt> {
   const held = (reason: string): IssueEventReceipt => ({ status: "held", reason: `${input.opId}: ${reason}` })
-  const outcome = await runIssuesVerb({
-    verb: "receipt",
-    args: [input.opId],
-    projectRoot: input.projectRoot,
-    cwd: input.cwd,
-    env: input.env,
-    ...(input.declaration === undefined
-      ? {}
-      : {
-          declarationRepository: input.declaration.repository,
-          declarationCommit: input.declaration.commit,
-          targetCommit: input.declaration.target,
-        }),
-    timeoutMs: ISSUE_EVENT_EDGE_TIMEOUT_MS,
-    signal,
-  })
+  const ask = (declaration: IssueEventLaunchInput["declaration"]) =>
+    runIssuesVerb({
+      verb: "receipt",
+      args: [input.opId, window.since.toISOString(), window.through.toISOString()],
+      projectRoot: input.projectRoot,
+      cwd: input.cwd,
+      env: input.env,
+      ...(declaration === undefined
+        ? {}
+        : {
+            declarationRepository: declaration.repository,
+            declarationCommit: declaration.commit,
+            targetCommit: declaration.target,
+          }),
+      timeoutMs: ISSUE_EVENT_EDGE_TIMEOUT_MS,
+      signal,
+    })
+  let outcome = await ask(input.declaration)
+  let declaredAt: string | undefined
+  if (
+    !outcome.ok &&
+    outcome.code === ISSUES_CODES.unsupported &&
+    input.declaration !== undefined &&
+    input.declaration.commit !== input.declaration.target
+  ) {
+    outcome = await ask({ ...input.declaration, commit: input.declaration.target })
+    declaredAt = input.declaration.target
+  }
   if (!outcome.ok) return held(outcome.message)
+  const answered = declaredAt === undefined ? {} : { declaredAt }
   const result = outcome.envelope.result
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
     return held("expected one receipt object")
@@ -132,12 +166,17 @@ export async function readIssueEventReceipt(
   if (status === "refused" && typeof reason === "string" && reason.trim() !== "") {
     return held(`provider refused the receipt: ${reason.slice(0, 300)}`)
   }
-  if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status }
-  const through = receiptTime(asOf)
-  if (status === "absent" && at === undefined && Number.isFinite(through) && through >= notBefore.getTime()) {
-    return { status }
+  if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status, ...answered }
+  const provenThrough = receiptTime(asOf)
+  if (
+    status === "absent" &&
+    at === undefined &&
+    Number.isFinite(provenThrough) &&
+    provenThrough >= window.through.getTime()
+  ) {
+    return { status, ...answered }
   }
-  return held("provider did not establish an applied or current absent receipt")
+  return held(`provider did not establish an applied receipt, or an absence through ${window.through.toISOString()}`)
 }
 
 function receiptTime(value: unknown): number {
@@ -164,7 +203,13 @@ export async function recoverIssueEvent(
   observedAt: Date,
   launch: IssueEventLauncher,
   signal?: AbortSignal,
-): Promise<Readonly<{ status: "fulfilled" } | { status: "unavailable" | "failed"; diagnostic: string }>> {
+  clock: IssueEventRecoveryClock = {},
+): Promise<
+  Readonly<
+    | { status: "fulfilled"; receiptDeclaredAt?: string }
+    | { status: "unavailable" | "failed"; diagnostic: string; receiptDeclaredAt?: string }
+  >
+> {
   const writerPath = issueEventEvidencePath(input, "lock")
   const log = issueEventEvidencePath(input, "log")
   const held = (reason: string) => ({
@@ -182,9 +227,20 @@ export async function recoverIssueEvent(
         : `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
   }
   using writer = owned
-  const coveredThrough = new Date(Math.max(observedAt.getTime(), Date.now()))
-  const receipt = await readIssueEventReceipt(input, coveredThrough, signal)
-  if (receipt.status === "applied") return { status: "fulfilled" }
+  // No absence can be proven while the original write may still be inside its attempt budget, so nothing is asked
+  // before that budget has run out. The event is held and the next recovery asks; waiting here would hold up the
+  // live merge events that share this pass.
+  const window = issueEventReceiptWindow(observedAt, clock.budgetMs)
+  if ((clock.now ?? Date.now)() < window.through.getTime()) {
+    return held(
+      `not yet provable: the original write's attempt window ends at ${window.through.toISOString()}; ` +
+        "the receipt is asked after it, at the next recovery",
+    )
+  }
+  const receipt = await readIssueEventReceipt(input, window, signal)
+  const answered =
+    receipt.status === "held" || receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
+  if (receipt.status === "applied") return { status: "fulfilled", ...answered }
   if (receipt.status === "held") {
     const evidence = writer === null ? `${custody}; evidence ${log}` : `evidence ${log}`
     return { status: "unavailable", diagnostic: `${receipt.reason}; ${evidence}` }
@@ -201,7 +257,7 @@ export async function recoverIssueEvent(
     if (result.exited === undefined) return failed(`writer exit status unavailable at ${result.log}`)
     const exitCode = await result.exited
     return exitCode === 0
-      ? { status: "fulfilled" }
+      ? { status: "fulfilled", ...answered }
       : failed(`detached event writer exited ${exitCode}; see ${result.log}`)
   } catch (error) {
     return failed(`cannot read detached writer exit: ${messageOf(error)}`)
