@@ -171,4 +171,78 @@ describe("proveCommitEquivalence", () => {
       head: recut,
     })
   })
+
+  /** A target with its own commit beside an approved change, both cut from one base (41053). */
+  async function divergedRepo() {
+    const { git, root, base } = await carrierRepo([])
+    writeFileSync(join(root, "shared.txt"), "one\n")
+    await git(["add", "shared.txt"])
+    await git(["commit", "--quiet", "-m", "shared"])
+    const cut = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "-b", "feature", cut])
+    writeFileSync(join(root, "feature.txt"), "reviewed\n")
+    const approved = await commit(git, root, "reviewed change")
+    await git(["checkout", "--quiet", "main"])
+    return { git, root, base, cut, approved }
+  }
+
+  /** The target's tree with the named paths taken from `from`: the candidate a round composes. */
+  async function land(git: ReturnType<typeof gitIn>, target: string, from: string, paths: readonly string[]) {
+    await git(["read-tree", target])
+    for (const path of paths) {
+      const [mode, , sha] = (await git(["ls-tree", from, "--", path])).trim().split(/\s+/u)
+      await git(["update-index", "--add", "--cacheinfo", `${mode},${sha},${path}`])
+    }
+    const tree = (await git(["write-tree"])).trim()
+    await git(["read-tree", "HEAD"])
+    return (await git(["commit-tree", tree, "-p", target, "-m", "candidate"])).trim()
+  }
+
+  it("carries an approval across a rebase onto a target that moved other files (41053)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    const target = await commit(git, root, "target moved elsewhere")
+    const candidate = await land(git, target, approved, ["reviewed-change.txt", "feature.txt"])
+    expect(await proveCommitEquivalence(git, candidate, target, candidate)(approved)).toEqual({
+      kind: "equivalent",
+      head: approved,
+    })
+  })
+
+  it("carries an approval across a merge of main into the approved branch (41053)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    const target = await commit(git, root, "target moved elsewhere")
+    await git(["checkout", "--quiet", "feature"])
+    await git(["merge", "--quiet", "--no-edit", "main"])
+    const merged = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const candidate = await land(git, target, merged, ["reviewed-change.txt", "feature.txt"])
+    expect(await proveCommitEquivalence(git, merged, target, candidate)(approved)).toEqual({
+      kind: "equivalent",
+      head: approved,
+    })
+  })
+
+  it("refuses the carry when the target itself changed a file the approved change touches (41053)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    writeFileSync(join(root, "feature.txt"), "the target's own version\n")
+    const target = await commit(git, root, "target edits feature")
+    const candidate = await land(git, target, approved, ["reviewed-change.txt", "feature.txt"])
+    expect(await proveCommitEquivalence(git, candidate, target, candidate)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/the target itself changed feature\.txt since the approved base/u),
+    })
+  })
+
+  it("refuses the carry when the rebased change adds a rider file (41053)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    await commit(git, root, "target moved elsewhere")
+    const rider = await commit(git, root, "rider")
+    const target = (await git(["rev-parse", "HEAD~1"])).trim()
+    const candidate = await land(git, target, approved, ["reviewed-change.txt", "feature.txt"])
+    const withRider = await land(git, candidate, rider, ["rider.txt"])
+    expect(await proveCommitEquivalence(git, withRider, target, withRider)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/the landing also changes rider\.txt/u),
+    })
+  })
 })

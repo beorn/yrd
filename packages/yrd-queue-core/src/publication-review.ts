@@ -86,6 +86,12 @@ async function readRootDiff(git: Git, base: string, submitted: string): Promise<
  *    the candidate would publish under must be the ones the approved head's own diff covered.
  *  - EVIDENCE SCOPE: the verified @cto GO names `name` first and no later NO-GO revokes it
  *    (tools/yrd-cto-verdict.ts, unchanged).
+ *
+ * 41053: a rebase or a merge of main changes `tree(candidate)` by the target's own movement, so
+ * whole-tree FILES refused a change whose own files were the approved ones. When the trees differ,
+ * a root carrier still carries on PATCH identity (`carryPatch`): the paths the approved commit
+ * changed since its merge base with the target land with the approved content, the landing touches
+ * no other path, and the target's movement touches none of them.
  */
 export function proveCommitEquivalence(git: Git, submitted: string, base: string, candidate: string): ProveEquivalent {
   let submittedDiff: ReturnType<typeof readRootDiff> | undefined
@@ -168,16 +174,50 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
           `${recut === undefined ? " (and it is not readable here, so no equality can be proven)" : ""}`,
       }
     }
+    const patch = await carryPatch(git, head, base, candidate)
+    if (patch === undefined) return { kind: "equivalent", head }
     const others = change
       .filter((entry) => !(entry.oldMode === "160000" && entry.newMode === "160000" && entry.newSha.startsWith(name)))
       .map((entry) => entry.path)
     return {
       kind: "refuse",
       reason:
-        `commit ${head} has a different tree: the approved files are not the files that would publish; ` +
+        `commit ${head} has a different tree: the approved files are not the files that would publish (${patch}); ` +
         `this change touches ${others.length === 0 ? "(no path)" : others.join(", ")}`,
     }
   }
+}
+
+/**
+ * Whether the round's candidate publishes exactly the approved commit's own change onto this target
+ * (41053, @chief 737fb37a). Returns undefined when it does, else the condition that failed:
+ *  - FILES: every path the approved commit changed since A = merge-base(approved, target) lands
+ *    with the approved mode and object (a deletion stays deleted);
+ *  - TARGET MAKE-UP: the landing diff from the target touches no other path (no rider), and the
+ *    target's movement since A touches none of those paths (content the GO never saw).
+ */
+async function carryPatch(git: Git, approved: string, target: string, candidate: string): Promise<string | undefined> {
+  const bases = await mergeBases(git, approved, target)
+  const [boundary] = bases
+  if (boundary === undefined || bases.length !== 1) {
+    return `patch: the approved commit has ${String(bases.length)} merge bases with the target, so its own change is not one diff`
+  }
+  const own = await readRootDiff(git, boundary, approved)
+  if (own.length === 0) return "patch: the approved commit changes nothing beyond the target"
+  const paths = new Set(own.map((entry) => entry.path))
+  const moved = (await readRootDiff(git, boundary, target)).map((entry) => entry.path).filter((path) => paths.has(path))
+  if (moved.length > 0) return `patch: the target itself changed ${moved.join(", ")} since the approved base`
+  const landing = new Map((await readRootDiff(git, target, candidate)).map((entry) => [entry.path, entry]))
+  const riders = [...landing.keys()].filter((path) => !paths.has(path))
+  if (riders.length > 0) return `patch: the landing also changes ${riders.join(", ")}`
+  const differing = own
+    .filter((entry) => {
+      const lands = landing.get(entry.path)
+      return lands === undefined || lands.newMode !== entry.newMode || lands.newSha !== entry.newSha
+    })
+    .map((entry) => entry.path)
+  if (differing.length > 0) return `patch: ${differing.join(", ")} would not land as approved`
+  return undefined
 }
 
 /** The protected paths a diff publishes under. */
