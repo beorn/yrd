@@ -403,11 +403,13 @@ export {
   outboxesDue,
   outboxHolds,
   OUTBOX_EVERY_MS,
+  notifyConflict,
   notifyPostMergeAbandoned,
   notifyRetiredRoot,
   overrideNotice,
 } from "./with-notify.ts"
 export type {
+  ConflictNotice,
   EnvRetiredNotice,
   OutboxNotice,
   OutboxUnreadable,
@@ -419,6 +421,7 @@ export type {
   RetiredRootNotice,
 } from "./with-notify.ts"
 
+export { conflictingFiles, findConflicts } from "./conflict-notice.ts"
 export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
 export { preflightGitProcess } from "./preflight-git-process.ts"
 

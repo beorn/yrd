@@ -75,10 +75,17 @@ export type NotifyRecord =
   | EnvRetiredNotice
   | PostMergeAbandonedNotice
   | OutboxNotice
+  | ConflictNotice
   | Readonly<{
       record: Exclude<
         Ending,
-        "observed" | "override" | "retired-root-written" | "env-retired" | "post-merge-abandoned" | "outbox"
+        | "observed"
+        | "override"
+        | "retired-root-written"
+        | "env-retired"
+        | "post-merge-abandoned"
+        | "outbox"
+        | "conflict"
       >
       change: string
       endingId: string
@@ -183,6 +190,28 @@ export type OutboxNotice = Readonly<{
   outbox: string
   endingId: string
   endedAt: string
+}>
+
+/**
+ * The conflict occasion (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b): a round moved main, and
+ * Git's standard merge of a change still waiting in line into the new main conflicts. The change keeps its place;
+ * its submitter is told once per main move, with the files, so the re-merge happens before its turn and not after
+ * a failed round. `endingId` is `conflict-<head>-<main>`: one notice per head per main, which is what the
+ * entry's delivery identity keys on.
+ */
+export type ConflictNotice = Readonly<{
+  record: "conflict"
+  change: string
+  endingId: string
+  endedAt: string
+  submitter?: string
+  issue?: string
+  /** The main the round published, which the waiting head no longer merges into cleanly. */
+  main: string
+  /** The changes whose merges moved main to it, in merge order. */
+  mergedBy: readonly string[]
+  /** The paths Git's merge left conflicted, sorted. */
+  files: readonly string[]
 }>
 
 /** The least time between two `outbox` notices to one entry: a page inside two minutes, never a flood. */
@@ -510,6 +539,14 @@ export async function notifyEnvRetired(
   notices: readonly EnvRetiredNotice[],
 ): Promise<readonly NotifyDelivery[]> {
   return dispatchNotifications(context, "env-retired", notices)
+}
+
+/** Hand conflict notices to every `notify:` entry that hears `conflict`. Never gates: the change keeps its place. */
+export async function notifyConflict(
+  context: OutsideRound,
+  notices: readonly ConflictNotice[],
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications(context, "conflict", notices)
 }
 
 /**

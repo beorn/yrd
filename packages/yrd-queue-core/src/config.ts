@@ -112,6 +112,9 @@ export const ENDINGS = [
   "post-merge-abandoned",
   "cancelled",
   "outbox",
+  // hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b: a waiting head that no longer merges cleanly
+  // into the main a round just moved. Not a change ending: the change stays in line.
+  "conflict",
 ] as const
 const DEFAULT_ENDINGS = ["merged", "failed", "stuck", "merged-direct", "cancelled"] as const
 
