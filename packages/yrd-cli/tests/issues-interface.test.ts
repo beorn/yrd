@@ -24,6 +24,7 @@ import {
   recoverIssueEvent,
 } from "../src/issue-event-edge.ts"
 import { tryAcquireFlock } from "@bearly/flock"
+import { heldIssueEvents } from "../src/post-merge.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
@@ -157,10 +158,10 @@ describe("yrd issues", () => {
   })
 
   /** A provider that answers as km does: it names the window it was asked for, and records each ask. */
-  const windowed = (calls: string, status: "absent" | "applied" | "refused") => [
+  const windowed = (calls: string, status: "absent" | "applied" | "refused" | "ended") => [
     BUN,
     "-e",
-    'const [calls,status,key,since,through]=process.argv.slice(-5); require("node:fs").appendFileSync(calls, [key,since,through].join(" ")+"\\n"); console.log(JSON.stringify(status==="applied"?{key,status,at:since}:status==="absent"?{key,status,asOf:through,since,through}:{key,status,reason:"fold has not crossed "+through}))',
+    'const [calls,status,key,since,through]=process.argv.slice(-5); require("node:fs").appendFileSync(calls, [key,since,through].join(" ")+"\\n"); console.log(JSON.stringify(status==="applied"?{key,status,at:since}:status==="absent"?{key,status,asOf:through,since,through}:status==="ended"?{key,status,outcome:"conflict",reason:"the write recorded under this id ended as conflict"}:{key,status,reason:"daemon could not be asked within 2000 ms"}))',
     calls,
     status,
     "<key>",
@@ -229,6 +230,7 @@ describe("yrd issues", () => {
    */
   it.each([
     ["refused", "unavailable", 0],
+    ["ended", "failed", 0],
     ["applied", "fulfilled", 0],
     ["absent", "fulfilled", 1],
   ] as const)("a %s answer ends %s after %i redispatch(es)", async (answer, status, redispatches) => {
@@ -245,8 +247,24 @@ describe("yrd issues", () => {
     expect(outcome.status).toBe(status)
     if (answer === "refused") {
       expect(outcome).toMatchObject({
-        diagnostic: expect.stringContaining("provider refused the receipt: fold has not crossed "),
+        diagnostic: expect.stringContaining("provider refused the receipt: daemon could not be asked within 2000 ms"),
       })
+    }
+    const held = heldIssueEvents([{ recovery: true, providerId: key, ...outcome }])
+    if (answer === "refused") {
+      // Transient: the cause names a cure (the next recovery asks again), so the queue stays healthy.
+      expect(held?.causes).toEqual([expect.objectContaining({ count: 1, cure: expect.stringContaining("asks again") })])
+    }
+    if (answer === "ended") {
+      // Terminal: it names the event, the issue and the outcome, and no cure is named, which turns the queue unhealthy.
+      expect(outcome).toMatchObject({
+        diagnostic: expect.stringContaining(
+          `the merged event ${key} for issue issue-held ended as conflict at the provider and never landed`,
+        ),
+      })
+      expect(held?.causes).toEqual([
+        { cause: expect.stringContaining("for issue issue-held ended as conflict"), count: 1 },
+      ])
     }
     expect(launches).toHaveLength(redispatches)
     expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(1)

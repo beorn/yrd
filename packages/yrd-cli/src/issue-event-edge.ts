@@ -102,6 +102,11 @@ export type IssueEventLaunchInput = Readonly<{
 type IssueEventReceipt =
   | Readonly<{ status: "applied" | "absent"; declaredAt?: string }>
   | Readonly<{ status: "held"; reason: string }>
+  | Readonly<{ status: "ended"; outcome: IssueEventEndedOutcome; reason: string }>
+
+/** How the provider says a write ended without landing (@cto a375be70). Terminal: never replayed, never asked again. */
+const ISSUE_EVENT_ENDED_OUTCOMES = ["conflict", "withdrawn", "refused"] as const
+type IssueEventEndedOutcome = (typeof ISSUE_EVENT_ENDED_OUTCOMES)[number]
 
 /** The window one receipt read covers: the retained event's own time, to the end of its write's attempt budget. */
 export type IssueEventReceiptWindow = Readonly<{ since: Date; through: Date }>
@@ -161,10 +166,14 @@ export async function readIssueEventReceipt(
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
     return held("expected one receipt object")
   }
-  const { status, key, at, asOf, reason } = result as Record<string, unknown>
+  const { status, key, at, asOf, reason, outcome: ended } = result as Record<string, unknown>
   if (key !== input.opId) return held("provider receipt did not match the original event key")
   if (status === "refused" && typeof reason === "string" && reason.trim() !== "") {
     return held(`provider refused the receipt: ${reason.slice(0, 300)}`)
+  }
+  const endedAs = ISSUE_EVENT_ENDED_OUTCOMES.find((name) => name === ended)
+  if (status === "ended" && endedAs !== undefined && typeof reason === "string" && reason.trim() !== "") {
+    return { status: "ended", outcome: endedAs, reason: reason.slice(0, 300) }
   }
   if (status === "applied" && asOf === undefined && Number.isFinite(receiptTime(at))) return { status, ...answered }
   const provenThrough = receiptTime(asOf)
@@ -238,6 +247,15 @@ export async function recoverIssueEvent(
     )
   }
   const receipt = await readIssueEventReceipt(input, window, signal)
+  if (receipt.status === "ended") {
+    // Terminal, and nobody's to retry: no cure is named for it, so the queue's health says a person must settle it.
+    return {
+      status: "failed",
+      diagnostic:
+        `${input.opId}: the ${input.kind} event ${input.opId} for issue ${input.issue} ended as ${receipt.outcome} ` +
+        `at the provider and never landed; it is not replayed and not asked again: ${receipt.reason}; evidence ${log}`,
+    }
+  }
   const answered =
     receipt.status === "held" || receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
   if (receipt.status === "applied") return { status: "fulfilled", ...answered }

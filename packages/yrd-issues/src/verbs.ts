@@ -29,8 +29,9 @@ export const ISSUES_VERBS = {
   // Optional startup recovery read for the same event key. It is never a provider write. hh 41167 (@cto 3f599708):
   // <since> is the retained event's own time and <through> the end of its write's attempt budget, both ISO 8601. The
   // provider answers {key, status: "applied", at}, {key, status: "absent", asOf: <through>, since, through} once it
-  // has proven no write under this key in that window, or {key, status: "refused", reason} naming each bound it
-  // could not prove.
+  // has proven no write under this key in that window, {key, status: "refused", reason} naming each bound it could
+  // not prove yet (transient: asked again), or {key, status: "ended", outcome, reason} for a write that ended without
+  // landing (terminal: never replayed, never asked again; @cto a375be70).
   receipt: ["key", "since", "through"],
   "list-page": ["page"],
   // 38182 (@cto 17:49Z): the long-lived form of `list-page`. It takes no operand — the frames carry their own
