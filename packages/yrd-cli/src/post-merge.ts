@@ -227,8 +227,70 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
       }
     /** The write left with a detached child (hh #38766); `log` is where that child's own outcome lands. */
     | { status: "launched"; log: string }
+    /**
+     * A close planned before the pass read any history (hh 41228): the branch is named so a stop that aborts before
+     * its closing trailers are read leaves recovery something to carry.
+     */
+    | { status: "pending"; reason?: string }
+    /** The queue's stop ended the pass before this branch's closes ran (hh 41228). */
+    | { status: "not-attempted"; reason?: string }
     | { status: "failed" | "unavailable" | "record-failed"; diagnostic: string }
   )
+
+/**
+ * One pending close row per merged branch, written before anything reads history (hh 41228, @cto b606374b): a pass the
+ * queue's stop ends before it reaches a branch's closing trailer still names that branch, so the next start carries it.
+ * The row settles to fulfilled (closed, or nothing to close), failed, or not-attempted.
+ */
+const plannedCloses = (branches: readonly string[]): ReadonlyArray<Record<string, unknown>> =>
+  [...new Set(branches)].map((branch) => ({
+    verb: "close",
+    branch,
+    mergedEvent: "",
+    mergeSha: "",
+    providerId: "",
+    status: "pending",
+    reason: "planned before the pass read any history; its closing trailers are read when the pass reaches it",
+  }))
+
+/**
+ * Settle each plan row from the close phase's own rows (hh 41228, @cto 797012b6/4fbe914e). A plan is done only when
+ * the close phase wrote its branch-level completion row — the one after the last segment — so a stop between two keys
+ * or a provider failure never reads as closed. A failed key row leaves the plan open as failed, and the next pass
+ * retries only the keys whose exactly-once effect is still missing. A row that stays pending or not-attempted is what
+ * recovery carries. An event write's row (`verb: "event"`) is a different write: it never proves or fails a close, so
+ * a failed event row is excluded even when a caller hands the combined attempt rows (@dev/13's fourth case).
+ */
+export const settlePlanned = (
+  planned: ReadonlyArray<Record<string, unknown>>,
+  outcomes: ReadonlyArray<Record<string, unknown>>,
+  stopped: boolean,
+): ReadonlyArray<Record<string, unknown>> =>
+  planned.map((row) => {
+    // Only the close phase settles a planned close: a merged item event for the same branch is a different write.
+    const rows = outcomes.filter((outcome) => outcome.branch === row.branch && outcome.verb !== "event")
+    const failed = rows.find((outcome) => failingStatus(outcome.status))
+    if (failed !== undefined) {
+      return { ...row, status: "failed", diagnostic: String(failed.diagnostic ?? "a close row for this branch failed") }
+    }
+    // The branch loop writes one completion row after its last segment: it names no event and no provider id. A
+    // per-key success row is that key's exactly-once record, never proof that the whole branch finished.
+    const complete = rows.some(
+      (outcome) =>
+        outcome.mergedEvent === "" &&
+        outcome.mergeSha === "" &&
+        outcome.providerId === "" &&
+        outcome.status === "fulfilled",
+    )
+    if (complete) return { ...row, status: "fulfilled" }
+    return {
+      ...row,
+      status: "not-attempted",
+      reason: stopped
+        ? "the queue's stop ended the pass before this branch's closes finished"
+        : "the pass ended before this branch's close phase wrote its completion row",
+    }
+  })
 
 const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
   JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId, item.submitted])
@@ -275,7 +337,9 @@ function readPostMergeAttempt(
         )
       }
     }
+    // A planned close is written before the pass reads history (hh 41228), so it is a valid status even unsettled.
     if (item.status === "skipped" || item.status === "fulfilled") continue
+    if (item.status === "pending" || item.status === "not-attempted") continue
     // The closer's launched writes (hh #38766) are read back here before the per-change view is built; a launched row
     // names the child's own log and has no diagnostic of its own, so it is a valid status, not a malformed one.
     if (item.status === "launched") {
@@ -357,7 +421,14 @@ export function readPostMergeIssueDiagnostics(
         })
         continue
       }
-      if (item.status === "skipped" || item.status === "fulfilled" || item.status === "launched") {
+      // A planned close is a placeholder, not a judgement about the issue (hh 41228): it settles before it is read.
+      if (
+        item.status === "skipped" ||
+        item.status === "fulfilled" ||
+        item.status === "launched" ||
+        item.status === "pending" ||
+        item.status === "not-attempted"
+      ) {
         found.delete(identity)
         continue
       }
@@ -630,7 +701,14 @@ async function closeMergedIssues(
       const history = reading.history
       if (history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
       const segments = enumerateChangeSegments(history.events, reading.ref, input.store.repo)
-      const staleByEvent = Map.groupBy(staleByBranch.get(branch) ?? [], ({ mergedEvent }) => mergedEvent)
+      // A planned close names no event yet (hh 41228): it resumes every merged segment of its branch, the way a
+      // stop-aborted resolve does, and is never treated as a replay scoped to one close.
+      const branchStale = staleByBranch.get(branch) ?? []
+      const resumeWhole = branchStale.filter(({ mergedEvent }) => mergedEvent === "")
+      const staleByEvent = Map.groupBy(
+        branchStale.filter(({ mergedEvent }) => mergedEvent !== ""),
+        ({ mergedEvent }) => mergedEvent,
+      )
       for (const segment of segments) {
         if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
         const mergedEvent = segment.events.findLast((event) => event.type === "merged")
@@ -638,10 +716,11 @@ async function closeMergedIssues(
         if (mergedEvent === undefined || mergeSha === undefined) {
           throw new Error(`${branch}: merged segment ${segment.opened} has no actual merged event or merge SHA`)
         }
-        const entries = staleByEvent.get(mergedEvent.id) ?? []
+        const entries = [...(staleByEvent.get(mergedEvent.id) ?? []), ...resumeWhole]
         const selected = new Set(entries.map(({ providerId }) => providerId))
         // A resume entry names no close, so scoping the attempt to it would skip the close it exists to run.
-        const scoped = staleByEvent.size > 0 && entries.every((entry) => entry.resume !== true)
+        const scoped =
+          staleByEvent.size > 0 && resumeWhole.length === 0 && entries.every((entry) => entry.resume !== true)
         if (scoped && selected.size === 0) continue
         try {
           const observed = trailer(mergedEvent, "Reason") === `observed on target at ${mergeSha}`
@@ -1832,6 +1911,13 @@ export function createPostMerge<C extends Context>(
         }
         for (const action of actions) {
           const identity = issueActionIdentity(action)
+          // hh 41228: a close planned for a branch the pass never reached names no event yet, so the next start resumes
+          // every merged segment of its branch, exactly as 41156's aborted resolve does. One row per branch, stable
+          // across attempts, so a later attempt's fulfilled plan row retires it.
+          if (action.status === "pending" || action.status === "not-attempted") {
+            stale.set(identity, { branch: action.branch, mergedEvent: "", providerId: "", resume: true })
+            continue
+          }
           // A provider call the queue's own stop aborted mid-flight is not carried by settle(), so recovery is the
           // only path that retries the merge's close; without it the issue stays open while the merged notice said
           // the trailer closed it (hh #41156, 41096).
@@ -2039,6 +2125,17 @@ export function createPostMerge<C extends Context>(
     const stderr = join(directory, id + ".stderr.log")
     const startedAt = new Date().toISOString()
     const provenance = { ...context, bases, cwd: options.cwd, startedAt, stdout, stderr }
+    /**
+     * Whether this attempt can close at all: the same inputs `closeMergedIssues` needs. Its plan rows are written
+     * before the events phase, so a stop that aborts any later phase still leaves one row per merged branch (hh 41228).
+     */
+    const closes =
+      context.merged.length > 0 &&
+      options.git !== undefined &&
+      options.store !== undefined &&
+      context.projectRoot !== undefined &&
+      context.queueBranch !== undefined
+    const planned = closes ? plannedCloses(context.merged) : []
     evidence(stdout, () => {
       writeFileSync(stdout, "")
     })
@@ -2046,9 +2143,18 @@ export function createPostMerge<C extends Context>(
       writeFileSync(stderr, "")
     })
     evidence(path, () => {
-      atomicWriteFileSync(path, JSON.stringify({ ...provenance, status: "running" }) + "\n")
+      atomicWriteFileSync(
+        path,
+        JSON.stringify({
+          ...provenance,
+          status: "running",
+          ...(planned.length === 0 ? {} : { issueActions: planned }),
+        }) + "\n",
+      )
     })
-    let issueActions: Array<Record<string, unknown>> = []
+    let issueActions: Array<Record<string, unknown>> = [...planned]
+    // The close phase's own rows, kept apart from the event phase's: settlement reads exactly these (@dev/13 4th case).
+    let closedOutcomes: Array<Record<string, unknown>> = []
     // 29630 (@cto 5a66fb46): no provider update runs here; Yrd's own closer below is the only issue writer.
     let settled: Record<string, unknown> =
       context.merged.length === 0 ? { status: "skipped", reason: "nothing merged this round" } : { status: "succeeded" }
@@ -2067,7 +2173,7 @@ export function createPostMerge<C extends Context>(
       }
       // Before the update and the close, so an issue reads merged, then closed. Never needs --project-root.
       const events = await mergedEvents(context, bases)
-      issueActions = events.actions
+      issueActions = [...planned, ...events.actions]
       eventsFailed = events.failed
       if (context.startupEvents !== undefined) {
         options.held?.(heldIssueEvents(events.actions))
@@ -2092,13 +2198,7 @@ export function createPostMerge<C extends Context>(
       ) {
         failedWhole = true
       }
-      if (
-        context.merged.length > 0 &&
-        options.git !== undefined &&
-        options.store !== undefined &&
-        context.projectRoot !== undefined &&
-        context.queueBranch !== undefined
-      ) {
+      if (closes) {
         const eventActor = actorOf(context)
         const closed = await closeMergedIssues({
           branches: context.merged,
@@ -2119,6 +2219,7 @@ export function createPostMerge<C extends Context>(
           launchEvent: options.launchEvent ?? launchIssueEvent,
           ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
         })
+        closedOutcomes = [...closed.outcomes]
         issueActions = [...issueActions, ...closed.outcomes]
         if (issueActions.some(({ recovery, status }) => recovery !== true && failingStatus(status))) {
           settled = { ...settled, status: "failed" }
@@ -2145,6 +2246,20 @@ export function createPostMerge<C extends Context>(
       settled = { status: "unavailable", reason }
       options.report(reason)
     } finally {
+      // hh 41228 (@cto b606374b): a planned close the stop left unrun stays a row recovery carries, and the attempt is
+      // never recorded succeeded while one is open. Settling before the write is what makes a graceful stop evidence.
+      const attempted = issueActions.filter((row) => !planned.includes(row))
+      const settledPlanned = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
+      issueActions = [...settledPlanned, ...attempted]
+      if (
+        settled.status === "succeeded" &&
+        settledPlanned.some(({ status }) => status === "pending" || status === "not-attempted")
+      ) {
+        settled = {
+          status: "interrupted",
+          reason: "the queue's stop ended the pass before every planned close ran",
+        }
+      }
       evidence(path, () => {
         atomicWriteFileSync(
           path,
@@ -2239,11 +2354,16 @@ export function createPostMerge<C extends Context>(
   }
   const waiting = (): typeof pending => pending
   const pump = async (): Promise<void> => {
-    while (pending !== undefined && !options.stop?.aborted) {
+    // A stop that arrives before an attempt starts still leaves the evidence recovery reads (hh 41228): one attempt
+    // records a planned close row per merged branch and settles each not-attempted, so a merged branch is never
+    // dropped without a trace. That attempt writes evidence only; the event and close phases return on the stop.
+    while (pending !== undefined && (!options.stop?.aborted || pending.context.merged.length > 0)) {
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
-      if (recoveryOpen === undefined || options.stop?.aborted) continue
+      // A stop ends the pass after the one attempt above left its evidence; never another attempt under it.
+      if (options.stop?.aborted) break
+      if (recoveryOpen === undefined) continue
       // A nudge during the attempt may have queued a round; the compiler cannot see that write through the await.
       const queued = waiting()
       if (queued !== undefined) {

@@ -5138,7 +5138,14 @@ export async function coreQueueCommand(
                     const history = histories.histories.get(branch)
                     for (const hint of stale) {
                       const { mergedEvent } = hint
-                      if (history?.events.some((event) => event.type === "merged" && event.id === mergedEvent)) {
+                      // A planned close names no event yet (hh 41228): any native merged event on the branch proves
+                      // the delivery its row was planned for, and the pass re-reads which segment carries the trailers.
+                      const matched =
+                        mergedEvent === ""
+                          ? history?.events.some((event) => event.type === "merged") === true
+                          : history?.events.some((event) => event.type === "merged" && event.id === mergedEvent) ===
+                            true
+                      if (matched) {
                         retry.push(hint)
                       } else {
                         staleCloseWarning(branch, mergedEvent, "no matching native merge event")
