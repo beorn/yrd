@@ -33,6 +33,8 @@ import { readCheckTrailer } from "../src/check.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
+import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from "../src/notify-drain.ts"
+import { pendingNotifies, readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
 import {
@@ -1097,6 +1099,7 @@ it("keeps nonempty queue and notify parents after their worktrees close", async 
   const outcome = await queueRun(options).finally(() => warning.mockRestore())
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/parent-content"] })
+  await settleMergedNotices(w, options.notify, options.setup)
   const parent = join(w.workdir, "worktrees")
   const names = readdirSync(parent)
   // #28503 moved the check tree into the pool, so the round's OWN parent has no
@@ -1713,6 +1716,7 @@ it("keeps explicit cancellations terminal and silent when another branch lands t
   expect((await queueRun(options)).merged).toEqual([delivery])
   const observed = await queueRun({ ...options, targetSha: await remoteTarget(w) })
   expect.soft(observed).toMatchObject({ exitCode: 0, merged: [] })
+  await settleMergedNotices(w)
   for (const branch of cancelled) {
     const state = await readStatus(store, "main", branch)
     expect.soft(state, branch).toMatchObject({
@@ -2303,6 +2307,7 @@ it("runs submit and merge checks with setup before each phase and retains both v
   const outcome = await queueRun(options)
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/two-phases"] })
+  await settleMergedNotices(w, undefined, w.setupCommand(0))
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
   // Submit, then notify; the merge phase reuses the submit phase's setup in the same pooled tree, because
   // the composed merge moves no install input past it (queue-30s phase 0(c)), and says so in its own row.
@@ -2911,10 +2916,25 @@ it("a resubmission between merged and the notice record stays queued, and the ru
   const branch = "task/resubmit-mid-notice"
   await submitCommit(w, branch, "one.txt")
   const notifier = holdingNotifier(w)
-  const run = queueRun({
+  const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
     notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
   })
+  // #41244: the merge step queued the notice and returned; delivery now runs in the drain.
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
   await noticeStarted(notifier.started)
 
   // The seat resubmits the same branch with one more commit while the merged notice is being delivered.
@@ -2932,24 +2952,15 @@ it("a resubmission between merged and the notice record stays queued, and the ru
   })
   writeFileSync(notifier.release, "")
 
-  const outcome = await run
-  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  // The delivery stands; the receipt cannot land behind the resubmission, and nothing stops the queue over it.
+  expect(await draining).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 1 })
+  // The missing receipt is named in the drain's own log (ending, entry, reason), never only counted.
+  expect(readFileSync(notifyDrainLogPath(w.workdir), "utf8")).toMatch(
+    /"kind":"receipt".*"ending":"[0-9a-f]+".*"entry":"recorder".*"receipt":"unrecorded".*"reason":"a resubmission opened/u,
+  )
   expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: head })
   expect(readFileSync(w.notifyLog, "utf8")).toContain('"record":"merged"')
-  const opened = (await (await openEvents({ ...store, ref: changesRef("main", branch) })).events()).findLast(
-    (event) => event.type === "opened",
-  )
-  expect(logRecords(outcome)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        kind: "notice-unrecorded",
-        branch,
-        to: "recorder",
-        result: "delivered",
-        opened: opened?.id,
-      }),
-    ]),
-  )
+  expect((await readStatus(store, "main", branch)).notices?.[`${queuedRow.eventId}:recorder`]).toBeUndefined()
 })
 
 /** @failure A resubmit in the interval after notice status selection but before ending lookup changes the selected outcome.
@@ -3002,26 +3013,39 @@ it.each([
     afterStatus ? interleave : undefined,
   )
 
-  const run = queueRun({
-    ...(await w.options({ exit: 0 })),
-    notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
-  })
+  const bare = async () =>
+    queueRun({
+      ...(await w.options({ exit: 0 })),
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    })
   if (!afterStatus) {
-    await expect(run).rejects.toThrow(/notice lost its merged event/u)
-    expect(messages(w)).toHaveLength(0)
+    // The interleaving ran before the round read its merged ending: it refuses by name and queues nothing.
+    await expect(bare()).rejects.toThrow(/notice lost its merged event/u)
+    expect(readPendingNotifies(w.workdir)).toHaveLength(0)
     expect(resubmitted).toBe(true)
     expect(newHead).toEqual(expect.any(String))
     expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: newHead })
     return
   }
-
-  const outcome = await run
+  const outcome = await bare()
+  // #41244: the merge step queued the notice and returned; the resubmission landed before the drain read the chain.
   expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
-  const calls = logRecords(outcome).find((row) => row.kind === "remote-calls")
-  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2 })
-  expect(calls).not.toHaveProperty("seam.noticeHistory.fetch")
   expect(resubmitted).toBe(true)
   expect(newHead).toEqual(expect.any(String))
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const drained = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(drained).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 1 })
   expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: newHead })
 
   const notice = messages(w)[0]
@@ -3034,15 +3058,8 @@ it.each([
   expect(ending.type).toBe("merged")
   expect(notice?.endingId).toBe(ending.id)
   expect(notice?.merge).toBe(trailer(ending, "Commit"))
-  expect(logRecords(outcome)).toContainEqual(
-    expect.objectContaining({
-      kind: "notice-unrecorded",
-      branch,
-      to: "recorder",
-      result: "delivered",
-      opened: opened.id,
-    }),
-  )
+  // The selected notice stands, and its receipt was not written behind the new opening.
+  expect((await readStatus(store, "main", branch)).notices?.[queuedRow.key]).toBeUndefined()
 })
 
 /** @failure Reading every moved chain tip as a resubmission would let a rewound or forged change chain pass silently.
@@ -3055,10 +3072,24 @@ it("a change chain moved any other way during the notice still stops the run wit
   const branch = "task/rewound-mid-notice"
   await submitCommit(w, branch, "one.txt")
   const notifier = holdingNotifier(w)
-  const run = queueRun({
+  const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
     notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
   })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
   await noticeStarted(notifier.started)
 
   const ref = changesRef("main", branch)
@@ -3069,14 +3100,15 @@ it("a change chain moved any other way during the notice still stops the run wit
   await w.git(["push", "--quiet", "--force", "origin", `${prior}:${ref}`])
   writeFileSync(notifier.release, "")
 
-  // Today's words for a moved chain: the pre-append read refuses a rewind, the CAS a forward move.
-  await expect(run).rejects.toThrow(/rewound-mid-notice (moved after the selected reading|is at .* not the expected)/u)
+  // #41244: the delivery stands, and a rewind that is NOT a resubmission is loud — never read as an `opened`.
+  await expect(draining).rejects.toThrow(/moved while the merged notice receipt .* was being recorded/u)
 })
 
-/** @failure An event ending gave the notifier no message or repeatable receipt after the journal vanished.
+/** @failure #41244: the merge step waited for every notify entry (~50 s of a ~57 s merge), and an ending whose
+ * delivery left the round came back with no message or repeatable receipt.
  * @level l3 @consumer queue operator and notified recipient
  */
-it("delivers an event ending and settles its recipient on the branch chain", async () => {
+it("queues a merged notice off the merge step, delivers it once, and records the receipt", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3086,10 +3118,34 @@ it("delivers an event ending and settles its recipient on the branch chain", asy
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/notified-event"] })
   const calls = logRecords(outcome).find((row) => row.kind === "remote-calls")
-  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2, "seam.noticeWrite.push": 1 })
+  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2 })
   expect(calls).not.toHaveProperty("seam.noticeHistory.fetch")
+  // The merge step paid for no delivery: the entry never ran, and the round logged the row it queued instead.
+  expect(existsSync(w.notifyLog)).toBe(false)
+  const queued = logRecords(outcome).find((row) => row.kind === "notice-queued")
+  expect(queued).toMatchObject({ branch: "task/notified-event", to: "recorder" })
+  const journal = readPendingNotifies(w.workdir)
+  expect(journal).toHaveLength(1)
+  const row = journal[0]
+  if (row === undefined) throw new Error("the merge round queued no notify row")
+  expect(row).toMatchObject({ entry: "recorder", state: "queued" })
+
+  // The sweep's drain delivers exactly once, off the round, and catches the chain up with the receipt.
+  const drained = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(drained).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 0 })
   expect(readFileSync(w.notifyLog, "utf8")).toContain('"record":"merged"')
   expect(messages(w)[0]?.endingId).toEqual(expect.any(String))
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   const events = await (await openEvents({ ...store, ref: changesRef("main", "task/notified-event") })).events()
   const merged = events.find((event) => event.type === "merged")
   expect(merged).toBeDefined()
@@ -3106,8 +3162,87 @@ it("delivers an event ending and settles its recipient on the branch chain", asy
       [`${merged?.id}:recorder`]: { for: merged?.id, to: "recorder", result: "delivered" },
     },
   })
+  // A second sweep has nothing left to deliver: the journal row is settled and the entry ran once.
+  expect(
+    await drainPendingNotifies({
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    }),
+  ).toMatchObject({ delivered: 0, failed: 0, left: 0, unrecorded: 0 })
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   // @failure 26272: notification teardown leaves its empty worktree parent behind.
   expect(runParents(w)).toEqual([])
+})
+
+/** @failure #41244 review: a receipt write that throws ran outside any guard, so it skipped every later row in the
+ *   drain and no later drain retried the delivered row's receipt — the receipt was lost for good.
+ * @level l3 @consumer queue operator and notified recipient
+ */
+it("a receipt write that throws leaves the receipt owed, never skips the row behind it, and is retried alone", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  // Two endings (one entry each), so a throw on the first row's receipt proves the row behind it still runs.
+  const branches = ["task/throw-a", "task/throw-b"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `throw-${index}.txt`)
+  const entries = [{ name: "recorder", on: ["merged"] as const, run: w.notifier }]
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: entries, train: 2 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  const queued = readPendingNotifies(w.workdir)
+  expect(queued.map((each) => each.branch)).toEqual(branches)
+  const row = queued[0]
+  if (row === undefined) throw new Error("the merge round queued no notify row")
+  let threw = false
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: entries,
+    },
+    {
+      record: async (settled) => {
+        if (settled.branch === "task/throw-a" && !threw) {
+          threw = true
+          throw new Error("the change chain read failed mid-write")
+        }
+        return recordNotifyReceipt(store, "main", settled)
+      },
+    },
+  )
+  // The first row's thrown receipt is surfaced (loud), but only after the row behind it got its receipt.
+  await expect(draining).rejects.toThrow(/the change chain read failed mid-write/u)
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-a")).toMatchObject({
+    state: "delivered",
+    receipt: "pending",
+  })
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-b")?.receipt).toBe("recorded")
+  expect(readFileSync(notifyDrainLogPath(w.workdir), "utf8")).toMatch(
+    /"kind":"receipt".*"branch":"task\/throw-a".*"receipt":"pending"/u,
+  )
+
+  // The next drain retries the receipt alone: no second delivery, and the receipt lands.
+  const second = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: entries,
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(second).toMatchObject({ delivered: 0, failed: 0, left: 0, unrecorded: 0 })
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-a")?.receipt).toBe("recorded")
+  // Each ending ran the entry once: the receipt retry made no second delivery.
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(2)
 })
 
 /** @failure 27198: a run compared only receipts, so a newly declared entry was owed every past ending.
@@ -3222,6 +3357,7 @@ it("preserves an undelivered past ending on the first snapshot and never re-send
   const recorder = { name: "recorder", on: ["merged" as const], run: w.notifier }
   const migrated = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: [recorder] })
   expect(migrated).toMatchObject({ exitCode: 0, merged: [] })
+  await settleMergedNotices(w, [recorder])
   // The migration mints at the queue's created instant, so the owed ending is delivered once.
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   expect(Object.values((await readStatus(store, "main", "task/undelivered")).notices ?? {})).toMatchObject([
@@ -3250,6 +3386,7 @@ it("mints a later-added notify entry at now instead of backfilling the passed en
   await submitCommit(w, "task/after-latecomer", "two.txt")
   const second = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: [recorder, latecomer] })
   expect(second).toMatchObject({ exitCode: 0, merged: ["task/after-latecomer"] })
+  await settleMergedNotices(w, [recorder, latecomer])
   // 29697 row 2: the round that records a CHANGED notify set reads the queue chain under its caller's own name,
   // never `unattributed`, whose bar is its SHARE of `remote_ms` (@cto c6505435).
   expect(seamKeysNamed(second)).toContain("seam.notifyFloorsChainRead.ls-remote")
@@ -3357,6 +3494,7 @@ it("settles refused and finally failed event recipients once", async () => {
   const first = await queueRun({ ...base, checks: [], notify })
 
   expect(first).toMatchObject({ exitCode: 0, merged: ["task/notice-final"] })
+  await settleMergedNotices(w, notify)
   const receipts = Object.values((await readStatus(store, "main", "task/notice-final")).notices ?? {})
   expect(receipts).toEqual(
     expect.arrayContaining([
@@ -3368,7 +3506,16 @@ it("settles refused and finally failed event recipients once", async () => {
       }),
     ]),
   )
-  expect(logRecords(first).filter((row) => row.kind === "message" && row.to === "unreachable")).toHaveLength(2)
+  // #41244: the entries ran in the drain, so the journal (not a round `message` row) names each answer.
+  expect(readPendingNotifies(w.workdir)).toMatchObject([
+    { entry: "refuser", state: "failed", result: "refused", reason: "recipient refused" },
+    {
+      entry: "unreachable",
+      state: "failed",
+      result: "failed",
+      reason: expect.stringContaining("temporary outage"),
+    },
+  ])
   const second = await queueRun({ ...base, targetSha: await remoteTarget(w), checks: [], notify })
   expect(logRecords(second).filter((row) => row.kind === "message")).toHaveLength(0)
 })
@@ -3674,9 +3821,9 @@ it("times every remote call outside a step, and lists the remote once for the wh
   ])
 }, 60_000)
 
-/** @failure A local failure after the merged event was mistaken for a rival tip move. And (queue-30s phase 0(b)):
- *  the merged notice ran before the merge's own record, 50 to 70 s on the way to it; now the record comes first,
- *  so a round that dies there leaves the notice owed, and the next round's start sweep sends it once.
+/** @failure A local failure after the merged event was mistaken for a rival tip move. And (#41244, replacing
+ *  queue-30s phase 0(b)): the merged notice runs after the merge's own record, so a round that dies before queueing
+ *  leaves it owed, and the next round's sweep queues it once for the drain to deliver.
  * @level l3 @consumer queue operator and notified recipient
  */
 it("keeps a local post-merge error loud, and the next round sends the notice the dead round owed", async () => {
@@ -3700,10 +3847,13 @@ it("keeps a local post-merge error loud, and the next round sends the notice the
   expect(Object.values(change.notices ?? {})).toEqual([])
   const next = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
   expect(next.exitCode).toBe(0)
+  expect(pendingNotifies(w.workdir).length).toBe(1)
+  await settleMergedNotices(w)
   const swept = await readStatus(store, "main", "task/own-notice")
   expect(Object.values(swept.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
   const again = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
   expect(logRecords(again).filter((row) => row.kind === "message")).toEqual([])
+  expect(pendingNotifies(w.workdir)).toEqual([])
 })
 
 /** The queue checks a four-change tip once and lands all four receipts with that exact tip. */
@@ -3755,16 +3905,14 @@ it("checks the combined tip once and lands all four distinct merges atomically",
       ...branches.map((branch) => expect.objectContaining({ ref: changesRef("main", branch) })),
     ]),
   )
-  // queue-30s phase 0(b): every member's merge is recorded before the first merged notice is sent, in merge order.
+  // #41244 (replacing queue-30s phase 0(b)'s in-memory hold): every member's notice is queued on the journal, in
+  // merge order, and nothing is delivered inside the round.
   const rows = logRecords(outcome)
-  const firstNotify = rows.findIndex((row) => row.kind === "step" && row.name === "notify")
-  const merges = rows.flatMap((row, at) => (row.kind === "change" && row.decision === "merged" ? [at] : []))
-  expect(merges).toHaveLength(4)
-  expect(firstNotify).toBeGreaterThan(Math.max(...merges))
-  expect([
-    ...new Set(rows.filter((row) => row.kind === "step" && row.name === "notify").map((row) => row.branch)),
-  ]).toEqual(branches)
+  expect(rows.filter((row) => row.kind === "step" && row.name === "notify")).toEqual([])
+  expect(rows.filter((row) => row.kind === "notice-queued").map((row) => row.branch)).toEqual(branches)
+  expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual(branches)
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
+  await settleMergedNotices(w)
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
     const change = await readStatus(store, "main", branch)
@@ -3968,6 +4116,7 @@ it("keeps an intervening root commit and rechecks the entire unlanded batch", as
     expect.stringContaining(`base=${w.target}`),
     expect.stringContaining(`candidate=${resumed.target} base=${intervening}`),
   ])
+  await settleMergedNotices(w)
   const notices = readFileSync(w.notifyLog, "utf8")
     .trim()
     .split("\n")
@@ -4301,6 +4450,7 @@ it("recovers every batch receipt when the atomic push loses its acknowledgement"
   expect(targetPushes).toBe(1)
   expect(await remoteTarget(w)).toBe(outcome.target)
   for (const branch of branches) expect((await readStatus(store, "main", branch)).status).toBe("merged")
+  await settleMergedNotices(w)
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 }, 60_000)
 
@@ -4369,14 +4519,19 @@ it.runIf(process.platform === "linux")(
     }
     const landedTip = (await readStatus(store, "main", third)).candidate
     expect(await remoteTarget(w)).toBe(landedTip)
-    // queue-30s phase 0(b): the merge's own record comes before its notice, so the round that died there sent none.
+    // #41244 (supersedes queue-30s phase 0(b)'s in-memory hold): the round died on its first merge row, before it
+    // could queue that member's notice; nothing was delivered. The next round's sweep queues what the chain owes,
+    // and the drain delivers it once.
     expect(existsSync(w.notifyLog)).toBe(false)
 
     const resumed = await queueRun({ ...(await w.options({})), train: 4 })
 
     expect(resumed).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [], target: landedTip })
     expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
+    expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual([first, second, third])
+    await settleMergedNotices(w)
     expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(3)
+    expect(pendingNotifies(w.workdir)).toEqual([])
   },
   60_000,
 )
@@ -6450,6 +6605,7 @@ it("observes a submitted head on the target without attributing its unsubmitted 
 
   const observed = await queueRun(options)
 
+  await settleMergedNotices(w)
   expect(observed).toMatchObject({ directMerges: [head], merged: ["task/observed-by-run"] })
   const listed = await cliChanges()
   expect(listed.find((row) => row.branch === "task/observed-by-run")).toMatchObject({ head, state: "merged" })
@@ -6575,10 +6731,10 @@ it("names an observed merge after a failed candidate in its notice", async () =>
 
   const observed = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
   expect(observed.merged).toEqual(["task/observed-after-failure"])
+  await settleMergedNotices(w)
   expect(messages(w).filter((message) => message.record === "merged")).toEqual([expect.objectContaining({ merge })])
-  expect(logRecords(observed).find((record) => record.kind === "message" && record.says === "merged")?.text).toContain(
-    `merged as ${merge.slice(0, 12)}`,
-  )
+  // #41244: the round queued the notice instead of logging a `message` row; the notice it queued names the merge.
+  expect(logRecords(observed).filter((record) => record.kind === "notice-queued")).not.toEqual([])
 })
 
 /** One commit on the target, pushed around the queue: the thing only the queue may do. */
@@ -6809,6 +6965,35 @@ function messages(w: World): readonly Record<string, string>[] {
 }
 
 /**
+ * #41244: the merge step queues merged notices and a detached drain delivers them. A case that asserts what the
+ * notifier received settles the journal here, exactly as the service's sweep does, and records the receipt.
+ */
+async function settleMergedNotices(
+  w: World,
+  notify: Parameters<typeof drainPendingNotifies>[0]["notify"] = [
+    { name: "recorder", on: ["merged"], run: w.notifier, tree: true },
+  ],
+  setup?: string,
+): Promise<void> {
+  const rows = readPendingNotifies(w.workdir)
+  if (rows.length === 0) return
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  const targetSha = rows[0]?.targetSha ?? w.target
+  await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify,
+      ...(setup === undefined ? {} : { setup }),
+    },
+    { record: (row) => recordNotifyReceipt(store, "main", row) },
+  )
+}
+
+/**
  * A notify entry whose transport answered and refused: exit 4, the reason on
  * its last stdout line and the daemon's words on stderr, as the root's
  * notifier says a deaf mailbox refused the send (24581).
@@ -7008,7 +7193,6 @@ describe("event queue setup and journal", () => {
     expect(stepNames).toContain("remove")
     expect(stepNames).toContain("publish")
     expect(stepNames).toContain("merge")
-    expect(stepNames).toContain("notify")
     for (const step of steps) {
       expect(step.start).toBeDefined()
       if (step.end !== undefined) {

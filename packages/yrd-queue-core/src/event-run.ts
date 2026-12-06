@@ -130,6 +130,8 @@ import {
   sameFailureDetail,
   sameFailureReason,
 } from "./with-notify.ts"
+import type { NotifyRecord } from "./with-notify.ts"
+import { appendPendingNotify, pendingStates } from "./notify-pending.ts"
 import { changeName } from "./refs.ts"
 import { setupStuckCode, setupStuckNext, transportFaultIn } from "./setup-transport.ts"
 import { incidentTrailers, type Incident } from "./incident.ts"
@@ -1198,6 +1200,24 @@ export async function eventQueueRun(
     // Its `opened` clears the ending's notices, so no `notified` can be recorded above it any more: the notice is
     // delivered and logged as unrecorded, and the new submission stays queued for its own round.
     let resubmitted: string | undefined
+    // #41244: a merged notice leaves the merge loop. One journal row per (ending, entry) is written before the
+    // step returns and a detached drain delivers it under the pooled notify tree, so a merge no longer pays ~50 s
+    // of delivery. The journal's `endingId:entry` key is read here, before writing, so a later round that re-reads
+    // the same ending (no `notified` row exists for it) queues nothing twice. failed/stuck/submit-refused stay
+    // inline: rare, small, and the submitter wants them at once.
+    const queuedStates = kind === "merged" ? pendingStates(options.workdir) : undefined
+    const mergedRecord =
+      kind === "merged"
+        ? ({
+            record: "merged",
+            change: changeName({ branch, head }),
+            endingId: eventId,
+            endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
+            ...(change.issue === undefined ? {} : { issue: change.issue }),
+            ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+            ...(merge === undefined ? {} : { merge }),
+          } as NotifyRecord)
+        : undefined
     // Non-merged endings written by this round cannot carry migration provenance.
     // Existing endings and merged notices use the actual event.
     const owed = (options.notify ?? []).filter(
@@ -1206,7 +1226,7 @@ export async function eventQueueRun(
     // #41244: every owed entry of this ending travels in ONE dispatch, in declaration order, so the environment is
     // prepared and returned once.
     const finals =
-      owed.length === 0
+      owed.length === 0 || queuedStates !== undefined
         ? new Map<string, SettledNotice>()
         : await settleEventNotices(
             { options, git, target, log, url, queue },
@@ -1240,11 +1260,28 @@ export async function eventQueueRun(
             { about: branch, branch, head, id: eventId, text },
           )
     for (const entry of owed) {
+      const key = `${eventId}:${entry.name}`
+      // A merged ending pays no dispatch here: every owed entry is one journal row, written before the step returns.
+      if (queuedStates !== undefined && mergedRecord !== undefined) {
+        if (!queuedStates.has(key)) {
+          appendPendingNotify(options.workdir, {
+            key,
+            state: "queued",
+            branch,
+            targetSha: target,
+            eventId,
+            entry: entry.name,
+            notice: mergedRecord,
+            queuedAt: new Date().toISOString(),
+          })
+          log.write({ kind: "notice-queued", branch, head, for: eventId, to: entry.name, key })
+        }
+        continue
+      }
       const final = finals.get(entry.name)
       if (final === undefined) {
         throw new Error(`event queue ${url}#${queue}: ${branch} notice ${entry.name} has no final result`)
       }
-      const key = `${eventId}:${entry.name}`
       if (resubmitted === undefined) {
         try {
           tip = await appendOwnedChange("noticeWrite", store, queue, branch, tip, {
@@ -1276,23 +1313,6 @@ export async function eventQueueRun(
         opened: resubmitted,
       })
     }
-  }
-  /**
-   * Merged notices a train holds until its last member has published (queue-30s phase 0(b), @cto 8dd826e6). A
-   * notice takes 50 to 70 s, and sent inside the loop it stood between one member's publish and the next. Undefined
-   * outside a train: the notice follows its own merge at once. A round that dies holding some leaves them owed on
-   * their chains, and the next round's start sweep sends them.
-   */
-  let heldMergedNotices: { branch: string; head: string; ending: string; freshNotice?: boolean }[] | undefined
-  const tellMerged = (notice: { branch: string; head: string; ending: string; freshNotice?: boolean }): Promise<void> =>
-    timedStep(log, { branch: notice.branch, head: notice.head, name: "notify", phase: "merge" }, () =>
-      tell(notice.branch, "merged", notice.ending, undefined, notice.freshNotice),
-    )
-  /** Send what the train held, in merge order. */
-  const sendHeldMergedNotices = async (): Promise<void> => {
-    const held = heldMergedNotices ?? []
-    heldMergedNotices = undefined
-    for (const notice of held) await tellMerged(notice)
   }
   const finishPublishedMerge = async ({
     branch: mergedBranch,
@@ -1330,10 +1350,9 @@ export async function eventQueueRun(
     log.write({ kind: "change", ...change, decision: "merged", ...detail })
     roundMerges.push(mergedBranch)
     await deleteMergedBranch(mergedBranch, head)
-    // The merge's own record and its branch come first; the notice is never on the way to them.
-    const notice = { ...change, ending, ...(freshNotice === undefined ? {} : { freshNotice }) }
-    if (heldMergedNotices === undefined) await tellMerged(notice)
-    else heldMergedNotices.push(notice)
+    // The merge's own record and its branch come first; the notice is never on the way to them. #41244: for a merged
+    // ending tell() appends one journal row per owed entry before returning — no `notify` step, no delivery, no hold.
+    await tell(mergedBranch, "merged", ending, undefined, freshNotice)
   }
   /**
    * The `opened` event directly above `expected` on this change's chain, when a new submission is what moved it;
@@ -4397,7 +4416,6 @@ export async function eventQueueRun(
         }
       }
       publishQueueTip = landed.queueTip
-      heldMergedNotices = []
       for (const [index, member] of members.entries()) {
         const ending = landed.events[index]
         if (ending === undefined) throw new Error(`${member.branch}: batch publication omitted its merge event`)
@@ -4406,7 +4424,6 @@ export async function eventQueueRun(
         await finishPublishedMerge({ branch, head, candidate, marker, ending, freshNotice: true })
         observedMerged.push(branch)
       }
-      await sendHeldMergedNotices()
       // A member dropped earlier in the train as failed keeps the round's exit 1 (@cto 21284e14).
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, last.candidate)
     }
@@ -4445,7 +4462,6 @@ export async function eventQueueRun(
   }
 
   let landedTarget = target
-  heldMergedNotices = []
   for (const [index, judged] of passing.entries()) {
     const { branch } = judged.selectedChange
     const published = await land(judged)
@@ -4462,7 +4478,6 @@ export async function eventQueueRun(
     )
     break
   }
-  await sendHeldMergedNotices()
   await pendingStop.write?.()
   const outcome = result(
     terminal?.exitCode ?? (failed.length > 0 ? 1 : 0),

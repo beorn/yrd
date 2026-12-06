@@ -1144,6 +1144,33 @@ function buildProgram(
       )
     })
   queue
+    .command("drain-notify")
+    .description("deliver the merged notices a round queued, in journal order; the queue sweeps this itself")
+    .option("--json", "emit the drain summary as JSON")
+    .option("--queue <value>", QUEUE_HELP)
+    .option("--project-root <path>", "the project root the round used, handed to any notice that reads it")
+    .action(async (options) => {
+      const declared = options as { json?: boolean; queue?: string; projectRoot?: string }
+      const location = await resolveQueueLocation(cwd(), declared.queue, env)
+      setExit(
+        await coreQueueCommand(
+          location.repo,
+          io,
+          { command: "drain-notify" },
+          {
+            json: declared.json === true,
+            env,
+            log: log(),
+            selection: location.selection,
+            populateReference: location.owned,
+            queue: location.queue,
+            ...(declared.projectRoot === undefined ? {} : { projectRoot: declared.projectRoot }),
+            workdir: location.workdir,
+          },
+        ),
+      )
+    })
+  queue
     .command("archive")
     .description("move merged and cancelled histories ended at least seven days ago to cold custody")
     .option("--dry-run", "list exact eligible refs without writing")

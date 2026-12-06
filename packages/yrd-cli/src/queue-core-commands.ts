@@ -216,6 +216,11 @@ import {
   notifyEnvRetired,
   notifyPostMergeAbandoned,
   notifyOutbox,
+  drainPendingNotifies,
+  notifyDrainLogPath,
+  notifyDrainDue,
+  recordNotifyReceipt,
+  sweepNotifyDrain,
   outboxesDue,
   OUTBOX_EVERY_MS,
   dispatchNotifications,
@@ -588,6 +593,8 @@ export type CoreQueueCommand =
       pins?: readonly PinCarrierPin[]
     }>
   | Readonly<{ command: "pause"; by: string; reason: string; cause?: "operator" | "maintenance" }>
+  /** #41244: deliver the merged notices a round queued instead of paying for them, in journal order. */
+  | Readonly<{ command: "drain-notify" }>
   | Readonly<{ command: "resume"; by: string; reason?: string }>
   | Readonly<{
       command: "override"
@@ -776,6 +783,7 @@ const NAMED: Readonly<Record<CoreQueueCommand["command"], string>> = {
   check: "check",
   archive: "queue archive",
   drop: "drop",
+  "drain-notify": "queue drain-notify",
   "drop-issue": "drop --issue",
   "drop-local": "drop --local",
   ignore: "ignore",
@@ -887,6 +895,8 @@ export async function coreQueueCommand(
      * composing from a seat's checkout leaves that tree exactly as it found it.
      */
     populateReference?: boolean
+    /** #41244: how the round-end sweep starts the detached notify drain; production leaves it absent. */
+    spawnDrain?: (input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }>) => void
   }> = {},
 ): Promise<YrdCliExitCode> {
   /**
@@ -2538,6 +2548,28 @@ export async function coreQueueCommand(
       return outcome === undefined ? 2 : "kind" in outcome ? outcome : { declared, outcome }
     } finally {
       lock?.release()
+      // #41244: merged notices left the merge step, so the round returns without them; start the detached drain
+      // now that the lock is free. Detached and unref'd: the round never waits for a delivery. The child is handed
+      // THIS round's queue address and project root, so a non-default-branch queue drains its own journal rather
+      // than a default branch's (review 41244). Never throws: a failed sweep must not mask the round's result.
+      try {
+        // Resolve the address only when a drain is actually due, so a quiet round pays no extra remote read.
+        if (notifyDrainDue(workdir)) {
+          sweepNotifyDrain({
+            workdir,
+            repo,
+            queue: formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))),
+            ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
+            ...(options.env === undefined ? {} : { env: options.env }),
+            ...(options.spawnDrain === undefined ? {} : { spawn: options.spawnDrain }),
+          })
+        }
+      } catch (error) {
+        io.stderr(
+          `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
+            "the queued notices wait for the next round\n",
+        )
+      }
     }
   }
 
@@ -4005,6 +4037,47 @@ export async function coreQueueCommand(
           `it keeps its place and the queue merges it in turn, or run ${formatQueueCommand(io, formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))), ["merge", branch])} again\n`,
       )
       return 2
+    }
+    case "drain-notify": {
+      const summary = await drainPendingNotifies(
+        {
+          ...outsideRoundOf({
+            config,
+            git,
+            repo,
+            targetSha: captured.oid,
+            workdir,
+            tempRoot,
+            ...(options.env === undefined ? {} : { env: options.env }),
+            ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+          }),
+          reportGitAuthCure: io.reportGitAuthCure,
+        },
+        // The receipt the round used to write inline is caught up here, from the journal row the drain settled.
+        { record: (row) => recordNotifyReceipt(eventStore, config.target.branch, row) },
+      )
+      if (summary === undefined) {
+        io.stderr("yrd: another notify drain holds the lock; this sweep leaves the queued rows to it\n")
+        return 3
+      }
+      if (summary.unrecorded > 0) {
+        io.stderr(
+          `yrd: ${String(summary.unrecorded)} notice receipt(s) could not be recorded on their branch chain; each ` +
+            `delivery stands and ${notifyDrainLogPath(workdir)} names each missing receipt by ending, entry and reason\n`,
+        )
+      }
+      if (options.json === true) {
+        io.stdout(`${JSON.stringify(summary)}\n`)
+      } else {
+        io.stdout(
+          `drained ${String(summary.delivered)} delivered, ${String(summary.failed)} failed, ` +
+            `${String(summary.left)} left, ${String(summary.unrecorded)} unrecorded ` +
+            `(journal ${String(summary.journalBytes)} bytes)\n`,
+        )
+      }
+      // A missing receipt is a loud outcome, not a quiet zero (#41244 review): the rows above name it and so does
+      // the exit, so a caller that only reads the status still sees it.
+      return summary.unrecorded > 0 ? 1 : 0
     }
     case "up": {
       // The service: the same round on a loop, what hab runs. A STUCK CHANGE
