@@ -73,6 +73,7 @@ import {
   EVENT_TRAILERS,
   FULL_READ_RUNS_MS,
   trailer,
+  trailers,
   archivedChangesPrefix,
   archiveQueue,
   assertPlainEventQueueConfig,
@@ -356,6 +357,7 @@ function issueOutput(io: YrdCliIO, branch: string, resolution: IssueResolution |
   }
   return {
     issue: resolution.issue,
+    ...(resolution.issues.length < 2 ? {} : { issues: resolution.issues }),
     issueSource: resolution.source,
     ...(resolution.commit === undefined ? {} : { issueCommit: resolution.commit }),
   }
@@ -390,7 +392,7 @@ async function launchSubmitEvent(input: {
     input.io.stderr(`yrd: ${submitted.branch} names no issue, so no submitted event was written for it\n`)
     return
   }
-  let issue = submitted.issue.issue
+  let issues: readonly string[] = submitted.issue.issues
   let declarationCommit = submitted.targetHead
   let url: string
   try {
@@ -401,31 +403,35 @@ async function launchSubmitEvent(input: {
       const opening = retained.history?.events.find((event) => event.id === submitted.opened && event.type === "opened")
       const base = opening === undefined ? undefined : trailer(opening, "Base")
       const originalIssue = opening === undefined ? undefined : trailer(opening, "Issue")
-      if (base === undefined || originalIssue === undefined) {
+      const original = opening === undefined ? [] : trailers(opening, EVENT_TRAILERS.issues)
+      const originalIssues = original.length > 0 ? original : originalIssue === undefined ? [] : [originalIssue]
+      if (base === undefined || originalIssues.length === 0) {
         throw new Error(`opening ${submitted.opened} has no original issue or provider pin`)
       }
       declarationCommit = base
-      issue = originalIssue
+      issues = originalIssues
     }
   } catch (error) {
     input.io.stderr(
-      `yrd: submitted event for ${issue} not launched: original operation could not be resolved: ${
+      `yrd: submitted event for ${issues.join(", ")} not launched: original operation could not be resolved: ${
         error instanceof Error ? error.message : String(error)
       }\n`,
     )
     return
   }
-  const outcome = launchIssueEvent({
-    ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
-    ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
-    projectRoot: input.repo,
-    declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
-    cwd: input.repo,
-    workdir: input.workdir,
-    env: input.env ?? process.env,
-  })
-  if (!outcome.launched) {
-    input.io.stderr(`yrd: submitted event for ${issue} not launched: ${outcome.why}\n`)
+  for (const issue of issues) {
+    const outcome = launchIssueEvent({
+      ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
+      ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
+      projectRoot: input.repo,
+      declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
+      cwd: input.repo,
+      workdir: input.workdir,
+      env: input.env ?? process.env,
+    })
+    if (!outcome.launched) {
+      input.io.stderr(`yrd: submitted event for ${issue} not launched: ${outcome.why}\n`)
+    }
   }
 }
 

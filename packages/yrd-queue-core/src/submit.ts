@@ -1459,6 +1459,7 @@ async function submitEvent(
       ...(request.ctoVerdict === undefined ? {} : { ctoVerdict: request.ctoVerdict }),
       ...(componentAuthors.length === 0 ? {} : { componentAuthors }),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue.issue }),
+      ...(inspected.issue === undefined || inspected.issue.issues.length < 2 ? {} : { issues: inspected.issue.issues }),
       title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}`,
     })
     const warningReason =

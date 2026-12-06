@@ -1256,6 +1256,17 @@ describe("event submit", () => {
       source: "binding",
       commit: expect.any(String),
     })
+    // The durable row carries the same flattened stack, and `--issue` may name any key of it (#41245).
+    await submit(w.git, "origin", {
+      branch: "task/env-open-split",
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+      issue: path,
+    })
+    expect(await readStatus(store(w), "main", "task/env-open-split")).toMatchObject({
+      issue: "29731-status-truth-turn-marker",
+      issues: ["29731-status-truth-turn-marker", path],
+    })
   })
 
   /**
