@@ -3602,10 +3602,12 @@ it("keeps a local post-append error loud after an event ending lands", async () 
   expect((await readStatus(store, "main", "task/own-append")).status).toBe("failed")
 })
 
-/** @failure A local failure after the merged event and its notice was mistaken for a rival tip move.
+/** @failure A local failure after the merged event was mistaken for a rival tip move. And (queue-30s phase 0(b)):
+ *  the merged notice ran before the merge's own record, 50 to 70 s on the way to it; now the record comes first,
+ *  so a round that dies there leaves the notice owed, and the next round's start sweep sends it once.
  * @level l3 @consumer queue operator and notified recipient
  */
-it("keeps a local post-notice error loud after the receipt lands", async () => {
+it("keeps a local post-merge error loud, and the next round sends the notice the dead round owed", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3623,7 +3625,13 @@ it("keeps a local post-notice error loud after the receipt lands", async () => {
   ).rejects.toThrow(/local post-notice witness/u)
   const change = await readStatus(store, "main", "task/own-notice")
   expect(change.status).toBe("merged")
-  expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
+  expect(Object.values(change.notices ?? {})).toEqual([])
+  const next = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
+  expect(next.exitCode).toBe(0)
+  const swept = await readStatus(store, "main", "task/own-notice")
+  expect(Object.values(swept.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
+  const again = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
+  expect(logRecords(again).filter((row) => row.kind === "message")).toEqual([])
 })
 
 /** The queue checks a four-change tip once and lands all four receipts with that exact tip. */
@@ -3675,6 +3683,15 @@ it("checks the combined tip once and lands all four distinct merges atomically",
       ...branches.map((branch) => expect.objectContaining({ ref: changesRef("main", branch) })),
     ]),
   )
+  // queue-30s phase 0(b): every member's merge is recorded before the first merged notice is sent, in merge order.
+  const rows = logRecords(outcome)
+  const firstNotify = rows.findIndex((row) => row.kind === "step" && row.name === "notify")
+  const merges = rows.flatMap((row, at) => (row.kind === "change" && row.decision === "merged" ? [at] : []))
+  expect(merges).toHaveLength(4)
+  expect(firstNotify).toBeGreaterThan(Math.max(...merges))
+  expect([
+    ...new Set(rows.filter((row) => row.kind === "step" && row.name === "notify").map((row) => row.branch)),
+  ]).toEqual(branches)
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
@@ -4202,7 +4219,8 @@ it.runIf(process.platform === "linux")(
     }
     const landedTip = (await readStatus(store, "main", third)).candidate
     expect(await remoteTarget(w)).toBe(landedTip)
-    expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
+    // queue-30s phase 0(b): the merge's own record comes before its notice, so the round that died there sent none.
+    expect(existsSync(w.notifyLog)).toBe(false)
 
     const resumed = await queueRun({ ...(await w.options({})), train: 4 })
 
