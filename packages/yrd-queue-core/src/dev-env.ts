@@ -12,12 +12,17 @@
  * - on a miss, writes `nix print-dev-env`'s output whole or not at all. A failed evaluation exits non-zero with
  *   Nix's own stderr in the line's log, so the setup or check fails loudly and is attributed exactly as any setup
  *   failure is. It never falls back to the bare PATH;
- * - marks the entry used, and on a miss removes entries nobody used for 7 days;
+ * - writes it with `--profile <key>.profile`, a Nix garbage-collector root, so a collection never deletes the store
+ *   paths the cached script points at. A hit whose profile link no longer resolves is a miss (@cto e75ff022);
+ * - marks the entry used, and on a miss removes entries nobody used for 7 days, each script with its profile link;
  * - runs the original line under bash with the entry sourced (its script is bash: `declare`, `${!name}`).
  *
  * The cache lives under `$HOME/.cache/yrd/dev-env`, not a queue workdir: the wrap is made when the declaration is
  * read, where no workdir is known, and one cache serves every runner on the host. HOME is in every check's built
  * environment.
+ *
+ * Known limit: the key covers `flake.lock` and the tracked `*.nix` files only. A devShell that reads other files
+ * from the tree (`src = ./.`) would go stale on a change to them; ours read none.
  */
 
 /** The one value `dev-env:` takes today. */
@@ -47,14 +52,19 @@ export function inNixDevEnv(run: string): string {
     "}",
     "key=$(printf '%s\\n' \"$inputs\" | sha256sum | cut -c1-32)",
     'entry="$dir/$key.sh"',
-    'if [ ! -s "$entry" ]; then',
+    'profile="$dir/$key.profile"',
+    // `-e` follows the link: a profile that is gone, or whose store path a collection removed, makes this a miss.
+    'if [ ! -s "$entry" ] || [ ! -e "$profile" ]; then',
     '  mkdir -p "$dir"',
     '  partial="$entry.$$.partial"',
     "  trap 'rm -f \"$partial\"' EXIT",
-    '  nix print-dev-env > "$partial"',
+    '  nix print-dev-env --profile "$profile" > "$partial"',
     '  mv "$partial" "$entry"',
     "  trap - EXIT",
-    "  find \"$dir\" -maxdepth 1 -name '*.sh' -mtime +7 -delete",
+    // A profile is a link plus its numbered generation links (`<key>.profile-1-link`); all go with their script.
+    "  find \"$dir\" -maxdepth 1 -name '*.sh' -mtime +7 | while IFS= read -r old; do",
+    '    rm -f "$old" "${old%.sh}.profile" "${old%.sh}".profile-*-link',
+    "  done",
     "fi",
     'touch "$entry"',
     `exec bash -c '. "$1" && eval "$2"' yrd-dev-env "$entry" ${quote(run)}`,

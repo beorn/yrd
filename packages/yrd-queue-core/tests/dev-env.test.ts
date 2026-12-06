@@ -15,11 +15,14 @@ import { execFileSync, spawnSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -56,7 +59,9 @@ function fixture(nixBody?: string): {
       [
         "#!/bin/sh",
         `echo "$*" >> ${JSON.stringify(calls)}`,
-        '[ "$1" = print-dev-env ] || { echo "unexpected nix $*" >&2; exit 9; }',
+        '[ "$1" = print-dev-env ] && [ "$2" = --profile ] || { echo "unexpected nix $*" >&2; exit 9; }',
+        // As the real `--profile` does: a link to the built environment, the root a garbage collection keeps.
+        `ln -sfn ${JSON.stringify(root)} "$3"`,
         // A bash-only line, as the real script has, so a run that skipped bash would fail here.
         "echo 'declare -x YRD_FAKE_ENV=\"from-$(cat flake.lock)\"'",
       ].join("\n"),
@@ -91,7 +96,16 @@ function fixture(nixBody?: string): {
 }
 
 const entries = (cache: string): string[] =>
-  existsSync(join(cache, "yrd", "dev-env")) ? readdirSync(join(cache, "yrd", "dev-env")).sort() : []
+  existsSync(join(cache, "yrd", "dev-env"))
+    ? readdirSync(join(cache, "yrd", "dev-env"))
+        .filter((name) => name.endsWith(".sh"))
+        .sort()
+    : []
+
+const profiles = (cache: string): string[] =>
+  existsSync(join(cache, "yrd", "dev-env"))
+    ? readdirSync(join(cache, "yrd", "dev-env")).filter((name) => name.endsWith(".profile"))
+    : []
 
 describe("dev-env: nix", () => {
   it("evaluates once per key, runs the line inside the env, and keys a changed flake.lock as a new env", () => {
@@ -109,6 +123,36 @@ describe("dev-env: nix", () => {
     expect(f.run('echo "$YRD_FAKE_ENV"')).toMatchObject({ status: 0, stdout: "from-lock-2\n" })
     expect(f.evaluations()).toBe(2)
     expect(entries(f.cache)).toHaveLength(2)
+  })
+
+  it("roots each entry against garbage collection, and rebuilds an entry whose root is gone", () => {
+    const f = fixture()
+    expect(f.run('echo "$YRD_FAKE_ENV"')).toMatchObject({ status: 0, stdout: "from-lock-1\n" })
+    const [profile] = profiles(f.cache)
+    expect(profile).toBeDefined()
+    expect(lstatSync(join(f.cache, "yrd", "dev-env", String(profile))).isSymbolicLink()).toBe(true)
+    expect(f.evaluations()).toBe(1)
+
+    // A collection that took the store path leaves the script but no live root: the same key must rebuild,
+    // never run the line against a script whose tools are gone.
+    unlinkSync(join(f.cache, "yrd", "dev-env", String(profile)))
+    expect(f.run('echo "$YRD_FAKE_ENV"')).toMatchObject({ status: 0, stdout: "from-lock-1\n" })
+    expect(f.evaluations()).toBe(2)
+    expect(profiles(f.cache)).toEqual([profile])
+  })
+
+  it("evicts an entry unused for 7 days with its root, on the next miss", () => {
+    const f = fixture()
+    expect(f.run("true").status).toBe(0)
+    const [old] = entries(f.cache)
+    const eightDaysAgo = new Date(Date.now() - 8 * 24 * 3600 * 1000)
+    utimesSync(join(f.cache, "yrd", "dev-env", String(old)), eightDaysAgo, eightDaysAgo)
+    f.commit("flake.lock", "lock-2\n")
+    expect(f.run("true").status).toBe(0)
+    expect(entries(f.cache)).toHaveLength(1)
+    expect(entries(f.cache)).not.toContain(old)
+    // Only the live entry's root remains: the evicted script took its profile link with it.
+    expect(profiles(f.cache)).toEqual(entries(f.cache).map((name) => name.replace(/\.sh$/u, ".profile")))
   })
 
   it("keys a changed second .nix file as a new env", () => {
