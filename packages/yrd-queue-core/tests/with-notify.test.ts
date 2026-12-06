@@ -3,7 +3,16 @@
  * Notify dispatch: several notices over one prepared worktree, per-notice
  * results, and the ending messages a notifier is handed.
  */
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -37,7 +46,7 @@ afterAll(() => {
 })
 
 /** A one-commit repository with no submodules, plus the roots one dispatch needs. */
-async function dispatchFixture(run: (records: string) => string) {
+async function dispatchFixture(run: (records: string) => string, tree = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-notify-batch-")))
   fixtureRoots.push(root)
   const repo = join(root, "repo")
@@ -61,7 +70,7 @@ async function dispatchFixture(run: (records: string) => string) {
       targetSha,
       workdir,
       tempRoot: join(root, "tmp"),
-      notify: [{ name: "recorder", on: ["env-retired"] as const, run: run(records) }],
+      notify: [{ name: "recorder", on: ["env-retired"] as const, run: run(records), ...(tree ? { tree: true } : {}) }],
       setup: "true",
     },
   }
@@ -119,7 +128,9 @@ describe("env-retired dispatch", () => {
         provedBy: ["refs/remotes/origin/main"],
       },
     }
-    expect(await notifyEnvRetired(context, [notice])).toEqual([{ delivery: "sent", name: "recorder", notice }])
+    expect(await notifyEnvRetired(context, [notice])).toEqual([
+      expect.objectContaining({ delivery: "sent", name: "recorder", notice }),
+    ])
     const sent = JSON.parse(readFileSync(records, "utf8").trim().split("\n")[0] as string) as EnvRetiredNotice
     expect(sent).toEqual(notice)
     expect(sent.proof).toBeUndefined()
@@ -136,6 +147,56 @@ describe("env-retired dispatch", () => {
     expect(handed[1]?.notice).toBe(notices[1])
     expect(readdirSync(join(workdir, "checks", "notify"))).toHaveLength(1)
     expect(readFileSync(records, "utf8").trim().split("\n")).toHaveLength(3)
+  })
+})
+
+describe("#41244: notify entries opt in to the checkout", () => {
+  it("an entry without tree runs outside every repository, so an undeclared git read fails loudly", async () => {
+    const { context, records, workdir } = await dispatchFixture(
+      (file) =>
+        `cat >/dev/null; printf '%s|%s|%s\\n' "$(pwd -P)" "$(git rev-parse --show-toplevel 2>/dev/null || echo NO-REPO)" "$YRD_NOTIFY_REPO" >> ${file}`,
+      false,
+    )
+    const handed = await notifyEnvRetired(context, [envRetired("/w/env-a")])
+    expect(handed.map((each) => each.delivery)).toEqual(["sent"])
+    const [cwd, top, repository] = readFileSync(records, "utf8").trim().split("|")
+    expect(top).toBe("NO-REPO")
+    expect(cwd).not.toContain(workdir)
+    // #41244: the queue's own repository travels with the entry, because a merged-direct receipt is read there.
+    expect(repository).toBe(context.repo)
+    // No checkout was prepared: neither the setup stamps nor the pool tree exist.
+    expect(existsSync(join(workdir, "checks", "notify"))).toBe(false)
+    expect(existsSync(join(workdir, "worktrees", "pool", "outside-round", "notify"))).toBe(false)
+  })
+
+  it("journals prepare, entry and return times for the dispatch", async () => {
+    const { context } = await dispatchFixture((file) => `cat >> ${file}`)
+    const [delivery] = await notifyEnvRetired(context, [envRetired("/w/env-a")])
+    expect(delivery?.delivery).toBe("sent")
+    expect(delivery?.prepareMs).toBeGreaterThan(0)
+    expect(delivery?.entryMs).toBeGreaterThanOrEqual(0)
+    expect(delivery?.returnMs).toBeGreaterThanOrEqual(0)
+  })
+
+  it("one dispatch carries every owed entry in declaration order, once each, over one prepared tree", async () => {
+    const { context, records, workdir } = await dispatchFixture((file) => `cat >> ${file}`)
+    const handed = await notifyEnvRetired(
+      {
+        ...context,
+        notify: [
+          { name: "alpha", on: ["env-retired"], run: `cat >/dev/null; printf 'alpha\\n' >> ${records}`, tree: true },
+          { name: "beta", on: ["env-retired"], run: `cat >/dev/null; printf 'beta\\n' >> ${records}`, tree: true },
+        ],
+      },
+      [envRetired("/w/env-a")],
+    )
+    expect(handed.map((each) => [each.name, each.delivery])).toEqual([
+      ["alpha", "sent"],
+      ["beta", "sent"],
+    ])
+    expect(readFileSync(records, "utf8").trim().split("\n")).toEqual(["alpha", "beta"])
+    // Two entries, ONE preparation: the setup stamp is the preparation that ran.
+    expect(readdirSync(join(workdir, "checks", "notify"))).toHaveLength(1)
   })
 })
 

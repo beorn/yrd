@@ -1,6 +1,6 @@
 /** Event queue notifications and their bounded delivery transport. */
 import { randomUUID } from "node:crypto"
-import { readdirSync, readFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
@@ -372,6 +372,8 @@ const REFUSED_EXIT = 4
 
 /** How long one notify entry may run before the queue stops waiting for its answer. */
 const NOTIFY_TIMEOUT_MS = 60_000
+/** The bound on the one probe that decides the no-tree cwd stands outside every repository. */
+const NO_TREE_PROBE_MS = 10_000
 
 /**
  * The pool key for notifications outside a round. A workdir already belongs to one repository and one
@@ -462,6 +464,12 @@ export type NotifyDelivery = Readonly<{
   failure?: string
   refused?: string
   stderr?: string
+  /** #41244: ms spent preparing the one shared environment before the first entry ran (a checkout, or nothing). */
+  prepareMs?: number
+  /** #41244: ms this entry's own process ran. */
+  entryMs?: number
+  /** #41244: ms spent returning the shared environment after the last entry ran. */
+  returnMs?: number
 }>
 
 /**
@@ -533,6 +541,39 @@ export function hears(on: readonly string[], ending: Ending): boolean {
   return on.includes(ending) || (ending === "submit-refused" && on.includes("failed"))
 }
 
+/**
+ * #41244: the queue's own repository, handed to every notify entry. A `merged-direct` receipt is resolved against the
+ * queue's history, and an entry without `tree: true` runs in an empty directory outside every repository, so its cwd
+ * can never answer that read. The name is the entrypoint's (`tools/yrd-notify.ts` DIRECT_REPO_ENV).
+ */
+export const NOTIFY_REPO_ENV = "YRD_NOTIFY_REPO"
+
+/**
+ * #41244: the cwd of an entry that does not declare `tree: true`. A fresh, empty directory outside every
+ * repository, so an undeclared git or file read fails loudly instead of answering the queue's own tree. The base is
+ * `YRD_NOTIFY_NO_TREE_DIR` when set, else the system temp root; a base that git finds inside a repository is refused
+ * by name, because the "loudly" this exists for would otherwise be a silent read of that repository.
+ */
+async function nonRepositoryDirectory(runner: Process): Promise<string> {
+  const base = process.env.YRD_NOTIFY_NO_TREE_DIR ?? "/tmp"
+  const directory = mkdtempSync(join(base, "yrd-notify-no-tree-"))
+  const probe = await runner.run({
+    argv: ["git", "rev-parse", "--show-toplevel"],
+    cwd: directory,
+    timeoutMs: NO_TREE_PROBE_MS,
+  })
+  if (probe.exitCode === 0) {
+    // raw-delete-allow: the probe directory this function made one line above, outside every repository, is
+    // discarded because its base is refused.
+    rmSync(directory, { recursive: true, force: true })
+    throw new Error(
+      `yrd notify: ${base} is inside repository ${probe.stdout.trim()}, so an entry without tree: true would read that ` +
+        `repository instead of failing; point YRD_NOTIFY_NO_TREE_DIR outside every repository, or declare tree: true`,
+    )
+  }
+  return directory
+}
+
 export async function dispatchNotifications(
   context: OutsideRound,
   ending: Ending,
@@ -543,11 +584,29 @@ export async function dispatchNotifications(
   if (wanted.length === 0) return notices.map((notice) => ({ notice, delivery: "none" as const, name: NOBODY }))
   await using resources = new AsyncDisposableStack()
   const runner = context.process ?? resources.use(createProcess({ cwd: context.repo }))
+  // #41244: a checkout is prepared only when an entry declares it reads one. Preparing it for an entry that cd's to
+  // its own absolute path was ~20 s of the ~57 s notify step per merge, in a step no change's report named.
+  const wantsTree = wanted.some((entry) => entry.tree === true)
   // The checkout is shared between dispatches; the setup's log and temp are not.
   const stamp = `notify-${String(Date.now())}-${String(process.pid)}-${randomUUID().slice(0, 8)}`
+  let prepareMs = 0
+  let returnMs = 0
+  let releaseTree: (() => Promise<void>) | undefined
   let prepared: Promise<Readonly<{ cwd: string; runner: Process }>> | undefined
   const environment = (): Promise<Readonly<{ cwd: string; runner: Process }>> => {
     prepared ??= (async () => {
+      const preparing = performance.now()
+      if (!wantsTree) {
+        // The entry gets no target checkout: an EMPTY directory outside every repository, so an undeclared git or
+        // file read fails loudly instead of answering the queue's own tree.
+        const directory = await nonRepositoryDirectory(runner)
+        resources.defer(() => {
+          // raw-delete-allow: the empty no-tree directory this dispatch created, and nothing else.
+          rmSync(directory, { recursive: true, force: true })
+        })
+        prepareMs = performance.now() - preparing
+        return { cwd: directory, runner }
+      }
       // 34755: one warm tree per workdir, borrowed and given back, instead of a fresh full checkout per
       // dispatch (each one wrote ~3 GB, ~400 a day). The exclusive hold spans the borrow, every entry and
       // the return, because the round lock does not: a round releases it before its post-merge
@@ -586,7 +645,7 @@ export async function dispatchNotifications(
       })
       // Registered after the hold, so it runs before the release. A failed return never undoes a
       // delivery already made; the next borrow resets and cleans again, so it is reported, not thrown.
-      resources.defer(async () => {
+      const give = async (): Promise<void> => {
         try {
           await pool.give(tree)
         } catch (error) {
@@ -594,22 +653,38 @@ export async function dispatchNotifications(
             `yrd notify: returning the notify tree ${tree.path} failed after its deliveries were made; the next borrow resets it: ${error instanceof Error ? error.message : String(error)}\n`,
           )
         }
+        hold.release()
+      }
+      releaseTree = give
+      resources.defer(async () => {
+        if (releaseTree === give) await give()
       })
+      prepareMs = performance.now() - preparing
       return { cwd: tree.path, runner }
     })()
     return prepared
   }
   const handed: NotifyDelivery[] = []
+  // #41244: every entry gets the queue's own repository, so a merged-direct receipt's parent is read from the queue's
+  // history even when the entry runs in the no-tree directory.
+  const entryEnv = { ...(context.env ?? process.env), [NOTIFY_REPO_ENV]: context.repo }
   for (const notice of notices) {
     for (const entry of wanted) {
       handed.push({
-        ...(await deliverWith(environment, context.targetSha, context.env, entry, notice)),
+        ...(await deliverWith(environment, context.targetSha, entryEnv, entry, notice)),
         notice,
         name: entry.name,
       })
     }
   }
-  return handed
+  if (releaseTree !== undefined) {
+    const returning = performance.now()
+    const give = releaseTree
+    releaseTree = undefined
+    await give()
+    returnMs = performance.now() - returning
+  }
+  return handed.map((delivery) => ({ ...delivery, prepareMs, returnMs }))
 }
 
 async function deliverWith(
@@ -618,9 +693,10 @@ async function deliverWith(
   env: NodeJS.ProcessEnv | undefined,
   entry: Notifier,
   record: NotifyRecord,
-): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string; stderr?: string }>> {
+): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string; stderr?: string; entryMs?: number }>> {
   try {
     const { cwd, runner } = await environment()
+    const started = performance.now()
     const result = await runner.run({
       argv: shellCommand(entry.run),
       cwd,
@@ -628,8 +704,11 @@ async function deliverWith(
       stdin: `${JSON.stringify(record)}\n`,
       timeoutMs: NOTIFY_TIMEOUT_MS,
     })
+    const entryMs = performance.now() - started
     if (result.exitCode === 0) {
-      return result.stderr.length > 0 ? { delivery: "sent", stderr: result.stderr } : { delivery: "sent" }
+      return result.stderr.length > 0
+        ? { delivery: "sent", stderr: result.stderr, entryMs }
+        : { delivery: "sent", entryMs }
     }
     const bound = result.timedOut ? ` ran past its ${String(NOTIFY_TIMEOUT_MS)}ms bound and` : ""
     const failure =
@@ -638,7 +717,7 @@ async function deliverWith(
         " ",
       )
     // An entry the bound killed gave no answer, whatever it printed first.
-    if (result.exitCode !== REFUSED_EXIT || result.timedOut) return { delivery: "failed", failure }
+    if (result.exitCode !== REFUSED_EXIT || result.timedOut) return { delivery: "failed", failure, entryMs }
     const reason = result.stdout
       .split(/\r\n|\n|\r/u)
       .map((line) => line.trim())
@@ -647,6 +726,7 @@ async function deliverWith(
       delivery: "failed",
       failure,
       refused: reason ?? `exited ${String(REFUSED_EXIT)}, the refusal exit, and printed no reason on stdout`,
+      entryMs,
     }
   } catch (error) {
     return {

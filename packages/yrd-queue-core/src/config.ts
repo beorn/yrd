@@ -140,6 +140,13 @@ export type Notifier = Readonly<{
    * this entry an `outbox` record while the directory holds an entry.
    */
   outbox?: string
+  /**
+   * #41244: this entry reads the target's checkout, so the queue prepares one and runs the entry there. Absent,
+   * the entry gets no checkout and runs in an empty directory outside every repository, so an undeclared git or
+   * file read fails loudly instead of answering the queue's own tree. Declare it only for an entry that reads the
+   * merged tree; preparing a checkout costs seconds per dispatch.
+   */
+  tree?: boolean
 }>
 
 export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boolean }>
@@ -523,7 +530,7 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     value,
     "notify",
     ENDINGS,
-    ["outbox"],
+    ["outbox", "tree"],
     unknownEvents === undefined
       ? undefined
       : (_where, name, unknown) => {
@@ -536,18 +543,22 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     const on = (entry.on ?? DEFAULT_ENDINGS) as readonly Ending[]
     const outbox = entry.body.outbox
     const where = `.yrd.yml notify ${entry.name}`
+    if (entry.body.tree !== undefined && typeof entry.body.tree !== "boolean") {
+      throw new Error(`${where}: tree: must be true or false`)
+    }
+    const tree = entry.body.tree === true ? { tree: true as const } : {}
     // hh #40243: the directory and the event come together or not at all, so an
     // entry can neither wait on an outbox nobody reads nor hear an event with no
     // directory to deliver from.
     if (outbox === undefined) {
       if (on.includes("outbox")) throw new Error(`${where}: on: outbox needs outbox: <absolute directory>`)
-      return { name: entry.name, on, run: entry.run }
+      return { name: entry.name, on, run: entry.run, ...tree }
     }
     if (typeof outbox !== "string" || !isAbsolute(outbox)) {
       throw new Error(`${where}: outbox: must be an absolute directory`)
     }
     if (!on.includes("outbox")) throw new Error(`${where}: outbox: is declared only with outbox in on:`)
-    return { name: entry.name, on, run: entry.run, outbox }
+    return { name: entry.name, on, run: entry.run, outbox, ...tree }
   })
 }
 
