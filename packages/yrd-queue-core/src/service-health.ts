@@ -517,6 +517,16 @@ export type MissingIssueVerbs = Readonly<{
 export const MISSING_ISSUE_VERBS_CODE = "queue-issue-verbs-missing"
 
 /**
+ * The one gap that is not a verb: a declaration that exists and cannot be read. It loses events because nobody can
+ * tell which verbs it declares (hh 41193, @cto 50acc379), and it names itself by its own sentence.
+ */
+export const ISSUES_DECLARATION_GAP_VERB = "issues.yml"
+
+/** A gap's own name: a missing verb with its repository, or an unreadable declaration's own sentence. */
+const declarationGapName = (row: MissingIssueVerb): string =>
+  row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository}`
+
+/**
  * The missing verbs as a fact every reader of the health document sees. A missing verb that loses events marks the
  * line unhealthy; one that only holds events (receipt) stays healthy, the way 41164's cured holds do. A line fault
  * already on the document keeps its own page.
@@ -529,7 +539,7 @@ export function withMissingIssueVerbs(
   const facts = { ...document.facts, missingIssueVerbs: missing }
   const losing = missing.causes.filter((row) => row.losesEvents)
   if (losing.length === 0 || document.error !== undefined) return { ...document, facts }
-  const named = losing.map((row) => `${row.verb} in ${row.repository}`).join("; ")
+  const named = losing.map(declarationGapName).join("; ")
   const cures = losing.flatMap((row) => (row.cure === undefined ? [] : [row.cure]))
   return {
     ...document,
@@ -537,7 +547,7 @@ export function withMissingIssueVerbs(
     facts,
     error: {
       code: MISSING_ISSUE_VERBS_CODE,
-      cause: `a verb Yrd calls is missing from an issues declaration, so its provider writes are lost: ${named}`,
+      cause: `a verb Yrd calls is missing from an issues declaration, or that declaration cannot be read, so its provider writes may be lost: ${named}`,
       resolution: [
         "Declare the verb with the argv Yrd calls; hh-dev's issues.yml is the reference shape.",
         ...cures,

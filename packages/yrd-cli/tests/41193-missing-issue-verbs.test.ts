@@ -6,7 +6,9 @@
  * @testonly none
  */
 import { describe, expect, it } from "vitest"
-import { missingIssueVerbs, missingIssueVerbsLine } from "../src/post-merge.ts"
+import { roundHealthDocument, withMissingIssueVerbs } from "@yrd/queue-core"
+import type { GitRunner } from "@yrd/queue-core"
+import { declarationGap, missingIssueVerbs, missingIssueVerbsLine } from "../src/post-merge.ts"
 
 const NOW = new Date("2026-12-06T13:19:18.000Z")
 const REPO = "/hh/hightea"
@@ -52,5 +54,40 @@ describe("verbs a declaration omits (hh 41193)", () => {
     expect(line).toContain("receipt in /hh/hightea")
     expect(line).toContain("cure: hh 41167")
     expect(line).toContain("holds events only")
+  })
+
+  /**
+   * @failure An issues.yml that exists but does not parse logs one line and leaves health as it was, so nobody can
+   *          tell whether `event` is declared and the line looks healthy while its writes are lost (hh 41193,
+   *          @cto 50acc379).
+   * @level l1
+   * @consumer the queue service log, the health document's missingIssueVerbs fact
+   */
+  it("reads an unreadable declaration as a losing gap that names its target and degrades the line", async () => {
+    const target = "111ec21bbd25f48dc4fb628009c18cf7aa6e3ed6"
+    const git = ((args: readonly string[]) =>
+      Promise.resolve(args[0] === "ls-tree" ? "abc123\n" : "event: [raw,\n")) as unknown as GitRunner
+    const missing = await declarationGap(git, target, REPO, NOW)
+    expect(missing).toEqual({
+      at: NOW.toISOString(),
+      causes: [
+        {
+          verb: "issues.yml",
+          repository: REPO,
+          cause: expect.stringContaining(`issues.yml at ${target} is unreadable:`),
+          cure: "fix the declaration",
+          losesEvents: true,
+        },
+      ],
+    })
+    const line = missingIssueVerbsLine(missing!)
+    expect(line.split("\n")).toHaveLength(1)
+    expect(line).toContain(`issues.yml at ${target} is unreadable:`)
+    expect(line).toContain("cure: fix the declaration")
+    const document = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, 5_000, NOW), missing)
+    expect(document.state).toBe("unhealthy")
+    expect(document.error?.cause).toContain(`issues.yml at ${target} is unreadable:`)
+    expect(document.error?.cause).not.toContain("issues.yml in /hh/hightea")
+    expect(document.error?.resolution).toContain("fix the declaration")
   })
 })

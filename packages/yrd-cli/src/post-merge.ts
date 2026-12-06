@@ -25,6 +25,7 @@ import {
   type EventQueue,
   type GitRunner,
   type HeldIssueEvents,
+  ISSUES_DECLARATION_GAP_VERB,
   type MissingIssueVerbs,
   type QueueLocation,
 } from "@yrd/queue-core"
@@ -1191,10 +1192,50 @@ export function missingIssueVerbsLine(missing: MissingIssueVerbs): string {
   const causes = missing.causes
     .map(
       (row) =>
-        `${row.verb} in ${row.repository} because ${row.cause} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})${row.losesEvents ? "" : ", holds events only"}`,
+        `${row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository} because ${row.cause}`} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})${row.losesEvents ? "" : ", holds events only"}`,
     )
     .join("; ")
   return `issues declaration: ${String(missing.causes.length)} verb(s) Yrd calls are not declared: ${causes}`
+}
+
+/**
+ * A declaration that exists and cannot be read or parsed, as a gap that loses events (hh 41193, @cto 50acc379):
+ * nobody can tell whether `event` is declared, so assuming it is would be the silent case. It names the target and
+ * the error, and its cure is the declaration itself.
+ */
+export function unreadableIssueDeclaration(
+  target: string,
+  repository: string,
+  error: unknown,
+  now: Date = new Date(),
+): MissingIssueVerbs {
+  return {
+    at: now.toISOString(),
+    causes: [
+      {
+        verb: ISSUES_DECLARATION_GAP_VERB,
+        repository,
+        cause: `${ISSUES_DECLARATION_PATH} at ${target} is unreadable: ${String(error)}`,
+        cure: "fix the declaration",
+        losesEvents: true,
+      },
+    ],
+  }
+}
+
+/** The start-time declaration gap: the verbs it omits, or the unreadable declaration itself. Never throws. */
+export async function declarationGap(
+  git: GitRunner,
+  target: string,
+  repository: string,
+  now: Date = new Date(),
+): Promise<MissingIssueVerbs | undefined> {
+  try {
+    const declared = await declaredIssueVerbs(git, target)
+    return declared === undefined ? undefined : missingIssueVerbs(declared, repository, now)
+  } catch (error) {
+    return unreadableIssueDeclaration(target, repository, error, now)
+  }
 }
 
 /**
@@ -1913,15 +1954,13 @@ export function createPostMerge<C extends Context>(
     let failedWhole = false
     try {
       if (context.startupEvents !== undefined && options.git !== undefined) {
-        try {
-          const declared = await declaredIssueVerbs(options.git, context.startupEvents.target)
-          const missing =
-            declared === undefined ? undefined : missingIssueVerbs(declared, context.projectRoot ?? options.cwd)
-          options.missing?.(missing)
-          if (missing !== undefined) options.report(missingIssueVerbsLine(missing))
-        } catch (error) {
-          options.report(`issues declaration unreadable at ${context.startupEvents.target}: ${String(error)}`)
-        }
+        const missing = await declarationGap(
+          options.git,
+          context.startupEvents.target,
+          context.projectRoot ?? options.cwd,
+        )
+        options.missing?.(missing)
+        if (missing !== undefined) options.report(missingIssueVerbsLine(missing))
       }
       // Before the update and the close, so an issue reads merged, then closed. Never needs --project-root.
       const events = await mergedEvents(context, bases)
