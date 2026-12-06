@@ -249,6 +249,58 @@ export function withdrawIntentFor(workdir: string, queue: string, branch: string
   return readWithdrawIntent(file) === undefined ? undefined : file
 }
 
+/** One branch's local withdraw request as this host's queue service holds it (hh 41034). */
+export type WithdrawRequestReading = Readonly<{
+  id: string
+  file: string
+  requester: string
+  requestedAt: string
+  outcome?: WithdrawOutcome
+}>
+
+/**
+ * The withdraw request for one branch on this host: standing or being acted on (no outcome yet), else the settled
+ * one with its outcome. `yrd queue show` reads it so a seat with no fetch sees what it asked for and what became of
+ * it, never "no change" while a request exists (@cto 10aa3c46). A malformed file throws, as the round does.
+ */
+export function withdrawRequestFor(workdir: string, queue: string, branch: string): WithdrawRequestReading | undefined {
+  const file = withdrawIntentFile(workdir, queue, branch)
+  const name = basename(file)
+  for (const candidate of [file, join(dirname(file), ".processing", name), join(dirname(file), ".settled", name)]) {
+    const intent = readWithdrawIntent(candidate)
+    if (intent === undefined || intent.queue !== queue || intent.branch !== branch) continue
+    return {
+      id: basename(name, ".json"),
+      file: candidate,
+      requester: intent.requester,
+      requestedAt: intent.at,
+      ...(intent.outcome === undefined ? {} : { outcome: intent.outcome }),
+    }
+  }
+  return undefined
+}
+
+/** The one line `yrd queue show` prints for a local withdraw request. */
+export function withdrawRequestLine(reading: WithdrawRequestReading): string {
+  const id = `(request ${reading.id})`
+  const outcome = reading.outcome
+  if (outcome === undefined) {
+    return `withdraw requested at ${reading.requestedAt} by ${reading.requester} ${id}; the queue's next round ends it`
+  }
+  switch (outcome.kind) {
+    case "withdrawn":
+      return `withdrawn at ${outcome.at} by the queue service ${id}${outcome.remoteRemoved ? "; the remote branch was removed" : "; the remote branch was kept"}`
+    case "too-late":
+      return `withdraw request too late: merged as ${outcome.mergedAs} before the queue acted, at ${outcome.at} ${id}`
+    case "leftover-ref":
+      return `withdrawn at ${outcome.at} by the queue service, leaving ${outcome.ref}: ${outcome.reason} ${id}`
+    case "already-ended":
+      return `withdraw request settled at ${outcome.at}: the change had already ended ${outcome.status} ${id}`
+    case "superseded":
+      return `withdraw request superseded at ${outcome.at}: it named ${outcome.intentHead}, and ${outcome.queueHead} was submitted after it ${id}`
+  }
+}
+
 /**
  * The branches a LOCAL read projects as withdrawn before the queue's next tick
  * (@cto ad1865f6). A malformed file throws here, as it does in the round: a read

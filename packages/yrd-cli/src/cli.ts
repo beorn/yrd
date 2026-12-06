@@ -539,18 +539,32 @@ function buildProgram(
     // caller-selected root (no service there) is withdrawn directly, as before. An unwritable intake refuses by name;
     // it never falls back to the direct path, which would need the GitHub credential this removes.
     // Resolved offline (no clone, no remote read): a seat without a GitHub credential reaches its answer.
+    // When a service is declared but the queue cannot be named offline, the direct path runs and its failure names
+    // why the request rule did not apply (@cto 54a950bb), so a credential refusal there never reads as a mystery.
+    let unnamedOffline: string | undefined
     if (subject.command === "withdraw" && subject.retire === undefined && retainedStore === undefined) {
       const service = await installedServiceRoot(env, io.ownLocation)
       // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
-      // service's, so the request rule does not apply; the direct path resolves it and names its own failure.
+      // service's, so the request rule does not apply; the direct path resolves it.
       const location =
         service === undefined
           ? undefined
-          : await resolveQueueWorkdir(cwd(), options.queue, env, io.ownLocation).catch(() => undefined)
-      if (service !== undefined && location !== undefined && location.workdir === queueRoot(service, location.address)) {
-        if (typeof process.getuid !== "function") throw new Error("withdraw request cannot read the caller's uid on this platform")
+          : await resolveQueueWorkdir(cwd(), options.queue, env, io.ownLocation).catch((cause: unknown) => {
+              unnamedOffline = cause instanceof Error ? cause.message : String(cause)
+              return undefined
+            })
+      if (
+        service !== undefined &&
+        location !== undefined &&
+        location.workdir === queueRoot(service, location.address)
+      ) {
+        if (typeof process.getuid !== "function") {
+          throw new Error("withdraw request cannot read the caller's uid on this platform")
+        }
         const queue = location.address.queue
-        if (queue === undefined) throw new Error(`withdraw ${subject.branch}: the queue has no target branch; pass --queue`)
+        if (queue === undefined) {
+          throw new Error(`withdraw ${subject.branch}: the queue has no target branch; pass --queue`)
+        }
         const intent = {
           intent: "withdraw" as const,
           queue,
@@ -580,22 +594,22 @@ function buildProgram(
         return
       }
     }
-    const location = retainedStore === undefined ? await resolveQueueLocation(cwd(), options.queue, env) : undefined
-    const selection = location?.selection ?? (await resolveGitSelection(cwd(), { env }))
-    if (retainedStore !== undefined) {
-      const remotes = (await gitIn(retainedStore, undefined, selection, { env })(["remote"])).split("\n")
-      if (!remotes.includes("origin")) {
-        throw new Error(
-          `${retainedStore}: cold component store has no origin remote, so no published main can prove its branches; nothing was removed`,
-        )
+    const direct = async (): Promise<YrdCliExitCode> => {
+      const location = retainedStore === undefined ? await resolveQueueLocation(cwd(), options.queue, env) : undefined
+      const selection = location?.selection ?? (await resolveGitSelection(cwd(), { env }))
+      if (retainedStore !== undefined) {
+        const remotes = (await gitIn(retainedStore, undefined, selection, { env })(["remote"])).split("\n")
+        if (!remotes.includes("origin")) {
+          throw new Error(
+            `${retainedStore}: cold component store has no origin remote, so no published main can prove its branches; nothing was removed`,
+          )
+        }
       }
-    }
-    // 38854: a named --repo is the author store, so a drop aimed at another checkout does not resolve the branch in
-    // the queue s own clone; without the flag nothing changes.
-    const dropRepo = retainedStore ?? (options.repo === undefined ? location?.repo : resolve(options.repo))
-    if (dropRepo === undefined) throw new Error(`${cwd()}: drop resolved no repository`)
-    setExit(
-      await coreQueueCommand(
+      // 38854: a named --repo is the author store, so a drop aimed at another checkout does not resolve the branch in
+      // the queue s own clone; without the flag nothing changes.
+      const dropRepo = retainedStore ?? (options.repo === undefined ? location?.repo : resolve(options.repo))
+      if (dropRepo === undefined) throw new Error(`${cwd()}: drop resolved no repository`)
+      return coreQueueCommand(
         dropRepo,
         io,
         {
@@ -613,8 +627,21 @@ function buildProgram(
           queue: location?.queue,
           workdir: location?.workdir,
         },
-      ),
-    )
+      )
+    }
+    const offlineHint =
+      unnamedOffline === undefined
+        ? undefined
+        : `the queue could not be named offline (${unnamedOffline}), so the service request rule did not apply; pass --queue <address>`
+    let code: YrdCliExitCode
+    try {
+      code = await direct()
+    } catch (cause) {
+      if (offlineHint === undefined) throw cause
+      throw new Error(`${cause instanceof Error ? cause.message : String(cause)}\n${offlineHint}`, { cause })
+    }
+    if (offlineHint !== undefined && code !== 0) io.stderr(`yrd: ${offlineHint}\n`)
+    setExit(code)
   }
 
   type SweepCandidatesOptions = Readonly<{

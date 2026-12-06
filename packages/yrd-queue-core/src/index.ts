@@ -326,6 +326,9 @@ export {
   withdrawIntentDirectory,
   withdrawIntentFile,
   withdrawIntentFor,
+  withdrawRequestFor,
+  withdrawRequestLine,
+  type WithdrawRequestReading,
 } from "./withdraw-intents.ts"
 export type {
   QueueIntent,

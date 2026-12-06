@@ -13,7 +13,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
-import { submit } from "@yrd/queue-core"
+import { settleQueueIntent, stageQueueIntent, submit } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { birthEventQueue } from "./support/event-queue-birth.ts"
 import { runYrdProcess } from "../src/cli.ts"
@@ -192,19 +192,110 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     const { work, service } = await servedQueue("task/one", "task/two")
     renameSync(join(dirname(work), "remote.git"), join(dirname(work), "remote.git.gone"))
 
-    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10", "--json", "--reason", "superseded")
+    const filed = await yrdServedBy(
+      service,
+      work,
+      "withdraw",
+      "task/one",
+      "--submitter",
+      "@dev/10",
+      "--json",
+      "--reason",
+      "superseded",
+    )
     expect(filed.exitCode, filed.report).toBe(0)
-    const reply = JSON.parse(filed.stdout) as { state: string; id: string; file: string; branch: string; requester: string; reason: string; show: string }
-    expect(reply).toMatchObject({ state: "requested", branch: "task/one", requester: "@dev/10", reason: "superseded", show: "yrd queue show task/one" })
+    const reply = JSON.parse(filed.stdout) as {
+      state: string
+      id: string
+      file: string
+      branch: string
+      requester: string
+      reason: string
+      show: string
+    }
+    expect(reply).toMatchObject({
+      state: "requested",
+      branch: "task/one",
+      requester: "@dev/10",
+      reason: "superseded",
+      show: "yrd queue show task/one",
+    })
     // The named command is one the CLI runs (it once named `yrd show`, which does not exist).
     const shown = await yrdServedBy(service, work, ...reply.show.split(" ").slice(1))
     expect(shown.stderr, shown.report).not.toMatch(/unknown command/u)
-    expect(JSON.parse(readFileSync(reply.file, "utf8"))).toMatchObject({ intent: "withdraw", branch: "task/one", requester: "@dev/10" })
+    expect(JSON.parse(readFileSync(reply.file, "utf8"))).toMatchObject({
+      intent: "withdraw",
+      branch: "task/one",
+      requester: "@dev/10",
+    })
     expect(reply.file).toContain(`withdraw-requests/${reply.id}.json`)
 
     const said = await yrdServedBy(service, work, "withdraw", "task/two", "--submitter", "@dev/10")
     expect(said.exitCode, said.report).toBe(0)
-    expect(said.stdout, said.report).toMatch(/^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd queue show task\/two\n$/u)
+    expect(said.stdout, said.report).toMatch(
+      /^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd queue show task\/two\n$/u,
+    )
+  })
+
+  it("shows the request and then its outcome to a seat that cannot fetch (@cto 10aa3c46)", async () => {
+    const { work, service } = await servedQueue("task/one")
+    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10", "--json")
+    expect(filed.exitCode, filed.report).toBe(0)
+    const { file, id } = JSON.parse(filed.stdout) as { file: string; id: string }
+    // The host holds the service's store, read once (<queue root>/repo); from here on it cannot fetch.
+    const queueRoot = dirname(dirname(dirname(dirname(file))))
+    await gitIn(dirname(work))([
+      "clone",
+      "--quiet",
+      "--mirror",
+      join(dirname(work), "remote.git"),
+      join(queueRoot, "repo"),
+    ])
+    renameSync(join(dirname(work), "remote.git"), join(dirname(work), "remote.git.gone"))
+
+    const pending = await yrdServedBy(service, work, "queue", "show", "task/one")
+    expect(pending.exitCode, pending.report).toBe(0)
+    expect(pending.stdout, pending.report).toContain(`task/one: withdraw requested at `)
+    expect(pending.stdout, pending.report).toContain(`(request ${id})`)
+
+    // The round settles it as the service would: staged, then settled with its outcome, on this host.
+    const staged = stageQueueIntent(file)
+    settleQueueIntent(staged, {
+      kind: "withdrawn",
+      head: "0".repeat(40),
+      remoteRemoved: true,
+      at: "2026-12-06T07:03:30.337Z",
+    })
+
+    const settled = await yrdServedBy(service, work, "queue", "show", "task/one")
+    expect(settled.exitCode, settled.report).toBe(0)
+    expect(settled.stdout, settled.report).toContain(
+      `task/one: withdrawn at 2026-12-06T07:03:30.337Z by the queue service (request ${id}); the remote branch was removed`,
+    )
+    expect(settled.stdout, settled.report).not.toContain("no change for")
+    const json = await yrdServedBy(service, work, "queue", "show", "task/one", "--json")
+    expect(JSON.parse(json.stdout), json.report).toMatchObject({
+      withdrawRequest: { value: { id, outcome: { kind: "withdrawn" } } },
+    })
+
+    // The live seat's case: its stale store holds no row for the branch at all, which used to read "no change".
+    const ghost = await yrdServedBy(service, work, "withdraw", "task/unseen", "--submitter", "@dev/10")
+    expect(ghost.exitCode, ghost.report).toBe(0)
+    const unseen = await yrdServedBy(service, work, "queue", "show", "task/unseen")
+    expect(unseen.exitCode, unseen.report).toBe(0)
+    expect(unseen.stdout, unseen.report).toMatch(/^task\/unseen: withdraw requested at /mu)
+    expect(unseen.stdout, unseen.report).not.toContain("no change for")
+  })
+
+  it("names why the request rule did not apply when the queue cannot be named offline (@cto 54a950bb)", async () => {
+    const { work, service } = await servedQueue("task/one")
+    // No recorded origin/HEAD and no --queue: the queue is not nameable offline, so the direct path runs and fails.
+    await gitIn(work)(["remote", "set-head", "origin", "--delete"])
+    renameSync(join(dirname(work), "remote.git"), join(dirname(work), "remote.git.gone"))
+    const failed = await yrdServedBy(service, work, "withdraw", "task/one", "--submitter", "@dev/10")
+    expect(failed.exitCode, failed.report).not.toBe(0)
+    expect(failed.stderr, failed.report).toContain("so the service request rule did not apply; pass --queue <address>")
+    expect(failed.stderr, failed.report).toContain("the queue could not be named offline (")
   })
 
   it("refuses by name when the service's intake cannot be written, and withdraws nothing", async () => {

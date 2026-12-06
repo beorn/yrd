@@ -90,6 +90,8 @@ import {
   preflightQueueGitConfig,
   isQueueEventShapeUnreadable,
   supersededWithdrawals,
+  withdrawRequestFor,
+  withdrawRequestLine,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -5125,7 +5127,10 @@ export async function coreQueueCommand(
               if (identity === undefined) {
                 log?.warn?.(UNDECLARED_QUEUE_IDENTITY)
               } else {
-                const applied = await applyQueueIdentity(gitIn(join(workdir, "repo"), undefined, selection, { env }), identity)
+                const applied = await applyQueueIdentity(
+                  gitIn(join(workdir, "repo"), undefined, selection, { env }),
+                  identity,
+                )
                 const identityLine = `queue identity ${identity.name} <${identity.email}>${
                   applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
                 }`
@@ -6556,6 +6561,10 @@ export async function coreQueueCommand(
         // fact (#28522).
         const journal = journalFact(journalDiagnostics(reading.journals))
         const { dir: journalDir, malformed: journalMalformed, ...journalNotes } = journal
+        // hh 41034: this host's local withdraw request for the branch, read from the service's intake, so a seat
+        // with no fetch sees the request and its outcome rather than a stale "no change".
+        const withdrawRequest =
+          request.branch === undefined ? undefined : withdrawRequestFor(workdir, config.target.branch, request.branch)
         void journalDir
         void journalMalformed
         const execution =
@@ -6584,72 +6593,78 @@ export async function coreQueueCommand(
             },
             execution,
             localRunner: localValue(await readRunnerFacts(workdir)),
+            ...(withdrawRequest === undefined ? {} : { withdrawRequest: localValue(withdrawRequest) }),
             observation: reading.observation,
             scope,
           },
-          histories.length === 0
-            ? `no change for ${request.branch} on ${name}. ${scope}`
-            : [
-                histories
-                  .map((history, index) => {
-                    const { events, ...row } = history
-                    const view = views.get(history)
-                    // #28195: the row’s stored diagnostic is its reverted-paths reason, and `show` renders
-                    // that reason in FULL exactly once, from the event that carries it. The raw event line
-                    // below states the same finding as the one-line summary, so the report is neither
-                    // dropped nor printed twice; `list` shows that one line and never the full reason.
-                    const reverted = events.flatMap((event) => {
-                      if (event.type !== "admission-warning") return []
-                      if (event.props.find(([key]) => key === "Warning-Kind")?.[1] !== "reverted-paths") return []
-                      const reason = event.props.find(([key]) => key === "Reason")?.[1]
-                      return reason === undefined ? [] : [reason]
-                    })
-                    return [
-                      rowLine({ row }),
-                      ...(view?.note === undefined ? [] : [`  (${view.note})`]),
-                      ...(view?.checks ?? []).flatMap(checkLines),
-                      ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),
-                      ...(reverted.length === 0 ? [] : [`  diagnostic: ${reverted.join("; ")}`]),
-                      `  queue: ${config.target.branch}`,
-                      ...events.map((event) => {
-                        const at = event.props.find(([key]) => key === "Time")?.[1]
+          histories.length === 0 && withdrawRequest !== undefined
+            ? `${request.branch}: ${withdrawRequestLine(withdrawRequest)}`
+            : histories.length === 0
+              ? `no change for ${request.branch} on ${name}. ${scope}`
+              : [
+                  ...(withdrawRequest === undefined
+                    ? []
+                    : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
+                  histories
+                    .map((history, index) => {
+                      const { events, ...row } = history
+                      const view = views.get(history)
+                      // #28195: the row’s stored diagnostic is its reverted-paths reason, and `show` renders
+                      // that reason in FULL exactly once, from the event that carries it. The raw event line
+                      // below states the same finding as the one-line summary, so the report is neither
+                      // dropped nor printed twice; `list` shows that one line and never the full reason.
+                      const reverted = events.flatMap((event) => {
+                        if (event.type !== "admission-warning") return []
+                        if (event.props.find(([key]) => key === "Warning-Kind")?.[1] !== "reverted-paths") return []
                         const reason = event.props.find(([key]) => key === "Reason")?.[1]
-                        const summarised =
-                          event.type === "admission-warning" &&
-                          event.props.find(([key]) => key === "Warning-Kind")?.[1] === "reverted-paths"
-                        // A warning the row’s own `diagnostic:` line already states is not repeated here: a
-                        // reverted-paths reason is printed there in full, and a policy or could-not-judge
-                        // sentence is folded into it. The raw JSON keeps every stored Reason verbatim.
-                        // The folded sentence is matched as a WHOLE `; `-separated segment that names the
-                        // admission and ends at the reason, never a bare substring: a short event reason
-                        // that merely occurs inside a longer, unrelated diagnostic must still print.
-                        const stated =
-                          reason !== undefined &&
-                          (reverted.includes(reason) ||
-                            (row.diagnostic !== undefined &&
-                              row.diagnostic
-                                .split("; ")
-                                .some((part) => part.startsWith("admission ") && part.endsWith(`: ${reason}`))))
-                        const detail = summarised
-                          ? row.revertWarning === undefined
-                            ? "the stored reason is the diagnostic above"
-                            : revertWarningLine(row)
-                          : stated
-                            ? "the stored reason is the diagnostic above"
-                            : reason
-                        return `  ${at ?? "Time absent"} ${event.type}${event.writer == null ? "" : ` by ${event.writer}`}${detail === undefined ? "" : ` — ${detail}`}`
-                      }),
-                      ...(index !== 0 ||
-                      request.branch === undefined ||
-                      reading.changes.get(request.branch) === undefined
-                        ? []
-                        : eventNoticeLines(reading.changes.get(request.branch) as EventChange)),
-                    ].join("\n")
-                  })
-                  .join("\n"),
-                ...extraDiagnostics,
-                ...inspectionLines,
-              ].join("\n"),
+                        return reason === undefined ? [] : [reason]
+                      })
+                      return [
+                        rowLine({ row }),
+                        ...(view?.note === undefined ? [] : [`  (${view.note})`]),
+                        ...(view?.checks ?? []).flatMap(checkLines),
+                        ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),
+                        ...(reverted.length === 0 ? [] : [`  diagnostic: ${reverted.join("; ")}`]),
+                        `  queue: ${config.target.branch}`,
+                        ...events.map((event) => {
+                          const at = event.props.find(([key]) => key === "Time")?.[1]
+                          const reason = event.props.find(([key]) => key === "Reason")?.[1]
+                          const summarised =
+                            event.type === "admission-warning" &&
+                            event.props.find(([key]) => key === "Warning-Kind")?.[1] === "reverted-paths"
+                          // A warning the row’s own `diagnostic:` line already states is not repeated here: a
+                          // reverted-paths reason is printed there in full, and a policy or could-not-judge
+                          // sentence is folded into it. The raw JSON keeps every stored Reason verbatim.
+                          // The folded sentence is matched as a WHOLE `; `-separated segment that names the
+                          // admission and ends at the reason, never a bare substring: a short event reason
+                          // that merely occurs inside a longer, unrelated diagnostic must still print.
+                          const stated =
+                            reason !== undefined &&
+                            (reverted.includes(reason) ||
+                              (row.diagnostic !== undefined &&
+                                row.diagnostic
+                                  .split("; ")
+                                  .some((part) => part.startsWith("admission ") && part.endsWith(`: ${reason}`))))
+                          const detail = summarised
+                            ? row.revertWarning === undefined
+                              ? "the stored reason is the diagnostic above"
+                              : revertWarningLine(row)
+                            : stated
+                              ? "the stored reason is the diagnostic above"
+                              : reason
+                          return `  ${at ?? "Time absent"} ${event.type}${event.writer == null ? "" : ` by ${event.writer}`}${detail === undefined ? "" : ` — ${detail}`}`
+                        }),
+                        ...(index !== 0 ||
+                        request.branch === undefined ||
+                        reading.changes.get(request.branch) === undefined
+                          ? []
+                          : eventNoticeLines(reading.changes.get(request.branch) as EventChange)),
+                      ].join("\n")
+                    })
+                    .join("\n"),
+                  ...extraDiagnostics,
+                  ...inspectionLines,
+                ].join("\n"),
         )
         const projectRoot = options.projectRoot
         if (projectRoot === undefined) return 0
