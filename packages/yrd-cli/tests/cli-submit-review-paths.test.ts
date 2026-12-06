@@ -22,6 +22,7 @@ import { resolveQueueWorkdir } from "../src/queue-location.ts"
 vi.mock("../src/queue-location.ts", async (original) => ({
   ...(await original<typeof import("../src/queue-location.ts")>()),
 }))
+// oxlint-disable-next-line react-hooks/rules-of-hooks -- a vitest fixture, not a React hook
 useFixtureService()
 
 const roots: string[] = []

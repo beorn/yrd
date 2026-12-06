@@ -295,8 +295,9 @@ async function carriedReviewClass(
 ): Promise<{ kind: "ok" } | { kind: "refuse"; reason: string }> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
   const bases = await mergeBases(git, change.head, change.targetParent)
-  if (bases.length === 0)
+  if (bases.length === 0) {
     return { kind: "refuse", reason: "the submitted head has no readable merge base for review scope" }
+  }
   const reviewed = new Set(
     (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)))).flatMap((diff) =>
       matchedPaths(diff, globs),
