@@ -356,6 +356,7 @@ it.each([
   { mode: "observed-after-target" },
   { mode: "observed-stacked" },
   { mode: "observed-stacked-merge" },
+  { mode: "delivered-stacked" },
   { mode: "observed-merge" },
   { mode: "observed-legacy" },
   { mode: "provider-lost-reply" },
@@ -387,7 +388,8 @@ it.each([
       mode === "resolve-retry" ||
       mode === "walk-retry" ||
       mode === "observed-legacy"
-    const expectedCloses = mode === "observed-stacked-merge" ? 4 : mode.startsWith("observed-") ? 3 : 2
+    const expectedCloses =
+      mode === "observed-stacked-merge" || mode === "delivered-stacked" ? 4 : mode.startsWith("observed-") ? 3 : 2
     const root = world(),
       remote = join(root, "remote.git"),
       repo = join(root, "author"),
@@ -640,6 +642,29 @@ it.each([
       queued.add(branch)
       await queue(branch, message)
     }
+    // #41245: one delivered landing carries a stack — each commit binds its own issue, the last one only a Refs.
+    // The merge must close the two closing keys once each and leave the Refs-only issue open.
+    const queueStacked = async (): Promise<void> => {
+      if (queued.has("task/stack")) return
+      queued.add("task/stack")
+      await git(["checkout", "--quiet", "-b", "task/stack", "origin/main"])
+      writeFileSync(join(repo, "stack-a.txt"), "lower")
+      await git(["add", "stack-a.txt"])
+      await git(["commit", "--quiet", "-m", "lower\n\nCloses: issue-stack-a"])
+      writeFileSync(join(repo, "stack-b.txt"), "upper")
+      await git(["add", "stack-b.txt"])
+      await git(["commit", "--quiet", "-m", "upper\n\nCloses: issue-stack-b"])
+      writeFileSync(join(repo, "stack-c.txt"), "later")
+      await git(["add", "stack-c.txt"])
+      await git(["commit", "--quiet", "-m", "later\n\nRefs: issue-stack-refs"])
+      await git(["push", "--quiet", "origin", "task/stack"])
+      await submit(git, "origin", {
+        branch: "task/stack",
+        submitter: "fixture",
+        target: { remote: "origin", branch: "main" },
+      })
+      await git(["checkout", "--quiet", "main"])
+    }
     let rounds = 0
     try {
       expect(
@@ -664,7 +689,14 @@ it.each([
               if (merged.includes("task/first") && !merged.includes("task/second")) {
                 await queueOnce("task/second", "second\n\nCloses: issue-second")
               }
-              if (merged.includes("task/second") && !merged.includes("task/refs")) {
+              if (merged.includes("task/second") && mode === "delivered-stacked" && !merged.includes("task/stack")) {
+                await queueStacked()
+              }
+              if (
+                merged.includes("task/second") &&
+                !merged.includes("task/refs") &&
+                (mode !== "delivered-stacked" || merged.includes("task/stack"))
+              ) {
                 await queueOnce(
                   "task/refs",
                   "mentions only\n\nFixes everything\n\nCloses issue-colonless\n\nRefs: issue-refs",
@@ -696,6 +728,15 @@ it.each([
                   },
                   { timeout: 5000 },
                 )
+                if (mode === "delivered-stacked") {
+                  const keys = readFileSync(closeCalls, "utf8")
+                    .trim()
+                    .split("\n")
+                    .map((line) => line.split("\t")[0])
+                  expect(keys.filter((key) => key === "issue-stack-a")).toHaveLength(1)
+                  expect(keys.filter((key) => key === "issue-stack-b")).toHaveLength(1)
+                  expect(keys).not.toContain("issue-stack-refs")
+                }
                 stop.abort()
               } else if (rounds > 3) stop.abort()
             },
@@ -1518,6 +1559,12 @@ it.each([
         [mode === "delivered-declaration" ? "delivered-issue-first" : "issue-first", "completed"],
         ...(mode === "observed-ff" || mode === "observed-after-target" ? [["issue-older", "completed"]] : []),
         ...(mode === "observed-stacked" ? [["issue-stacked", "completed"]] : []),
+        ...(mode === "delivered-stacked"
+          ? [
+              ["issue-stack-a", "completed"],
+              ["issue-stack-b", "completed"],
+            ]
+          : []),
         ...(mode === "observed-merge" ? [["issue-merge", "completed"]] : []),
         [mode === "delivered-declaration" ? "delivered-issue-second" : "issue-second", "completed"],
       ].sort(),

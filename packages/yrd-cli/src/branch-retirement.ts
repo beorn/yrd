@@ -470,8 +470,15 @@ export async function retireIssueBranches(
         const invalid = path === "" ? reading.invalid.get(branch) : undefined
         const diagnostic =
           invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`
-        const readTipIssue = async () =>
-          (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))?.issue
+        // A stack binds several keys (#41245): the candidate names ONE of them, and the reporter must route it by the
+        // key the candidate names, never by whichever key happens to be first.
+        const readTipIssue = async () => {
+          const keys =
+            (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))
+              ?.issues ?? []
+          for (const key of keys) if ((await compareIssue(key)).same) return key
+          return keys[0]
+        }
         if (diagnostic !== undefined) {
           // Read a binding only to route a corrupt chain's diagnostic. The chain
           // cannot establish custody, even if the pinned Git history names this issue.

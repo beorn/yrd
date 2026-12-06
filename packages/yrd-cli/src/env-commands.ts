@@ -879,7 +879,10 @@ async function requireResolvableIssue(
 
 /** What the one binding writer did, or (dry run) would do. `head` is always the branch's CURRENT head. */
 export type IssueBindOutcome = Readonly<{
-  /** The issue key as the binding records it: the existing spelling when the branch was already bound. */
+  /**
+   * The issue key as the binding records it: the existing spelling that names the requested issue when the branch was
+   * already bound — a stack records several, and the requested one is reported, never another's (#41245).
+   */
   issue: string
   /** The branch head after this call: the new bind commit, or the observed head when nothing was written. */
   head: string
@@ -927,13 +930,14 @@ export async function bindBranchToIssue(
   }
   const binding = await issueOf(git, branch, head, input.target, issue, input.sameIssue)
   if (binding === undefined) throw new Error(`no issue resolved for requested binding ${issue}`)
+  const boundKey = await requestedBindingKey(binding.issues, issue, input.sameIssue)
   if (binding.source === "binding") {
     const current = (await git(["rev-parse", "HEAD"])).trim()
     if (current !== head) {
       throw new Error(`HEAD is at ${current}, not the observed head ${head} of ${ref}; nothing was written`)
     }
     return {
-      issue: binding.issue,
+      issue: boundKey,
       head,
       previousHead: head,
       wrote: false,
@@ -942,17 +946,15 @@ export async function bindBranchToIssue(
     }
   }
   if (input.dryRun === true) {
-    return { issue: binding.issue, head, previousHead: head, wrote: false, wouldWrite: true }
+    return { issue: boundKey, head, previousHead: head, wrote: false, wouldWrite: true }
   }
   let bound: string
   try {
     const tree = (await git(["rev-parse", `${head}^{tree}`])).trim()
-    bound = (
-      await git(["commit-tree", tree, "-p", head, "-m", `Bind work to ${binding.issue}\n\nRefs: ${binding.issue}`])
-    ).trim()
+    bound = (await git(["commit-tree", tree, "-p", head, "-m", `Bind work to ${boundKey}\n\nRefs: ${boundKey}`])).trim()
   } catch (error) {
     throw new Error(
-      `could not create the bind commit for ${binding.issue}; ${ref} was not moved: ${error instanceof Error ? error.message : String(error)}`,
+      `could not create the bind commit for ${boundKey}; ${ref} was not moved: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
@@ -960,7 +962,7 @@ export async function bindBranchToIssue(
     // A self-describing reflog message: git writes it verbatim into HEAD's
     // reflog, so a reader can tell the binding commit from any other move.
     // The provenance classifier treats this prefix as creating (27723).
-    await git(["update-ref", "-m", `yrd env ${verb}: bind ${binding.issue}`, ref, bound, head])
+    await git(["update-ref", "-m", `yrd env ${verb}: bind ${boundKey}`, ref, bound, head])
   } catch (error) {
     throw new Error(
       `${ref} was not moved by this call: its expected head ${head} no longer holds or the update failed ` +
@@ -973,18 +975,31 @@ export async function bindBranchToIssue(
     current = (await git(["rev-parse", "HEAD"])).trim()
   } catch (error) {
     throw new Error(
-      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${binding.issue}); reading HEAD afterwards failed: ` +
+      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${boundKey}); reading HEAD afterwards failed: ` +
         `${error instanceof Error ? error.message : String(error)}; the branch was not rewound`,
       { cause: error },
     )
   }
   if (current !== bound) {
     throw new Error(
-      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${binding.issue}); HEAD then read ${current}, ` +
+      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${boundKey}); HEAD then read ${current}, ` +
         `not the bind commit; the branch was not rewound`,
     )
   }
-  return { issue: binding.issue, head: bound, previousHead: head, wrote: true, wouldWrite: false, bindingCommit: bound }
+  return { issue: boundKey, head: bound, previousHead: head, wrote: true, wouldWrite: false, bindingCommit: bound }
+}
+
+/** The key in a branch's stack that names the requested issue; an exact match wins, then the sameness judge. */
+async function requestedBindingKey(
+  issues: readonly string[],
+  requested: string,
+  sameIssue: SameIssue,
+): Promise<string> {
+  for (const key of issues) {
+    if (key === requested) return key
+    if ((await sameIssue(key, requested))?.same === true) return key
+  }
+  return issues[0] ?? requested
 }
 
 /**
