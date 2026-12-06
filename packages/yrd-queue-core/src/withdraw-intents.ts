@@ -569,7 +569,7 @@ function keepEarlierReceipt(settled: string): void {
     const at = row.outcome?.at ?? row.at
     if (typeof at === "string" && at.length > 0) when = at.replace(/[^0-9A-Za-z.-]/gu, "-")
   } catch {
-    // An unreadable receipt is still evidence: it is kept under "unreadable", never dropped.
+    // silent-fallback-allow: an unreadable earlier receipt is still evidence; it is kept under "unreadable", never dropped
   }
   const directory = join(dirname(settled), ".earlier")
   mkdirSync(directory, { recursive: true, mode: 0o700 })
