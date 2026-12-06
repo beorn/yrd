@@ -541,12 +541,48 @@ export function settleQueueIntent(staged: string, outcome: WithdrawOutcome | Sub
     mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
     const intent = readQueueIntent(staged)
     if (intent === undefined) throw new Error(`staged intent ${staged} disappeared before it could be settled`)
+    keepEarlierReceipt(settled)
     atomicWriteFileSync(settled, `${JSON.stringify({ ...intent, outcome }, null, 2)}\n`)
     unlinkSync(staged)
   } catch (cause) {
     throw new Error(`withdraw intent ${staged} could not be settled at ${settled}: ${String(cause)}`, { cause })
   }
   return settled
+}
+
+/**
+ * A branch's receipts share one filename, so settling again would overwrite the last outcome (a retry erased the
+ * refusal before it, 2026-12-06). The earlier receipt moves to `.settled/.earlier/<name>.<when>.json` first: a
+ * subdirectory, so readers of `.settled/` still see one newest receipt per branch.
+ */
+function keepEarlierReceipt(settled: string): void {
+  let text: string
+  try {
+    text = readFileSync(settled, "utf8")
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return
+    throw cause
+  }
+  let when = "unreadable"
+  try {
+    const row = JSON.parse(text) as { at?: unknown; outcome?: { at?: unknown } }
+    const at = row.outcome?.at ?? row.at
+    if (typeof at === "string" && at.length > 0) when = at.replace(/[^0-9A-Za-z.-]/gu, "-")
+  } catch {
+    // An unreadable receipt is still evidence: it is kept under "unreadable", never dropped.
+  }
+  const directory = join(dirname(settled), ".earlier")
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const stem = basename(settled, ".json")
+  for (let n = 0; ; n += 1) {
+    const kept = join(directory, `${stem}.${when}${n === 0 ? "" : `.${String(n)}`}.json`)
+    try {
+      linkSync(settled, kept)
+      return
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code !== "EEXIST") throw cause
+    }
+  }
 }
 
 // Existing withdrawal callers keep their API; both kinds use the same file lifecycle.
