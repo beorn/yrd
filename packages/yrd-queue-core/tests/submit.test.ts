@@ -2206,6 +2206,8 @@ describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", 
     await expect(submits(w, branch)).resolves.toBeDefined()
   })
 
+  // Proved on the flake's declared Git 2.56.0 (/hh/dev/flake.nix declaredGit): --fixup=reword refuses -F there, so the
+  // instruction writes the amend! commit itself; rebase --autosquash without -i needs Git 2.44+ (@cto 916d5bf0).
   it("rewords a commit below the tip by its printed command, never --amend, and leaves the tip's content", async () => {
     const w = await world()
     const branch = "task/offender-below-tip"
