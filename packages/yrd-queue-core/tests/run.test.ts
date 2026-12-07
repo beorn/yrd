@@ -34,7 +34,7 @@ import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
 import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from "../src/notify-drain.ts"
-import { pendingNotifies, readPendingNotifies } from "../src/notify-pending.ts"
+import { readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
 import {
@@ -85,6 +85,10 @@ import { gitSuperBin } from "../../../tests/support/git-super-bin.ts"
 import { runYrdProcess } from "../../yrd-cli/src/cli.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
 import { roundHealthDocument } from "../src/service-health.ts"
+
+/** Rows not yet delivered, read the way the drain reads them. */
+const pendingNotifies = (workdir: string) =>
+  readPendingNotifies(workdir).filter((row) => row.state === "queued" || row.state === "delivering")
 
 const roots: string[] = []
 // The real queue child needs GitSuper even when the worker's PATH is sealed.

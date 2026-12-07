@@ -146,11 +146,6 @@ export function readPendingNotifies(workdir: string): readonly PendingNotifyRow[
   return [...latest.values()]
 }
 
-/** Rows not yet settled: what a drain has left to deliver. */
-export function pendingNotifies(workdir: string): readonly PendingNotifyRow[] {
-  return readPendingNotifies(workdir).filter((row) => row.state === "queued" || row.state === "delivering")
-}
-
 /**
  * Every row a drain still owes work on (#41244 review): a delivery to make, or a receipt a killed/again-due drain
  * left `pending`. A settled row whose receipt is `recorded` or `unrecorded` is done and never revisited.

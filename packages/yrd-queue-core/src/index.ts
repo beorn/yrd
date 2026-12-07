@@ -575,7 +575,6 @@ export {
   notifiesAwaitingDrain,
   notifyPendingBytes,
   notifyPendingPath,
-  pendingNotifies,
   pendingStates,
   readPendingNotifies,
 } from "./notify-pending.ts"

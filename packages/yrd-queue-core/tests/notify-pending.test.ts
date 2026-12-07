@@ -16,10 +16,13 @@ import {
   notifyPendingBytes,
   notifyPendingPath,
   type PendingNotifyRow,
-  pendingNotifies,
   pendingStates,
   readPendingNotifies,
 } from "../src/notify-pending.ts"
+
+/** Rows not yet delivered, read the way the drain reads them. */
+const pendingNotifies = (workdir: string) =>
+  readPendingNotifies(workdir).filter((row) => row.state === "queued" || row.state === "delivering")
 
 const roots: string[] = []
 afterAll(() => {
