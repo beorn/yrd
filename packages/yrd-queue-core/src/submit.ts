@@ -911,7 +911,7 @@ async function admitSubmitAtHead(
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
   // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
   // at submit, where the author is present, instead of letting the merge land and close nothing.
-  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch)
+  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1879,7 +1879,12 @@ export async function* closingReferencesOf(
  * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
  * body shorthand on purpose (27041).
  */
-export async function refuseBodyClosingLines(git: Git, revisions: readonly string[], branch: string): Promise<void> {
+export async function refuseBodyClosingLines(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+  tip?: string,
+): Promise<void> {
   let first: AuditIssueReference | undefined
   const moved: string[] = []
   for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
@@ -1896,8 +1901,23 @@ export async function refuseBodyClosingLines(git: Git, revisions: readonly strin
   throw new Error(
     `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
       `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
-      `Delete the body line, then make this the commit's last paragraph (git commit --amend):\n\n` +
+      howToRewrite(first.commit, tip) +
       correctedTrailerParagraph(message, moved),
+  )
+}
+
+/**
+ * How the author rewrites the offending commit's message: --amend only rewrites the branch tip, so a commit below it is
+ * named and reworded instead (@dev/2 review of hh 41863).
+ */
+function howToRewrite(commit: string, tip: string | undefined): string {
+  if (tip === undefined || tip === commit) {
+    return "Delete the body line, then make this the commit's last paragraph (git commit --amend):\n\n"
+  }
+  const short = commit.slice(0, 12)
+  return (
+    `${short} is not the branch tip, so reword it (git rebase -i ${short}^, mark it reword): delete the body line, ` +
+    "then make this its last paragraph:\n\n"
   )
 }
 

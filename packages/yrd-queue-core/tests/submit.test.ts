@@ -2183,6 +2183,40 @@ describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", 
     ).resolves.toBeDefined()
   })
 
+  it("names the offending commit to reword, never --amend, when a clean commit sits on top of it", async () => {
+    const w = await world()
+    const branch = "task/offender-below-tip"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "below.txt"), "below\n")
+    await w.git(["add", "below.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: two\n\nCloses: #41695\n\nCo-Authored-By: Fixture <fixture@yrd.test>",
+    ])
+    const offender = (await w.git(["rev-parse", "HEAD"])).trim()
+    writeFileSync(join(w.work, "tip.txt"), "tip\n")
+    await w.git(["add", "tip.txt"])
+    await w.git(["commit", "--quiet", "-m", "style: format\n\nCo-Authored-By: Fixture <fixture@yrd.test>"])
+    await w.git(["checkout", "--quiet", "main"])
+    const refused = await submit(w.git, "origin", {
+      branch,
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+    }).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+    // Amending would rewrite the clean tip's message and the resubmit would refuse again (@dev/2 a5be1d7c).
+    expect(refused?.message).not.toContain("--amend")
+    expect(refused?.message).toContain(`git rebase -i ${offender.slice(0, 12)}^`)
+    expect(
+      refused?.message.endsWith("Co-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41695"),
+      refused?.message,
+    ).toBe(true)
+  })
+
   it("prints the closing lines as a paragraph of their own when the commit has no trailer block", async () => {
     const w = await world()
     const branch = "task/no-trailer-block"
