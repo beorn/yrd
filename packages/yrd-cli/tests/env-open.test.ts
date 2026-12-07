@@ -1711,6 +1711,52 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
 
+  // 41563: three task branches carried `Refs: @cto 019ac528`, a ruling and not an issue. km answers that raw by its
+  // last word ("019ac528": issue not found) and then prints its freshness notice, and every `env open --issue` refused.
+  it("opens a new issue's environment while another branch records a key the store says names no issue", async () => {
+    const w = await world(":")
+    const provider = join(w.work, "ruling.ts")
+    const freshnessNotice =
+      "km: answered from store revision 42d5e778cc5b004b2c53c96bc93d909756c3f204, 5 commits behind " +
+      "refs/km/retained/heads/main (at 2186189c9d7be116ec30bebedb606b932235a30d), so this answer may predate it."
+    writeFileSync(
+      provider,
+      `const raw = process.argv[2]
+if (raw === "@cto 019ac528") {
+  console.error('km bd resolve "@cto 019ac528" in /hh/pm (saved index only; files and Git history not searched):')
+  console.error('"019ac528": issue not found in saved state')
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+if (raw === "unanswered") {
+  console.error("km: the store is busy")
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+console.log(JSON.stringify({keys: [raw]}))\n`,
+    )
+    await w.git(["add", "ruling.ts"])
+    await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["switch", "--quiet", "-c", "task/fixer-leg", base])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", "Refs: @cto 019ac528"])
+    await w.git(["switch", "--quiet", "main"])
+    const run = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "new-issue", "--json"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
+
+    // A key the provider gave no answer for still refuses: silence is never "names no issue".
+    await w.git(["switch", "--quiet", "-c", "task/silent", base])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", "Refs: unanswered"])
+    await w.git(["switch", "--quiet", "main"])
+    const refused = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "other-issue", "--json"], refused.io)).toBe(2)
+    expect(refused.stderr()).toContain("could not compare 1 recorded issue key(s) to other-issue: unanswered")
+  })
+
   it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
     "compares opaque branch aliases before provisioning (%s)",
     async (mode) => {
