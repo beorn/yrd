@@ -1944,10 +1944,11 @@ export function correctedCommitMessage(message: string, moved: readonly string[]
   const isMoved = new Set(moved.map(trailerSpelling))
   const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
   const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
+  const first = last[0]
   const isTrailerBlock =
-    last.length > 0 &&
+    first !== undefined &&
     last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
-    TRAILER_LINE.test(last[0]!)
+    TRAILER_LINE.test(first)
   const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
     .map((paragraph) =>
       paragraph
