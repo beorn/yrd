@@ -57,6 +57,7 @@ import {
   stageWithdrawIntent,
   unstageWithdrawIntent,
   withdrawIntentFile,
+  type WithdrawIntent,
   withdrawIntentFor,
   type WithdrawOutcome,
 } from "./withdraw-intents.ts"
@@ -1668,6 +1669,10 @@ export async function eventQueueRun(
           ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
           ...(outcome.kind === "refused" ? { reason: outcome.reason } : {}),
         })
+        // A withdrawn head gives up its fixes-main mark (@dev/fixer 528a64ad): the queue holds one mark, and a mark
+        // left on a head its author took back refused every other cure until the 2 h expiry. "too-late" (it merged)
+        // and "superseded" (a new head) are left to the round's own mark decision, which names them.
+        if (outcome.kind !== "too-late" && outcome.kind !== "superseded") releaseWithdrawnMark(intent)
       }
       // P0 @chief 86e06524: a branch with no change chain is no change to withdraw. Reading its status throws
       // "missing event chain", which aborted the round with the intent staged, and the next round restored and
@@ -1746,6 +1751,39 @@ export async function eventQueueRun(
         }
       }
       changes.set(branch, await readChange(branch, "withdrawIntentStatus"))
+    }
+  }
+
+  /** Settles the standing fixes-main mark as cleared when the withdrawal names its branch and head; never stalls a round. */
+  function releaseWithdrawnMark(intent: WithdrawIntent): void {
+    try {
+      const mark = readFixesMainMark(options.workdir, queue)
+      if (mark === undefined || mark.branch !== intent.branch) return
+      if (intent.head !== undefined && intent.head !== mark.head) return
+      const detail = `${mark.branch} was withdrawn by ${intent.requester}${intent.reason === undefined ? "" : `: ${intent.reason}`}`
+      const file = settleFixesMainMark(options.workdir, mark, "cleared", detail)
+      if (file === undefined) return
+      log.write({
+        kind: "observation",
+        subject: "fixes-main-settled",
+        branch: mark.branch,
+        head: mark.head,
+        by: mark.by,
+        cures: mark.cures,
+        markedAt: mark.at,
+        outcome: "cleared",
+        detail,
+        file,
+      })
+    } catch (error) {
+      log.write({
+        kind: "warning",
+        subject: "fixes-main-settle-failed",
+        branch: intent.branch,
+        outcome: "cleared",
+        error: messageOf(error),
+        next: "the mark stands; `yrd queue mark --clear` withdraws it",
+      })
     }
   }
 

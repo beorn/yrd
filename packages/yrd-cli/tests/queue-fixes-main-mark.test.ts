@@ -22,6 +22,7 @@ import {
   readFixesMainMark,
   readStatus,
   submit,
+  writeQueueIntent,
 } from "@yrd/queue-core"
 import * as removely from "removely"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -37,7 +38,12 @@ afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
 })
 beforeEach(() => {
-  vi.spyOn(removely, "inspectProcessCwds").mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
+  vi.spyOn(removely, "inspectProcessCwds").mockResolvedValue({
+    complete: true,
+    unreadable: [],
+    mechanism: "proc",
+    rows: [],
+  })
 })
 
 type Ran = Readonly<{ exitCode: YrdCliExitCode; stdout: string; stderr: string; report: string }>
@@ -176,7 +182,10 @@ describe("a change marked fixes-main", () => {
       "--json",
     )
     expect(marked.exitCode, marked.report).toBe(0)
-    expect(JSON.parse(marked.stdout)).toMatchObject({ marked: true, mark: { branch: "task/cure", head: cure, by: "@chief" } })
+    expect(JSON.parse(marked.stdout)).toMatchObject({
+      marked: true,
+      mark: { branch: "task/cure", head: cure, by: "@chief" },
+    })
 
     expect(await round(w.work, w.workdir)).toEqual(["task/cure"])
     expect(journal(w.workdir, "fixes-main-first")).toEqual([
@@ -190,7 +199,18 @@ describe("a change marked fixes-main", () => {
   it("is cleared by a new head on its branch, so the new head waits its turn", async () => {
     const w = await world(MARKERS, "task/older", "task/cure")
     const first = w.heads.get("task/cure")!
-    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", first, "--fixes-main", "red main", "--submitter", "@dev/fixer")
+    const marked = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      first,
+      "--fixes-main",
+      "red main",
+      "--submitter",
+      "@dev/fixer",
+    )
     expect(marked.exitCode, marked.report).toBe(0)
     const moved = await commitAndSubmit(w.git, w.work, "task/cure", "second.txt")
     expect(moved).not.toBe(first)
@@ -216,7 +236,18 @@ describe("a mark around an earlier ending and an unreadable file", () => {
     const fixed = (await w.git(["rev-parse", "HEAD"])).trim()
     await w.git(["checkout", "--quiet", "main"])
     expect(fixed).not.toBe(failedHead)
-    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", fixed, "--fixes-main", "red main", "--submitter", "@chief")
+    const marked = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      fixed,
+      "--fixes-main",
+      "red main",
+      "--submitter",
+      "@chief",
+    )
     expect(marked.exitCode, marked.report).toBe(0)
 
     expect(await round(w.work, w.workdir)).toEqual([])
@@ -226,7 +257,11 @@ describe("a mark around an earlier ending and an unreadable file", () => {
     })
 
     await commitAndSubmit(w.git, w.work, "task/older", "older.txt")
-    await submit(w.git, "origin", { branch: "task/cure", submitter: "fixture", target: { remote: "origin", branch: "main" } })
+    await submit(w.git, "origin", {
+      branch: "task/cure",
+      submitter: "fixture",
+      target: { remote: "origin", branch: "main" },
+    })
     expect(await round(w.work, w.workdir)).toEqual(["task/cure"])
   }, 180_000)
 
@@ -259,12 +294,27 @@ describe("rounds that leave the mark alone", () => {
   it("a standing stuck change stops the round before the mark is read", async () => {
     const w = await world(MARKERS, "task/stuck", "task/cure")
     const cure = w.heads.get("task/cure")!
-    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", cure, "--fixes-main", "red main", "--submitter", "@chief")
+    const marked = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      cure,
+      "--fixes-main",
+      "red main",
+      "--submitter",
+      "@chief",
+    )
     expect(marked.exitCode, marked.report).toBe(0)
     const store = createEventStore(w.work, "origin", w.git.selection)
     const stuck = await readStatus(store, "main", "task/stuck")
     if (stuck.tip === undefined) throw new Error("the submitted change has no event tip")
-    await appendChangeEvent(store, "main", "task/stuck", stuck.tip, { type: "stuck", at: new Date(), reason: "repair needed" })
+    await appendChangeEvent(store, "main", "task/stuck", stuck.tip, {
+      type: "stuck",
+      at: new Date(),
+      reason: "repair needed",
+    })
 
     expect(await round(w.work, w.workdir, 2)).toEqual([])
     untouched(w, cure)
@@ -273,7 +323,18 @@ describe("rounds that leave the mark alone", () => {
   it("a yrd merge round for another change merges only that change", async () => {
     const w = await world(MARKERS, "task/older", "task/cure")
     const cure = w.heads.get("task/cure")!
-    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", cure, "--fixes-main", "red main", "--submitter", "@chief")
+    const marked = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      cure,
+      "--fixes-main",
+      "red main",
+      "--submitter",
+      "@chief",
+    )
     expect(marked.exitCode, marked.report).toBe(0)
     const run = capture(w.work)
     const exit = await coreQueueCommand(
@@ -283,7 +344,9 @@ describe("rounds that leave the mark alone", () => {
       { json: true, workdir: w.workdir },
     )
     expect(exit, `${run.stdout()}\n${run.stderr()}`).toBe(0)
-    expect((await readStatus(createEventStore(w.work, "origin", w.git.selection), "main", "task/cure")).status).toBe("queued")
+    expect((await readStatus(createEventStore(w.work, "origin", w.git.selection), "main", "task/cure")).status).toBe(
+      "queued",
+    )
     untouched(w, cure)
     // The next ordinary round still applies it.
     expect(await round(w.work, w.workdir)).toEqual(["task/cure"])
@@ -293,7 +356,18 @@ describe("rounds that leave the mark alone", () => {
 describe("yrd queue mark refuses", () => {
   it("every marker when the target declares no fixes-main-markers, naming the key", async () => {
     const w = await world("train: 1\n", "task/cure")
-    const ran = await yrd(w.work, "queue", "mark", "task/cure", "--head", w.heads.get("task/cure")!, "--fixes-main", "red", "--submitter", "@chief")
+    const ran = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      w.heads.get("task/cure")!,
+      "--fixes-main",
+      "red",
+      "--submitter",
+      "@chief",
+    )
     expect(ran.exitCode, ran.report).not.toBe(0)
     expect(ran.stderr).toMatch(/declares no fixes-main-markers, so nobody can mark; nothing was marked/u)
     expect(readFixesMainMark(w.workdir, "main")).toBeUndefined()
@@ -301,13 +375,48 @@ describe("yrd queue mark refuses", () => {
 
   it("a seat the declaration does not list, and a second mark while one stands, naming the first", async () => {
     const w = await world(MARKERS, "task/cure", "task/other")
-    const unlisted = await yrd(w.work, "queue", "mark", "task/cure", "--head", w.heads.get("task/cure")!, "--fixes-main", "red", "--submitter", "@dev/3")
+    const unlisted = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      w.heads.get("task/cure")!,
+      "--fixes-main",
+      "red",
+      "--submitter",
+      "@dev/3",
+    )
     expect(unlisted.exitCode, unlisted.report).not.toBe(0)
-    expect(unlisted.stderr).toMatch(/@dev\/3 is not in the target's \.yrd\.yml fixes-main-markers \(@chief, @dev\/fixer\)/u)
+    expect(unlisted.stderr).toMatch(
+      /@dev\/3 is not in the target's \.yrd\.yml fixes-main-markers \(@chief, @dev\/fixer\)/u,
+    )
 
-    const first = await yrd(w.work, "queue", "mark", "task/cure", "--head", w.heads.get("task/cure")!, "--fixes-main", "red", "--submitter", "@chief")
+    const first = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      w.heads.get("task/cure")!,
+      "--fixes-main",
+      "red",
+      "--submitter",
+      "@chief",
+    )
     expect(first.exitCode, first.report).toBe(0)
-    const second = await yrd(w.work, "queue", "mark", "task/other", "--head", w.heads.get("task/other")!, "--fixes-main", "red", "--submitter", "@dev/fixer")
+    const second = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/other",
+      "--head",
+      w.heads.get("task/other")!,
+      "--fixes-main",
+      "red",
+      "--submitter",
+      "@dev/fixer",
+    )
     expect(second.exitCode, second.report).not.toBe(0)
     expect(second.stderr).toMatch(/already stands on queue main: task\/cure@/u)
 
@@ -322,4 +431,67 @@ describe("yrd queue mark refuses", () => {
       expect.objectContaining({ subject: "fixes-main-cleared", by: "@chief", markedBy: "@chief", branch: "task/cure" }),
     ])
   }, 60_000)
+
+  // @dev/fixer 528a64ad: a withdrawn head left its mark standing, and the queue's one mark refused every other cure
+  // for 40 minutes (Hightea, 2026-12-06). A withdrawn change that was in line already settles its mark "ended"; the
+  // gap was a head the queue never admitted, whose withdrawal settles refused and touched nothing.
+  /** A marked head on origin that the queue never admitted: mark it, then file a withdrawal naming `intentHead`. */
+  async function markedNeverAdmitted(intentHead?: string) {
+    const w = await world(MARKERS, "task/older")
+    await w.git(["checkout", "--quiet", "-b", "task/cure", "main"])
+    writeFileSync(join(w.work, "cure.txt"), "cure\n")
+    await w.git(["add", "cure.txt"])
+    await w.git(["commit", "--quiet", "-m", "task/cure: never admitted"])
+    const cure = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", "task/cure"])
+    await w.git(["checkout", "--quiet", "main"])
+    const marked = await yrd(
+      w.work,
+      "queue",
+      "mark",
+      "task/cure",
+      "--head",
+      cure,
+      "--fixes-main",
+      "red main",
+      "--submitter",
+      "@chief",
+    )
+    expect(marked.exitCode, marked.report).toBe(0)
+    writeQueueIntent(w.workdir, {
+      intent: "withdraw",
+      queue: "main",
+      branch: "task/cure",
+      head: intentHead ?? cure,
+      requester: "@dev/fixer",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+      reason: "its submit was refused",
+    })
+    return { w, cure }
+  }
+
+  it("is given up when the withdrawn head was never admitted, the case that held the Hightea mark", async () => {
+    const { w } = await markedNeverAdmitted()
+
+    expect(await round(w.work, w.workdir)).toEqual(["task/older"])
+    expect(readFixesMainMark(w.workdir, "main")).toBeUndefined()
+    expect(settled(w.workdir)).toEqual([
+      expect.objectContaining({
+        branch: "task/cure",
+        outcome: "cleared",
+        detail: expect.stringContaining("withdrawn by @dev/fixer"),
+      }),
+    ])
+    expect(journal(w.workdir, "fixes-main-settled")).toEqual([
+      expect.objectContaining({ branch: "task/cure", outcome: "cleared" }),
+    ])
+  }, 120_000)
+
+  it("stands when the withdrawal names another head than the mark", async () => {
+    const { w, cure } = await markedNeverAdmitted("e".repeat(40))
+
+    expect(await round(w.work, w.workdir)).toEqual(["task/older"])
+    expect(readFixesMainMark(w.workdir, "main")).toMatchObject({ branch: "task/cure", head: cure })
+  }, 120_000)
 })

@@ -80,7 +80,11 @@ describe("the fixes-main mark file", () => {
     expect(readFixesMainMark(dir, "main")).toEqual(mark())
     const settled = settleFixesMainMark(dir, mark(), "merged", "task/cure merged")
     expect(settled).toMatch(/\.settled$/u)
-    expect(JSON.parse(readFileSync(settled!, "utf8"))).toMatchObject({ ...mark(), outcome: "merged", detail: "task/cure merged" })
+    expect(JSON.parse(readFileSync(settled!, "utf8"))).toMatchObject({
+      ...mark(),
+      outcome: "merged",
+      detail: "task/cure merged",
+    })
     expect(readFixesMainMark(dir, "main")).toBeUndefined()
     expect(settleFixesMainMark(dir, mark(), "merged", "twice")).toBeUndefined()
   })
@@ -93,7 +97,9 @@ describe("an unreadable mark and the mark journal", () => {
     writeFileSync(fixesMainMarkFile(dir, "main"), "not json")
     expect(() => readFixesMainMark(dir, "main")).toThrow(/is not JSON/u)
     writeFileSync(fixesMainMarkFile(dir, "main"), `${JSON.stringify({ ...mark(), at: "yesterday-ish" })}\n`)
-    expect(() => readFixesMainMark(dir, "main")).toThrow(/is not a mark this Yrd reads; `yrd queue mark --clear` moves it aside/u)
+    expect(() => readFixesMainMark(dir, "main")).toThrow(
+      /is not a mark this Yrd reads; `yrd queue mark --clear` moves it aside/u,
+    )
     const aside = setAsideUnreadableFixesMainMark(dir, "main")
     expect(aside).toMatch(/\.unreadable$/u)
     expect(readFileSync(aside!, "utf8")).toContain('"at":"yesterday-ish"')
@@ -101,7 +107,10 @@ describe("an unreadable mark and the mark journal", () => {
     expect(setAsideUnreadableFixesMainMark(dir, "main")).toBeUndefined()
     appendFixesMainMarkJournal(dir, { subject: "fixes-main-cleared", by: "@chief" })
     appendFixesMainMarkJournal(dir, { subject: "fixes-main-marked", by: "@dev/fixer" })
-    const rows = readFileSync(fixesMainMarkJournal(dir), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    const rows = readFileSync(fixesMainMarkJournal(dir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
     expect(rows).toEqual([
       expect.objectContaining({ subject: "fixes-main-cleared", by: "@chief", at: expect.any(String) }),
       expect.objectContaining({ subject: "fixes-main-marked", by: "@dev/fixer" }),
@@ -124,8 +133,13 @@ describe("what a round does with the standing mark", () => {
   // @cto 14ce3e60: a mark with no change of its own in line does not hold the queue's one mark forever.
   it("expires 2 h after the mark while no change of its own is in line, and never while it is", () => {
     const later = at + FIXES_MAIN_MARK_EXPIRY_MS + 1
-    expect(decideFixesMainMark(mark(), markers, undefined, false, at + FIXES_MAIN_MARK_EXPIRY_MS)).toMatchObject({ kind: "wait" })
-    expect(decideFixesMainMark(mark(), markers, undefined, false, later)).toMatchObject({ kind: "settle", outcome: "expired" })
+    expect(decideFixesMainMark(mark(), markers, undefined, false, at + FIXES_MAIN_MARK_EXPIRY_MS)).toMatchObject({
+      kind: "wait",
+    })
+    expect(decideFixesMainMark(mark(), markers, undefined, false, later)).toMatchObject({
+      kind: "settle",
+      outcome: "expired",
+    })
     expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: OTHER }, false, later)).toMatchObject({
       outcome: "expired",
     })
@@ -141,7 +155,9 @@ describe("what a round does with the standing mark", () => {
     })
   })
   it("refuses a marker the declaration does not list, or any marker when it lists none", () => {
-    expect(decideFixesMainMark(mark({ by: "@dev/3" }), markers, { status: "queued", commit: HEAD }, true)).toMatchObject({
+    expect(
+      decideFixesMainMark(mark({ by: "@dev/3" }), markers, { status: "queued", commit: HEAD }, true),
+    ).toMatchObject({
       kind: "settle",
       outcome: "refused",
       detail: expect.stringContaining("@dev/3 is not in the target's .yrd.yml fixes-main-markers"),
@@ -165,7 +181,8 @@ describe("what a round does with the standing mark", () => {
     expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: HEAD }, false)).toMatchObject({
       outcome: "ended",
     })
-    expect(decideFixesMainMark(mark(), markers, undefined, false)).toMatchObject({ kind: "wait" })
+    // The clock is passed in: read from the wall, this row went red 2 h after the fixture mark time (2026-12-06).
+    expect(decideFixesMainMark(mark(), markers, undefined, false, at)).toMatchObject({ kind: "wait" })
     expect(decideFixesMainMark(mark(), markers, { status: "merging", commit: HEAD }, false)).toMatchObject({
       kind: "wait",
     })
