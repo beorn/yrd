@@ -28,6 +28,7 @@ import {
   readPendingNotifies,
 } from "../src/notify-pending.ts"
 import {
+  detachDrain,
   drainPendingNotifies,
   notifyDrainDue,
   notifyDrainLock,
@@ -247,6 +248,31 @@ describe("the notify drain", () => {
     }
     expect(started).toHaveLength(1)
   })
+  it("starts the drain inside the runner's process group, so the identity file it inherits outlives it (41937)", () => {
+    const calls: Array<{ options: Record<string, unknown> }> = []
+    const bun = Bun as unknown as { spawn: typeof Bun.spawn }
+    const original = bun.spawn
+    bun.spawn = ((_argv: readonly string[], options: Record<string, unknown>) => {
+      calls.push({ options })
+      return { unref() {} }
+    }) as unknown as typeof Bun.spawn
+    try {
+      const root = mkdtempSync(join(tmpdir(), "yrd-drain-detach-"))
+      roots.push(root)
+      detachDrain({
+        argv: ["bun", "yrd"],
+        cwd: process.cwd(),
+        env: { HAB_ID_TOKEN_FILE: "/tmp/identity" },
+        log: join(root, "sweep.log"),
+      })
+      expect(calls).toHaveLength(1)
+      // A detached child leaves the runner's group; ahpd then discards the identity it inherited.
+      expect(calls[0]?.options.detached).not.toBe(true)
+    } finally {
+      bun.spawn = original
+    }
+  })
+
 
   it("re-enters the runtime launcher with its `yrd` program name, so the child parses `queue`, not the mode", () => {
     const original = process.argv

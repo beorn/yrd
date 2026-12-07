@@ -496,11 +496,12 @@ export function sweepNotifyDrain(
 }
 
 /**
- * The production launcher: detached and unref'd, so the round's process group and event loop let it go. Its stdout
- * and stderr land in its own log file, not the caller's `2`: a captured or piped one-shot `yrd run` must not wait for
- * the drain's end-of-file.
+ * The production launcher: unref'd, so the round's event loop lets it go, but NOT detached: the child stays in
+ * the runner's process group, because ahpd discards the runner's identity file once that group empties and the
+ * drain's release-on-merge still needs it (hh 41937). Its stdout and stderr land in its own log file, not the
+ * caller's `2`: a captured or piped one-shot `yrd run` must not wait for the drain's end-of-file.
  */
-function detachDrain(
+export function detachDrain(
   input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv; log: string }>,
 ): void {
   mkdirSync(dirname(input.log), { recursive: true })
@@ -510,7 +511,6 @@ function detachDrain(
       cwd: input.cwd,
       env: input.env,
       stdio: ["ignore", descriptor, descriptor],
-      detached: true,
     }) as { unref?: () => void }
     started.unref?.()
   } finally {
