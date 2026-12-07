@@ -103,7 +103,7 @@ import {
   recordProgramVerdict,
   recordSynthesizedPassResults,
 } from "./program-root.ts"
-import { queueRefPrefix, runIndexRef } from "./refs.ts"
+import { archivedChangesPrefix, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
@@ -119,6 +119,7 @@ import {
   restoreScripts,
   short,
   timedStep,
+  type IdleRound,
   type QueueRunOptions,
   type QueueRunOutcome,
   type RoundLine,
@@ -202,7 +203,7 @@ function stampedEndingIds(
   return ids
 }
 import { repairMissingBranchHeads } from "./remote.ts"
-import { isActive } from "./override.ts"
+import { decideOverrideClock, isActive, type OverrideTable } from "./override.ts"
 import { QueuePaused, stuckCures } from "./pause.ts"
 
 const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
@@ -864,6 +865,32 @@ export async function eventQueueRun(
       `event queue ${url}#${queue}: target moved from ${options.targetSha} to ${target}; start a new round`,
     )
   }
+  // #41727: what this listing says about the queue: the target and every ref the queue owns, live or archived, less
+  // the runner ref, which the service rewrites around every round, and the run index, which moves only with a change.
+  const idleFingerprint = [
+    `${targetRef} ${target}`,
+    ...[...listedAtOpen]
+      .filter(
+        ([ref]) =>
+          (ref.startsWith(`${prefix}/`) || ref.startsWith(archivedChangesPrefix(queue))) &&
+          ref !== runnerRef(queue) &&
+          ref !== runIndexRef(queue),
+      )
+      .map(([ref, oid]) => `${ref} ${oid}`)
+      .sort(),
+  ].join("\n")
+  /** THE LINE's journal row (25669): one writer for the full round and the round #41727 ends after its listing. */
+  const journalLine = (line: RoundLine): void => {
+    log.write({
+      kind: "observation",
+      subject: "line",
+      waiting: line.waiting,
+      ...(line.oldest === undefined ? {} : { oldestBranch: line.oldest.branch, oldestOpenedAt: line.oldest.openedAt }),
+      ...(line.lastJudgedAt === undefined ? {} : { lastJudgedAt: line.lastJudgedAt }),
+    })
+  }
+  /** #41727: the override table and the full-read round an empty outcome hands on; set where the round reads them. */
+  const idleRead: { overrides?: OverrideTable; run?: string } = {}
   const observation = await selected.observe({
     version: 1,
     root: { remote: url, targetRef, targetOid: target },
@@ -1121,6 +1148,21 @@ export async function eventQueueRun(
         }),
     ...(branches.length === 0 ? {} : { branches: [...branches] }),
     ...(stopped === undefined ? {} : { stopped }),
+    ...(exitCode === 0 &&
+    options.only === undefined &&
+    stopped === undefined &&
+    read.line?.waiting === 0 &&
+    merged.length + failed.length + stuck.length === 0 &&
+    idleRead.overrides !== undefined
+      ? {
+          idle: {
+            run: idleRead.run ?? log.id,
+            fingerprint: idleFingerprint,
+            overrides: idleRead.overrides,
+            line: read.line,
+          } satisfies IdleRound,
+        }
+      : {}),
   })
   // The run records one `notify-floors` snapshot before any delivery; every name it
   // declares then has a floor. A missing floor is a loud error, never a silent skip.
@@ -1468,6 +1510,40 @@ export async function eventQueueRun(
     return result(observation.outcome === "invalid" ? 2 : 0)
   }
 
+  // #41727 (@cto 29227969): the previous round found nothing to take, and this listing says nothing it read has moved,
+  // so readOps, the override clock and the chain fetch would read only what it read. Time and local files can still
+  // owe a round with no ref moving (the census on #41727): an override coming due, a standing fixes-main mark (its
+  // 2 h expiry), a withdraw intent, filed or left staged. Each runs the round in full. An orphaned check group is
+  // local and is stopped here exactly as every round stops it.
+  const idle = options.idle
+  if (idle !== undefined && options.only === undefined) {
+    const clock = decideOverrideClock(idle.overrides, options.now?.() ?? Date.now())
+    const owed =
+      idle.fingerprint !== idleFingerprint
+        ? "the opening listing moved since the last empty round"
+        : clock.expired.length + clock.reminded.length > 0
+          ? "an override is due to expire or be reminded"
+          : readFixesMainMark(options.workdir, queue) !== undefined
+            ? "a fixes-main mark stands"
+            : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
+              ? "a withdraw intent is filed"
+              : undefined
+    if (owed === undefined) {
+      await stopOrphanedCheckGroups()
+      log.write({
+        kind: "observation",
+        subject: "round-skipped",
+        matched: idle.run,
+        reason: "the opening listing matches the last empty round's, and nothing is due",
+      })
+      journalLine(idle.line)
+      read.line = idle.line
+      idleRead.overrides = idle.overrides
+      idleRead.run = idle.run
+      return result(0)
+    }
+    log.write({ kind: "observation", subject: "round-not-skipped", matched: idle.run, reason: owed })
+  }
   let operational = await withRemoteSeam("roundOpen", () => readOps())
   // No override can expire or need a reminder when the table is empty. Keep
   // the round's injected clock for its stop window until a clock act is due.
@@ -1534,6 +1610,7 @@ export async function eventQueueRun(
   // written none of them; the fetch compares every selected tip with that listing and lists afresh on a difference.
   if (operational.overrides.entries.length > 0) operational = await withRemoteSeam("prePick", () => readOps())
   let queueState = operational.queue
+  idleRead.overrides = operational.overrides
   roundHeld.queueTip = operational.queue.tip
   const { histories, invalid } = await withRemoteSeam("prePick", () =>
     listChangeHistories(store, queue, {
@@ -2196,15 +2273,7 @@ export async function eventQueueRun(
     ...(oldest === undefined ? {} : { oldest: { branch: oldest.branch, openedAt: oldest.since.toISOString() } }),
     ...(lastJudgedMs === undefined ? {} : { lastJudgedAt: new Date(lastJudgedMs).toISOString() }),
   }
-  log.write({
-    kind: "observation",
-    subject: "line",
-    waiting: roundLine.waiting,
-    ...(roundLine.oldest === undefined
-      ? {}
-      : { oldestBranch: roundLine.oldest.branch, oldestOpenedAt: roundLine.oldest.openedAt }),
-    ...(roundLine.lastJudgedAt === undefined ? {} : { lastJudgedAt: roundLine.lastJudgedAt }),
-  })
+  journalLine(roundLine)
   read.line = roundLine
   const writeStuckStop = async (
     branch: string,

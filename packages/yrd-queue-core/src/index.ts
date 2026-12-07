@@ -253,7 +253,7 @@ export {
 export type { PopulateReference, RecordedGitlink, ReferenceStore } from "./reference.ts"
 export { queueRun, QueueAuthorityUnreadable, QueueRunAfterRunFailed } from "./run.ts"
 export { LegacyOverridePresent, QueueRunEventRetryExhausted } from "./event-run.ts"
-export type { QueueRunOptions, QueueRunOutcome, RoundLine, WaitingChange } from "./run.ts"
+export type { IdleRound, QueueRunOptions, QueueRunOutcome, RoundLine, WaitingChange } from "./run.ts"
 export {
   ENDINGS,
   normalizedRemote,

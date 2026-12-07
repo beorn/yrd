@@ -10942,3 +10942,96 @@ describe("a service that cannot read its own queue clone pages instead of leavin
     expect(document?.facts?.stopped).toBeUndefined()
   }, 120_000)
 })
+
+/**
+ * @failure #41727 (@dev/5 re-measure of #41357, 2026-12-07 01:30–04:59 PST): 121 of 163 Hightea rounds took nothing,
+ *          3,249 s and 39% of round wall at a median 25 s each. An empty round still read the queue's operational state,
+ *          ran the override clock and fetched every change chain (roundOpen 11 s, expire-overrides 2 s, prePick 15 s)
+ *          after its opening listing had already said nothing moved since the last empty round.
+ * @level l2 (the real `queue up` loop, a real remote and a real event queue)
+ * @consumer the Hightea and hh-dev queue services, whose idle polls cost a full round each
+ */
+describe("#41727 an idle round with nothing changed since the last empty round ends after its listing", () => {
+  /** The remote sites each round's journal records, in order. */
+  function remoteSites(workdir: string, run: string): string[] {
+    return readRunLog(join(workdir, "logs"), run)
+      .filter((row) => row.kind === "remote")
+      .map((row) => String((row as { site?: unknown }).site))
+  }
+
+  async function waitingChange(w: World, branch: string): Promise<void> {
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, `${branch.replace("/", "-")}.txt`), "work\n")
+    await w.git(["add", "-A"])
+    await w.git(["commit", "--quiet", "-m", branch])
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
+  }
+
+  it("once an empty round reads in full, later idle rounds list and stop, naming the round they match", async () => {
+    const w = await world()
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const runs: string[] = []
+    const exit = await queueCommand(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          runs.push(outcome.run)
+          if (runs.length === 4) stop.abort()
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    expect(runs, run.stderr()).toHaveLength(4)
+    const rowsOf = (id: string) => readRunLog(join(w.workdir, "logs"), id)
+    // The instrument first: the opening round pays the full open, so its sites are recorded at all.
+    expect(remoteSites(w.workdir, runs[0]!)).toContain("roundOpen")
+    // A new queue's first round mints its notify floors, which moves the queue ref, so the next round reads in full
+    // and says why: a write by an empty round is never mistaken for nothing having moved.
+    expect(remoteSites(w.workdir, runs[1]!)).toContain("roundOpen")
+    expect(
+      rowsOf(runs[1]!).find((row) => row.kind === "observation" && row.subject === "round-not-skipped"),
+    ).toMatchObject({ matched: runs[0], reason: "the opening listing moved since the last empty round" })
+    for (const later of runs.slice(2)) {
+      expect(remoteSites(w.workdir, later), later).toEqual(["roundListing"])
+      const rows = rowsOf(later)
+      expect(rows.find((row) => row.kind === "observation" && row.subject === "round-skipped")).toMatchObject({
+        matched: runs[1],
+      })
+      expect(rows.find((row) => row.kind === "observation" && row.subject === "line")).toMatchObject({ waiting: 0 })
+    }
+  }, 120_000)
+
+  it("a change submitted after an empty round runs the next round in full and merges", async () => {
+    const w = await world()
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const runs: { run: string; merged: readonly string[] }[] = []
+    const exit = await queueCommand(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          runs.push({ run: outcome.run, merged: outcome.merged })
+          if (runs.length === 1) await waitingChange(w, "task/41727-arrives")
+          if (outcome.merged.length > 0 || runs.length === 4) stop.abort()
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    const merging = runs.find((round) => round.merged.length > 0)
+    expect(merging, run.stderr()).toBeDefined()
+    expect(runs.indexOf(merging!)).toBe(1)
+    expect(remoteSites(w.workdir, merging!.run)).toContain("roundOpen")
+  }, 120_000)
+})

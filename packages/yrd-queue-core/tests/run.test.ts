@@ -37,6 +37,7 @@ import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from ".
 import { readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
+import { writeFixesMainMark } from "../src/fixes-main-mark.ts"
 import {
   changeName,
   checkLogPath,
@@ -7917,5 +7918,105 @@ describe("withdraw intents", () => {
     )
     expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-unreachable"))).toBe(true)
     expect((await readStatus(store, "main", "task/intent-unreachable")).status).not.toBe("merged")
+  })
+})
+
+/**
+ * @failure #41727 (@cto 29227969): an idle round ends after its opening listing when nothing moved since the last
+ *          empty round. Time and local files can still owe a round with no ref moving: an override's reminder or
+ *          expiry coming due, a standing fixes-main mark (2 h expiry), a filed withdraw intent. Each must run the
+ *          round in full, or the notice, expiry or withdrawal it owes waits for an unrelated submit.
+ * @level l2 (queueRun against a real remote and event queue, with the round's injected clock)
+ * @consumer the queue service, which hands one round's empty reading to the next
+ */
+describe("#41727 an idle round lists and stops unless the clock or a local file owes it a full read", () => {
+  type Rows = ReturnType<typeof readRunLog>
+  const rowsOf = (outcome: { log: string; run: string }): Rows => readRunLog(dirname(outcome.log), outcome.run)
+  const subjectRow = (rows: Rows, subject: string) =>
+    rows.find((row) => row.kind === "observation" && row.subject === subject)
+  const roundOpened = (rows: Rows) => rows.some((row) => row.kind === "remote" && row.site === "roundOpen")
+
+  /** Two empty rounds, the second reading what the first wrote; the second's reading is what a third is handed. */
+  async function settledIdle(w: World, now: number) {
+    const options = { ...(await w.options({ exit: 0 })), now: () => now }
+    const first = await queueRun(options)
+    const second = await queueRun({ ...options, ...(first.idle === undefined ? {} : { idle: first.idle }) })
+    expect(second.idle, "an empty round hands on its reading").toBeDefined()
+    return { options, idle: second.idle! }
+  }
+
+  it("with nothing due, the next round lists and stops, and carries the line it matched", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    const third = await queueRun({ ...options, idle, now: () => now + 60_000 })
+    const rows = rowsOf(third)
+    expect(roundOpened(rows)).toBe(false)
+    expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: idle.run })
+    expect(third).toMatchObject({ exitCode: 0, merged: [], line: idle.line, idle: { run: idle.run } })
+  })
+
+  it("an override whose reminder comes due runs the round in full, and the clock writes its record", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const now = Date.now()
+    await writeQueueOverride(
+      store,
+      "main",
+      {
+        kind: "off",
+        check: "verify",
+        until: new Date(now + 3_600_000),
+        reason: "window",
+        actor: { by: "@chief", verified: true },
+      },
+      ["verify"],
+      new Date(now),
+    )
+    const { options, idle } = await settledIdle(w, now)
+    // Before the half-window reminder: nothing is due, so the round stops after its listing.
+    const early = await queueRun({ ...options, idle, now: () => now + 10 * 60_000 })
+    expect(roundOpened(rowsOf(early))).toBe(false)
+    // Past it: the round reads in full, says why, and the clock records the reminder.
+    const due = await queueRun({ ...options, idle: early.idle ?? idle, now: () => now + 40 * 60_000 })
+    const rows = rowsOf(due)
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "an override is due to expire or be reminded",
+    })
+    expect(roundOpened(rows)).toBe(true)
+    const entry = (await readEventOps(store, w.git, "main", await remoteTarget(w))).overrides.entries[0]
+    expect(entry?.remindedAt).toBeInstanceOf(Date)
+  })
+
+  it("a standing fixes-main mark runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    writeFixesMainMark(w.workdir, {
+      kind: "fixes-main",
+      queue: "main",
+      branch: "task/41727-mark",
+      head: "a".repeat(40),
+      cures: "a red main",
+      by: "@dev/5",
+      at: new Date(now).toISOString(),
+    })
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 3 * 3_600_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a fixes-main mark stands" })
+    expect(roundOpened(rows)).toBe(true)
+  })
+
+  it("a filed withdraw intent runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    fileWithdrawIntent(w, "task/41727-withdrawn", undefined, "a seat withdraws a change the queue never saw")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
+    expect(roundOpened(rows)).toBe(true)
   })
 })
