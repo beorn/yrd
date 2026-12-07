@@ -19,6 +19,8 @@ import {
   unreadableHealthDocument,
   withHeldIssueEvents,
   withMissingIssueVerbs,
+  withOpenCloses,
+  OPEN_CLOSE_CODE,
   withLineFlow,
 } from "../src/service-health.ts"
 import type { PauseRecord } from "../src/pause.ts"
@@ -799,5 +801,53 @@ describe("a waiting line that judges nothing reads stalled (25669)", () => {
     const restated = withLineFlow(relaunch, undefined, { flow, threshold }, at("21:00:00"))
     expect(restated.error?.code).toBe("queue-relaunch-stalled")
     expect(restated.facts?.flow).toMatchObject({ waiting: 16 })
+  })
+})
+
+/**
+ * @failure A merged change's close that failed stayed open with nothing in health: the held-events fact counted only
+ *   startup-recovery rows, and a document that already carried an error showed nothing else (hh 41733, @cto dd2fe3c7).
+ * @level l1 @consumer queue health readers (hab probe, yrd queue health) @testonly none
+ */
+describe("open closes (41733)", () => {
+  const close = (branch: string, minutesAgo: number) => ({
+    branch,
+    merge: "d".repeat(40),
+    error: "yrd-issues-provider-failed: close issue-x: km daemon is not running",
+    since: new Date(NOW.getTime() - minutesAgo * 60_000).toISOString(),
+  })
+
+  test("a fresh open close is a fact and keeps the line healthy", () => {
+    const open = { count: 1, closes: [close("task/one", 5)] }
+    const doc = withOpenCloses(roundHealthDocument("yrd", undefined, INTERVAL, NOW), open, NOW)
+    expect(doc.state).toBe("healthy")
+    expect(doc.facts?.openCloses).toEqual(open)
+  })
+
+  test("a close open past 30 minutes pages once, keyed by its own branch", () => {
+    const open = { count: 2, closes: [close("task/two", 10), close("task/one", 45)] }
+    const doc = withOpenCloses(roundHealthDocument("yrd", undefined, INTERVAL, NOW), open, NOW)
+    expect(doc.state).toBe("unhealthy")
+    expect(doc.error?.code).toBe(`${OPEN_CLOSE_CODE}:task/one`)
+    expect(doc.error?.cause).toContain("km daemon is not running")
+    // The same close a pass later is the same key, so the keyed alarm pages once, never once a pass.
+    const later = withOpenCloses(
+      roundHealthDocument("yrd", undefined, INTERVAL, new Date(NOW.getTime() + INTERVAL)),
+      open,
+      new Date(NOW.getTime() + INTERVAL),
+    )
+    expect(later.error?.code).toBe(doc.error?.code)
+  })
+
+  test("the fact stands beside a line fault, which keeps its own page", () => {
+    const open = { count: 1, closes: [close("task/one", 45)] }
+    const stuck = withOpenCloses(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), open, NOW)
+    expect(stuck.error?.code).toBe("queue-round-stuck")
+    expect(stuck.facts?.openCloses).toEqual(open)
+  })
+
+  test("no open close leaves the document as it was", () => {
+    const base = roundHealthDocument("yrd", undefined, INTERVAL, NOW)
+    expect(withOpenCloses(base, undefined, NOW)).toBe(base)
   })
 })

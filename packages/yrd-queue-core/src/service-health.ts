@@ -491,6 +491,59 @@ export type HeldIssueEvents = Readonly<{
 
 export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
 
+/** A merged change's close that failed and is still carried: neither settled nor given up on (hh 41733). */
+export type OpenClose = Readonly<{
+  branch: string
+  merge: string
+  /** The newest failure's diagnostic. */
+  error: string
+  /** When this close first failed; a restart keeps it, read from the post-merge records. */
+  since: string
+}>
+
+/** Every close the post-merge runner still carries after a failure (hh 41733, @cto dd2fe3c7). */
+export type OpenCloses = Readonly<{ count: number; closes: readonly OpenClose[] }>
+
+/** How long a failed close may stay open before the line pages for it (the 41164 provider-outage bound). */
+export const OPEN_CLOSE_PAGES_AFTER_MS = 30 * 60_000
+
+/** The page's code carries the close it is about, so one stuck close pages once, never once a pass. */
+export const OPEN_CLOSE_CODE = "queue-close-open"
+
+/**
+ * The open closes as a fact every reader of the health document sees, beside any other fault the document carries.
+ * The oldest close open past {@link OPEN_CLOSE_PAGES_AFTER_MS} pages, keyed by its own branch, unless a
+ * line fault already pages; the fact clears when the close settles or is given up on by name.
+ */
+export function withOpenCloses(
+  document: QueueHealthDocument,
+  open: OpenCloses | undefined,
+  now: Date = new Date(),
+): QueueHealthDocument {
+  if (open === undefined || open.count === 0) return document
+  const facts = { ...document.facts, openCloses: open }
+  const overdue = open.closes
+    .filter((row) => now.getTime() - Date.parse(row.since) >= OPEN_CLOSE_PAGES_AFTER_MS)
+    .sort((a, b) => a.since.localeCompare(b.since))
+  const oldest = overdue[0]
+  if (oldest === undefined || document.error !== undefined) return { ...document, facts }
+  const name = oldest.branch
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: `${OPEN_CLOSE_CODE}:${name}`,
+      cause: `the close for ${name} (merged ${oldest.merge.slice(0, 12)}) has failed since ${oldest.since} and is still open: ${oldest.error}`,
+      resolution: [
+        "Read facts.openCloses and the newest post-merge record for each open close and its diagnostic.",
+        "Cure the provider fault; the runner retries the close and this page clears when it settles.",
+        "After its last allowed attempt the close is given up on by name (post-merge-abandoned) and leaves this fact.",
+      ],
+    },
+  }
+}
+
 /**
  * A verb Yrd calls that a repository's `issues.yml` does not declare (hh 41193, @cto 6f03b379). Missing `event` loses
  * merged and submitted events; a verb that only holds events (`receipt`) is named once without degrading the line.

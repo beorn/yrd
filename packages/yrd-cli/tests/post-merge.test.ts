@@ -5,7 +5,16 @@
  * @consumer Yrd post-merge provider and cleanup lifecycle
  * @testonly none
  */
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, unlinkSync } from "node:fs"
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+  existsSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
@@ -2430,7 +2439,11 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     } finally {
       stop.abort()
     }
-    expect(existsSync(ordinaryRetry), "a stale close cannot authorize replay of its neighbor").toBe(false)
+    // hh 41733 (@cto dd2fe3c7): every failed close is carried on its own failure, so the neighbor's ordinary refusal is
+    // retried at the restart too (it refuses again and stays owed, below); before, only the stale close was carried.
+    expect(existsSync(ordinaryRetry), "the neighbor's failed close is retried on its own failure").toBe(
+      ending === "neighbor",
+    )
     const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
     expect(effects.filter(({ trailer }) => trailer === undefined)).toEqual([
       expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed", providerId: id }),
@@ -2638,6 +2651,235 @@ it("retries a merge close that the queue's own stop aborted, when the next runne
 }, 60000)
 
 /**
+ * @failure A close that failed for a reason other than the queue's own stop (a provider refusal, km down) was dropped
+ *   by recover(): its attempt count lived only in the process, so a restart before the third attempt left the issue
+ *   open and told nobody (hh 41733, @cto dd2fe3c7).
+ * @level l2 @consumer Yrd post-merge recovery after a queue restart @testonly none
+ */
+it("retries a merge close that failed outright, when the next runner starts", async () => {
+  const fixtureRoot = world()
+  const live = join(fixtureRoot, "live-provider")
+  const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(fixtureRoot, "event-calls")),
+    resolve: ["sh", "-c", 'printf \'{"keys":["issue-refused"]}\\n\'', "resolve", "<raw>"],
+    // Before the restart the provider refuses the close outright: no abort, a plain failure.
+    close: [
+      "sh",
+      "-c",
+      'if ! test -f "$5"; then echo "km daemon is not running" >&2; exit 1; fi; printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+      live,
+    ],
+  }))
+  const branch = "task/refused-close"
+  await git(["checkout", "--quiet", "-b", branch, "origin/main"])
+  writeFileSync(join(repo, "refused-close.txt"), "land this change")
+  await git(["add", "refused-close.txt"])
+  await git(["commit", "--quiet", "-m", "land refused close fixture\n\nCloses: issue-refused"])
+  await submit(git, "origin", {
+    branch,
+    issue: "issue-refused",
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+  const diagnostics: string[] = []
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  const directory = join(workdir, "post-merge")
+  const settledAttempt = (retired: ReadonlySet<string>) => () => {
+    const current = readdirSync(directory).filter((name) => name.endsWith(".json") && !retired.has(name))
+    expect(current.some((name) => attemptAt(join(directory, name)).status !== "running")).toBe(true)
+  }
+
+  const firstStop = new AbortController()
+  try {
+    await coreQueueCommand(
+      repo,
+      fixtureIo(repo, diagnostics),
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: firstStop.signal,
+        afterRound: async () => {
+          await vi.waitFor(
+            () =>
+              expect(readPostMergeIssueDiagnostics(workdir)).toContainEqual(
+                expect.objectContaining({ branch, diagnostic: expect.stringContaining("km daemon is not running") }),
+              ),
+            { timeout: 15000 },
+          )
+          firstStop.abort()
+        },
+      },
+      options,
+    )
+  } finally {
+    firstStop.abort()
+  }
+  expect(existsSync(calls), "the refused close closed nothing").toBe(false)
+
+  // The next service start: the provider is live again, and only startup recovery can still own the failed close.
+  writeFileSync(live, "provider is live")
+  const retired = new Set(readdirSync(directory))
+  const secondStop = new AbortController()
+  try {
+    await coreQueueCommand(
+      repo,
+      fixtureIo(repo, diagnostics),
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: secondStop.signal,
+        afterRound: async () => {
+          await vi.waitFor(settledAttempt(retired), { timeout: 15000 })
+          secondStop.abort()
+        },
+      },
+      options,
+    )
+  } finally {
+    secondStop.abort()
+  }
+  expect(readFileSync(calls, "utf8"), "the startup catch-up reran the failed close").toContain("issue-refused")
+  const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
+  expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(1)
+}, 60000)
+
+/**
+ * One merged closing trailer whose close the fixture provider answers by `close` (argv: key, reason, id, calls file,
+ * mode file). The mode file says how each start's close ends: `fail` exits 1 with a provider error, `hang` waits for
+ * the queue's stop to abort it, and no file closes. Each start runs one service until its close ended, then stops it.
+ */
+const closeAcrossStarts = async (issue: string) => {
+  const fixtureRoot = world()
+  const mode = join(fixtureRoot, "close-mode")
+  const started = join(fixtureRoot, "close-started")
+  const queue = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(fixtureRoot, "event-calls")),
+    resolve: ["sh", "-c", `printf '{"keys":["${issue}"]}\\n'`, "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      [
+        'touch "$6"',
+        'case "$(cat "$5" 2>/dev/null)" in',
+        '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
+        "  hang) sleep 30; exit 1 ;;",
+        "esac",
+        'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+      ].join("\n"),
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+      mode,
+      started,
+    ],
+  }))
+  const { repo, workdir, git } = queue
+  const branch = `task/${issue}`
+  await git(["checkout", "--quiet", "-b", branch, "origin/main"])
+  writeFileSync(join(repo, `${issue}.txt`), "land this change")
+  await git(["add", `${issue}.txt`])
+  await git(["commit", "--quiet", "-m", `land ${issue}\n\nCloses: ${issue}`])
+  await submit(git, "origin", { branch, issue, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+  await git(["checkout", "--quiet", "main"])
+  const diagnostics: string[] = []
+  const directory = join(workdir, "post-merge")
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  /** Attempts this start ended for the branch: the attempt's own status, never a row inside a running one. */
+  const closeRecords = (retired: ReadonlySet<string>) =>
+    readdirSync(directory).filter((name) => {
+      if (!name.endsWith(".json") || retired.has(name)) return false
+      const attempt = attemptAt(join(directory, name)) as Attempt & { merged?: string[] }
+      return attempt.status !== "running" && (attempt.merged ?? []).includes(branch)
+    })
+  const abandonedRecords = () => readdirSync(directory).filter((name) => name.endsWith(".abandoned"))
+  const start = async (how: "fail" | "hang" | "close", until?: () => void): Promise<void> => {
+    if (how === "close") rmSync(mode, { force: true })
+    else writeFileSync(mode, how)
+    rmSync(started, { force: true })
+    const retired = new Set(existsSync(directory) ? readdirSync(directory) : [])
+    const stop = new AbortController()
+    try {
+      await coreQueueCommand(
+        repo,
+        fixtureIo(repo, diagnostics),
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async () => {
+            if (how === "hang") {
+              // The queue's own stop aborts the close mid-flight, as a landing promotion's restart does.
+              await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 15000 })
+            } else {
+              await vi.waitFor(until ?? (() => expect(closeRecords(retired).length).toBeGreaterThan(0)), {
+                timeout: 15000,
+              })
+            }
+            stop.abort()
+          },
+        },
+        options,
+      )
+    } finally {
+      stop.abort()
+    }
+  }
+  return { ...queue, branch, diagnostics, start, abandonedRecords }
+}
+
+/**
+ * @failure A close that kept failing across restarts never reached the abandoned notice: each start began its count
+ *   at zero, so a landing promotion's restart before the third attempt reset it and nobody was told (hh 41733).
+ * @level l2 @consumer Yrd post-merge-abandoned notice @testonly none
+ */
+it("a close that fails on three starts is given up on by name, and no later start carries it", async () => {
+  const fixture = await closeAcrossStarts("issue-three-starts")
+  await fixture.start("fail")
+  await fixture.start("fail")
+  expect(fixture.abandonedRecords(), "two failures are not yet the limit").toEqual([])
+  // Its count came back from the records: the third failure, in a third service, is the limit.
+  await fixture.start("fail", () => expect(fixture.abandonedRecords()).toHaveLength(1))
+  expect(fixture.diagnostics.join("")).toContain(`${fixture.branch} failed 3 attempts and is no longer carried`)
+  expect(existsSync(fixture.calls), "no start closed the issue").toBe(false)
+}, 120000)
+
+/**
+ * @failure Counting a close the queue's own stop aborted would give up on a close that never failed, since Yrd restarts
+ *   on every landing promotion (@cto dd2fe3c7).
+ * @level l2 @consumer Yrd post-merge recovery after a queue stop @testonly none
+ */
+it("three closes the queue's stop aborted, then one that lands, never give the abandoned notice", async () => {
+  const fixture = await closeAcrossStarts("issue-aborted-thrice")
+  await fixture.start("hang")
+  await fixture.start("hang")
+  await fixture.start("hang")
+  await fixture.start("close")
+  expect(fixture.abandonedRecords()).toEqual([])
+  expect(fixture.diagnostics.join("")).not.toContain("no longer carried")
+  expect(readFileSync(fixture.calls, "utf8")).toContain("issue-aborted-thrice")
+}, 180000)
+
+/**
  * @failure A pass the queue's stop ends before its first close recorded succeeded with no close row, so the next
  *   startup had nothing to retry and three merged closing trailers closed nothing (hh 41228, @cto b606374b).
  * @level l2 @consumer Yrd post-merge recovery after a queue stop @testonly none
@@ -2752,7 +2994,16 @@ it.each(["stop", "kill"] as const)(
           intervalSeconds: 0,
           stop: secondStop.signal,
           afterRound: async () => {
-            await vi.waitFor(() => expect(existsSync(calls)).toBe(true), { timeout: 20000 })
+            // Stop only once the close AND its trailer effect are recorded: the worker writes the effect after the close
+            // returns, so stopping on the close alone races that write under load (hh 41733, seen red at 8-12 s rows).
+            await vi.waitFor(
+              async () => {
+                expect(existsSync(calls)).toBe(true)
+                const recorded = Object.values((await readEventQueue(store, "main")).issueEffects)
+                expect(recorded.filter(({ effect }) => effect.trailer !== undefined)).toHaveLength(1)
+              },
+              { timeout: 20000 },
+            )
             secondStop.abort()
           },
         },
@@ -3355,7 +3606,10 @@ it("closes only the remaining issue after a stop between two closes, then recove
   await second[Symbol.asyncDispose]()
 
   const finalCalls = closeCalls()
-  expect(finalCalls.filter((key) => key === closedFirst), "the recorded key is not re-sent").toHaveLength(1)
+  expect(
+    finalCalls.filter((key) => key === closedFirst),
+    "the recorded key is not re-sent",
+  ).toHaveLength(1)
   expect(
     finalCalls.filter((key) => key !== closedFirst),
     "the remaining key closes exactly once",
@@ -3371,9 +3625,7 @@ it("closes only the remaining issue after a stop between two closes, then recove
   )
   expect(settled, diagnostics.join(" ")).toBeDefined()
   expect(
-    Object.values((await readEventQueue(store, "main")).issueEffects).filter(
-      ({ effect }) => effect.verb === "close",
-    ),
+    Object.values((await readEventQueue(store, "main")).issueEffects).filter(({ effect }) => effect.verb === "close"),
     "both keys recorded their applied effect",
   ).toHaveLength(2)
 }, 120000)

@@ -235,6 +235,7 @@ import {
   relaunchStalledHealthDocument,
   roundHealthDocument,
   withHeldIssueEvents,
+  withOpenCloses,
   withMissingIssueVerbs,
   withLineFlow,
   type FlowReading,
@@ -275,6 +276,7 @@ import {
   type LogRecord,
   type QueueConfig,
   type HeldIssueEvents,
+  type OpenCloses,
   type MissingIssueVerbs,
   type QueueHealthDocument,
   type ServiceExitFact,
@@ -1855,6 +1857,8 @@ export async function coreQueueCommand(
   let heldIssueEvents: HeldIssueEvents | undefined
   /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
   let missingIssueVerbs: MissingIssueVerbs | undefined
+  /** Closes the post-merge runner still carries after a failure; every line document states them (hh 41733). */
+  let openCloses: OpenCloses | undefined
   /**
    * Startup recovery runs beside the first round and can report after that round wrote its document; the `up`
    * loop sets this so the fact is stated then, not only at the next round's end (hh 41164).
@@ -1869,6 +1873,10 @@ export async function coreQueueCommand(
           },
           missing: (missing) => {
             missingIssueVerbs = missing
+            restateLineHealth?.()
+          },
+          open: (open) => {
+            openCloses = open
             restateLineHealth?.()
           },
           workdir,
@@ -4573,12 +4581,15 @@ export async function coreQueueCommand(
        * document is read every time anyone asks how this service is.
        */
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
-        const base = withMissingIssueVerbs(
-          withHeldIssueEvents(
-            roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
-            heldIssueEvents,
+        const base = withOpenCloses(
+          withMissingIssueVerbs(
+            withHeldIssueEvents(
+              roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
+              heldIssueEvents,
+            ),
+            missingIssueVerbs,
           ),
-          missingIssueVerbs,
+          openCloses,
         )
         return {
           ...base,
@@ -4595,7 +4606,12 @@ export async function coreQueueCommand(
       // ("absent") is never overwritten by a line one.
       restateLineHealth = () => {
         if (stated === undefined || stated.state === "absent" || stopped()) return
-        writeHealth(withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs))
+        writeHealth(
+          withOpenCloses(
+            withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs),
+            openCloses,
+          ),
+        )
       }
       /**
        * The last stop the loop knows: read at start, then derived by every round.
