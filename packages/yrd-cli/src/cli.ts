@@ -841,14 +841,25 @@ function buildProgram(
     if (typeof process.getuid !== "function") {
       throw new Error("local submit cannot read the caller's uid on this platform")
     }
-    if (options.ctoVerdict === undefined) {
-      // The gate's own list and matcher, asked before the change is queued: the merge gate still decides (41086).
-      const targets: string[] = []
-      for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
-        const at = await refAt(git, ref)
-        if (at !== undefined && !targets.includes(at)) targets.push(at)
+    // The gate's own list and matcher, asked before the change is queued: the merge gate still decides (41086).
+    const targets: string[] = []
+    for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
+      const at = await refAt(git, ref)
+      if (at !== undefined && !targets.includes(at)) targets.push(at)
+    }
+    const [declaredAt] = targets
+    if (options.ctoVerdict !== undefined) {
+      // #41915 (@cto 2a0af6bf, f2c0bb3b): a verdict id is checked against Tribe before anything is queued. The seat
+      // comes from the target's own declaration, never this head's.
+      const declared =
+        declaredAt === undefined ? undefined : await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+      if (declaredAt === undefined) {
+        io.stderr(
+          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so the verdict seat is read as @cto alone at submit; the merge gate reads the target's own declaration\n`,
+        )
       }
-      const [declaredAt] = targets
+      await checkSubmittedVerdict(io, options.ctoVerdict, head, declared?.verdictSeat)
+    } else {
       if (declaredAt === undefined) {
         io.stderr(
           `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
@@ -2700,6 +2711,31 @@ type QueueMarkOptions = Readonly<{
  * branch's `.yrd.yml`, so a refusal is immediate; the round checks the declaration it runs again and settles an
  * unlisted mark as refused, so a stale local copy can delay a refusal but never grant one.
  */
+/**
+ * #41915: `--cto-verdict` names a real GO. The host's reader checks the message exists, comes verified from the
+ * declared verdict seat or @cto, and its summary starts "GO <40-char sha>". A GO for another sha is a carry or an
+ * equivalent head, which only the merge can prove, so it is said and left to the merge gate (@cto f2c0bb3b Q2).
+ */
+async function checkSubmittedVerdict(
+  io: Pick<YrdCliIO, "checkSubmittedVerdict" | "stderr">,
+  id: string,
+  head: string,
+  verdictSeat: string | undefined,
+): Promise<void> {
+  if (io.checkSubmittedVerdict === undefined) {
+    throw new Error(
+      `--cto-verdict ${id} cannot be checked: this host offers no Tribe verdict reader; nothing was submitted`,
+    )
+  }
+  const verdict = await io.checkSubmittedVerdict(id, head, verdictSeat)
+  if (verdict.kind === "refuse") throw new Error(`--cto-verdict ${id}: ${verdict.reason}; nothing was submitted`)
+  if (verdict.approvedHead !== head) {
+    io.stderr(
+      `yrd: head ${head} differs from the GO'd ${verdict.approvedHead} in Tribe verdict ${id} from ${verdict.sender}; the carry is judged at merge\n`,
+    )
+  }
+}
+
 async function queueMarkCommand(
   here: string,
   branch: string | undefined,
@@ -2925,6 +2961,7 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
+    | "checkSubmittedVerdict"
     | "reportGitAuthCure"
   >,
 ): Promise<never> {

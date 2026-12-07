@@ -93,6 +93,12 @@ describe("local submit request (hh 40878)", () => {
       let stderr = ""
       const exitCode = await runYrdProcess([process.execPath, YRD_ENTRY, ...args], {
         localBranchProtections: null,
+        // #41915: this host's Tribe verdict reader, standing in: every submitted id is a real GO for the head.
+        checkSubmittedVerdict: async (_id: string, head: string) => ({
+          kind: "real" as const,
+          approvedHead: head,
+          sender: "@cto",
+        }),
         color: false,
         cwd: w.clone,
         stdout: (text) => {

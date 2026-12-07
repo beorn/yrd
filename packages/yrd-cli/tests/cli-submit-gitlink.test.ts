@@ -91,6 +91,12 @@ async function yrd(
   let stderr = ""
   const io: YrdCliIO = {
     localBranchProtections: null,
+    // #41915: this host's Tribe verdict reader, standing in: every submitted id is a real GO for the head.
+    checkSubmittedVerdict: async (_id: string, head: string) => ({
+      kind: "real" as const,
+      approvedHead: head,
+      sender: "@cto",
+    }),
     color: false,
     cwd: work,
     stdout: (text) => {
@@ -715,6 +721,10 @@ describe("local gitlink submission and queue publication", () => {
     expect(settlement(requested)).toMatchObject({ outcome: { kind: "submitted", head } })
     const state = await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", branch)
     expect(state.ctoVerdict).toBe(review)
+    // #41915 (@cto f2c0bb3b): queue show names the verdict id the opening holds.
+    const shown = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+    expect(shown.exitCode, shown.report).toBe(0)
+    expect(shown.stdout).toContain(`  verdict: Tribe ${review}, the GO this opening holds`)
     expect(JSON.parse(consumed.stdout)).toMatchObject({ merged: [branch] })
     expect((await gitIn(join(w.root, "one.git"))(["rev-parse", pin])).trim()).toBe(one.unheld)
     const landed = await remoteHead(w.remote, "main")

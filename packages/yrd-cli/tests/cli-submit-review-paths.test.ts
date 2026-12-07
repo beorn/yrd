@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { listQueueIntents } from "@yrd/queue-core"
-import { afterAll, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
@@ -32,6 +32,14 @@ afterAll(() => {
 
 const VERDICT = "b9eca590-76c8-457a-a45a-d010e3f3801d"
 
+type Reader = NonNullable<YrdCliIO["checkSubmittedVerdict"]>
+/** #41915: this host's Tribe verdict reader, standing in: by default every submitted id is a real GO for the head. */
+const realGo: Reader = async (_id, head) => ({ kind: "real", approvedHead: head, sender: "@cto" })
+let reader: Reader | undefined = realGo
+afterEach(() => {
+  reader = realGo
+})
+
 async function yrd(
   work: string,
   ...args: string[]
@@ -40,6 +48,7 @@ async function yrd(
   let stderr = ""
   const io: YrdCliIO = {
     localBranchProtections: null,
+    ...(reader === undefined ? {} : { checkSubmittedVerdict: reader }),
     color: false,
     cwd: work,
     stdout: (text) => {
@@ -129,5 +138,94 @@ describe("yrd submit names a missing --cto-verdict before anything is queued (hh
     const refused = await yrd(work, "submit", "task/gated", "--submitter", "@dev/5", "--dry-run")
     expect(refused.exitCode, refused.report).not.toBe(0)
     expect(refused.stderr, refused.report).toContain("gated/core.ts requires an exact-head CTO GO")
+  })
+})
+
+describe("yrd submit checks the --cto-verdict id against Tribe before anything is queued (#41915)", () => {
+  it("refuses an id the reader finds unreal, with the reader's reason, and files nothing", async () => {
+    const work = await world("task/unreal", "gated/core.ts")
+    reader = async (id) => ({
+      kind: "refuse",
+      reason: `no Tribe message ${id} in the journal (messages and messages_archive read)`,
+    })
+    for (const extra of [["--dry-run"], []]) {
+      const sent = await yrd(work, "submit", "task/unreal", "--submitter", "@dev/5", "--cto-verdict", VERDICT, ...extra)
+      expect(sent.exitCode, sent.report).not.toBe(0)
+      expect(sent.stderr).toContain(
+        `--cto-verdict ${VERDICT}: no Tribe message ${VERDICT} in the journal (messages and messages_archive read); nothing was submitted`,
+      )
+    }
+    expect(await filed(work)).toBe(0)
+  })
+
+  it("refuses by name when this host has no verdict reader", async () => {
+    const work = await world("task/no-reader", "gated/core.ts")
+    reader = undefined
+    const sent = await yrd(work, "submit", "task/no-reader", "--submitter", "@dev/5", "--cto-verdict", VERDICT)
+    expect(sent.exitCode, sent.report).not.toBe(0)
+    expect(sent.stderr).toContain(
+      `--cto-verdict ${VERDICT} cannot be checked: this host offers no Tribe verdict reader`,
+    )
+    expect(await filed(work)).toBe(0)
+  })
+
+  it("says a GO for another sha is judged at merge, and files the change", async () => {
+    const work = await world("task/carried", "gated/core.ts")
+    const goD = "8035aba61858e24a4191cb8d51c72e7d50d9a2f5"
+    reader = async () => ({ kind: "real", approvedHead: goD, sender: "@cto" })
+    const sent = await yrd(work, "submit", "task/carried", "--submitter", "@dev/5", "--cto-verdict", VERDICT)
+    expect(sent.exitCode, sent.report).toBe(0)
+    expect(sent.stderr).toContain(
+      `differs from the GO'd ${goD} in Tribe verdict ${VERDICT} from @cto; the carry is judged at merge`,
+    )
+    expect(await filed(work)).toBe(1)
+  })
+
+  it("asks with the seat the target's main declares, never the seat the head declares (@cto d22c6eab)", async () => {
+    const work = await world("task/self-seat", "gated/core.ts")
+    const git = gitIn(work)
+    const asked: (string | undefined)[] = []
+    reader = async (_id, head, seat) => {
+      asked.push(seat)
+      return { kind: "real", approvedHead: head, sender: "@cto" }
+    }
+    // The head names its own approver; main declares no seat, so @cto alone is asked for.
+    writeFileSync(
+      join(work, ".yrd.yml"),
+      'verdict-seat: "@dev/5"\npublication-review-paths:\n  - gated/**\nverdict-paths:\n  - batched/**\nchecks:\n  - verify:\n      run: test -f .yrd.yml\n',
+    )
+    await git(["commit", "--quiet", "-am", "the head declares its own verdict seat"])
+    const first = await yrd(
+      work,
+      "submit",
+      "task/self-seat",
+      "--submitter",
+      "@dev/5",
+      "--cto-verdict",
+      VERDICT,
+      "--dry-run",
+    )
+    expect(first.exitCode, first.report).toBe(0)
+    // Main declares the seat: that one is asked for.
+    await git(["checkout", "--quiet", "main"])
+    writeFileSync(
+      join(work, ".yrd.yml"),
+      'verdict-seat: "@cto/hightea"\npublication-review-paths:\n  - gated/**\nverdict-paths:\n  - batched/**\nchecks:\n  - verify:\n      run: test -f .yrd.yml\n',
+    )
+    await git(["commit", "--quiet", "-am", "main declares its verdict seat"])
+    await git(["push", "--quiet", "origin", "main"])
+    await git(["checkout", "--quiet", "task/self-seat"])
+    const second = await yrd(
+      work,
+      "submit",
+      "task/self-seat",
+      "--submitter",
+      "@dev/5",
+      "--cto-verdict",
+      VERDICT,
+      "--dry-run",
+    )
+    expect(second.exitCode, second.report).toBe(0)
+    expect(asked).toEqual([undefined, "@cto/hightea"])
   })
 })

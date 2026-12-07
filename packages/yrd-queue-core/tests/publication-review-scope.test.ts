@@ -201,6 +201,25 @@ describe("reviewPublication", () => {
     expect(verdict).toMatchObject({ kind: "go", receipt: VERDICT })
   })
 
+  it("hands the reader the target's declared verdict seat, and none when it declares none (@cto d22c6eab)", async () => {
+    const seats: (string | undefined)[] = []
+    for (const verdictSeat of ["@cto/hightea", undefined]) {
+      await reviewPublication(
+        scopeGit([".yrd.yml"]),
+        {
+          publicationReviewPaths: ["**/.yrd.yml"],
+          ...(verdictSeat === undefined ? {} : { verdictSeat }),
+          readPublicationVerdict: async (_receipt, _head, _prove, _equivalence, seat) => {
+            seats.push(seat)
+            return go()
+          },
+        },
+        change(VERDICT),
+      )
+    }
+    expect(seats).toEqual(["@cto/hightea", undefined])
+  })
+
   it("propagates a verdict reader's refusal", async () => {
     const verdict = await reviewPublication(
       scopeGit([".yrd.yml"]),
