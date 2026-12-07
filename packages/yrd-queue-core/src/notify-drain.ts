@@ -6,10 +6,14 @@
  * `ending:entry` at a time, and each settled state is appended to the journal, so a drain killed mid-entry leaves its
  * row still `queued` (only a settled row is written) and the next sweep retries it — once, because the row it retries
  * is the one row it finds.
+ *
+ * A change to this path also runs the slow and boundary files that drive a whole merged round, which the package's
+ * focused files do not: `packages/yrd-cli/tests/queue-core-watch.test.ts`, `tests/boundary/uri-queue.test.ts` and
+ * `tests/boundary/run-and-merge.test.ts`. They went red unseen for a day when the notices left the round (2026-12-06).
  */
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
+import { tryAcquireFlock } from "@bearly/flock"
 import {
   appendPendingNotify,
   notifiesAwaitingDrain,
@@ -117,8 +121,9 @@ export async function drainPendingNotifies(
   const lock = notifyDrainLock(context.workdir)
   options.beforeLock?.()
   // No journal file at all is nothing to drain: leave the lock uncreated (a quiet queue writes no lock file).
-  if (!existsSync(notifyPendingPath(context.workdir)))
+  if (!existsSync(notifyPendingPath(context.workdir))) {
     return { delivered: 0, failed: 0, left: 0, unrecorded: 0, journalBytes: 0 }
+  }
   // A held lock is `null`; a throw is a real open error (EACCES, ENOSPC, …) and must be loud, not read as "held".
   const held = tryAcquireFlock(lock, {
     createParent: true,

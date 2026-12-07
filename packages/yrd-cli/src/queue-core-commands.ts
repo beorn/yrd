@@ -2286,7 +2286,7 @@ export async function coreQueueCommand(
         const at = new Date().toISOString()
         const receipt = settleQueueIntent(staged, { kind: "refused", reason, at })
         io.stderr(
-          `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; inspect the queue before retrying\n`,
+          `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; receipt ${receipt}; inspect the queue before retrying\n`,
         )
         try {
           const deliveries = await dispatchNotifications(

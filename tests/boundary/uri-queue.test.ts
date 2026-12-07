@@ -315,11 +315,30 @@ describe("a queue started by address on a host with no checkout", () => {
       exitCode: 0,
       merged: ["task/uri"],
     })
-    const receipts = readFileSync(delivered, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-    expect(receipts).toHaveLength(2)
+    // Since #41244 the round returns before its merged notices are delivered: it journals them and starts a detached
+    // drain by re-entering its own process. In this file the round runs inside the test worker, which is not a yrd
+    // entry to re-enter, so the drain is run here by its own verb, as the detached child would.
+    const drained = await authorYrd(
+      author,
+      outside,
+      {
+        PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
+        GIT_CONFIG_GLOBAL: selectionConfig,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "yrd.workdir",
+        GIT_CONFIG_VALUE_0: workdir,
+        YRD_WORKDIR: workdir,
+      },
+      "queue",
+      "drain-notify",
+      "--queue",
+      address,
+    )
+    expect(drained.code, `${drained.stderr}\n${drained.stdout}`).toBe(0)
+    const receipts = (existsSync(delivered) ? readFileSync(delivered, "utf8").trim().split("\n") : []).map((line) =>
+      JSON.parse(line),
+    )
+    expect(receipts, `${drained.stderr}\n${drained.stdout}`).toHaveLength(2)
     for (const receipt of receipts) expect(receipt).toMatchObject({ record: "merged" })
     expect(existsSync(join(owned, "notify.sh"))).toBe(false)
     // #28503: the pooled check tree is the one registered worktree a round keeps; since 34755 the outside-round

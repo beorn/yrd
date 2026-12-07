@@ -2586,7 +2586,8 @@ describe("event-queue runner stages end-to-end into runnerLine and stage strip (
     expect(stepNames).toContain("remove")
     expect(stepNames).toContain("publish")
     expect(stepNames).toContain("merge")
-    expect(stepNames).toContain("notify")
+    // Since #41244 the merged notice leaves the round for the detached drain, so the round journals no notify step.
+    expect(stepNames).not.toContain("notify")
 
     // Run interactive watch to produce rendered.snapshot and open loader
     const run = capture(w.work)
