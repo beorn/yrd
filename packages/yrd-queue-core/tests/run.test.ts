@@ -7930,7 +7930,7 @@ describe("withdraw intents", () => {
  * @consumer the queue service, which hands one round's empty reading to the next
  */
 describe("#41727 an idle round lists and stops unless the clock or a local file owes it a full read", () => {
-  type Rows = Record<string, unknown>[]
+  type Rows = ReturnType<typeof readRunLog>
   const rowsOf = (outcome: { log: string; run: string }): Rows => readRunLog(dirname(outcome.log), outcome.run)
   const subjectRow = (rows: Rows, subject: string) =>
     rows.find((row) => row.kind === "observation" && row.subject === subject)

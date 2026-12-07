@@ -880,7 +880,7 @@ export async function eventQueueRun(
       .sort(),
   ].join("\n")
   /** THE LINE's journal row (25669): one writer for the full round and the round #41727 ends after its listing. */
-  const journalLine = (line: RoundLine): void =>
+  const journalLine = (line: RoundLine): void => {
     log.write({
       kind: "observation",
       subject: "line",
@@ -888,6 +888,7 @@ export async function eventQueueRun(
       ...(line.oldest === undefined ? {} : { oldestBranch: line.oldest.branch, oldestOpenedAt: line.oldest.openedAt }),
       ...(line.lastJudgedAt === undefined ? {} : { lastJudgedAt: line.lastJudgedAt }),
     })
+  }
   /** #41727: the override table and the full-read round an empty outcome hands on; set where the round reads them. */
   const idleRead: { overrides?: OverrideTable; run?: string } = {}
   const observation = await selected.observe({
