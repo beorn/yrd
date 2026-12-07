@@ -27,11 +27,12 @@ import {
   type HeldIssueEvents,
   ISSUES_DECLARATION_GAP_VERB,
   type MissingIssueVerbs,
+  type OpenClose,
+  type OpenCloses,
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
 import {
-  HOST_IDENTITY_STALE_DIAGNOSTIC,
   readIssueEventSubmitter,
   runIssuesVerb,
   type IssuesCommandOutcome,
@@ -66,6 +67,24 @@ export const POST_MERGE_ATTEMPTS = 3
 
 /** A merged branch the service stopped carrying: its attempts, the last failure, and that attempt's record. */
 export type AbandonedPostMerge = Readonly<{ branch: string; attempts: number; reason: string; evidence: string }>
+
+/** The record a give-up leaves beside the attempts (hh 41733), so recover() ends the branch instead of carrying it. */
+type AbandonedRecord = Readonly<{ status: "abandoned"; abandonedAt: string } & AbandonedPostMerge>
+
+const abandonedRecord = (each: AbandonedPostMerge): AbandonedRecord => ({
+  status: "abandoned",
+  abandonedAt: new Date().toISOString(),
+  ...each,
+})
+
+const isAbandonedRecord = (value: unknown): value is AbandonedRecord =>
+  typeof value === "object" &&
+  value !== null &&
+  (value as { status?: unknown }).status === "abandoned" &&
+  typeof (value as { branch?: unknown }).branch === "string"
+
+/** An issue event row: recovered by its own startup path (41164), never a close. */
+const isEventRow = (action: object): boolean => (action as { verb?: unknown }).verb === "event"
 
 /** What one attempt left owed: the branches its failure is charged to, and why. Empty when it settled. */
 type AttemptOutcome = Readonly<{ failed: readonly string[]; reason: string; evidence: string }>
@@ -1945,6 +1964,8 @@ export function createPostMerge<C extends Context>(
     missing?: (missing: MissingIssueVerbs | undefined) => void
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
+    /** Told every close still carried after a failure, after recovery and after each settled attempt (hh 41733). */
+    open?: (open: OpenCloses | undefined) => void
   }>,
 ) {
   const directory = join(options.workdir, "post-merge")
@@ -1970,11 +1991,28 @@ export function createPostMerge<C extends Context>(
       previousNames = readdirSync(directory).sort()
     })
     const stale = new Map<string, StaleClose>()
+    /**
+     * Failed attempts per branch since its last settled one, read from the records (hh 41733, @cto dd2fe3c7): the
+     * in-process count dies with every restart, so only the records can carry it. A record the queue's own stop
+     * aborted is carried but never counted: that close never got its try.
+     */
+    const attempts = new Map<string, number>()
+    const since = new Map<string, string>()
     for (const name of previousNames) {
       if (!name.endsWith(".json")) continue
       const path = join(directory, name)
       try {
+        const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
+        // An abandoned branch is an end state shown by name (hh 41733): never carried again by a later start.
+        if (isAbandonedRecord(raw)) {
+          for (const [identity, row] of stale) if (row.branch === raw.branch) stale.delete(identity)
+          attempts.delete(raw.branch)
+          since.delete(raw.branch)
+          continue
+        }
         const { value: previous, actions } = readPostMergeAttempt(path)
+        const failedHere = new Set<string>()
+        const closedHere = new Set<string>()
         if (previous.status === "running") {
           atomicWriteFileSync(
             path,
@@ -1997,28 +2035,52 @@ export function createPostMerge<C extends Context>(
             action.status === "failed" &&
             action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: `) &&
             STOP_ABORTED_PROVIDER_DIAGNOSTIC.test(action.diagnostic)
+          // hh 41733 (@cto dd2fe3c7): every failed close is carried, not only the classes listed before (an aborted
+          // call, a stale host identity); carrying by class silently dropped every class nobody listed. Event rows have
+          // their own recovery (41164) and are not closes.
+          const failedClose = action.status === "failed" && !isEventRow(action)
+          // A failed resolve, or a plan row that names no key yet, resumes the branch's whole attempt (41156, 41228).
           const resumeWholeAttempt =
-            abortedMidFlight && action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `)
-          if (
-            action.status === "failed" &&
-            ((action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: close `) &&
-              HOST_IDENTITY_STALE_DIAGNOSTIC.test(action.diagnostic)) ||
-              abortedMidFlight)
-          ) {
+            failedClose &&
+            (action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `) || action.providerId === "")
+          if (failedClose) {
             stale.set(identity, {
               branch: action.branch,
               mergedEvent: action.mergedEvent,
               providerId: action.providerId,
               ...(resumeWholeAttempt ? { resume: true as const } : {}),
             })
+            if (!abortedMidFlight) failedHere.add(action.branch)
+            const at = typeof previous.startedAt === "string" ? previous.startedAt : new Date().toISOString()
+            since.set(action.branch, since.get(action.branch) ?? at)
+            openClose(action.branch, action.mergeSha, action.diagnostic, since.get(action.branch) ?? at)
           } else if (action.status !== "record-failed") {
             stale.delete(identity)
+            if (action.status === "fulfilled" && (action as { verb?: unknown }).verb === "close") {
+              closedHere.add(action.branch)
+            }
           }
         }
+        // A record whose close landed for the branch starts its count again; the phase-complete row is written after
+        // a failed close too, so it settles nothing.
+        for (const branch of closedHere) {
+          if (failedHere.has(branch)) continue
+          attempts.delete(branch)
+          since.delete(branch)
+          open.delete(branch)
+        }
+        for (const branch of failedHere) attempts.set(branch, (attempts.get(branch) ?? 0) + 1)
       } catch (error) {
         options.report("post-merge evidence unavailable at " + path + ": " + String(error))
       }
     }
+    // settle() counts on from here, so a close that keeps failing across restarts still reaches the abandoned notice.
+    const carriedBranches = new Set([...stale.values()].map(({ branch }) => branch))
+    for (const [branch, count] of attempts) {
+      if (carriedBranches.has(branch)) failures.set(branch, Math.max(failures.get(branch) ?? 0, count))
+    }
+    for (const branch of open.keys()) if (!carriedBranches.has(branch)) open.delete(branch)
+    tellOpen()
     return [...stale.values()]
   }
   /** The next attempt's context, and the base of every round coalesced into it: the attempt resolves the earliest. */
@@ -2027,6 +2089,20 @@ export function createPostMerge<C extends Context>(
   let carried: Readonly<{ context: C; bases: ReadonlyArray<string | undefined> }> | undefined
   /** Failed attempts per merged branch since its last settled one (37513). */
   const failures = new Map<string, number>()
+  /** Every close carried after a failure, by branch (hh 41733): health states it until it settles or is given up on. */
+  const open = new Map<string, OpenClose>()
+  const openClose = (branch: string, merge: string, error: string, firstFailed: string): void => {
+    open.set(branch, {
+      branch,
+      merge,
+      error: error.slice(0, 300),
+      since: open.get(branch)?.since ?? firstFailed,
+    })
+  }
+  const tellOpen = (): void => {
+    const closes = [...open.values()].sort((a, b) => a.since.localeCompare(b.since))
+    options.open?.(closes.length === 0 ? undefined : { count: closes.length, closes })
+  }
   /**
    * The base of the round that last delivered each branch still owed (37513). A carried branch takes only its own
    * round's base, so a branch that settled never keeps an early base live, which would stop recordMergedEvents
@@ -2378,6 +2454,7 @@ export function createPostMerge<C extends Context>(
       if (outcome.failed.includes(branch)) continue
       failures.delete(branch)
       baseOf.delete(branch)
+      open.delete(branch)
     }
     const again: string[] = []
     const given: AbandonedPostMerge[] = []
@@ -2386,12 +2463,15 @@ export function createPostMerge<C extends Context>(
       if (count < POST_MERGE_ATTEMPTS) {
         failures.set(branch, count)
         again.push(branch)
+        openClose(branch, open.get(branch)?.merge ?? next.context.target, outcome.reason, new Date().toISOString())
       } else {
         failures.delete(branch)
         baseOf.delete(branch)
+        open.delete(branch)
         given.push({ branch, attempts: count, reason: outcome.reason, evidence: outcome.evidence })
       }
     }
+    tellOpen()
     if (again.length > 0) {
       const bases = [...new Set(again.map((branch) => baseOf.get(branch)))]
       const owed = { context: { ...next.context, merged: again, startupEvents: undefined }, bases }
@@ -2403,6 +2483,11 @@ export function createPostMerge<C extends Context>(
     }
     if (given.length === 0) return
     for (const each of given) {
+      // hh 41733: the give-up is recorded where recover() reads, so no later start carries the branch again.
+      const marker = join(directory, `${new Date().toISOString().replaceAll(":", "-")}-abandoned-${randomUUID()}.json`)
+      evidence(marker, () => {
+        atomicWriteFileSync(marker, JSON.stringify(abandonedRecord(each)) + "\n")
+      })
       options.report(
         "post-merge issue update for " +
           each.branch +
@@ -2483,7 +2568,9 @@ export function createPostMerge<C extends Context>(
       // A branch still owed keeps its earlier round's base: that base precedes both deliveries, so a re-merge
       // during an outage does not skip the earlier delivery's merged event (@dev/4 GO 546f9f23).
       if (!baseOf.has(branch)) baseOf.set(branch, context.base)
-      failures.delete(branch)
+      // A fresh delivery starts its count again; a close startup recovery carries keeps the count recover() read from
+      // the records, or a restart would reset it every time (hh 41733).
+      if (!context.staleCloses?.some((row) => row.branch === branch)) failures.delete(branch)
     }
     foldCarried()
     const round =
