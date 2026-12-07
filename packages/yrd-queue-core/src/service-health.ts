@@ -510,15 +510,6 @@ export const OPEN_CLOSE_PAGES_AFTER_MS = 30 * 60_000
 /** The page's code carries the close it is about, so one stuck close pages once, never once a pass. */
 export const OPEN_CLOSE_CODE = "queue-close-open"
 
-/** The document without {@link withOpenCloses}'s fact and page; one no open close ever paged was healthy beneath it. */
-function withoutOpenCloses(document: QueueHealthDocument): QueueHealthDocument {
-  if (document.facts?.openCloses === undefined) return document
-  const { openCloses: _dropped, ...facts } = document.facts
-  if (document.error?.code.startsWith(`${OPEN_CLOSE_CODE}:`) !== true) return { ...document, facts }
-  const { error: _page, ...rest } = document
-  return { ...rest, state: "healthy", facts }
-}
-
 /**
  * The open closes as a fact every reader of the health document sees, beside any other fault the document carries.
  * The oldest close open past {@link OPEN_CLOSE_PAGES_AFTER_MS} pages, keyed by its own branch, unless a
@@ -531,7 +522,7 @@ export function withOpenCloses(
 ): QueueHealthDocument {
   // Health is restated on top of the last document written, which may already carry this fact and its page: both come
   // off first, so a close that settled leaves health and a changed oldest close re-pages by its own name (hh 41733).
-  const document = withoutOpenCloses(given)
+  const document = withoutFact(given, "openCloses", (code) => code.startsWith(`${OPEN_CLOSE_CODE}:`))
   if (open === undefined || open.count === 0) return document
   const facts = { ...document.facts, openCloses: open }
   const overdue = open.closes
@@ -597,9 +588,10 @@ const declarationGapName = (row: MissingIssueVerb): string =>
  * already on the document keeps its own page.
  */
 export function withMissingIssueVerbs(
-  document: QueueHealthDocument,
+  given: QueueHealthDocument,
   missing: MissingIssueVerbs | undefined,
 ): QueueHealthDocument {
+  const document = withoutFact(given, "missingIssueVerbs", (code) => code === MISSING_ISSUE_VERBS_CODE)
   if (missing === undefined || missing.causes.length === 0) return document
   const facts = { ...document.facts, missingIssueVerbs: missing }
   const losing = missing.causes.filter((row) => row.losesEvents)
@@ -627,9 +619,10 @@ export function withMissingIssueVerbs(
  * names its cure; a cause with no cure pages, unless a line fault already does.
  */
 export function withHeldIssueEvents(
-  document: QueueHealthDocument,
+  given: QueueHealthDocument,
   held: HeldIssueEvents | undefined,
 ): QueueHealthDocument {
+  const document = withoutFact(given, "heldIssueEvents", (code) => code === HELD_ISSUE_EVENTS_CODE)
   if (held === undefined || held.count === 0) return document
   const facts = { ...document.facts, heldIssueEvents: held }
   const unowned = held.causes.filter((row) => row.cure === undefined)
@@ -649,6 +642,24 @@ export function withHeldIssueEvents(
       ],
     },
   }
+}
+
+/**
+ * The document without one decorator's own fact, and without its page when the page is that decorator's: a restate
+ * re-applies the decorator to the document it last wrote, so the decorator first takes back what it stated there
+ * (hh 41900, the shape of 41733). A page it owns only ever sat on a healthy document, since each decorator pages only
+ * when no other error is present, so dropping that page restores healthy; any other page is left untouched.
+ */
+function withoutFact(
+  document: QueueHealthDocument,
+  fact: "heldIssueEvents" | "missingIssueVerbs" | "openCloses",
+  ownsPage: (code: string) => boolean,
+): QueueHealthDocument {
+  if (document.facts?.[fact] === undefined) return document
+  const { [fact]: _dropped, ...facts } = document.facts
+  if (document.error === undefined || !ownsPage(document.error.code)) return { ...document, facts }
+  const { error: _page, ...rest } = document
+  return { ...rest, state: "healthy", facts }
 }
 
 /** One more condition on the existing line-health rail, without claiming an unknown waiting count. */
