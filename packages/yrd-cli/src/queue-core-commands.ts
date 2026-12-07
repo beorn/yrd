@@ -1843,14 +1843,21 @@ export async function coreQueueCommand(
   let heldIssueEvents: HeldIssueEvents | undefined
   /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
   let missingIssueVerbs: MissingIssueVerbs | undefined
+  /**
+   * Startup recovery runs beside the first round and can report after that round wrote its document; the `up`
+   * loop sets this so the fact is stated then, not only at the next round's end (hh 41164).
+   */
+  let restateLineHealth: (() => void) | undefined
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
           held: (held) => {
             heldIssueEvents = held
+            restateLineHealth?.()
           },
           missing: (missing) => {
             missingIssueVerbs = missing
+            restateLineHealth?.()
           },
           workdir,
           cwd: repo,
@@ -4483,6 +4490,12 @@ export async function coreQueueCommand(
             ...(chainPressure === undefined ? {} : { eventChainPressure: chainPressure }),
           },
         }
+      }
+      // The last document, restated with the startup facts as they stand now. A stopping service's exit document
+      // ("absent") is never overwritten by a line one.
+      restateLineHealth = () => {
+        if (stated === undefined || stated.state === "absent" || stopped()) return
+        writeHealth(withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs))
       }
       /**
        * The last stop the loop knows: read at start, then derived by every round.
@@ -7928,9 +7941,11 @@ export async function sleepUntilWoken(
     }
     const left = until - Date.now()
     if (left <= 0) return "interval"
-    await delay(seen === WAKE_UNREAD ? left : Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch((error: unknown) => {
-      if (stop?.aborted !== true) throw error
-    })
+    await delay(seen === WAKE_UNREAD ? left : Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch(
+      (error: unknown) => {
+        if (stop?.aborted !== true) throw error
+      },
+    )
   }
 }
 
