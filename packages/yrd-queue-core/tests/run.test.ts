@@ -8064,4 +8064,62 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
     expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
     expect(roundOpened(rows)).toBe(true)
   })
+
+  // #41727 row 4 (@cto 8da0b29e): live, 17 of 66 empty rounds were the round right after a merge, which ran in full
+  // only to confirm nothing was waiting. A round that merged hands on a reading from a listing made after it.
+  it("after a merge with nothing waiting, the next poll lists and stops", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-after-work", "one.txt")
+    const now = Date.now()
+    const options = { ...(await w.options({ exit: 0 })), notify: undefined, now: () => now }
+    const working = await queueRun(options)
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-after-work"] })
+    expect(subjectRow(rowsOf(working), "idle-kept-after-work")).toBeDefined()
+    expect(working.idle, "a round that merged with nothing waiting hands on its reading").toMatchObject({
+      run: working.run,
+      line: { waiting: 0 },
+    })
+    const next = await queueRun({ ...options, idle: working.idle!, now: () => now + 60_000 })
+    const rows = rowsOf(next)
+    expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: working.run })
+    expect(roundOpened(rows)).toBe(false)
+  })
+
+  it("a submit landing mid-round is taken by the next poll, never skipped", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-first", "one.txt")
+    const now = Date.now()
+    // The check holds until the second submit has landed: it is always mid-round.
+    const hold = `${w.startedLog}.release`
+    const options = { ...(await w.options({ exit: 0, hold })), notify: undefined, now: () => now }
+    const running = queueRun(options)
+    await checkRunning(w)
+    await submitCommit(w, "task/41727-mid-round", "two.txt")
+    writeFileSync(hold, "")
+    const working = await running
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-first"] })
+    expect(working.idle, "a change the round never saw keeps the reading back").toBeUndefined()
+    expect(subjectRow(rowsOf(working), "idle-not-kept")).toMatchObject({
+      reason: expect.stringContaining("task/41727-mid-round"),
+    })
+    const next = await queueRun({ ...options, now: () => now + 60_000 })
+    expect(next).toMatchObject({ exitCode: 0, merged: ["task/41727-mid-round"] })
+  })
+
+  // #41727 (c) (@cto 8da0b29e): 10 live rounds ran because "the opening listing moved" and took nothing. The row names
+  // what moved, so the ref that moves without changing what can be taken shows itself.
+  it("a round that runs because the listing moved names what moved", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    await submitCommit(w, "task/41727-moved", "one.txt")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "the opening listing moved since the last empty round",
+      moved: expect.arrayContaining([expect.stringMatching(/\/changes\/task\/41727-moved added$/u)]),
+    })
+  })
 })
