@@ -1,0 +1,44 @@
+# Fixture for 31538: a verbatim copy of the hh dev repository's root issues.yml (the CODE repository's declaration of
+# km as its issue provider), copied 2026-12-06. 31538-km-binding.test.ts runs its `resolve` argv with the km
+# binary swapped for a stub that answers as km bd resolve does, so Yrd's binding check is proved against km's own
+# declaration shape without a path into km (@cto 0d4b56a8).
+# Provider commands target the STATE vault explicitly; this declaration belongs to the CODE repository.
+resolve: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, resolve, <raw>, --json]
+view: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, show, <key>, --json]
+# #38775 (@cto 0716effc venue (a)): `list` answers from km's indexed store as ONE page traversal. The page request is
+# baked into the declared argv, so `list` keeps its zero-operand contract, no caller learns page semantics, and the
+# provider streams pages of one cut that Yrd assembles into the one list answer (98ef48c2). The projection is the same
+# `--output wide --json` rows an unpaged list answers. `generation` pins no store: this request mints no token any
+# caller continues from, so there is nothing for it to name.
+# #38996: `list` answers OPEN issues only — every caller (tent claim probe, daily-close, seat coverage, sop tiles) reads
+# open or wip rows. The filter is the indexed workflow column `task_status:open`, never `status:open`: `status` also
+# matches an authored `status::` prop on non-task nodes, which scans ~870k rows through json_extract (+1.4-2 s a call);
+# on tasks the two return the same rows (4,916 on 2026-11-27).
+list: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, list, --all, 'task_status:open', --output, wide, --json, --page, '{"binding":"yrd-issues-list","population":"open-tasks","generation":"unpinned","limit":1000,"traverse":true}']
+# #39379: the container pair rides the page projection. km's `listJsonRow` answers exactly the columns a caller names
+# (no decoration, #38775), so a page that omits them pushes `project: null` on every row and the Fleet Work tab groups
+# all of them under "No project". Cost: these two columns read the row's authored `item-type::`, so the read hydrates
+# in full instead of light (km's POST_DATA_COLUMNS).
+# #39997: `parent_id` rides the same page projection as the container pair. It is km's path-form parent in the `id`
+# column's space (#39081), so Hightea's Work List can build the sub-issue tree from the source's own containment
+# instead of a title. Cheap: `parent_id` is not a POST_DATA column, so the read stays light.
+list-page: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, list, --all, --show, "id,title,status,owner,created_at,updated_at,closed_at,claimed_at,priority,container,containerSource,parent_id", --page, <page>]
+list-page-serve: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, page-serve, --all, --show, "id,title,status,owner,created_at,updated_at,closed_at,claimed_at,priority,container,containerSource,parent_id"]
+activity: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, journal, writes, --since, <cutoff>]
+assign: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, update, <key>, --assignee, <seat>, --expect-owner, <expected-owner>, --requested-by, <requester>, --operation-id, <id>, --json]
+unassign: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, update, <key>, --unprop, owner, --expect-owner, <expected-owner>, --requested-by, <requester>, --operation-id, <id>, --json]
+# #40255 (@cto 291a97c6): title and body are caller text, and both argv parsers on this path (yrd's, then km's)
+# read a leading `-` as an option. Every option comes first, then `--`, then the title as the last element — a title
+# like `--declaration-repository=/tmp/x` is a title, never an option that redirects the write.
+create:
+  argv: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, create, --operation-id, <id>, -d, <body>, --json, --, <title>]
+  optional:
+    status: [--status, "{status}"]
+    assignee: [--assignee, "{assignee}"]
+    parent: [--parent, "{parent}"]
+comment: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, event, add, <key>, <text>, --kind, note, --operation-id, <id>, --json]
+# hh #38766 (@cto e0638180): both ends of a change, written by Yrd — `submitted` at the submit path, `merged` in the
+# post-merge step. Best-effort under a bound; km holding its write lane can never fail or park the change.
+event: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, event, add, <raw>, <text>, --kind, <kind>, --source, <source>, --operation-id, <id>, --claim-submitter, <submitter>, --json]
+close: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, close, <key>, --reason, <reason>, -m, "Completed by Yrd from accepted merge closing intent", --operation-id, <id>, --json]
+reopen: [/hh/dev/node_modules/.bin/km, --repo, /hh/pm, bd, reopen, <key>, -r, reopened, --operation-id, <id>, --json]
