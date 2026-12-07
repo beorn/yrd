@@ -141,7 +141,20 @@ export function readPendingNotifies(workdir: string): readonly PendingNotifyRow[
     const known = latest.get(row.key)
     // A state update overwrites in place: the Map keeps the key where it was FIRST queued, which is the order the
     // drain delivers one ending's entries in, even after a killed drain updated some of them ahead of the rest.
-    latest.set(row.key, known === undefined ? row : { ...known, ...row })
+    if (known === undefined) {
+      latest.set(row.key, row)
+      continue
+    }
+    const merged = { ...known, ...row }
+    // A row back in the line carries no settled answer. The journal only appends, so clearing these fields means
+    // not carrying them forward: a requeued row that kept its old `failure` would read as failed the moment it was
+    // queued again.
+    if (row.state === "queued" || row.state === "delivering") {
+      const { failure: _failure, reason: _reason, result: _result, ...waiting } = merged
+      latest.set(row.key, waiting)
+      continue
+    }
+    latest.set(row.key, merged)
   }
   return [...latest.values()]
 }

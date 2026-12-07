@@ -64,6 +64,15 @@ export type DrainLogRow =
       receipt: "unrecorded" | "pending"
       reason: string
     }>
+  | Readonly<{
+      kind: "drain-failed"
+      at: string
+      failed: number
+      ending: string
+      entry: string
+      branch: string
+      reason: string
+    }>
 
 function appendDrainLog(workdir: string, row: DrainLogRow): void {
   const path = notifyDrainLogPath(workdir)
@@ -80,6 +89,11 @@ export type DrainSummary = Readonly<{
   unrecorded: number
   /** The append-only journal's size, so its growth (it is not compacted this slice) shows in every summary. */
   journalBytes: number
+  /**
+   * The first delivery this drain failed, with its reason. A failed row is terminal, so without this the only trace
+   * of a whole class of broken deliveries (376 rows from 16:00) is a journal nobody reads. Absent when none failed.
+   */
+  firstFailure?: Readonly<{ ending: string; entry: string; branch: string; reason: string }>
 }>
 
 /** Where a settled row's receipt stands after the drain tried to record it on the branch chain. */
@@ -136,6 +150,7 @@ export async function drainPendingNotifies(
   let delivered = 0
   let failed = 0
   let unrecorded = 0
+  let firstFailure: DrainSummary["firstFailure"]
   let hardError: Error | undefined
   try {
     const rows = readPendingNotifies(context.workdir)
@@ -157,7 +172,15 @@ export async function drainPendingNotifies(
           attempts: current.attempts ?? 1,
         })
         if (current.state === "delivered") delivered++
-        else failed++
+        else {
+          failed++
+          firstFailure ??= {
+            ending: current.eventId,
+            entry: current.entry,
+            branch: current.branch,
+            reason: current.failure ?? current.reason ?? `entry ${current.entry} delivered nothing`,
+          }
+        }
       }
       if (options.record !== undefined && current.receipt !== "recorded" && current.receipt !== "unrecorded") {
         const receipt = await recordOneReceipt(context.workdir, current, options.record)
@@ -172,7 +195,27 @@ export async function drainPendingNotifies(
   }
   if (hardError !== undefined) throw hardError
   const left = notifiesAwaitingDrain(context.workdir).length
-  return { delivered, failed, left, unrecorded, journalBytes: notifyPendingBytes(context.workdir) }
+  // Fail loud inside the drain itself: a count and the first reason land in the drain's own log, and the summary
+  // carries them to whoever runs the drain (the queue owner's stdout), with no new service or timer.
+  if (failed > 0 && firstFailure !== undefined) {
+    appendDrainLog(context.workdir, {
+      kind: "drain-failed",
+      at: new Date().toISOString(),
+      failed,
+      ending: firstFailure.ending,
+      entry: firstFailure.entry,
+      branch: firstFailure.branch,
+      reason: firstFailure.reason,
+    })
+  }
+  return {
+    delivered,
+    failed,
+    left,
+    unrecorded,
+    journalBytes: notifyPendingBytes(context.workdir),
+    ...(firstFailure === undefined ? {} : { firstFailure }),
+  }
 }
 
 /**
@@ -332,6 +375,52 @@ async function deliverRow(context: OutsideRound, row: PendingNotifyRow): Promise
   }
   const why = handed.failure ?? (handed.delivery === "none" ? "no notify entry wanted the ending" : handed.delivery)
   return { ...row, state: "failed", result: "failed", reason: why, failure: why }
+}
+
+/**
+ * Put every settled-failed row back in the line.
+ *
+ * A failed row is terminal on purpose: a broken entry must not be retried forever. But a failure the system itself
+ * caused - a child identity file that vanished under a rejoin, a transport that was down - leaves deliveries the
+ * queue still owes, and nothing else would ever hand them over again. Each invocation grants every failed row one
+ * more delivery round, which is an attempt and the one retry deliverWithRetry gives it; a failure after that round
+ * is terminal again until someone requeues again. An entry's own refusal is its answer, not a failure the system
+ * caused, so it is never handed back. The caller names the reason it requeues; this decides only which rows.
+ */
+export function requeueFailedNotifies(
+  workdir: string,
+): Readonly<{ requeued: number; delivered: number; queued: number; refused: number }> {
+  let requeued = 0
+  let delivered = 0
+  let queued = 0
+  let refused = 0
+  for (const row of readPendingNotifies(workdir)) {
+    // Idempotent between a requeue and its drain: the newest row for a key decides, so a second run before the drain
+    // requeues nothing. After a drain that failed a row again, a later run grants it another round by design.
+    if (row.state === "delivered") {
+      delivered += 1
+      continue
+    }
+    // A refusal is the entry's deliberate answer (state failed, result refused), not a system-caused failure.
+    if (row.state === "failed" && row.result === "refused") {
+      refused += 1
+      continue
+    }
+    if (row.state !== "failed") {
+      queued += 1
+      continue
+    }
+    appendPendingNotify(workdir, {
+      ...row,
+      state: "queued",
+      attempts: 0,
+      failure: undefined,
+      reason: undefined,
+      result: undefined,
+    })
+    requeued += 1
+  }
+  return { requeued, delivered, queued, refused }
 }
 
 /** Whether a sweep has anything to do: a row to deliver, or a receipt a killed/again-due drain left pending. */

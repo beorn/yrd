@@ -565,6 +565,7 @@ export {
   notifyDrainLogPath,
   notifyDrainRunning,
   drainPendingNotifies,
+  requeueFailedNotifies,
   recordNotifyReceipt,
   sweepNotifyDrain,
 } from "./notify-drain.ts"

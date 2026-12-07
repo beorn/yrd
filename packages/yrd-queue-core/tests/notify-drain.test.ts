@@ -31,7 +31,9 @@ import {
   drainPendingNotifies,
   notifyDrainDue,
   notifyDrainLock,
+  notifyDrainLogPath,
   notifyDrainRunning,
+  requeueFailedNotifies,
   sweepNotifyDrain,
 } from "../src/notify-drain.ts"
 import { selfInvocation } from "../src/self-invocation.ts"
@@ -146,6 +148,60 @@ describe("the notify drain", () => {
       failure: expect.stringContaining("entry gone, which the declaration no longer lists"),
     })
     expect(pendingStates(f.workdir).get("e1:recorder")?.state).toBe("delivered")
+  })
+
+  it("re-queues every failed row once, so a failure the system caused is retried", async () => {
+    const f = await fixture(["recorder"])
+    // A settled failure and a settled delivery: only the failure may come back, and a second failure stays terminal.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e1:gone", "failed", {
+        attempts: 2,
+        failure: "credential file is unreadable: ENOENT",
+        reason: "credential file is unreadable: ENOENT",
+        result: "failed",
+      }),
+    )
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "delivered", { result: "delivered" }))
+    // An entry's own refusal is its answer, not a system-caused failure: it is never handed back.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e3:recorder", "failed", {
+        result: "refused",
+        reason: "entry refused",
+        failure: "entry refused",
+      }),
+    )
+    expect(requeueFailedNotifies(f.workdir)).toEqual({ requeued: 1, delivered: 1, queued: 0, refused: 1 })
+    expect(pendingStates(f.workdir).get("e1:gone")).toMatchObject({ state: "queued", attempts: 0 })
+    expect(pendingStates(f.workdir).get("e1:gone")?.failure).toBeUndefined()
+    expect(pendingStates(f.workdir).get("e2:recorder")?.state).toBe("delivered")
+    // Idempotent: a second run requeues nothing and skips the row it just put back in line.
+    expect(requeueFailedNotifies(f.workdir)).toEqual({ requeued: 0, delivered: 1, queued: 1, refused: 1 })
+    expect(pendingStates(f.workdir).get("e3:recorder")).toMatchObject({ state: "failed", result: "refused" })
+    // The drain spends exactly the one try the requeue opened, and the row is terminal again.
+    const summary = await drainPendingNotifies(f.context)
+    expect(summary).toMatchObject({
+      delivered: 0,
+      failed: 1,
+      left: 0,
+      firstFailure: {
+        entry: "gone",
+        ending: "e1",
+        branch: "task/thing",
+        reason: expect.stringContaining("entry gone"),
+      },
+    })
+    expect(pendingStates(f.workdir).get("e1:gone")?.state).toBe("failed")
+    expect(lines(f.log)).toHaveLength(0)
+    // The drain says the failure itself, with a count and the first reason, in its own log.
+    const drainLog = readFileSync(notifyDrainLogPath(f.workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    expect(drainLog).toContainEqual(
+      expect.objectContaining({ kind: "drain-failed", failed: 1, entry: "gone", ending: "e1" }),
+    )
   })
 
   it("answers undefined while another drain holds the lock, delivering nothing", async () => {

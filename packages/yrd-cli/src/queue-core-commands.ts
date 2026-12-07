@@ -217,6 +217,7 @@ import {
   notifyPostMergeAbandoned,
   notifyOutbox,
   drainPendingNotifies,
+  requeueFailedNotifies,
   notifyDrainLogPath,
   notifyDrainDue,
   recordNotifyReceipt,
@@ -594,7 +595,7 @@ export type CoreQueueCommand =
     }>
   | Readonly<{ command: "pause"; by: string; reason: string; cause?: "operator" | "maintenance" }>
   /** #41244: deliver the merged notices a round queued instead of paying for them, in journal order. */
-  | Readonly<{ command: "drain-notify" }>
+  | Readonly<{ command: "drain-notify"; requeueFailed?: string }>
   | Readonly<{ command: "resume"; by: string; reason?: string }>
   | Readonly<{
       command: "override"
@@ -4046,6 +4047,16 @@ export async function coreQueueCommand(
       return 2
     }
     case "drain-notify": {
+      const requeue = request.requeueFailed === undefined ? undefined : requeueFailedNotifies(workdir)
+      if (requeue !== undefined) {
+        // Say both halves: what went back in line, and what was left alone (delivered, already queued, or refused by
+        // its entry), so a reader can see a second run before the drain spent nothing.
+        io.stderr(
+          `yrd: re-queued ${String(requeue.requeued)} failed notice row(s), one more delivery round each; ` +
+            `skipped ${String(requeue.delivered + requeue.queued + requeue.refused)} (${String(requeue.delivered)} already delivered, ` +
+            `${String(requeue.queued)} already queued, ${String(requeue.refused)} refused): ${request.requeueFailed}\n`,
+        )
+      }
       const summary = await drainPendingNotifies(
         {
           ...outsideRoundOf({
@@ -4066,6 +4077,14 @@ export async function coreQueueCommand(
       if (summary === undefined) {
         io.stderr("yrd: another notify drain holds the lock; this sweep leaves the queued rows to it\n")
         return 3
+      }
+      if (summary.firstFailure !== undefined) {
+        // Loud, inside the existing drain: a count and the first reason reach the queue owner's output.
+        io.stderr(
+          `yrd: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
+            `first: ${summary.firstFailure.entry} ${summary.firstFailure.ending} (${summary.firstFailure.branch}): ` +
+            `${summary.firstFailure.reason}. Each failed row is terminal until drain-notify --requeue-failed <reason> retries them once\n`,
+        )
       }
       if (summary.unrecorded > 0) {
         io.stderr(
