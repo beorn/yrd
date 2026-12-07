@@ -307,6 +307,7 @@ export { withdraw, NothingToWithdraw } from "./withdraw.ts"
 export type { WithdrawRequest, Withdrawn, WithdrawnChange } from "./withdraw.ts"
 export {
   listQueueIntents,
+  listQueueIntentsInRequestOrder,
   listStagedQueueIntents,
   queueIntentFile,
   QueueIntentConflictError,

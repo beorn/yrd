@@ -227,10 +227,11 @@ describe("a change's state, derived", { timeout: 180_000 }, () => {
 
   it("position — the order of the opened records is the order of the line", async () => {
     const { repo } = await boundaryRepository({ exit: 0, train: 1 })
+    // hh 41030: names that are not already alphabetical, so the line can only be the submission order.
     const [first, second, third] = await queuedBehindLead(repo, async () => [
+      await submitOneCommit(repo, "zeta"),
       await submitOneCommit(repo, "alpha"),
-      await submitOneCommit(repo, "beta"),
-      await submitOneCommit(repo, "gamma"),
+      await submitOneCommit(repo, "mu"),
     ])
 
     const { rows, result } = await changesListed(repo)

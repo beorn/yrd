@@ -14,6 +14,7 @@ import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
   listQueueIntents,
+  listQueueIntentsInRequestOrder,
   readQueueIntent,
   settleQueueIntent,
   stageQueueIntent,
@@ -102,6 +103,33 @@ describe("withdraw intents", () => {
     })
     expect(listQueueIntents(dir)).toEqual([withdrawal.file])
     expect(supersededWithdrawals(dir, "main").size).toBe(0)
+  })
+
+  /** @failure Intake admitted requests in file-name order, so a later submit with an earlier name jumped the line (hh 41030).
+   * @level l2 @consumer queue intake; the boundary order row proves the round, this pins the tie and the refusal.
+   */
+  it("lists requests by the time each records, by name only at one instant, and refuses an unreadable time", () => {
+    const dir = workdir()
+    const submit = (branch: string, at: string): string =>
+      writeQueueIntent(dir, {
+        intent: "submit",
+        queue: "main",
+        branch,
+        head: "a".repeat(40),
+        authorPath: "/author/checkout",
+        submitter: "@dev/2",
+        uid: 3001,
+        at,
+      }).file
+    const zeta = submit("task/zeta", "2026-12-07T10:00:00.000Z")
+    const alpha = submit("task/alpha", "2026-12-07T10:00:01.000Z")
+    const mu = submit("task/mu", "2026-12-07T10:00:02.000Z")
+    const nu = submit("task/nu", "2026-12-07T10:00:02.000Z")
+    expect(listQueueIntentsInRequestOrder(dir)).toEqual([zeta, alpha, mu, nu])
+    const late = submit("task/late", "not a time")
+    expect(() => listQueueIntentsInRequestOrder(dir)).toThrow(
+      new RegExp(`${late.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&")} records no readable request time`, "u"),
+    )
   })
 
   /** @failure A malformed local submission must be named, never treated as an absent or valid request.
