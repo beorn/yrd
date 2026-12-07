@@ -9,6 +9,12 @@ import { join } from "node:path"
 // throwaway root (25256), so a fixture that sets no yrd.workdir cannot send its
 // queue-owned clone to the operator's ~/.local/state/yrd from any spawn shape.
 pinYrdTestStateHome()
+// hh 41725: a seat's GIT_CONFIG_GLOBAL carries url.*.insteadOf rewrites that send github URLs to a refusal helper,
+// and under this config every fixture git read them (19 yrd-queue-core reds). Fixtures start from an empty global
+// and no system config; a test that needs a global config names its own file through GIT_CONFIG_GLOBAL. Set here,
+// before any worker, so every spawn shape inherits it; the root runner, which shares the pin above, is unchanged.
+process.env.GIT_CONFIG_GLOBAL = "/dev/null"
+process.env.GIT_CONFIG_NOSYSTEM = "1"
 
 // bun:sqlite (and any other bun:* built-in) must never be transformed/
 // bundled by Vite's resolver — it only exists inside the Bun runtime.
