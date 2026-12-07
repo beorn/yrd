@@ -210,6 +210,8 @@ const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
 // A merge republishes over queue-ref movers that are only `notified` rows at most this many times per publish.
 const NOTIFIED_PUBLISH_RETRIES = 3
 const COMPONENT_RECOMPOSE_LIMIT = 3
+/** #41727 (@cto c87c2223): how far the skip check walks a moved change ref looking for receipts only. */
+const RECEIPT_WALK_LIMIT = 20
 const COMPONENT_FORWARD_MOVE_REASON = "component main moved forward after judgment: "
 // If all journals are live service rounds at its 120s interval, 128 cover
 // 4h16m, over 42 times the three-refusal page threshold. Manual runs and check
@@ -998,6 +1000,46 @@ async function eventQueueRound(
     }
     return readChange(branch, site)
   }
+  /**
+   * #41727 (@cto c87c2223): the notify drain appends a `notified` receipt to a merged change's chain after the round
+   * that merged it, and a submit moves that same ref, so the listing alone cannot tell them apart. The chain's own
+   * history can: walk each moved change ref back from its listed tip, at most RECEIPT_WALK_LIMIT events, and accept
+   * the move only when every event above the idle reading's tip is a receipt. Anything else, an added or removed ref,
+   * a ref outside the change chains, an old tip the walk does not reach, or a tip that moved again, runs the round.
+   */
+  const onlyReceiptsMoved = async (
+    before: string,
+    moves: readonly string[],
+  ): Promise<Readonly<{ refs: readonly string[] }> | Readonly<{ why: string }>> => {
+    const was = new Map(
+      before
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => [line.slice(0, line.lastIndexOf(" ")), line.slice(line.lastIndexOf(" ") + 1)] as const),
+    )
+    const changesPrefix = `${prefix}/changes/`
+    const refs: string[] = []
+    for (const move of moves) {
+      const ref = move.slice(0, move.lastIndexOf(" "))
+      const listed = listedAtOpen.get(ref)
+      const from = was.get(ref)
+      if (!move.endsWith(" moved") || !ref.startsWith(changesPrefix) || listed === undefined || from === undefined) {
+        return { why: move }
+      }
+      const chain = await openEvents({ ...store, ref })
+      const events = await withRemoteSeamGap("roundReceiptWalk", () =>
+        chain.events({ from, limit: RECEIPT_WALK_LIMIT, order: "newest-first" }),
+      )
+      if (events[0]?.id !== listed) return { why: `${ref} moved again while it was read` }
+      if (events.at(-1)?.parent !== from) {
+        return { why: `${ref}: ${from} is not within ${String(RECEIPT_WALK_LIMIT)} events below ${listed}` }
+      }
+      const other = events.find((event) => event.type !== "notified")
+      if (other !== undefined) return { why: `${ref}: a ${other.type} event moved it` }
+      refs.push(ref)
+    }
+    return { refs }
+  }
   const readHistory = (branch: string, tip: string, site: string) =>
     withRemoteSeamGap(site, () => readChangeEvents(store, queue, branch, tip))
   const readOps = (site?: string) =>
@@ -1637,8 +1679,10 @@ async function eventQueueRound(
   const idle = options.idle
   if (idle !== undefined && options.only === undefined) {
     const clock = decideOverrideClock(idle.overrides, options.now?.() ?? Date.now())
+    const moved = idle.fingerprint === idleFingerprint ? [] : fingerprintMoves(idle.fingerprint, idleFingerprint)
+    const receipts = moved.length === 0 ? { refs: [] } : await onlyReceiptsMoved(idle.fingerprint, moved)
     const owed =
-      idle.fingerprint !== idleFingerprint
+      "why" in receipts
         ? "the opening listing moved since the last empty round"
         : clock.expired.length + clock.reminded.length > 0
           ? "an override is due to expire or be reminded"
@@ -1654,6 +1698,7 @@ async function eventQueueRound(
         subject: "round-skipped",
         matched: idle.run,
         reason: "the opening listing matches the last empty round's, and nothing is due",
+        ...("why" in receipts || receipts.refs.length === 0 ? {} : { receiptsOnly: receipts.refs.slice(0, 12) }),
       })
       journalLine(idle.line)
       read.line = idle.line
@@ -1662,13 +1707,13 @@ async function eventQueueRound(
       return result(0)
     }
     // (c) (@cto 8da0b29e): name what moved, so a ref that moves without changing what can be taken shows itself.
-    const moved = idle.fingerprint === idleFingerprint ? [] : fingerprintMoves(idle.fingerprint, idleFingerprint)
     log.write({
       kind: "observation",
       subject: "round-not-skipped",
       matched: idle.run,
       reason: owed,
       ...(moved.length === 0 ? {} : { moved: moved.slice(0, 12), movedCount: moved.length }),
+      ...("why" in receipts ? { movedBy: receipts.why } : {}),
     })
   }
   let operational = await withRemoteSeam("roundOpen", () => readOps())
