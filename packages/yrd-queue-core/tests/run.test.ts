@@ -2995,22 +2995,35 @@ it.each([
   }
   let newHead: string | undefined
   const branchRef = changesRef("main", branch)
-  const interleave = async (_repo: string, refs: string | readonly string[], remote: string): Promise<void> => {
-    const requested = typeof refs === "string" ? [refs] : refs
-    if (!mergedPublished || resubmitted || remote !== "origin" || !requested.includes(branchRef)) return
+  // 41283 slice 2C: the notice's status read is one listing of the chain ref, so the resubmission is placed around
+  // that listing. Before it: the listing sees the moved tip and the round reads afresh. After it: the round holds
+  // the answer it listed, and the resubmission lands behind it.
+  const interleave = async (
+    _repo: string,
+    prefix: string | readonly string[],
+    remote?: string,
+  ): Promise<ReadonlyMap<string, string> | undefined> => {
+    const requested = typeof prefix === "string" ? [prefix] : prefix
+    if (!mergedPublished || resubmitted || remote !== "origin" || !requested.includes(branchRef)) return undefined
     resubmitted = true
+    if (!afterStatus) {
+      newHead = await resubmit()
+      return undefined
+    }
+    const listed = (await w.git(["ls-remote", "origin", branchRef])).trim().split(/\s+/u)[0]
+    if (listed === undefined || listed === "") throw new Error(`${branchRef}: nothing listed before the resubmission`)
     newHead = await resubmit()
+    return new Map([[branchRef, listed]])
   }
   using _backend = beforeGitomicPublish(
     async () => {},
-    afterStatus ? undefined : interleave,
+    undefined,
     async (_repo, updates) => {
       if (updates.some((update) => update.ref === "refs/heads/main" && update.oid !== w.target)) {
         mergedPublished = true
       }
     },
-    undefined,
-    afterStatus ? interleave : undefined,
+    interleave,
   )
 
   const bare = async () =>
@@ -3118,7 +3131,11 @@ it("queues a merged notice off the merge step, delivers it once, and records the
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/notified-event"] })
   const calls = logRecords(outcome).find((row) => row.kind === "remote-calls")
-  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2 })
+  // 41283 slice 2C: the status reads before the publication and the notice list the one chain ref and fetch nothing,
+  // because the round still holds the chain it wrote last.
+  expect(calls).toMatchObject({ unreadable: 0 })
+  expect(calls).not.toHaveProperty("seam.noticeStatus.fetch")
+  expect(calls).not.toHaveProperty("seam.publishStatus.fetch")
   expect(calls).not.toHaveProperty("seam.noticeHistory.fetch")
   // The merge step paid for no delivery: the entry never ran, and the round logged the row it queued instead.
   expect(existsSync(w.notifyLog)).toBe(false)
@@ -3774,9 +3791,10 @@ it("fetches a change's chain for the round's first append and not again for the 
   )
   const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/held"] })
-  // One merged change: the first append's read, then the status reads around publication. Each later append of the
-  // round (checking, merging) fetched this chain once more before.
-  expect(fetches).toBe(4)
+  // One merged change: the first append's read, and the reads the publication itself makes. Each later append of the
+  // round (checking, merging) fetched this chain once more before 2B, and the status read before the publication
+  // fetched it again before 2C.
+  expect(fetches).toBe(3)
 })
 
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal

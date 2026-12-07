@@ -2751,7 +2751,7 @@ export type RoundChains = Readonly<{
   queueTip: () => Oid | undefined
   chains: Map<string, HeldChain>
 }>
-type HeldChain = Readonly<{ ref: string; events: readonly Event[] }>
+export type HeldChain = Readonly<{ ref: string; events: readonly Event[] }>
 
 async function appendHeld(
   held: RoundChains | undefined,
@@ -2887,7 +2887,7 @@ export async function publishedMergeDecision(
   request: Parameters<typeof appendPublishedMerge>[4],
   onPrepared?: (oid: Oid, runNumber: number | undefined, queueTip: Oid) => void,
   numbered?: RunIndexIdentity,
-): Promise<Readonly<{ event: string; number?: number; queueTip: Oid }>> {
+): Promise<Readonly<{ event: string; number?: number; queueTip: Oid; chain: HeldChain }>> {
   if (request.commit === request.targetExpect) {
     throw new TypeError(`published merge needs the target to move from ${request.targetExpect}`)
   }

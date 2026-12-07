@@ -38,6 +38,7 @@ import {
   queueRef,
   readEventOps,
   readEventQueueWithChain,
+  project,
   readStatus,
   QUEUE_RUN_WRITER,
   singleLineTrailer,
@@ -783,6 +784,8 @@ export async function eventQueueRun(
       runNumber === undefined ? runIdentity : undefined,
     )
     if (written.number !== undefined) recordRunNumber(written.number)
+    // The merged event is this round's own append too: the notice's status read finds the chain still held (2C).
+    roundChains.chains.set(branch, written.chain)
     return { oid: written.event, number: written.number, queueTip: written.queueTip }
   }
   const rivalOrThrow = async (
@@ -899,6 +902,21 @@ export async function eventQueueRun(
     site === undefined
       ? readStatus(store, queue, branch)
       : withRemoteSeamGap(site, () => readStatus(store, queue, branch))
+  // queue-30s slice 2C (41283): the status read before a publication and before a notice was the queue read and a
+  // fetch of the whole chain, 4 to 16 s each on the live queue, for a chain this round wrote last and still holds.
+  // One listing of the chain's ref answers the only question the read is there for, "is the chain still where this
+  // round left it". Equal tips: the held chain IS the remote chain, and its projection is the status. Any other
+  // answer drops the held chain and reads afresh, exactly as before.
+  const readHeldChange = async (branch: string, site: string): Promise<EventChange> => {
+    const chain = roundChains.chains.get(branch)
+    const tip = chain?.events.at(-1)?.id
+    if (chain !== undefined && tip !== undefined && chain.ref === changesRef(queue, branch)) {
+      const remote = (await withRemoteSeamGap(site, () => refsList(chain.ref))).get(chain.ref)
+      if (remote === tip) return project(chain.events, chain.ref, store.repo)
+      roundChains.chains.delete(branch)
+    }
+    return readChange(branch, site)
+  }
   const readHistory = (branch: string, tip: string, site: string) =>
     withRemoteSeamGap(site, () => readChangeEvents(store, queue, branch, tip))
   const readOps = (site?: string) =>
@@ -1139,7 +1157,7 @@ export async function eventQueueRun(
     freshMergedEnding = false,
   ): Promise<void> => {
     if ((options.notify?.length ?? 0) === 0) return
-    const change = await readChange(branch, "noticeStatus")
+    const change = await readHeldChange(branch, "noticeStatus")
     if (change.commit === undefined) {
       throw new Error(`event queue ${url}#${queue}: ${branch} notice has no submitted commit`)
     }
@@ -2557,7 +2575,7 @@ export async function eventQueueRun(
     reason?: string,
     freshInRound = false,
   ): Promise<QueueRunOutcome | undefined> => {
-    const current = await readChange(branch, "publishStatus")
+    const current = await readHeldChange(branch, "publishStatus")
     if (current.tip !== marker) {
       log.write({
         kind: "discarded",
