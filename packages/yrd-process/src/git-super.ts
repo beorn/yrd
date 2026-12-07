@@ -82,6 +82,16 @@ export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest,
   return headTree || fullTree ? { maxStdoutBytes: 128 * 1024 * 1024 } : {}
 }
 
+/**
+ * #41781 (@dev/fixer a998c1e8): git-super derives a child's timeout from a shared deadline on a performance.now clock,
+ * so it is often a fraction, and git-super's own runner rounds it up. Yrd's Process takes whole positive milliseconds
+ * only, so this door rounds up the same way for every caller. Rounding up never turns a live budget into 0; a spent
+ * one (0 or less) passes through unchanged, so Process still refuses it by name.
+ */
+function wholeTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  return timeoutMs === undefined || timeoutMs <= 0 ? timeoutMs : Math.ceil(timeoutMs)
+}
+
 /** Yrd's only adapter from its supervised process port to git-super's Git port. */
 export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProcessDefaults = {}): GitProcess {
   return {
@@ -97,7 +107,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...((request.signal ?? defaults.signal) === undefined ? {} : { signal: request.signal ?? defaults.signal }),
         ...((request.timeoutMs ?? defaults.timeoutMs) === undefined
           ? {}
-          : { timeoutMs: request.timeoutMs ?? defaults.timeoutMs }),
+          : { timeoutMs: wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs) }),
       })
       const truncation = truncationFailure(argv, result.outputTruncation ?? [])
       const settlement =
@@ -139,7 +149,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...(request.onQueueHighWater === undefined ? {} : { onQueueHighWater: request.onQueueHighWater }),
         onCap: () => stop.abort(),
       })
-      const timeoutMs = request.timeoutMs ?? defaults.timeoutMs
+      const timeoutMs = wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs)
       void process
         .run({
           argv,

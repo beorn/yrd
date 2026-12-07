@@ -110,6 +110,35 @@ describe("adaptProcessGit", () => {
   })
 
   test.each(["run", "stream"] as const)(
+    "%s hands Process a whole-ms timeout when git-super's deadline leaves a fraction (#41781)",
+    async (mode) => {
+      const timeouts: (number | undefined)[] = []
+      const git = adaptProcessGit({
+        async run(request) {
+          timeouts.push(request.timeoutMs)
+          // Process's own check, as yrd-process/src/index.ts enforces it.
+          if (request.timeoutMs !== undefined && (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 1)) {
+            throw new RangeError("yrd: Process timeoutMs must be a positive integer")
+          }
+          return { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false }
+        },
+      })
+      const request = { repo: "/repo", args: ["for-each-ref"], timeoutMs: 1234.56 }
+      if (mode === "run") {
+        await expect(git.run(request)).resolves.toMatchObject({ code: 0 })
+      } else {
+        if (git.stream === undefined) throw new Error("adaptProcessGit must provide streamed Git reads")
+        const stream = git.stream(request)
+        for await (const _line of stream.lines) {
+          /* drain before settlement */
+        }
+        expect(await stream.outcome).toMatchObject({ code: 0 })
+      }
+      expect(timeouts).toEqual([1235])
+    },
+  )
+
+  test.each(["run", "stream"] as const)(
     "%s preserves the selected executable and transport policy while scrubbing repository routing",
     async (mode) => {
       const asyncRequests: unknown[] = []
