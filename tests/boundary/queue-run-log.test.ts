@@ -315,11 +315,14 @@ describe("the queue run's log", { timeout: 120_000 }, () => {
     expect(merged.ref, run.report).toEqual(expect.any(String))
     expect(merged.marker, run.report).toEqual(expect.any(String))
 
-    // message — one, to the submitter, saying the change merged.
-    const message = theOne(records, "message")
-    expect(message.to, run.report).toEqual(expect.any(String))
-    expect(message.about, run.report).toBe(branch)
-    expect(message.says, run.report).toBe("merged")
+    // message — the round no longer sends it (hh 41244): it journals the merged notice and says so with one
+    // notice-queued row naming the entry it is for, and the detached drain delivers it and writes its own log
+    // (tests/boundary/drain-spawn.test.ts proves the delivery). The round still names whom the notice is for.
+    expect(ofKind(records, "message"), run.report).toEqual([])
+    const queued = theOne(records, "notice-queued")
+    expect(queued.to, run.report).toEqual(expect.any(String))
+    expect(queued.branch, run.report).toBe(branch)
+    expect(queued.head, run.report).toBe(headSha)
   })
 
   /**
@@ -545,10 +548,11 @@ describe("the queue run's log", { timeout: 120_000 }, () => {
       // the queue from. "I found nothing" and "I never looked" must not be the
       // same bytes. The queue record between them names the queue and marks
       // the Git preamble complete (24470). The read's own timing rows (`step`,
-      // 25303) and the closing count of remote calls (`remote-calls`, 25282)
+      // 25303), each remote call's own timing row (`remote`, 41283) and the closing count of remote calls
+      // (`remote-calls`, 25282)
       // are accounting around that account, like the Git rows; the omission
       // summary (25541) is an honest zero of its own.
-      const accounting = new Set(["git", "step", "remote-calls"])
+      const accounting = new Set(["git", "step", "remote", "remote-calls"])
       expect(
         records.filter((record) => !accounting.has(String(record.kind))),
         run.report,
