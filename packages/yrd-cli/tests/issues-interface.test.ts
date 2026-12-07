@@ -227,6 +227,43 @@ describe("yrd issues", () => {
   })
 
   /**
+   * @failure hh #37333: the write ran under the project's declared event-timeout-ms, but recovery proved an absence
+   * over Yrd's shorter default, while km could still answer, and recorded a landed write as missing.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("proves an absence only over the declared event-timeout-ms, the bound the write ran under (hh #37333)", async () => {
+    const key = `yrd-merged-${"f".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({
+      "issues.yml": declare({ receipt: windowed(calls, "absent"), "event-timeout-ms": 780_000 }),
+    })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const since = new Date("2026-12-04T16:05:04.000Z")
+    const launch = (input: { opId: string }) => {
+      launches.push(input.opId)
+      return { launched: true as const, log: "fixture", exited: Promise.resolve(0) }
+    }
+    // Past Yrd's default window, still inside the declared one: held, nothing asked.
+    const early = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => since.getTime() + ISSUE_EVENT_WRITE_TIMEOUT_MS + 1,
+    })
+    expect(early).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining("attempt window ends at 2026-12-04T16:18:04.000Z"),
+    })
+    expect(existsSync(calls)).toBe(false)
+    const due = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => since.getTime() + 780_000,
+    })
+    expect(due).toEqual({ status: "fulfilled" })
+    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:18:04.000Z\n`)
+    expect(launches).toEqual([key])
+  })
+
+  /**
    * @failure A provider that cannot yet prove its bounds is read as absent (a second write) or as a failure (an alarm for a state that cures itself).
    * @level l2
    * @consumer Yrd startup issue-event recovery
@@ -1285,6 +1322,71 @@ describe("yrd issues", () => {
     const ran = await yrd(root, "issues", "comment", "--id", "ev 1", "k", "--", "-rf $HOME; echo hi")
     expect(ran.exitCode, ran.stderr).toBe(0)
     expect(envelopeOf(ran).result).toEqual({ argv: ["k", "--text", "-rf $HOME; echo hi", "ev 1"] })
+  })
+
+  /**
+   * @failure hh #37333: Yrd killed its km event write at a fixed 60 s, under km's own deadline, so writes that landed
+   * were recorded "outcome unknown"; the kill must use the project's declared bound and say where it came from.
+   * @level l2
+   * @consumer Yrd's detached issue-event child
+   */
+  it("bounds an event write by the declared event-timeout-ms, says where the bound came from, and lets a caller's bound win (hh #37333)", async () => {
+    const event = provider("sleep", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    const root = project({ "issues.yml": declare({ event, "event-timeout-ms": 1000 }) })
+    const args = ["raw", "merged", "repo@head", "text"]
+    const lines: string[] = []
+    const stderr = (text: string) => void lines.push(text)
+    const declared = await runIssuesVerb({
+      verb: "event",
+      args,
+      id: "ev-declared",
+      cwd: root,
+      defaultEventTimeoutMs: 60_000,
+      stderr,
+    })
+    expect(declared).toMatchObject({ ok: false, code: "yrd-issues-provider-timed-out" })
+    expect(declared.ok ? "" : declared.message).toMatch(/killed after 1000 ms/u)
+    expect(lines.join("")).toMatch(/yrd issues: event bound 1000 ms \(declared event-timeout-ms in .+:issues\.yml\)/u)
+    lines.length = 0
+    const named = await runIssuesVerb({ verb: "event", args, id: "ev-named", cwd: root, timeoutMs: 300, stderr })
+    expect(named.ok ? "" : named.message).toMatch(/killed after 300 ms/u)
+    expect(lines.join("")).toContain("yrd issues: event bound 300 ms (the caller's --timeout-ms)")
+  })
+
+  it("bounds an event write by the caller's default when the declaration names none, and says so (hh #37333)", async () => {
+    const event = provider("sleep", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    const root = project({ "issues.yml": declare({ event }) })
+    const lines: string[] = []
+    const outcome = await runIssuesVerb({
+      verb: "event",
+      args: ["raw", "merged", "repo@head", "text"],
+      id: "ev-default",
+      cwd: root,
+      defaultEventTimeoutMs: 300,
+      stderr: (text) => void lines.push(text),
+    })
+    expect(outcome.ok ? "" : outcome.message).toMatch(/killed after 300 ms/u)
+    expect(lines.join("")).toMatch(
+      /yrd issues: event bound 300 ms \(Yrd's default; .+:issues\.yml declares no event-timeout-ms\)/u,
+    )
+  })
+
+  it("refuses an event-timeout-ms that is not a whole number of milliseconds of at least 1000, naming the file (hh #37333)", async () => {
+    const event = provider("json", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    for (const bad of ['"780000"', "0", "999", "1.5", "-5"]) {
+      const root = project({ "issues.yml": `event: ${JSON.stringify(event)}\nevent-timeout-ms: ${bad}\n` })
+      const outcome = await runIssuesVerb({
+        verb: "event",
+        args: ["raw", "merged", "repo@head", "text"],
+        id: "ev",
+        cwd: root,
+        stderr: () => {},
+      })
+      expect(outcome, bad).toMatchObject({ ok: false, code: "yrd-issues-declaration-invalid" })
+      expect(outcome.ok ? "" : outcome.message).toMatch(
+        /issues\.yml: event-timeout-ms must be a whole number of milliseconds, at least 1000/u,
+      )
+    }
   })
 
   it("kills a provider past the in-process timeout and names it (rule: bounded in-process call)", async () => {

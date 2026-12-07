@@ -2548,6 +2548,8 @@ function buildProgram(
         ...(options.submitter === undefined ? {} : { eventSubmitter: options.submitter }),
         ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        // hh #37333 (@cto 49d75c53): the project's declared event-timeout-ms wins over this default.
+        ...(verb === "event" ? { defaultEventTimeoutMs: ISSUE_EVENT_WRITE_TIMEOUT_MS } : {}),
       })
       if (outcome.ok && "served" in outcome) {
         // 38182: a long-lived reader wrote straight to this process's stdio; its exit is yrd's exit. yrd's own codes
@@ -2574,8 +2576,10 @@ function buildProgram(
           // @cto e72bc1a0 REVISE 2: a timeout is not a refusal. The write may have landed, so the record says so and
           // keeps the replay key: a later read settles it rather than a second, contradicting event.
           const timedOut = outcome.code === ISSUES_CODES.providerTimedOut
+          // The bound the runner used (caller, declared or default) is the one its kill message names.
+          const killedAfterMs = Number(/killed after (\d+) ms/u.exec(outcome.message)?.[1] ?? Number.NaN)
           const fallbackText = timedOut
-            ? `outcome unknown: timed out after ${Math.round((options.timeoutMs ?? ISSUE_EVENT_WRITE_TIMEOUT_MS) / 1000)} s; replay key ${options.id ?? "unkeyed"}`
+            ? `outcome unknown: timed out after ${Number.isNaN(killedAfterMs) ? "its bound" : `${Math.round(killedAfterMs / 1000)} s`}; replay key ${options.id ?? "unkeyed"}`
             : (options.onFailureText ?? (args[3] as string))
           const fallback = await runIssuesVerb({
             serve: true,

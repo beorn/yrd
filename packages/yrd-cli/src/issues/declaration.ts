@@ -1,6 +1,6 @@
 /**
  * The issues declaration: `issues.yml` at a project's root, whose top-level keys ARE the verbs and whose values
- * are argv lists. Create can additionally declare its optional flag pairs (#40255). This module only reads the text
+ * are argv lists, beside one setting, `event-timeout-ms` (hh #37333). Create can additionally declare its optional flag pairs (#40255). This module only reads the text
  * into a validated table; it never runs anything and never decides from issue state.
  *
  * The verb vocabulary and the argv rules are not owned here: they live in `@yrd/issues`, which Hightea's cloud
@@ -60,8 +60,15 @@ export function isCreateField(field: string): field is CreateField {
   return Object.hasOwn(CREATE_FIELDS, field)
 }
 
+/** hh #37333 (@cto 49d75c53): the one declared setting beside the verbs: how long the provider may take to answer an event write. */
+export const EVENT_TIMEOUT_KEY = "event-timeout-ms"
+
 export type IssuesDeclaration = Readonly<
-  Partial<Record<IssuesVerb, readonly string[]>> & { createOptional?: readonly CreateField[] }
+  Partial<Record<IssuesVerb, readonly string[]>> & {
+    createOptional?: readonly CreateField[]
+    /** The declared `event-timeout-ms`: the bound Yrd gives an event write and the window its receipt proves over. */
+    eventTimeoutMs?: number
+  }
 >
 
 function isMapping(value: unknown): value is Record<string, unknown> {
@@ -90,8 +97,20 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
   if (!isMapping(raw)) {
     throw refuse("the top level must be a mapping whose keys are verbs")
   }
-  const declaration: Partial<Record<IssuesVerb, readonly string[]>> & { createOptional?: CreateField[] } = {}
+  const declaration: Partial<Record<IssuesVerb, readonly string[]>> & {
+    createOptional?: CreateField[]
+    eventTimeoutMs?: number
+  } = {}
   for (const [key, value] of Object.entries(raw)) {
+    if (key === EVENT_TIMEOUT_KEY) {
+      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1000) {
+        throw refuse(
+          `${EVENT_TIMEOUT_KEY} must be a whole number of milliseconds, at least 1000; got ${JSON.stringify(value)}`,
+        )
+      }
+      declaration.eventTimeoutMs = value
+      continue
+    }
     if (!isIssuesVerb(key)) {
       throw refuse(`key ${JSON.stringify(key)} is not a verb; the verbs are ${ISSUES_VERB_NAMES.join(", ")}`)
     }

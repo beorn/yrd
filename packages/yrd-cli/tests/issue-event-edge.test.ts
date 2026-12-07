@@ -38,14 +38,11 @@ describe("the issue-event edge's keys", () => {
 })
 
 describe("the issue-event edge's launch", () => {
-  it("#37333 (@cto 05ae413d A): gives its km write longer than km takes to answer, so the record is km's outcome, never a kill", () => {
-    // km's own bounds, restated because Yrd imports nothing from km: a write's deadline (km-cli daemon-protocol.ts
-    // CLI_COMMAND_WRITE_DEADLINE_MS) and the longest read-back after it (state-mutation-route.ts HELD_REPLY_READBACK_WAIT_MS).
-    const kmWriteDeadlineMs = 105_000
-    const kmLongestReadBackMs = 60_000
-    expect(ISSUE_EVENT_WRITE_TIMEOUT_MS).toBeGreaterThan(kmWriteDeadlineMs + kmLongestReadBackMs)
-    // A receipt read keeps its own bound, inside one recovery pass, so a pass is never held by one slow read.
+  it("#37333: a receipt read keeps its own bound inside one recovery pass, apart from the event write's bound", () => {
+    // The write's bound is the project's declared event-timeout-ms (hh pins it above km's worst answer time in a
+    // dev-repo test); a receipt read never waits that long, so a pass is never held by one slow read.
     expect(ISSUE_EVENT_EDGE_TIMEOUT_MS).toBeLessThanOrEqual(ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS)
+    expect(ISSUE_EVENT_EDGE_TIMEOUT_MS).toBeLessThan(ISSUE_EVENT_WRITE_TIMEOUT_MS)
   })
 
   // hh #39506: under ahpd's process-compose the queue inherits the supervising unit's git identity
@@ -172,8 +169,6 @@ describe("the issue-event edge's launch", () => {
       "yrd-submitted-abc",
       "--project-root",
       "/hh/dev",
-      "--timeout-ms",
-      String(ISSUE_EVENT_WRITE_TIMEOUT_MS),
       "--submitter",
       JSON.stringify(submitter),
     ])
