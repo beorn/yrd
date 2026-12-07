@@ -38,6 +38,7 @@ import { readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
 import { writeFixesMainMark } from "../src/fixes-main-mark.ts"
+import type { IdleRound } from "../src/run.ts"
 import {
   changeName,
   checkLogPath,
@@ -8063,5 +8064,190 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
     const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
     expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
     expect(roundOpened(rows)).toBe(true)
+  })
+
+  // #41727 row 4 (@cto 8da0b29e): live, 17 of 66 empty rounds were the round right after a merge, which ran in full
+  // only to confirm nothing was waiting. A round that merged hands on a reading from a listing made after it.
+  it("after a merge with nothing waiting, the next poll lists and stops", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-after-work", "one.txt")
+    const now = Date.now()
+    const options = { ...(await w.options({ exit: 0 })), notify: undefined, now: () => now }
+    const working = await queueRun(options)
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-after-work"] })
+    expect(subjectRow(rowsOf(working), "idle-kept-after-work")).toBeDefined()
+    expect(working.idle, "a round that merged with nothing waiting hands on its reading").toMatchObject({
+      run: working.run,
+      line: { waiting: 0 },
+    })
+    // The service reads the target afresh for every round; the merge moved it.
+    const after = { ...(await w.options({ exit: 0 })), notify: undefined }
+    const next = await queueRun({ ...after, idle: working.idle!, now: () => now + 60_000 })
+    const rows = rowsOf(next)
+    expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: working.run })
+    expect(roundOpened(rows)).toBe(false)
+  })
+
+  it("a submit landing mid-round is taken by the next poll, never skipped", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-first", "one.txt")
+    const now = Date.now()
+    // The check holds until the second submit has landed: it is always mid-round.
+    const hold = `${w.startedLog}.release`
+    const options = { ...(await w.options({ exit: 0, hold })), notify: undefined, now: () => now }
+    const running = queueRun(options)
+    await checkRunning(w)
+    await submitCommit(w, "task/41727-mid-round", "two.txt")
+    writeFileSync(hold, "")
+    const working = await running
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-first"] })
+    expect(working.idle, "a change the round never saw keeps the reading back").toBeUndefined()
+    expect(subjectRow(rowsOf(working), "idle-not-kept")).toMatchObject({
+      reason: expect.stringContaining("task/41727-mid-round"),
+    })
+    const next = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => now + 60_000 })
+    expect(next).toMatchObject({ exitCode: 0, merged: ["task/41727-mid-round"] })
+  })
+
+  // #41727 (c) (@cto 8da0b29e): 10 live rounds ran because "the opening listing moved" and took nothing. The row names
+  // what moved, so the ref that moves without changing what can be taken shows itself.
+  it("a round that runs because the listing moved names what moved", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    await submitCommit(w, "task/41727-moved", "one.txt")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "the opening listing moved since the last empty round",
+      moved: expect.arrayContaining([expect.stringMatching(/\/changes\/task\/41727-moved added$/u)]),
+    })
+  })
+
+  // #41727 (c) (@cto c87c2223): live, all 10 rounds that ran because "the opening listing moved" were moved only by the
+  // notify drain's own `notified` receipts on a merged change's chain. A submit moves that same ref, so the round walks
+  // the chain from the idle reading's tip and stops only when every event above it is a receipt.
+  describe("a change ref moved between polls", () => {
+    /** A round merges the branch with nothing else waiting, and hands on its after-work reading. */
+    async function mergedThenIdle(w: World, branch: string, now: number) {
+      await submitCommit(w, branch, "one.txt")
+      const working = await queueRun({ ...(await w.options({ exit: 0 })), now: () => now })
+      expect(working).toMatchObject({ exitCode: 0, merged: [branch] })
+      expect(working.idle, "the merge round hands on its reading").toBeDefined()
+      return working.idle!
+    }
+    /** The detached drain delivers the merge's notice and writes its receipt on the merged change's chain. */
+    async function drainReceipt(w: World): Promise<void> {
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      const row = readPendingNotifies(w.workdir)[0]
+      if (row === undefined) throw new Error("the merge round queued no notice row")
+      const drained = await drainPendingNotifies(
+        {
+          git: w.git,
+          repo: w.work,
+          targetSha: row.targetSha,
+          tempRoot: join(w.workdir, "tmp"),
+          workdir: w.workdir,
+          notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+        },
+        { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+      )
+      expect(drained).toMatchObject({ delivered: 1, unrecorded: 0 })
+    }
+    async function resubmit(w: World, branch: string): Promise<void> {
+      await w.git(["checkout", "--quiet", branch])
+      writeFileSync(join(w.work, "two.txt"), "two\n")
+      await w.git(["add", "two.txt"])
+      await w.git(["commit", "--quiet", "-m", "two"])
+      await w.git(["checkout", "--quiet", "main"])
+      await submit(w.git, "origin", {
+        branch,
+        submitter: "@dev/5",
+        target: { branch: "main", remote: "origin" },
+        issue: "@i/10-yrd/41727",
+      })
+    }
+    const nextPoll = async (w: World, idle: IdleRound, now: number) =>
+      rowsOf(await queueRun({ ...(await w.options({ exit: 0 })), idle, now: () => now + 60_000 }))
+
+    it("a receipt alone: the next poll lists, walks the chain and stops", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-receipt", now)
+      await drainReceipt(w)
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-skipped")).toMatchObject({
+        receiptsOnly: [changesRef("main", "task/41727-receipt")],
+      })
+      expect(roundOpened(rows)).toBe(false)
+    })
+
+    it("a resubmit: the next poll runs the round and says which event moved the ref", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-resubmit", now)
+      await resubmit(w, "task/41727-resubmit")
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        reason: "the opening listing moved since the last empty round",
+        movedBy: expect.stringMatching(/task\/41727-resubmit: a (?!notified)\S+ event moved it$/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
+
+    it("a receipt and then a resubmit: the next poll runs the round", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-both", now)
+      await drainReceipt(w)
+      await resubmit(w, "task/41727-both")
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        movedBy: expect.stringMatching(/task\/41727-both: a (?!notified)\S+ event moved it$/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
+
+    // @dev/21 PASS f8184f0d: the walk's bound is the one place a wrong limit would skip a round silently.
+    it("twenty receipts are walked and skipped; a twenty-first runs the round", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const branch = "task/41727-many-receipts"
+      const idle = await mergedThenIdle(w, branch, now)
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      const status = await readStatus(store, "main", branch)
+      if (status.tip === undefined) throw new Error(`${branch}: the merged chain has no tip`)
+      const ending = (await readChangeEvents(store, "main", branch, status.tip)).findLast((e) => e.type === "merged")
+      if (ending === undefined) throw new Error(`${branch}: no merged event to receipt`)
+      let tip = status.tip
+      const receipt = async (n: number): Promise<void> => {
+        tip = await appendChangeEvent(store, "main", branch, tip, {
+          type: "notified",
+          at: new Date(),
+          notice: {
+            for: ending.id,
+            to: `recorder-${String(n)}`,
+            key: `${ending.id}:recorder-${String(n)}`,
+            result: "delivered",
+          },
+        })
+      }
+      for (let n = 0; n < 20; n++) await receipt(n)
+      expect(subjectRow(await nextPoll(w, idle, now), "round-skipped")).toMatchObject({
+        receiptsOnly: [changesRef("main", branch)],
+      })
+      await receipt(20)
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        movedBy: expect.stringMatching(/is not within 20 events below/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
   })
 })

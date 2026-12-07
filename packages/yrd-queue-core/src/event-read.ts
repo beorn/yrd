@@ -177,6 +177,14 @@ export async function readEventChain(chain: Chain, acquiredTip?: Oid, maxEvents?
   return events
 }
 
+/**
+ * #41727 (@cto c87c2223): the events above `from`, newest first, at most `limit`: the bounded window an idle round's
+ * receipt walk reads, never the whole chain. The caller checks the window reaches `from`.
+ */
+export async function readEventsAbove(chain: Chain, from: Oid, limit: number): Promise<Event[]> {
+  return chain.events({ from, limit, order: "newest-first" })
+}
+
 /** Decode one already-retained immutable parent without walking its branch chain. */
 export async function readRetainedEvent(chain: Chain, id: Oid): Promise<Event> {
   const [event] = await chain.events({ at: id, limit: 1 })
