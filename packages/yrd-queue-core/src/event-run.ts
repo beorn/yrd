@@ -2583,7 +2583,7 @@ export async function eventQueueRun(
       head,
       approvedHead: review.approvedHead,
       verdictId: review.receipt,
-      reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
+      reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
     })
   }
   const publish = async (

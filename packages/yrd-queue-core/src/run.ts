@@ -65,7 +65,20 @@ export type QueueRunOptions = Readonly<{
     proveEquivalent: (
       name: string,
     ) => Promise<{ kind: "equivalent"; head: string } | { kind: "refuse"; reason: string }>,
-  ) => Promise<{ kind: "go"; journalPath: string; approvedHead: string } | { kind: "refuse"; reason: string }>
+    /**
+     * What `proveEquivalent` closes over, as plain values (#41679, @cto 76f9dcca): a host that judges in a child
+     * process from the current revision proves equivalence there itself, read-only, with `proveCommitEquivalence`.
+     */
+    equivalence: Readonly<{ gitDir: string; submitted: string; base: string; candidate: string }>,
+  ) => Promise<
+    | {
+        kind: "go"
+        journalPath: string
+        approvedHead: string
+        /** The revision the reader ran from (#41679). */ readerRevision?: string
+      }
+    | { kind: "refuse"; reason: string }
+  >
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
   setup?: string
   /** The target's `derive:`: run once in each composed merge before it is verified (derive.ts). */

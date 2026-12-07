@@ -9,7 +9,7 @@ type ReviewInput = Readonly<{
 }>
 
 type PublicationReview =
-  | { kind: "go"; receipt: string; journalPath: string; approvedHead: string }
+  | { kind: "go"; receipt: string; journalPath: string; approvedHead: string; readerRevision?: string }
   | { kind: "refuse"; reason: string }
 
 type ProveEquivalent = Parameters<NonNullable<QueueRunOptions["readPublicationVerdict"]>>[2]
@@ -342,10 +342,12 @@ export async function reviewPublication(
     if (options.readPublicationVerdict === undefined) {
       return { kind: "refuse", reason: `${match}: the local Tribe verdict reader is unavailable` }
     }
+    const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
     const verdict = await options.readPublicationVerdict(
       change.receipt,
       change.head,
       proveCommitEquivalence(git, change.head, change.targetParent, change.candidate),
+      { gitDir, submitted: change.head, base: change.targetParent, candidate: change.candidate },
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     if (verdict.approvedHead !== change.head) {

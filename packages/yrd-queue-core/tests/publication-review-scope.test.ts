@@ -25,6 +25,7 @@ function scopeGit(composed: readonly string[], own: readonly string[] = composed
   let diffs = 0
   return async (args) => {
     if (args[0] === "merge-base") return `${BASE}\n`
+    if (args.join(" ") === "rev-parse --absolute-git-dir") return "/repo/.git\n"
     if (args.includes("super")) {
       const paths = diffs++ === 0 ? composed : own
       return JSON.stringify({ paths, notCompared: [], consultedRepositories: [{ path: "." }] })
@@ -181,18 +182,22 @@ describe("reviewPublication", () => {
 
   it("passes a protected path to the verdict reader and keeps its go", async () => {
     const asked: string[] = []
+    const handed: unknown[] = []
     const verdict = await reviewPublication(
       scopeGit([".yrd.yml"]),
       {
         publicationReviewPaths: ["**/.yrd.yml"],
-        readPublicationVerdict: async (receipt, head) => {
+        readPublicationVerdict: async (receipt, head, _prove, equivalence) => {
           asked.push(`${receipt}@${head}`)
+          handed.push(equivalence)
           return go()
         },
       },
       change(VERDICT),
     )
     expect(asked).toEqual([`${VERDICT}@${CANDIDATE}`])
+    // #41679: the prover's inputs as plain values, so a host judging in a child process proves there itself.
+    expect(handed).toEqual([{ gitDir: "/repo/.git", submitted: CANDIDATE, base: TARGET, candidate: CANDIDATE }])
     expect(verdict).toMatchObject({ kind: "go", receipt: VERDICT })
   })
 

@@ -372,7 +372,12 @@ export type {
   FixesMainMarkOutcome,
   FixesMainMarkSettled,
 } from "./fixes-main-mark.ts"
-export { missingVerdictReason, submittedPublicationPath, verdictGatedPaths } from "./publication-review.ts"
+export {
+  missingVerdictReason,
+  proveCommitEquivalence,
+  submittedPublicationPath,
+  verdictGatedPaths,
+} from "./publication-review.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"
 export type { PauseCause, PauseRecord, PauseKind, StopFact } from "./pause.ts"
 export {
