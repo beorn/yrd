@@ -22,6 +22,33 @@ A red batch runs its members through the serial path. A later change is recompos
 - A stuck caused by the remote (a setup that could not fetch, a submodule remote that did not answer) is retried once inside the round before it is recorded. Its record then carries `Retried: 1`.
 - A merge commit carries `Change: <branch>@<sha>`, `Merged-By: yrd queue main [<run id>]` and, when the change recorded one, `Submitter: <seat>`; it is authored and committed as `yrd` (never the host unit the queue process runs under).
 
+## Setup once, not every pass
+
+Status: built (yrd `3217af855`, hardened by `42b91709d` and `8ec76c0cc`, 2026-12-06).
+
+- A pooled check tree keeps its `node_modules`. The install runs only when the change's own install inputs moved (`bun.lock` or a `package.json`), read from the same "installs changed" diff the submit phase uses.
+- A target that declares `dev-env: nix` gets one Nix dev environment for its setup and every check, instead of one `nix develop` per line. `nix print-dev-env` is cached under a key of `flake.lock` plus every tracked `*.nix` file, written whole or not at all, and rooted against Nix garbage collection. The cache is `$HOME/.cache/yrd/dev-env`; an entry unused for 7 days is removed.
+- A failed evaluation is never cached and never falls back to the bare PATH: the line exits non-zero with Nix's own error in its log.
+- Known limit: a devShell that reads other files from the tree would go stale on a change to them.
+
+## A fix for a broken main goes first
+
+Status: the mark and its place in a round's order are built (yrd `a42ae1491`, hardened by `fb16bb622` and `59a03a27f`, 2026-12-06). Its place at the head of a predicted main is target, phase 1, not yet built.
+
+- `yrd queue mark <branch> --head <sha> --fixes-main "<the red or outage it cures>"` marks one change. The next round takes it first among the waiting changes; a round already running finishes first.
+- Only a seat the target's `.yrd.yml` lists under `fixes-main-markers` may mark. With no list, nobody can. The seat is self-declared, so the journal line naming it is the audit record, not an access control.
+- At most one mark stands at a time. A second is refused, naming the first. The mark is bound to the exact head: a new head clears it. It expires after 2 hours.
+- It is not a priority lane. It is only for a main that is broken: a red, a Worker that will not boot, a failed deploy.
+- `yrd queue mark` with no branch shows the standing mark; `--clear` withdraws it.
+
+## Deferral causes come down to the real ones
+
+Status: target, phase 2, not yet built. Two parts of it already hold (below).
+
+- Today a change that touches a publication-review path, or carries a CTO verdict, takes a round to itself, and the changes behind it wait for the next round. The target is that it still lands alone but no longer stops the changes behind it from being checked.
+- Every other deferral is to be either a red or a case a measurement shows is still needed. A reason that never fires is deleted.
+- Already built (queue phase 0): a head that cannot be prepared leaves the round and the changes behind it go on; a batch whose last member fails to compose checks the members already built as one tip, never one by one.
+
 ## A stopped line
 
 A stopped queue does no automatic checking or merging, and `yrd queue up` stays up. A stop always has a cause, and no timer ever lifts one.
