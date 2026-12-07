@@ -1880,13 +1880,46 @@ export async function* closingReferencesOf(
  * body shorthand on purpose (27041).
  */
 export async function refuseBodyClosingLines(git: Git, revisions: readonly string[], branch: string): Promise<void> {
+  let first: AuditIssueReference | undefined
+  const moved: string[] = []
   for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
     if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
-    throw new Error(
-      `${reference.trailer}: ${reference.value} at ${reference.commit} is in the body, not the last paragraph of ` +
-        `${branch}; move it under Co-Authored-By with no blank line between, then resubmit`,
-    )
+    first ??= reference
+    if (reference.commit !== first.commit) continue
+    const line = `${reference.trailer}: ${reference.value}`
+    if (!moved.includes(line)) moved.push(line)
   }
+  if (first === undefined) return
+  // hh 41863 (@cto 942e217e): the refusal carries the paragraph it expects, built from the commit's own lines, so the
+  // author pastes it rather than rebuilding it by hand.
+  const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
+  throw new Error(
+    `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
+      `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
+      `Delete the body line, then make this the commit's last paragraph (git commit --amend):\n\n` +
+      correctedTrailerParagraph(message, moved),
+  )
+}
+
+const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
+
+/**
+ * The final paragraph a commit needs once its body closing lines move into Git's trailer block (hh 41863): its own
+ * last paragraph with each moved line directly under its last Co-Authored-By, or, where that paragraph is prose rather
+ * than trailers, the moved lines as a paragraph of their own.
+ */
+export function correctedTrailerParagraph(message: string, moved: readonly string[]): string {
+  const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
+  const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
+  const isTrailerBlock =
+    last.length > 0 &&
+    last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
+    TRAILER_LINE.test(last[0]!)
+  if (!isTrailerBlock) return moved.join("\n")
+  const kept = last.filter((line) => !moved.includes(line.trim()))
+  const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
+  const at = coauthor === -1 ? kept.length : coauthor + 1
+  return [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")
 }
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const

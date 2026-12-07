@@ -2142,6 +2142,66 @@ describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", 
     })
   }
 
+  /**
+   * @failure Four hightea heads on 2026-12-07 (#41695, #41810, #41848, a room-lifecycle cure) were refused for where
+   *          the closing trailer sat, and each author rebuilt the final paragraph by hand: an amend and a re-GO apiece
+   *          (hh 41863, @cto 942e217e). The refusal now prints that paragraph, built from the commit's own lines.
+   * @level l2 @consumer yrd submit admission refusal text, pasted by the author into git commit --amend.
+   */
+  it("prints the corrected final paragraph, Closes directly under Co-Authored-By, and that paragraph submits", async () => {
+    const w = await world()
+    const branch = "task/paste-ready-trailers"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "paste-ready.txt"), "paste ready\n")
+    await w.git(["add", "paste-ready.txt"])
+    const subject = "feat: the change hightea #41848 describes"
+    const body = "The page shows the refusal."
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      `${subject}\n\n${body}\n\nCloses: #41848\n\nSigned-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>`,
+    ])
+    await w.git(["checkout", "--quiet", "main"])
+    const refused = await submit(w.git, "origin", {
+      branch,
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+    }).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+    const block = "Signed-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41848"
+    expect(refused?.message).toContain(`\n\n${block}`)
+    expect(refused?.message.endsWith(block), refused?.message).toBe(true)
+    // Paste-ready: the printed paragraph, as the commit's last, with the body line gone, submits clean.
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["commit", "--quiet", "--amend", "-m", `${subject}\n\n${body}\n\n${block}`])
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(
+      submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } }),
+    ).resolves.toBeDefined()
+  })
+
+  it("prints the closing lines as a paragraph of their own when the commit has no trailer block", async () => {
+    const w = await world()
+    const branch = "task/no-trailer-block"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "no-block.txt"), "no block\n")
+    await w.git(["add", "no-block.txt"])
+    await w.git(["commit", "--quiet", "-m", "fix: one\n\nCloses: #41810\n\nThe last paragraph is prose."])
+    await w.git(["checkout", "--quiet", "main"])
+    const refused = await submit(w.git, "origin", {
+      branch,
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+    }).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+    expect(refused?.message.endsWith("\n\nCloses: #41810"), refused?.message).toBe(true)
+  })
+
   it("accepts the same line once it is in the last paragraph", async () => {
     const w = await world()
     const branch = "task/trailer-block"
