@@ -61,6 +61,7 @@ import {
   runCheck,
   runDiedInPreamble,
   selectionFor,
+  stageWithdrawIntent,
   submit,
   trailer,
   trailers,
@@ -8015,6 +8016,50 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
     const now = Date.now()
     const { options, idle } = await settledIdle(w, now)
     fileWithdrawIntent(w, "task/41727-withdrawn", undefined, "a seat withdraws a change the queue never saw")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
+    expect(roundOpened(rows)).toBe(true)
+  })
+
+  // #41755 (@cto 2eb5d9b2, @dev/21 78b24b5e): the reminder arm above never reaches an expiry, because a reminded
+  // override is still active. Past its until, reminderDue is false and only the expired operand owes the round.
+  it("an override whose window passes runs the round in full, and the clock writes its expiry", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const now = Date.now()
+    await writeQueueOverride(
+      store,
+      "main",
+      {
+        kind: "off",
+        check: "verify",
+        until: new Date(now + 3_600_000),
+        reason: "window",
+        actor: { by: "@chief", verified: true },
+      },
+      ["verify"],
+      new Date(now),
+    )
+    const { options, idle } = await settledIdle(w, now)
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 2 * 3_600_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "an override is due to expire or be reminded",
+    })
+    expect(roundOpened(rows)).toBe(true)
+    expect((await readEventOps(store, w.git, "main", await remoteTarget(w))).overrides.entries).toMatchObject([
+      { check: "verify", state: "expired" },
+    ])
+  })
+
+  // #41755: a round that died after staging an intent leaves it only under .processing; the filed list is empty.
+  it("a withdraw intent left staged by a dead round runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    fileWithdrawIntent(w, "task/41755-staged", undefined, "a round died after staging it")
+    stageWithdrawIntent(withdrawIntentFile(w.workdir, "main", "task/41755-staged"))
     const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
     expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
     expect(roundOpened(rows)).toBe(true)
