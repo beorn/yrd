@@ -1998,7 +1998,15 @@ describe("yrd queue up, the service", () => {
         ),
         run.stderr(),
       ).toBe(0)
-      const rows = allCleanupRows(workdir).filter((row) => typeof row.request === "object")
+      const requestRows = allCleanupRows(workdir).filter((row) => typeof row.request === "object")
+      // #41802 (@cto a842a026): once the round is told to stop, no close starts; the request it then meets is
+      // left standing by name as deferred, never attempted and never dropped.
+      const stopping = requestRows.filter((row) => row.result === "deferred")
+      expect(
+        stopping.every((row) => String(row.why).startsWith("stopping: ")),
+        JSON.stringify(stopping),
+      ).toBe(true)
+      const rows = requestRows.filter((row) => row.result !== "deferred")
       // #37455-A (@cto 66909a0f): the bound keeps the request standing instead of retiring it, so the
       // environment is removed on the first round whose census certifies coverage — never forgotten
       // while the pid that blocked it is unreadable.
