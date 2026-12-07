@@ -221,7 +221,7 @@ describe("the after-round conflict check runs safely beside the service (@dev/5 
       workdir,
       tempRoot: workdir,
       notify: [{ name: "recorder", on: ["conflict"], run: "true" }],
-    } as unknown as OutsideRound
+    } satisfies OutsideRound
     const journal = {
       write: (): never => {
         throw new Error("the journal is full")
