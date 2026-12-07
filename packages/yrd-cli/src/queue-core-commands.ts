@@ -79,7 +79,7 @@ import {
   assertPlainEventQueueConfig,
   changeName,
   pendingWithdrawBranches,
-  listQueueIntents,
+  listQueueIntentsInRequestOrder,
   listStagedQueueIntents,
   queueIntentFile,
   readQueueIntent,
@@ -2242,7 +2242,7 @@ export async function coreQueueCommand(
         )
       }
     }
-    for (const file of listQueueIntents(workdir)) {
+    for (const file of listQueueIntentsInRequestOrder(workdir)) {
       const intent = readQueueIntent(file)
       if (intent?.intent !== "submit" || intent.queue !== queue) continue
       const staged = stageQueueIntent(file)
