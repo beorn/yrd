@@ -9,6 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -2141,6 +2142,120 @@ describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", 
       expect(await remoteRefs(w), "nothing was published").not.toContain(branch)
     })
   }
+
+  /** The refusal's own instruction, run as printed: its file written, its command run, editors made to fail. */
+  async function runPrinted(w: World, refusal: string): Promise<void> {
+    const lines = refusal.split("\n")
+    const at = lines.findIndex((line) => line.endsWith("to <file> and run:"))
+    expect(at, refusal).toBeGreaterThanOrEqual(0)
+    const file = join(w.work, "..", "corrected-message.txt")
+    writeFileSync(file, `${lines.slice(at + 3).join("\n")}\n`)
+    execFileSync("sh", ["-c", lines[at + 1]!.trim().replaceAll("<file>", `'${file}'`)], {
+      cwd: w.work,
+      env: { ...process.env, GIT_EDITOR: "false", GIT_SEQUENCE_EDITOR: "false", EDITOR: "false", VISUAL: "false" },
+      stdio: "pipe",
+    })
+  }
+  async function refusalOf(w: World, branch: string): Promise<string> {
+    const refused = await submit(w.git, "origin", {
+      branch,
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+    }).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+    expect(refused, "refused").toBeInstanceOf(Error)
+    return refused!.message
+  }
+  const submits = (w: World, branch: string) =>
+    submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } })
+
+  /**
+   * @failure Four hightea heads on 2026-12-07 (#41695, #41810, #41848, a room-lifecycle cure) were refused for where
+   *          the closing trailer sat, and each author rebuilt the final paragraph by hand: an amend and a re-GO apiece
+   *          (hh 41863, @cto 942e217e). The refusal now prints the corrected message and an editor-free command.
+   * @level l2 @consumer yrd submit admission refusal text, run as printed by the author.
+   */
+  it("prints the corrected message, Closes directly under Co-Authored-By, and its printed command makes it submit", async () => {
+    const w = await world()
+    const branch = "task/paste-ready-trailers"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "paste-ready.txt"), "paste ready\n")
+    await w.git(["add", "paste-ready.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: the change hightea #41848 describes\n\nThe page shows the refusal.\n\nCloses: #41848\n\n" +
+        "Signed-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>",
+    ])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    expect(refusal).toContain("  git commit --amend -F <file>\n")
+    expect(
+      refusal.endsWith(
+        "\n\nfeat: the change hightea #41848 describes\n\nThe page shows the refusal.\n\n" +
+          "Signed-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41848",
+      ),
+      refusal,
+    ).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
+
+  // Proved on the flake's declared Git 2.56.0 (/hh/dev/flake.nix declaredGit): --fixup=reword refuses -F there, so the
+  // instruction writes the amend! commit itself; rebase --autosquash without -i needs Git 2.44+ (@cto 916d5bf0).
+  it("rewords a commit below the tip by its printed command, never --amend, and leaves the tip's content", async () => {
+    const w = await world()
+    const branch = "task/offender-below-tip"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "below.txt"), "below\n")
+    await w.git(["add", "below.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: two\n\nCloses: #41695\n\nCo-Authored-By: Fixture <fixture@yrd.test>",
+    ])
+    const offender = (await w.git(["rev-parse", "HEAD"])).trim()
+    writeFileSync(join(w.work, "tip.txt"), "tip\n")
+    await w.git(["add", "tip.txt"])
+    await w.git(["commit", "--quiet", "-m", "style: format\n\nCo-Authored-By: Fixture <fixture@yrd.test>"])
+    const tipTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
+    const tipMessage = await w.git(["log", "-1", "--format=%B", "HEAD"])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    // Amending would rewrite the clean tip's message and the resubmit would refuse again (@dev/2 a5be1d7c).
+    expect(refusal).not.toContain("--amend")
+    expect(refusal).toContain(`git rebase --autosquash '${offender.slice(0, 12)}^'`)
+    expect(refusal.endsWith("Co-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41695"), refusal).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    expect((await w.git(["rev-parse", "HEAD^{tree}"])).trim(), "the clean tip's content is unchanged").toBe(tipTree)
+    expect(await w.git(["log", "-1", "--format=%B", "HEAD"]), "the clean tip's message is unchanged").toBe(tipMessage)
+    expect(await w.git(["rev-list", "--count", "main..HEAD"])).toBe("2\n")
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
+
+  it("puts the closing lines in a final paragraph of their own when the last paragraph is prose", async () => {
+    const w = await world()
+    const branch = "task/no-trailer-block"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "no-block.txt"), "no block\n")
+    await w.git(["add", "no-block.txt"])
+    await w.git(["commit", "--quiet", "-m", "fix: one\n\nCloses: #41810\n\nThe last paragraph is prose."])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    expect(refusal.endsWith("\n\nfix: one\n\nThe last paragraph is prose.\n\nCloses: #41810"), refusal).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
 
   it("accepts the same line once it is in the last paragraph", async () => {
     const w = await world()

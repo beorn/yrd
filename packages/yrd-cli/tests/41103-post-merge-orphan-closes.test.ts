@@ -88,6 +88,10 @@ it("refuses a closing line outside the trailer block at submit, naming the branc
   expect(refused, "a closing line outside the trailer block is refused before admission").toBeInstanceOf(Error)
   expect(refused?.message).toBe(
     `Closes: issue-orphan at ${landed} is in the body, not the last paragraph of task/orphan; ` +
-      "move it under Co-Authored-By with no blank line between, then resubmit",
+      "move it under Co-Authored-By with no blank line between, then resubmit. " +
+      "Without an editor, save the message after the blank line to <file> and run:\n" +
+      "  git commit --amend -F <file>\n\n" +
+      "test(rooms): a post the room never answers reaches the page composer as a refusal\n\n" +
+      "Co-Authored-By: Fixture <fixture@yrd.test>\nCloses: issue-orphan",
   )
 }, 60_000)

@@ -911,7 +911,7 @@ async function admitSubmitAtHead(
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
   // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
   // at submit, where the author is present, instead of letting the merge land and close nothing.
-  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch)
+  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1879,14 +1879,89 @@ export async function* closingReferencesOf(
  * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
  * body shorthand on purpose (27041).
  */
-export async function refuseBodyClosingLines(git: Git, revisions: readonly string[], branch: string): Promise<void> {
+export async function refuseBodyClosingLines(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+  tip: string,
+): Promise<void> {
+  let first: AuditIssueReference | undefined
+  const moved: string[] = []
   for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
     if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
-    throw new Error(
-      `${reference.trailer}: ${reference.value} at ${reference.commit} is in the body, not the last paragraph of ` +
-        `${branch}; move it under Co-Authored-By with no blank line between, then resubmit`,
+    first ??= reference
+    if (reference.commit !== first.commit) continue
+    const line = `${reference.trailer}: ${reference.value}`
+    if (!moved.includes(line)) moved.push(line)
+  }
+  if (first === undefined) return
+  // hh 41863 (@cto 942e217e): the refusal carries the corrected message, built from the commit's own lines, and an
+  // editor-free command that applies it, so the author (often an agent) pastes rather than rebuilds by hand.
+  const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
+  throw new Error(
+    `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
+      `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
+      rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
+  )
+}
+
+/**
+ * How the author rewrites the offending commit's message without an editor: --amend -F rewrites only the branch tip,
+ * so a commit below it gets an `amend! <sha>` commit that a non-interactive `git rebase --autosquash` (Git 2.44+)
+ * folds into it, leaving every later commit's content as it was (@dev/2 a5be1d7c, fe5b6403; @cto 90507c45).
+ */
+function rewriteInstruction(commit: string, tip: string, corrected: string): string {
+  if (commit === tip) {
+    return (
+      "Without an editor, save the message after the blank line to <file> and run:\n" +
+      `  git commit --amend -F <file>\n\n${corrected}`
     )
   }
+  const short = commit.slice(0, 12)
+  return (
+    `${short} is not the branch tip. Without an editor, with nothing staged, save the message after the blank line ` +
+    "to <file> and run:\n" +
+    `  git commit --allow-empty -F <file> && git rebase --autosquash '${short}^'\n\namend! ${short}\n\n${corrected}`
+  )
+}
+
+const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
+
+/** A trailer-shaped line in one spelling, `Key: value`, so a body line and the reader's value compare equal. */
+function trailerSpelling(line: string): string {
+  return line
+    .trim()
+    .replace(/^([A-Za-z0-9-]+)[ \t]*:[ \t]*/u, "$1: ")
+    .toLowerCase()
+}
+
+/**
+ * The message a commit needs once its body closing lines move into Git's trailer block (hh 41863): the moved lines
+ * leave the body, and they go directly under the last Co-Authored-By of its final trailer paragraph, or, where the
+ * final paragraph is prose rather than trailers, into a paragraph of their own at the end.
+ */
+export function correctedCommitMessage(message: string, moved: readonly string[]): string {
+  const isMoved = new Set(moved.map(trailerSpelling))
+  const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
+  const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
+  const first = last[0]
+  const isTrailerBlock =
+    first !== undefined &&
+    last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
+    TRAILER_LINE.test(first)
+  const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
+    .map((paragraph) =>
+      paragraph
+        .split(/\r?\n/u)
+        .filter((line) => !isMoved.has(trailerSpelling(line)))
+        .join("\n"),
+    )
+    .filter((paragraph) => paragraph.trim() !== "")
+  if (!isTrailerBlock) return [...body, moved.join("\n")].join("\n\n")
+  const kept = last.filter((line) => !isMoved.has(trailerSpelling(line)))
+  const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
+  const at = coauthor === -1 ? kept.length : coauthor + 1
+  return [...body, [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")].join("\n\n")
 }
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
