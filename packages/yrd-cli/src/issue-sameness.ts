@@ -119,10 +119,15 @@ async function resolveRaw(
     // and only when the immediately preceding result names this exact locator.
     // The saved-index diagnostic omits KM's vault prefix and file extension.
     const locator = raw.replace(/^pm\//u, "").replace(/\.md$/u, "")
+    // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
+    // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
+    // already read as not found; behind the footer it was dropped, and one such trailer refused every open.
+    const lastWord = locator.split(/\s+/u).at(-1)
+    const notFound = (name: string): string => `${JSON.stringify(name)}: ${ISSUE_NOT_FOUND}`
     const line =
       last !== undefined &&
       KM_STORE_REVISION_NOTICE.test(last) &&
-      preceding === `${JSON.stringify(locator)}: ${ISSUE_NOT_FOUND}`
+      (preceding === notFound(locator) || (lastWord !== undefined && preceding === notFound(lastWord)))
         ? preceding
         : last
     if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
