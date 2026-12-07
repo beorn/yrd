@@ -48,6 +48,8 @@ A target can require the host reviewer's verdict before a change is published. I
 - `publication-review-paths`: a change touching one needs the verdict and lands alone, in a round of its own. Use it for what cannot be undone, such as a migration.
 - `verdict-paths`: a change touching one needs the same verdict but may land in a batch with others. Use it when every change needs a verdict (`["**"]`), so the requirement does not cost the batch.
 
+A change that carries a verdict also lands alone, whatever it touches, unless the target declares `verdict-paths`. Where every change needs a verdict, that rule would otherwise undo the batch.
+
 For both, `yrd submit` refuses a change that touches a listed path without `--cto-verdict <message id>`, and files nothing. The round reads the verdict again just before it publishes: the verdict must be a GO naming the submitted head, or a head proven equivalent, and a later NO-GO revokes it. A refused change ends `failed`, with the reason. In a batch, each member's own verdict is read after the checks and before anything is published; if one is refused, the round lands the members ahead of it one at a time, fails that one by name, and leaves the rest for the next round.
 
 ## Deferral causes come down to the real ones
