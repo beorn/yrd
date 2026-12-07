@@ -18,7 +18,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import {
-  ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  ISSUE_EVENT_WRITE_TIMEOUT_MS,
   issueEventReceiptWindow,
   readIssueEventReceipt,
   recoverIssueEvent,
@@ -112,6 +112,9 @@ async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
   return { exitCode, stdout, stderr }
 }
 
+/** An event whose write's attempt window (hh #37333: ISSUE_EVENT_WRITE_TIMEOUT_MS) ended 60 s ago. */
+const EVENT_AGE_PAST_WINDOW_MS = ISSUE_EVENT_WRITE_TIMEOUT_MS + 60_000
+
 const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
@@ -122,7 +125,7 @@ describe("yrd issues", () => {
    */
   it("holds a certified absence that ends before the write's attempt window", async () => {
     const key = `yrd-merged-${"c".repeat(40)}`
-    // The event is 120 s old, so its window ended 60 s ago; this absence stops 30 s short of that.
+    // The event's write window ended 60 s ago; this absence stops 30 s short of that.
     const asOf = new Date(Date.now() - 90_000).toISOString()
     const root = project({
       "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, status: "absent", asOf }), "<key>") }),
@@ -144,7 +147,7 @@ describe("yrd issues", () => {
         env: GIT_ENV,
         workdir,
       },
-      new Date(Date.now() - 120_000),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
       (input) => {
         launches.push(input.opId)
         return { launched: true, log: "fixture", exited: Promise.resolve(0) }
@@ -198,7 +201,7 @@ describe("yrd issues", () => {
     stoppedWriter(workdir, key)
     const launches: string[] = []
     const since = new Date("2026-12-04T16:05:04.000Z")
-    const through = since.getTime() + ISSUE_EVENT_EDGE_TIMEOUT_MS
+    const through = since.getTime() + ISSUE_EVENT_WRITE_TIMEOUT_MS
     const launch = (input: { opId: string }) => {
       launches.push(input.opId)
       return { launched: true as const, log: "fixture", exited: Promise.resolve(0) }
@@ -209,7 +212,7 @@ describe("yrd issues", () => {
     expect(early).toMatchObject({
       status: "unavailable",
       diagnostic: expect.stringContaining(
-        "not yet provable: the original write's attempt window ends at 2026-12-04T16:06:04.000Z",
+        "not yet provable: the original write's attempt window ends at 2026-12-04T16:08:04.000Z",
       ),
     })
     expect(existsSync(calls)).toBe(false)
@@ -219,7 +222,7 @@ describe("yrd issues", () => {
       now: () => through,
     })
     expect(due).toEqual({ status: "fulfilled" })
-    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:06:04.000Z\n`)
+    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:08:04.000Z\n`)
     expect(launches).toEqual([key])
   })
 
@@ -240,10 +243,14 @@ describe("yrd issues", () => {
     const workdir = scratch()
     stoppedWriter(workdir, key)
     const launches: string[] = []
-    const outcome = await recoverIssueEvent(recovering(root, workdir, key), new Date(Date.now() - 120_000), (input) => {
-      launches.push(input.opId)
-      return { launched: true, log: "fixture", exited: Promise.resolve(0) }
-    })
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      (input) => {
+        launches.push(input.opId)
+        return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+      },
+    )
     expect(outcome.status).toBe(status)
     if (answer === "refused") {
       expect(outcome).toMatchObject({
@@ -265,9 +272,13 @@ describe("yrd issues", () => {
         ),
       })
       expect(held).toBeUndefined()
-      const again = await recoverIssueEvent(recovering(root, workdir, key), new Date(Date.now() - 120_000), () => {
-        throw new Error("an ended event is never replayed")
-      })
+      const again = await recoverIssueEvent(
+        recovering(root, workdir, key),
+        new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+        () => {
+          throw new Error("an ended event is never replayed")
+        },
+      )
       expect(again.status).toBe("ended")
       expect(
         heldIssueEvents([
@@ -288,7 +299,7 @@ describe("yrd issues", () => {
   it("names a receipt read that timed out as its own held cause, asked again next pass", async () => {
     const key = `yrd-merged-${"f".repeat(40)}`
     const root = project({ "issues.yml": declare({ receipt: ["sh", "-c", "sleep 20", "receipt", "<key>"] }) })
-    const window = issueEventReceiptWindow(new Date(Date.now() - 120_000))
+    const window = issueEventReceiptWindow(new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS))
     const got = await readIssueEventReceipt(
       { opId: key, projectRoot: root, cwd: root, env: GIT_ENV },
       window,
@@ -362,9 +373,9 @@ describe("yrd issues", () => {
    */
   it.each([
     ["applied", { status: "applied", at: "2026-12-04T16:05:05Z" }, "applied"],
-    ["absent", { status: "absent", asOf: "2026-12-04T16:06:04Z" }, "absent"],
-    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:06:04Z" }, "held"],
-    ["absence short of the window", { status: "absent", asOf: "2026-12-04T16:06:03Z" }, "held"],
+    ["absent", { status: "absent", asOf: "2026-12-04T16:08:04Z" }, "absent"],
+    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:08:04Z" }, "held"],
+    ["absence short of the window", { status: "absent", asOf: "2026-12-04T16:08:03Z" }, "held"],
     ["missing timestamp", { status: "absent" }, "held"],
     ["conflict", { status: "refused", reason: "conflicting answers" }, "held"],
     ["busy", { status: "refused", reason: "provider busy" }, "held"],

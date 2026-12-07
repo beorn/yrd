@@ -12,6 +12,8 @@ import { describe, expect, it, vi } from "vitest"
 import { isFlockHeld } from "@bearly/flock"
 import {
   ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS,
+  ISSUE_EVENT_WRITE_TIMEOUT_MS,
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
@@ -36,6 +38,16 @@ describe("the issue-event edge's keys", () => {
 })
 
 describe("the issue-event edge's launch", () => {
+  it("#37333 (@cto 05ae413d A): gives its km write longer than km takes to answer, so the record is km's outcome, never a kill", () => {
+    // km's own bounds, restated because Yrd imports nothing from km: a write's deadline (km-cli daemon-protocol.ts
+    // CLI_COMMAND_WRITE_DEADLINE_MS) and the longest read-back after it (state-mutation-route.ts HELD_REPLY_READBACK_WAIT_MS).
+    const kmWriteDeadlineMs = 105_000
+    const kmLongestReadBackMs = 60_000
+    expect(ISSUE_EVENT_WRITE_TIMEOUT_MS).toBeGreaterThan(kmWriteDeadlineMs + kmLongestReadBackMs)
+    // A receipt read keeps its own bound, inside one recovery pass, so a pass is never held by one slow read.
+    expect(ISSUE_EVENT_EDGE_TIMEOUT_MS).toBeLessThanOrEqual(ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS)
+  })
+
   // hh #39506: under ahpd's process-compose the queue inherits the supervising unit's git identity
   // (`ahpd-codex-trial-services@main.hh.invalid`), so every merged event read "who wrote this" as the supervisor.
   it("stamps the declared queue identity on the child, keeping the habitat domain the launcher carries", () => {
@@ -161,7 +173,7 @@ describe("the issue-event edge's launch", () => {
       "--project-root",
       "/hh/dev",
       "--timeout-ms",
-      String(ISSUE_EVENT_EDGE_TIMEOUT_MS),
+      String(ISSUE_EVENT_WRITE_TIMEOUT_MS),
       "--submitter",
       JSON.stringify(submitter),
     ])

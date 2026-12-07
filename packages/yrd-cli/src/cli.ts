@@ -2505,7 +2505,7 @@ function buildProgram(
       if (options.projectRoot === undefined) unaddressedRepository(cwd())
       const { parseIssuesAssignmentAudit, runIssuesVerb } = await import("./issues/run.ts")
       // @cto e72bc1a0 nit: the bound a timeout message names is the one the edge declares, never a second literal.
-      const { adoptIssueEventWriter, ISSUE_EVENT_EDGE_TIMEOUT_MS, ISSUE_EVENT_WRITER_ENV } =
+      const { adoptIssueEventWriter, ISSUE_EVENT_WRITE_TIMEOUT_MS, ISSUE_EVENT_WRITER_ENV } =
         await import("./issue-event-edge.ts")
       const writerPath = verb === "event" ? env[ISSUE_EVENT_WRITER_ENV] : undefined
       using _writer = writerPath === undefined ? undefined : adoptIssueEventWriter(writerPath)
@@ -2575,7 +2575,7 @@ function buildProgram(
           // keeps the replay key: a later read settles it rather than a second, contradicting event.
           const timedOut = outcome.code === ISSUES_CODES.providerTimedOut
           const fallbackText = timedOut
-            ? `outcome unknown: timed out after ${Math.round((options.timeoutMs ?? ISSUE_EVENT_EDGE_TIMEOUT_MS) / 1000)} s; replay key ${options.id ?? "unkeyed"}`
+            ? `outcome unknown: timed out after ${Math.round((options.timeoutMs ?? ISSUE_EVENT_WRITE_TIMEOUT_MS) / 1000)} s; replay key ${options.id ?? "unkeyed"}`
             : (options.onFailureText ?? (args[3] as string))
           const fallback = await runIssuesVerb({
             serve: true,

@@ -18,8 +18,14 @@ import { resolveExecutable } from "@yrd/process"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
 
-/** The bound the detached child hands its provider: generous, because the submit never waits for it. */
+/** The bound one receipt read may take: inside one recovery pass (ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS). */
 export const ISSUE_EVENT_EDGE_TIMEOUT_MS = 60_000
+/**
+ * hh #37333 (@cto 05ae413d A): the bound the detached child hands its km write. It outlasts km's own answer (its 105 s
+ * write deadline plus up to 60 s of read-back), so the record is km's outcome, never a kill that leaves a landed write
+ * "unknown". Generous, because the submit never waits for it.
+ */
+export const ISSUE_EVENT_WRITE_TIMEOUT_MS = 180_000
 /**
  * hh 41249 (@cto 0837277b): what one post-merge pass may spend on recovery reads. A slow provider (40 to 60 s a read
  * was measured) would otherwise hold the live closes of that pass behind every retained event.
@@ -120,7 +126,7 @@ export type IssueEventReceiptWindow = Readonly<{ since: Date; through: Date }>
 
 export const issueEventReceiptWindow = (
   since: Date,
-  budgetMs: number = ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  budgetMs: number = ISSUE_EVENT_WRITE_TIMEOUT_MS,
 ): IssueEventReceiptWindow => ({ since, through: new Date(since.getTime() + budgetMs) })
 
 /** What a test replaces in recovery: the write's attempt budget, the clock, and one pass's budget for reads. */
@@ -351,7 +357,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput, priorWriter?: Flo
     "--project-root",
     input.projectRoot,
     "--timeout-ms",
-    String(ISSUE_EVENT_EDGE_TIMEOUT_MS),
+    String(ISSUE_EVENT_WRITE_TIMEOUT_MS),
     ...(input.submitter === undefined ? [] : ["--submitter", JSON.stringify(input.submitter)]),
     ...(input.fallback === undefined
       ? []
