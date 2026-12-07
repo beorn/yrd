@@ -8,8 +8,9 @@
  * is the one row it finds.
  *
  * A change to this path also runs the slow and boundary files that drive a whole merged round, which the package's
- * focused files do not: `packages/yrd-cli/tests/queue-core-watch.test.ts`, `tests/boundary/uri-queue.test.ts` and
- * `tests/boundary/run-and-merge.test.ts`. They went red unseen for a day when the notices left the round (2026-12-06).
+ * focused files do not: `packages/yrd-cli/tests/queue-core-watch.test.ts`, `tests/boundary/uri-queue.test.ts`,
+ * `tests/boundary/run-and-merge.test.ts` and `tests/boundary/drain-spawn.test.ts` (the one real round whose detached
+ * drain delivers). They went red unseen for a day when the notices left the round (2026-12-06).
  */
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync } from "node:fs"
 import { dirname, join } from "node:path"
