@@ -274,15 +274,10 @@ export const settlePlanned = (
     if (failed !== undefined) {
       return { ...row, status: "failed", diagnostic: String(failed.diagnostic ?? "a close row for this branch failed") }
     }
-    // The branch loop writes one completion row after its last segment: it names no event and no provider id. A
-    // per-key success row is that key's exactly-once record, never proof that the whole branch finished.
-    const complete = rows.some(
-      (outcome) =>
-        outcome.mergedEvent === "" &&
-        outcome.mergeSha === "" &&
-        outcome.providerId === "" &&
-        outcome.status === "fulfilled",
-    )
+    // The branch loop writes one completion row after its last segment and declares it `phase: "complete"`. A
+    // per-key success row is that key's exactly-once record, never proof that the whole branch finished; matching the
+    // declared phase reads the writer's intent directly instead of inferring it from three empty fields.
+    const complete = rows.some((outcome) => outcome.phase === "complete" && outcome.status === "fulfilled")
     if (complete) return { ...row, status: "fulfilled" }
     return {
       ...row,
@@ -1208,7 +1203,7 @@ async function closeMergedIssues(
         }
       }
       if (input.stop?.aborted) return { outcomes, queue: completed }
-      outcomes.push({ branch, mergedEvent: "", mergeSha: "", providerId: "", status: "fulfilled" })
+      outcomes.push({ branch, mergedEvent: "", mergeSha: "", providerId: "", status: "fulfilled", phase: "complete" })
     } catch (error) {
       const diagnostic = String(error)
       outcomes.push({ branch, mergedEvent: "", mergeSha: "", providerId: "", status: "unavailable", diagnostic })
