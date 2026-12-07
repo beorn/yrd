@@ -196,6 +196,70 @@ describe("the health document", () => {
     expect(stuck.facts?.missingIssueVerbs).toEqual(losing)
   })
 
+  /**
+   * @failure restateLineHealth restates the last document it wrote, which already carries these facts and their page.
+   *          A later recovery pass that holds nothing, or a declaration read that finds the verb now declared, reports
+   *          undefined, and the decorator returned the stale fact and page unchanged (hh 41900, child of 41733).
+   * @level l1 @consumer restateLineHealth in yrd-cli's up loop, between round ends.
+   */
+  test("restating a document that already carries held events clears them once recovery holds none, page included", () => {
+    const unowned = {
+      count: 2,
+      at: NOW.toISOString(),
+      causes: [{ cause: "provider answered nonsense", count: 2 }],
+    }
+    const stated = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), unowned)
+    expect(stated.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
+    const cleared = withHeldIssueEvents(stated, undefined)
+    expect(cleared.facts?.heldIssueEvents).toBeUndefined()
+    expect(cleared.error).toBeUndefined()
+    expect(cleared.state).toBe("healthy")
+    const owned = {
+      count: 1,
+      at: NOW.toISOString(),
+      causes: [{ cause: "no receipt verb", count: 1, cure: "hh 41167" }],
+    }
+    const restated = withHeldIssueEvents(stated, owned)
+    expect(restated.facts?.heldIssueEvents).toEqual(owned)
+    expect(restated.error, "every cause now names its cure, so the page clears").toBeUndefined()
+    expect(restated.state).toBe("healthy")
+    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), unowned)
+    const stuckCleared = withHeldIssueEvents(stuck, undefined)
+    expect(stuckCleared.error?.code, "a line fault's page is never this decorator's to clear").toBe("queue-round-stuck")
+    expect(stuckCleared.state).toBe("unhealthy")
+    expect(stuckCleared.facts?.heldIssueEvents).toBeUndefined()
+  })
+
+  test("restating a document that already carries missing verbs clears them once the verb is declared, page included", () => {
+    const losing = {
+      at: NOW.toISOString(),
+      causes: [
+        {
+          verb: "event",
+          repository: "/hh/hightea",
+          cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
+          losesEvents: true,
+        },
+      ],
+    }
+    const stated = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), losing)
+    expect(stated.error?.code).toBe(MISSING_ISSUE_VERBS_CODE)
+    const cleared = withMissingIssueVerbs(stated, undefined)
+    expect(cleared.facts?.missingIssueVerbs).toBeUndefined()
+    expect(cleared.error).toBeUndefined()
+    expect(cleared.state).toBe("healthy")
+    const receiptOnly = {
+      at: NOW.toISOString(),
+      causes: [{ verb: "receipt", repository: "/hh/hightea", cause: "holds only", losesEvents: false }],
+    }
+    const restated = withMissingIssueVerbs(stated, receiptOnly)
+    expect(restated.facts?.missingIssueVerbs).toEqual(receiptOnly)
+    expect(restated.error, "a holds-only gap never pages").toBeUndefined()
+    expect(restated.state).toBe("healthy")
+    const stuck = withMissingIssueVerbs(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), losing)
+    expect(withMissingIssueVerbs(stuck, undefined).error?.code).toBe("queue-round-stuck")
+  })
+
   test("a remote read failure remains visible beneath an existing stuck record", () => {
     const failure = { ref: "refs/yrd/main/changes/task/one", error: "remote read timed out", count: 3 }
     const doc = roundHealthDocument("yrd", stuckStop, INTERVAL, NOW, undefined, failure)
