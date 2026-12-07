@@ -4233,7 +4233,14 @@ export async function eventQueueRun(
       // A change that carries a verdict lands alone, unless the target declares `verdict-paths`: there every
       // change carries one, and the batch reads each member's verdict itself before it lands (below).
       if (slot.status === "merging" || (verdict !== undefined && options.verdictPaths === undefined)) {
-        deferSuffix(branch, slots.slice(leading ? index + 1 : index), "candidate needs a singleton round")
+        // hh #41357 (@cto a43ebe23): the reason names which of the two causes it is, so a measurement can count them.
+        deferSuffix(
+          branch,
+          slots.slice(leading ? index + 1 : index),
+          slot.status === "merging"
+            ? "candidate is mid-merge and finishes alone"
+            : "verdict-carrying change, target declares no verdict-paths",
+        )
         if (leading) {
           slots = [slot]
           alone = true

@@ -4296,6 +4296,75 @@ it.each([
   60_000,
 )
 
+/** @failure hh #41357 (@cto a43ebe23): one member whose verdict names another head fails the whole train, or takes
+ *   the members after it down with it, instead of being dropped by name while the others land.
+ * @level l3 @consumer Hightea's queue under `verdict-paths: ['**']`.
+ */
+it("drops a middle member whose verdict names another head by name, and the members around it still land", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const [first, wrong, last] = ["task/train-a", "task/train-b", "task/train-c"]
+  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11", "5a1e7c2d-0b9f-4c3e-8d21-6f4b2a9e7c10"]
+  const heads = [
+    await submitCommit(w, first!, "train-0.txt", verdicts[0]),
+    await submitCommit(w, wrong!, "train-1.txt", verdicts[1]),
+    await submitCommit(w, last!, "train-2.txt", verdicts[2]),
+  ]
+  const elsewhere = "f".repeat(40)
+  // The reader as the queue runs it: a GO binds one exact head, and b's GO names another.
+  const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (id, head) =>
+    id === verdicts[1]
+      ? { kind: "refuse", reason: `the GO names ${elsewhere}, not ${head}` }
+      : { kind: "go", journalPath: "/journal", approvedHead: head }
+  const options = { ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict }
+
+  const round = await queueRun(options)
+  expect(round.merged).toEqual([first])
+  expect(round.failed).toEqual([wrong])
+  expect(logRecords(round)).toContainEqual(
+    expect.objectContaining({ subject: "batch-verdict-refused", branch: wrong, head: heads[1] }),
+  )
+  const dropped = await readStatus(store, "main", wrong!)
+  expect(dropped.status).toBe("failed")
+  expect(dropped.reason).toContain("@gate/yrd-cto-verdict")
+  expect(dropped.reason).toContain(`the GO names ${elsewhere}`)
+  // The member after it was never refused: it stays in line and lands on the next round, with its own verdict read.
+  expect((await readStatus(store, "main", last!)).status).not.toBe("failed")
+  const next = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+  expect(next.merged).toEqual([last])
+  expect((await readStatus(store, "main", last!)).status).toBe("merged")
+}, 90_000)
+
+/** @failure hh #41357 (@cto a43ebe23): a train deferred behind a verdict-carrying change says only "candidate needs a
+ *   singleton round", so a measurement cannot tell a missing `verdict-paths` declaration from a mid-merge recovery.
+ * @level l3 @consumer The queue-round measurement (`train-suffix-deferred` observations).
+ */
+it("names the missing verdict-paths declaration when a verdict-carrying change defers the train behind it", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`, verdicts[index])
+  const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (_id, head) => ({
+    kind: "go",
+    journalPath: "/journal",
+    approvedHead: head,
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4, publicationReviewPaths: ["**"], readPublicationVerdict })
+
+  expect(outcome.merged).toEqual([branches[0]])
+  const deferred = logRecords(outcome).filter((record) => record.subject === "train-suffix-deferred")
+  expect(deferred).toEqual([
+    expect.objectContaining({
+      branch: branches[0],
+      branches: [branches[1]],
+      reason: "verdict-carrying change, target declares no verdict-paths",
+    }),
+  ])
+}, 60_000)
+
 it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
