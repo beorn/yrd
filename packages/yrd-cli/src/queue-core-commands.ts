@@ -279,6 +279,7 @@ import {
   type QueueHealthDocument,
   type ServiceExitFact,
   type ServiceIntentFact,
+  type IdleRound,
   type QueueRunOutcome,
   type RunnerClaim,
   type RoundLine,
@@ -1923,6 +1924,8 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void conflictNoticesDrained
+  // #41727 (@cto 29227969): the last automatic round's empty reading, in memory only; a restart reads in full.
+  let idleRound: IdleRound | undefined
   const oneRound = async (
     declared: CapturedDeclaration,
     only?: Change,
@@ -1946,6 +1949,9 @@ export async function coreQueueCommand(
         options.log,
         options.populateReference,
       )
+      // A round that throws hands nothing on: the next one reads in full.
+      const handed = idleRound
+      if (only === undefined) idleRound = undefined
       outcome = await queueRun({
         ...baseOptions,
         reportGitAuthCure: io.reportGitAuthCure,
@@ -1966,7 +1972,9 @@ export async function coreQueueCommand(
         ...(stopAtMs === undefined ? {} : { stopAtMs }),
         ...(noCheck === undefined ? {} : { noCheck }),
         ...(onLineStop === undefined ? {} : { onLineStop }),
+        ...(only === undefined && handed !== undefined ? { idle: handed } : {}),
       })
+      if (only === undefined) idleRound = outcome.idle
       roundCleanup = async (merged) => {
         // The queue journal is complete. Housekeeping owns one shared log per
         // service start, so later cleanup cannot stale its projection and

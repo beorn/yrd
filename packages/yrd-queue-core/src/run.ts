@@ -49,6 +49,12 @@ export type QueueRunOptions = Readonly<{
    * not cut its line; the line this round works holds only the change named.
    */
   only?: Change
+  /**
+   * #41727: what the service's previous round read when it found nothing to take. A round whose opening listing
+   * still matches it, with nothing owed by the clock or a local file, ends after that listing. Memory only: a
+   * restarted service runs its first round in full.
+   */
+  idle?: IdleRound
   /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
   train?: number
   /** The target's `fixes-main-markers:`: who may mark a change to go first (fixes-main-mark.ts). Absent, nobody. */
@@ -199,7 +205,16 @@ export type QueueRunOutcome = Readonly<{
    * (`yrd merge`), which reads only its own, and on a round that ended before it read the line.
    */
   waiting?: readonly WaitingChange[]
+  /** #41727: set when this round took nothing and left nothing waiting; the service hands it to its next round. */
+  idle?: IdleRound
 }>
+
+/**
+ * #41727 (@cto 29227969): an empty round's reading. `run` is the round that last read the queue in full, `fingerprint`
+ * its opening listing of the target and the queue's own refs (less the runner ref the service rewrites every round),
+ * `overrides` the override table it read, and `line` the line it reported.
+ */
+export type IdleRound = Readonly<{ run: string; fingerprint: string; overrides: OverrideTable; line: RoundLine }>
 
 /** One change a round left waiting, as the conflict notice needs it (hh #41283 phase 0(k)). */
 export type WaitingChange = Readonly<{ branch: string; head: string; submitter?: string; issue?: string }>
