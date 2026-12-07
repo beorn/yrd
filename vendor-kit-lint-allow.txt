@@ -1,0 +1,2 @@
+# vendor-kit lint allowlist: a line containing an entry (before the #) is not a hit.
+names `vendor/tool` and never a file inside it # README explains gitlinks with a generic superproject example path, not a km mount path

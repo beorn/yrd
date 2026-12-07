@@ -8,7 +8,7 @@
   },
   "dependencies": {
     "@bearly/durable-file": "0.1.0",
-    "@bearly/flock": "0.2.2",
+    "@bearly/flock": "0.2.3",
     "@yrd/process": "workspace:*",
     "git-super": "0.9.0",
     "gitomic": "0.9.0",
