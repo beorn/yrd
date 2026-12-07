@@ -280,6 +280,7 @@ export {
   inspectSubmitAtHead,
   freshnessLine,
   submit,
+  // oxlint-disable-next-line typescript/no-deprecated -- #41245 keeps this alias for env-commands and branch-retirement until they move to issuesOf; the index is its one export route
   issueOf,
   issueCandidatesOf,
   issueBindingsOf,
