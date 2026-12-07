@@ -1522,12 +1522,12 @@ export async function eventQueueRun(
       idle.fingerprint !== idleFingerprint
         ? "the opening listing moved since the last empty round"
         : clock.expired.length + clock.reminded.length > 0
-        ? "an override is due to expire or be reminded"
-        : readFixesMainMark(options.workdir, queue) !== undefined
-          ? "a fixes-main mark stands"
-          : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
-            ? "a withdraw intent is filed"
-            : undefined
+          ? "an override is due to expire or be reminded"
+          : readFixesMainMark(options.workdir, queue) !== undefined
+            ? "a fixes-main mark stands"
+            : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
+              ? "a withdraw intent is filed"
+              : undefined
     if (owed === undefined) {
       await stopOrphanedCheckGroups()
       log.write({
