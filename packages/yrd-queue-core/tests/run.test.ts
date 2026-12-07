@@ -4305,7 +4305,11 @@ it("drops a middle member whose verdict names another head by name, and the memb
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
   const [first, wrong, last] = ["task/train-a", "task/train-b", "task/train-c"]
-  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11", "5a1e7c2d-0b9f-4c3e-8d21-6f4b2a9e7c10"]
+  const verdicts = [
+    "7c814aa0-e0b4-424a-98ed-d655a5925e57",
+    "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11",
+    "5a1e7c2d-0b9f-4c3e-8d21-6f4b2a9e7c10",
+  ]
   const heads = [
     await submitCommit(w, first!, "train-0.txt", verdicts[0]),
     await submitCommit(w, wrong!, "train-1.txt", verdicts[1]),
@@ -4352,7 +4356,12 @@ it("names the missing verdict-paths declaration when a verdict-carrying change d
     approvedHead: head,
   })
 
-  const outcome = await queueRun({ ...(await w.options({})), train: 4, publicationReviewPaths: ["**"], readPublicationVerdict })
+  const outcome = await queueRun({
+    ...(await w.options({})),
+    train: 4,
+    publicationReviewPaths: ["**"],
+    readPublicationVerdict,
+  })
 
   expect(outcome.merged).toEqual([branches[0]])
   const deferred = logRecords(outcome).filter((record) => record.subject === "train-suffix-deferred")
