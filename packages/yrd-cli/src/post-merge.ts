@@ -1494,7 +1494,7 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 /**
  * One `merged` item event per delivered change, on the issue the change names (@cto 721b42d7, #31194). Yrd passes
  * the change's issue value as it holds it and the provider resolves it; the event's time is the provider's write
- * time. Replay-safe under {@link mergedEventOperationId}. A failed call is reported and kept as derived evidence: it
+ * time. Replay-safe under {@link mergedIssueEventId}. A failed call is reported and kept as derived evidence: it
  * never holds or undoes the merge, and nothing here closes an issue (#29630 is the one close writer). Nothing is read
  * while issues.yml at the round's target declares no `event`: no event could be written.
  *

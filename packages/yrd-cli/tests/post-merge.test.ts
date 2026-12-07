@@ -1865,6 +1865,15 @@ const submitChange = async (
   await queue.git(["checkout", "--quiet", "main"])
 }
 
+/** The id a merged branch's issue event is written under: its merge sha and its chain's merged event (hh #41167). */
+const mergedIdOf = async (store: Parameters<typeof readBranchHistory>[0], branch: string): Promise<string> => {
+  const history = (await readBranchHistory(store, "main", branch)).history
+  const event = history?.events.findLast(({ type }) => type === "merged")?.id
+  const merge = history?.state.merge
+  if (event === undefined || merge === undefined) throw new Error(`fixture has no merged event for ${branch}`)
+  return mergedIssueEventId(merge, event)
+}
+
 /**
  * The launcher every round in this file gets (hh #38766): production launches a detached CLI child, and a unit test
  * injects this so the round's decision is proven without spawning one. The child's own argv has its own test.
@@ -1912,8 +1921,12 @@ it("writes each branch's merged issue event under its own id when two settle at 
     target: { remote: "origin", branch: "main" },
     issue: "issue-shared",
   })
-  expect(await coreQueueCommand(repo, io, { command: "merge", branch: "task/first", submitter: "fixture" }, options)).toBe(0)
-  expect(await coreQueueCommand(repo, io, { command: "merge", branch: "task/again", submitter: "fixture" }, options)).toBe(0)
+  expect(
+    await coreQueueCommand(repo, io, { command: "merge", branch: "task/first", submitter: "fixture" }, options),
+  ).toBe(0)
+  expect(
+    await coreQueueCommand(repo, io, { command: "merge", branch: "task/again", submitter: "fixture" }, options),
+  ).toBe(0)
   const first = await readStatus(store, "main", "task/first")
   const again = await readStatus(store, "main", "task/again")
   expect(first.status).toBe("merged")
@@ -1973,11 +1986,7 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
       expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
       const { merge } = await readStatus(store, "main", branch)
       if (merge === undefined) throw new Error(`fixture did not land ${label}`)
-      const mergedEvent = (await readBranchHistory(store, "main", branch)).history?.events.findLast(
-        ({ type }) => type === "merged",
-      )?.id
-      if (mergedEvent === undefined) throw new Error(`fixture has no merged event for ${label}`)
-      const mergedId = mergedIssueEventId(merge, mergedEvent)
+      const mergedId = await mergedIdOf(store, branch)
       recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
       recordStoppedEventWriter(workdir, mergedId)
       expected.push(
@@ -2129,8 +2138,9 @@ it("waits for each startup issue event while a live merge goes through", async (
     expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
     const { merge } = await readStatus(store, "main", branch)
     if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
-    recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
-    startupCommits.set(`yrd-merged-${merge}`, merge)
+    const mergedId = await mergedIdOf(store, branch)
+    recordStoppedEventWriter(workdir, mergedId)
+    startupCommits.set(mergedId, merge)
   }
   for (const name of startupNames) {
     await git(["worktree", "add", "--quiet", join(environments, name), `task/replay-${name}`])
@@ -2160,7 +2170,7 @@ it("waits for each startup issue event while a live merge goes through", async (
             await vi.waitFor(
               () => {
                 expect(replay.map(({ opId }) => opId)).toHaveLength(2)
-                expect(ordinary).toContain(`yrd-merged-${live.merge}`)
+                expect(ordinary.some((id) => id.startsWith(`yrd-merged-${String(live.merge)}-`))).toBe(true)
               },
               { timeout: 10000 },
             )
@@ -2211,7 +2221,8 @@ it("keeps a startup issue writer in custody through stop and restart", async () 
   expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
   const { merge } = await readStatus(store, "main", branch)
   if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
-  recordStoppedEventWriter(workdir, `yrd-merged-${merge}`)
+  const mergedId = await mergedIdOf(store, branch)
+  recordStoppedEventWriter(workdir, mergedId)
   const environments = join(workdir, "environments")
   mkdirSync(environments, { recursive: true })
   await git(["worktree", "add", "--quiet", join(environments, "stopped"), branch])
@@ -2280,7 +2291,7 @@ it("keeps a startup issue writer in custody through stop and restart", async () 
   }
   expect(await run, diagnostics.join("\n")).toBe(0)
   expect(await restart, diagnostics.join("\n")).toBe(0)
-  expect(replayed).toEqual([{ id: `yrd-merged-${merge}`, previousWriterAlive: false }])
+  expect(replayed).toEqual([{ id: mergedId, previousWriterAlive: false }])
 }, 60000)
 
 /** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
@@ -2433,7 +2444,7 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     expect(receiptsHeld).toContainEqual(
       expect.objectContaining({
         branch,
-        providerId: `yrd-merged-${merged.merge}`,
+        providerId: await mergedIdOf(store, branch),
         diagnostic: expect.stringContaining("receipt is not declared"),
       }),
     )
