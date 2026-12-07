@@ -31,7 +31,10 @@ export const QUEUE_WAKE_FILENAME = "wake"
 /** Wake the queue that serves `workdir`: a fresh nonce, so two wakes in one millisecond still differ. Throws on a failed write. */
 export function wakeQueue(workdir: string): void {
   mkdirSync(workdir, { recursive: true, mode: 0o700 })
-  atomicWriteFileSync(join(workdir, QUEUE_WAKE_FILENAME), `${new Date().toISOString()} ${String(process.pid)} ${randomUUID()}\n`)
+  atomicWriteFileSync(
+    join(workdir, QUEUE_WAKE_FILENAME),
+    `${new Date().toISOString()} ${String(process.pid)} ${randomUUID()}\n`,
+  )
 }
 
 /** The wake file's content now, or undefined while no request has ever woken this queue. Any other read error throws. */
@@ -326,6 +329,27 @@ export function listQueueIntents(workdir: string): readonly string[] {
     .filter((name) => name.endsWith(".json"))
     .sort()
     .map((name) => join(directory, name))
+}
+
+/**
+ * Every standing intent in the order it was requested (hh 41030, @cto 1ec38cb8): by the time each request records,
+ * then by file name only between two requests of the same instant. A file name is a branch, never a place in line, so
+ * intake that admits requests reads them through this, not `listQueueIntents`. A time that does not parse is refused.
+ */
+export function listQueueIntentsInRequestOrder(workdir: string): readonly string[] {
+  const timed: { file: string; ms: number }[] = []
+  for (const file of listQueueIntents(workdir)) {
+    const intent = readQueueIntent(file)
+    if (intent === undefined) continue
+    const ms = Date.parse(intent.at)
+    if (Number.isNaN(ms)) {
+      throw new Error(
+        `queue intent ${file} records no readable request time (at: ${intent.at}); inspect it before retrying`,
+      )
+    }
+    timed.push({ file, ms })
+  }
+  return timed.sort((a, b) => a.ms - b.ms || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)).map((row) => row.file)
 }
 
 export function listWithdrawIntents(workdir: string): readonly string[] {
