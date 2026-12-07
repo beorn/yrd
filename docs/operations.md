@@ -37,7 +37,7 @@ Status: the mark and its place in a round's order are built (yrd `a42ae1491`, ha
 
 - `yrd queue mark <branch> --head <sha> --fixes-main "<the red or outage it cures>"` marks one change. The next round takes it first among the waiting changes; a round already running finishes first.
 - Only a seat the target's `.yrd.yml` lists under `fixes-main-markers` may mark. With no list, nobody can. The seat is self-declared, so the journal line naming it is the audit record, not an access control.
-- At most one mark stands at a time. A second is refused, naming the first. The mark is bound to the exact head: a new head clears it. It expires after 2 hours.
+- At most one mark stands at a time. A second is refused, naming the first. The mark is bound to the exact head: a new head clears it, and so does withdrawing that head (`yrd withdraw`). A mark whose head never enters the line expires after 2 hours.
 - It is not a priority lane. It is only for a main that is broken: a red, a Worker that will not boot, a failed deploy.
 - `yrd queue mark` with no branch shows the standing mark; `--clear` withdraws it.
 
