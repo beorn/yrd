@@ -30,7 +30,7 @@
  */
 
 import { Command as CliCommand, CommanderError, Option, int } from "@silvery/commander"
-import { realpathSync } from "node:fs"
+import { realpathSync, statSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
@@ -59,6 +59,9 @@ import {
   readFixesMainMark,
   setAsideUnreadableFixesMainMark,
   settleFixesMainMark,
+  HEARTBEAT_GRACE_MS,
+  QUEUE_HEALTH_DOCUMENT,
+  ROUND_LOCK,
   writeFixesMainMark,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
@@ -861,6 +864,25 @@ function buildProgram(
           )
         }
       }
+    }
+    // A request is only a file the queue reads on its next round. Every round takes the round lock, and a running
+    // service also writes its health document between rounds; a queue directory holding neither has never had a
+    // round, so a request filed there is accepted and never read (beorn/ahpd, 2026-12-06; @cto 08437e94). Refuse
+    // before anything is written, the queue directory included.
+    const signs = [ROUND_LOCK, QUEUE_HEALTH_DOCUMENT].map((name) => join(location.workdir, name))
+    const lastSign = Math.max(...signs.map((path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? -1))
+    if (lastSign < 0) {
+      throw new Error(
+        `${authorPath}#${queue} has no queue: no Yrd round has ever run for it (no ${signs.join(" and no ")}); ` +
+          "this repository does not land through Yrd; nothing was submitted. If it should, its owner starts a service for it",
+      )
+    }
+    const quietMs = Date.now() - lastSign
+    if (quietMs > HEARTBEAT_GRACE_MS) {
+      io.stderr(
+        `yrd: the queue in ${location.workdir} last showed a round ${String(Math.round(quietMs / 60_000))} min ago, ` +
+          "so its service may be down; the request waits for the next round\n",
+      )
     }
     const intent = {
       intent: "submit" as const,
@@ -2690,7 +2712,9 @@ async function queueMarkCommand(
     try {
       appendFixesMainMarkJournal(workdir, { queue, by, ...row })
     } catch (cause) {
-      io.stderr(`yrd: queue mark could not write its journal line ${JSON.stringify(row)}: ${cause instanceof Error ? cause.message : String(cause)}\n`)
+      io.stderr(
+        `yrd: queue mark could not write its journal line ${JSON.stringify(row)}: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+      )
     }
   }
   if (options.clear === true) {
@@ -2703,9 +2727,19 @@ async function queueMarkCommand(
     } catch (cause) {
       // A mark this Yrd cannot read still holds the queue's one mark; clearing moves it aside, named, never deleted.
       const aside = setAsideUnreadableFixesMainMark(workdir, queue)
-      journal({ subject: "fixes-main-set-aside", file: aside ?? null, error: cause instanceof Error ? cause.message : String(cause) })
+      journal({
+        subject: "fixes-main-set-aside",
+        file: aside ?? null,
+        error: cause instanceof Error ? cause.message : String(cause),
+      })
       say(
-        { cleared: true, queue, by, unreadable: cause instanceof Error ? cause.message : String(cause), file: aside ?? null },
+        {
+          cleared: true,
+          queue,
+          by,
+          unreadable: cause instanceof Error ? cause.message : String(cause),
+          file: aside ?? null,
+        },
         `moved an unreadable fixes-main mark aside to ${aside ?? "(it was already gone)"} (by ${by}): ${cause instanceof Error ? cause.message : String(cause)}`,
       )
       return 0
@@ -2720,13 +2754,22 @@ async function queueMarkCommand(
         `queue mark --clear: ${fixesMainMarkLine(standing)} was settled or replaced while this ran; read it again with yrd queue mark`,
       )
     }
-    journal({ subject: "fixes-main-cleared", branch: standing.branch, head: standing.head, markedBy: standing.by, cures: standing.cures, file: settled })
+    journal({
+      subject: "fixes-main-cleared",
+      branch: standing.branch,
+      head: standing.head,
+      markedBy: standing.by,
+      cures: standing.cures,
+      file: settled,
+    })
     say({ cleared: true, queue, by, mark: standing, file: settled }, `cleared by ${by}: ${fixesMainMarkLine(standing)}`)
     return 0
   }
   if (branch === undefined) {
     if (options.head !== undefined || options.fixesMain !== undefined) {
-      throw new Error("queue mark: --head and --fixes-main mark a branch; name it: yrd queue mark <branch> --head <sha> --fixes-main <cure>")
+      throw new Error(
+        "queue mark: --head and --fixes-main mark a branch; name it: yrd queue mark <branch> --head <sha> --fixes-main <cure>",
+      )
     }
     const standing = readFixesMainMark(workdir, queue)
     say(

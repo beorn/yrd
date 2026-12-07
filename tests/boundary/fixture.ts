@@ -18,7 +18,8 @@ import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { runYrdProcess } from "../../packages/yrd-cli/src/cli.ts"
-import { YRD_ENTRY } from "../../packages/yrd-cli/tests/support/yrd-entry.ts"
+import { YRD_ENTRY, markQueueServed } from "../../packages/yrd-cli/tests/support/yrd-entry.ts"
+import { resolveQueueWorkdir } from "../../packages/yrd-cli/src/queue-location.ts"
 import { birthEventQueue } from "../../packages/yrd-cli/tests/support/event-queue-birth.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../../packages/yrd-cli/src/types.ts"
 import { installDeclaredYrdEntry } from "../../packages/yrd-cli/tests/support/declared-yrd-entry.ts"
@@ -711,6 +712,8 @@ async function buildBoundaryRepository(planOf: (checkLog: string) => BoundaryPla
   // A repository that pushed into an empty bare remote records no origin/HEAD, and queue reads never ask the network.
   await git(repo, "remote", "set-head", "origin", "main")
   await birthEventQueue(repo)
+  // The fixture's queue is one a service runs: submit refuses a queue directory no round has ever run in (41167).
+  markQueueServed((await resolveQueueWorkdir(repo, "main", process.env, repo)).workdir)
   return { repo, origin, checkLog, hookLog }
 }
 

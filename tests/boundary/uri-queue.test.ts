@@ -12,6 +12,8 @@ import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it } from "vitest"
 import { parseQueueAddress, queueDirectory } from "../../packages/yrd-cli/src/address.ts"
 import { git } from "./fixture.ts"
+import { markQueueServed } from "../../packages/yrd-cli/tests/support/yrd-entry.ts"
+import { resolveQueueWorkdir } from "../../packages/yrd-cli/src/queue-location.ts"
 import { installSelectedGit } from "../../packages/yrd-cli/tests/support/selected-git.ts"
 import { birthEventQueue } from "../../packages/yrd-cli/tests/support/event-queue-birth.ts"
 import { resolveGitSelection } from "../../packages/yrd-queue-core/src/git.ts"
@@ -197,6 +199,10 @@ describe("a queue started by address on a host with no checkout", () => {
 
     // Since local intake (468ffe134) submit files a request in the author's service; the round below admits it.
     await git(author, "config", "--local", "yrd.workdir", workdir)
+    // The round that admits it runs below; a queue no round has ever run in refuses the submit (41167).
+    markQueueServed(
+      (await resolveQueueWorkdir(author, "main", { ...process.env, YRD_WORKDIR: workdir }, author)).workdir,
+    )
     const submit = await authorYrd(
       author,
       author,

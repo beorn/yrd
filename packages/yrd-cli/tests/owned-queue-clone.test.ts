@@ -1,4 +1,5 @@
 /**
+ * @reach fs-walk <fixture-only: lists one temporary queue directory the test itself made>
  * @failure hh's cas-rejections reads a durable zero for the merging round because it looks for the round's lease
  *          journal somewhere other than the queue-owned clone the round composes in (hh 25626, @cto 30c9eaaa), or the
  *          lookup asks GitHub for the queue name and so adds to the session count it measures
@@ -7,13 +8,13 @@
  * @testonly none
  */
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { listQueueIntents, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
+import { listQueueIntents, QUEUE_HEALTH_DOCUMENT, readQueueIntent, type SubmitIntent } from "@yrd/queue-core"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, markQueueServed } from "./support/yrd-entry.ts"
 import { ownedQueueClone, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import * as queueLocation from "../src/queue-location.ts"
 import type { YrdCliIO } from "../src/types.ts"
@@ -108,6 +109,7 @@ describe("local submit request (hh 40878)", () => {
 
   it("previews without writes, then records the local head and truthful request receipt without contacting origin", async () => {
     const w = await fixture()
+    markQueueServed(w.workdir)
     const refs = git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")
     const preview = await w.run("submit", "--dry-run")
     expect(preview.exitCode, preview.stderr).toBe(0)
@@ -121,7 +123,7 @@ describe("local submit request (hh 40878)", () => {
       head: w.head,
       authorPath: w.clone,
     })
-    expect(existsSync(w.state)).toBe(false)
+    expect(readdirSync(w.workdir)).toEqual([QUEUE_HEALTH_DOCUMENT])
 
     const review = "aa555e0c-1111-2222-3333-444444444444"
     const requested = await w.run(
@@ -210,6 +212,7 @@ describe("local submit request (hh 40878)", () => {
 
   it("refuses missing local heads, invalid names, the target branch and unresolved target without remote fallback", async () => {
     const w = await fixture()
+    markQueueServed(w.workdir)
     for (const branch of ["task/missing", "bad..branch", "main"]) {
       const result = await w.run("submit", branch, "--dry-run")
       expect(result.exitCode).toBe(2)
@@ -233,7 +236,7 @@ describe("local submit request (hh 40878)", () => {
     const detached = await w.run("submit", "--queue", "main", "--dry-run")
     expect(detached.exitCode).toBe(2)
     expect(detached.stderr).toContain("branch")
-    expect(existsSync(w.state)).toBe(false)
+    expect(readdirSync(w.workdir)).toEqual([QUEUE_HEALTH_DOCUMENT])
   })
 })
 

@@ -73,7 +73,7 @@ import {
   readEventListing,
 } from "../src/queue-core-commands.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { useFixtureService } from "./support/yrd-entry.ts"
+import { markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
 import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { advancedDrop, releaseRetainedCheckouts } from "../src/branch-retirement.ts"
@@ -6197,6 +6197,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(remoteOnly.row.at).toBeInstanceOf(Date)
     expect(remoteOnly).not.toHaveProperty("localHead")
     const beforeRefs = await git(["ls-remote", "origin", "refs/heads/*"])
+    // The command runs as its own process, outside the fixture service: its queue is one a round has run in (41167).
+    markQueueServed((await resolveQueueWorkdir(author, "main", process.env, service)).workdir)
     const submitted = spawnSync("/bin/sh", ["-c", source.formatCommand(["submit", "task/kept", "--json"])], {
       cwd: dirname(repo),
       encoding: "utf8",
