@@ -94,7 +94,12 @@ import type { WorktreeRemovalProof } from "./branch-retirement.ts"
  * this path measured 4 per row).
  */
 const SWEEP_INSPECTION_BATCH = 8
-// Each route yields after one locked close, including a kept result or a throw.
+// #41802 (@cto a842a026): locked closes run against one wall-time budget per round, not a count. One close per round
+// (4cee485a) could never drain a backlog: closes cost 100-465 s, each round re-filed ~50 ended environments, and 62
+// requests stood from 00:38 on 2026-12-07. Cleanup runs after the round's flock is released, so the budget never holds
+// a merge; no close STARTS once it is spent or the round is stopping, and one already running finishes.
+const CLOSE_BUDGET_MS = 10 * 60_000
+// The independent registry sweep still yields after one locked close per round, including a kept result or a throw.
 const CLOSE_ATTEMPTS_PER_ROUTE = 1
 // A delegated release unblocks a seat now; it has its own budget, ahead of the close backlog (29772).
 const RELEASE_ATTEMPTS_PER_ROUND = 1
@@ -312,7 +317,7 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
  * census could not certify the close (22894). This round uses its own census:
  * it runs the SAME `closeEnvironment` lifecycle the direct verb runs, under the
  * direct admission predicate (clean, unlocked, no holder, ancestry not required),
- * up to CLOSE_ATTEMPTS_PER_ROUTE locked close attempts per invocation.
+ * starting locked closes until CLOSE_BUDGET_MS of wall time is spent or the round stops (#41802).
  *
  * Retirement is loud and bounded. Existence is checked FIRST, so a path already
  * gone is an `already-removed` row and never a close attempt (23162: freshness at
@@ -336,6 +341,8 @@ async function consumeCloseRequests(
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
     releaseCheckout?: ReleaseCheckoutRound
     readTip: (repository: string, branch: string) => Promise<string | undefined>
+    /** The round's stop: once aborted, no further locked close starts (#41802). */
+    stop?: AbortSignal
   }>,
 ): Promise<
   Readonly<{ attempted: number; closed: number; handled: ReadonlySet<string>; proofs: readonly WorktreeRemovalProof[] }>
@@ -435,7 +442,7 @@ async function consumeCloseRequests(
     )
   }
   // Read cheap intent metadata before choosing the oldest batch; filenames do not encode request age.
-  // CLOSE_ATTEMPTS_PER_ROUTE bounds locked closes. Unreadable files are named and left standing without a slot.
+  // CLOSE_BUDGET_MS bounds locked closes. Unreadable files are named and left standing without a slot.
   const readable: Array<{ file: string; request: StoredEnvRequest }> = []
   for (const file of listCloseRequests(workdir)) {
     try {
@@ -606,6 +613,14 @@ async function consumeCloseRequests(
   if (closes.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs }
   let inventory = await environmentInventory(registry, worktrees, workdir)
   let inventoryStale = false
+  const budgetStartedAt = Date.now()
+  // Why no further close may start, or undefined while one still may (#41802).
+  const budgetSpent = (): string | undefined =>
+    input.stop?.aborted === true
+      ? `stopping: the round was told to stop after ${attempted} close(s); left standing for the next round`
+      : Date.now() - budgetStartedAt >= CLOSE_BUDGET_MS
+        ? `budget: the round's ${CLOSE_BUDGET_MS / 60_000}-minute close budget is spent after ${attempted} close(s); left standing for the next round`
+        : undefined
   let attempted = 0
   let closed = 0
   const handled = new Set<string>()
@@ -620,7 +635,7 @@ async function consumeCloseRequests(
       dropCloseRequest(file)
       continue
     }
-    if (inventoryStale && attempted < CLOSE_ATTEMPTS_PER_ROUTE) {
+    if (inventoryStale && budgetSpent() === undefined) {
       inventory = await environmentInventory(registry, worktrees, workdir)
       inventoryStale = false
     }
@@ -660,7 +675,7 @@ async function consumeCloseRequests(
       dropCloseRequest(file)
       continue
     }
-    if (attempted < CLOSE_ATTEMPTS_PER_ROUTE) {
+    if (budgetSpent() === undefined) {
       try {
         await assertNoLiveEnvironmentUse(request.path, io)
       } catch (cause) {
@@ -675,9 +690,10 @@ async function consumeCloseRequests(
         liveUsePrecheckFailure = String(cause)
       }
     }
-    if (attempted >= CLOSE_ATTEMPTS_PER_ROUTE) {
+    const spent = budgetSpent()
+    if (spent !== undefined) {
       handled.delete(request.path)
-      journal(file, request, request.path, "deferred", "cap")
+      journal(file, request, request.path, "deferred", spent)
       continue
     }
     // Stage before the close so two consumers cannot both act on one request and
@@ -1792,6 +1808,7 @@ async function cleanupEnvironments(
   // 22894: a close no caller here could certify is consumed BEFORE the cursor
   // batch, using this round's own census; incomplete coverage preserves it.
   const requests = await consumeCloseRequests({
+    ...(input.stop === undefined ? {} : { stop: input.stop }),
     workdir,
     registry,
     primaryRoot,
