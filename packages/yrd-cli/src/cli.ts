@@ -52,6 +52,7 @@ import {
   RUN_INDEX_CODES,
   submittedPublicationPath,
   unreadableQueueHealthDocument,
+  verdictGatedPaths,
   wakeQueue,
   FIXES_MAIN_MARKERS_KEY,
   fixesMainMarkLine,
@@ -854,10 +855,8 @@ function buildProgram(
         )
       } else {
         const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
-        const gated =
-          declared?.publicationReviewPaths === undefined
-            ? undefined
-            : await submittedPublicationPath(git, declared.publicationReviewPaths, head, targets)
+        const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
+        const gated = paths === undefined ? undefined : await submittedPublicationPath(git, paths, head, targets)
         if (gated !== undefined) {
           throw new Error(
             `${missingVerdictReason(gated)}; nothing was submitted (the queue's .yrd.yml at ${declaredAt.slice(0, 12)} gates this path)`,

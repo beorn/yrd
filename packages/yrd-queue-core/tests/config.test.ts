@@ -51,6 +51,17 @@ describe("the queue declaration grammar", () => {
     expect(parseConfig("{}\n", SOURCE).eventActor).toBeUndefined()
   })
 
+  it("reads verdict-paths beside publication-review-paths, and refuses a value that is no path list (hh 41357)", () => {
+    const config = parseConfig("publication-review-paths: ['db/migrations/**']\nverdict-paths: ['**']\n", SOURCE)
+    expect(config.publicationReviewPaths).toEqual(["db/migrations/**"])
+    expect(config.verdictPaths).toEqual(["**"])
+    expect(parseConfig("checks: []\n", SOURCE).verdictPaths).toBeUndefined()
+    expect(() => parseConfig("verdict-paths: []\n", SOURCE)).toThrow(
+      ".yrd.yml verdict-paths: expected a non-empty list of root-relative glob patterns",
+    )
+    expect(() => parseConfig("verdict-paths: ['/abs']\n", SOURCE)).toThrow(".yrd.yml verdict-paths:")
+  })
+
   it("reads a bounded pre-submit admission command", () => {
     expect(
       parseConfig("admission:\n  run: bun tools/yrd-admission.ts\n  timeoutMs: 15000\n", SOURCE).admission,

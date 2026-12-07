@@ -7616,6 +7616,7 @@ function runOptions(
   return {
     checks: config.checks,
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
+    ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
     ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),
     configBlob: config.blob,
     env,

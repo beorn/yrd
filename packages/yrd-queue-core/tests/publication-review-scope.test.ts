@@ -208,6 +208,24 @@ describe("reviewPublication", () => {
     expect(verdict).toEqual({ kind: "refuse", reason: ".yrd.yml: not an exact head" })
   })
 
+  it("gates a verdict-paths path with the same words, and does not make it a singleton (hh 41357)", async () => {
+    const declared = { verdictPaths: ["**"] }
+    expect(await reviewPublication(scopeGit(["docs/readme.md"]), declared, change())).toEqual({
+      kind: "refuse",
+      reason:
+        "docs/readme.md requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>",
+    })
+    expect(
+      await reviewPublication(
+        scopeGit(["docs/readme.md"]),
+        { ...declared, readPublicationVerdict: go },
+        change(VERDICT),
+      ),
+    ).toMatchObject({ kind: "go", receipt: VERDICT })
+    // The batch singleton list reads publication-review-paths only; verdict-paths never reaches it.
+    expect(await singletonPublicationPath(scopeGit(["docs/readme.md"]), [], change())).toBeUndefined()
+  })
+
   it("has no verdict gate at all when the target declares no protected paths", async () => {
     expect(
       await reviewPublication(scopeGit([".yrd.yml"]), { publicationReviewPaths: undefined }, change()),

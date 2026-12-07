@@ -41,6 +41,15 @@ Status: the mark and its place in a round's order are built (yrd `a42ae1491`, ha
 - It is not a priority lane. It is only for a main that is broken: a red, a Worker that will not boot, a failed deploy.
 - `yrd queue mark` with no branch shows the standing mark; `--clear` withdraws it.
 
+## Paths that need a review verdict
+
+A target can require the host reviewer's verdict before a change is published. Its `.yrd.yml` names the paths in two lists of root-relative glob patterns:
+
+- `publication-review-paths`: a change touching one needs the verdict and lands alone, in a round of its own. Use it for what cannot be undone, such as a migration.
+- `verdict-paths`: a change touching one needs the same verdict but may land in a batch with others. Use it when every change needs a verdict (`["**"]`), so the requirement does not cost the batch.
+
+For both, `yrd submit` refuses a change that touches a listed path without `--cto-verdict <message id>`, and files nothing. The round reads the verdict again just before it publishes: the verdict must be a GO naming the submitted head, or a head proven equivalent, and a later NO-GO revokes it. A refused change ends `failed`, with the reason. In a batch, each member's own verdict is read after the checks and before anything is published; if one is refused, the round lands the members ahead of it one at a time, fails that one by name, and leaves the rest for the next round.
+
 ## Deferral causes come down to the real ones
 
 Status: target, phase 2, not yet built. Two parts of it already hold (below).

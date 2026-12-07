@@ -314,15 +314,27 @@ async function carriedReviewClass(
   }
 }
 
+/**
+ * Every path whose publication needs the verdict: `publication-review-paths` (which also lands alone) and
+ * `verdict-paths` (which may land in a batch). Undefined when the target declares neither.
+ */
+export function verdictGatedPaths(
+  declared: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths">,
+): readonly string[] | undefined {
+  if (declared.publicationReviewPaths === undefined && declared.verdictPaths === undefined) return undefined
+  return [...new Set([...(declared.publicationReviewPaths ?? []), ...(declared.verdictPaths ?? [])])]
+}
+
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
-  options: Pick<QueueRunOptions, "publicationReviewPaths" | "readPublicationVerdict">,
+  options: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths" | "readPublicationVerdict">,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
-  if (options.publicationReviewPaths === undefined) return undefined
+  const paths = verdictGatedPaths(options)
+  if (paths === undefined) return undefined
   try {
-    const match = await publicationPath(git, options.publicationReviewPaths, change)
+    const match = await publicationPath(git, paths, change)
     if (match === undefined) return undefined
     if (change.receipt === undefined) {
       return { kind: "refuse", reason: missingVerdictReason(match) }
@@ -337,7 +349,7 @@ export async function reviewPublication(
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     if (verdict.approvedHead !== change.head) {
-      const carried = await carriedReviewClass(git, options.publicationReviewPaths, change)
+      const carried = await carriedReviewClass(git, paths, change)
       if (carried.kind === "refuse") return { kind: "refuse", reason: `${match}: ${carried.reason}` }
     }
     return { ...verdict, receipt: change.receipt }

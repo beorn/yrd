@@ -4224,6 +4224,74 @@ it.each([
   60_000,
 )
 
+/** @failure hh 41357 (@cto 0948aa44): a target that requires the CTO verdict on every path (Hightea, `'**'`) lost
+ * batching, because a gated path and a change carrying a verdict each land alone, and the batch path read no verdict.
+ * `verdict-paths` keeps the verdict and the batch: the members land as one batch after each member's own verdict is
+ * read, once, after the checks. @level l3 @consumer The Hightea queue's round, and the seat that submitted the change.
+ */
+it("lands verdict-paths members as one batch after reading each member's own verdict", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11"]
+  const heads: string[] = []
+  for (const [index, branch] of branches.entries()) {
+    heads.push(await submitCommit(w, branch, `train-${index}.txt`, verdicts[index]))
+  }
+  const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(async (_id, head) => {
+    // The one read sits after the checks: by now the combined check has run.
+    expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
+    return { kind: "go", journalPath: "/journal", approvedHead: head }
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  // One combined check for both members is the batch; two rounds or a serial fallback would have run two.
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
+    expect.stringContaining(`candidate=${outcome.target} base=${w.target}`),
+  ])
+  expect(readPublicationVerdict.mock.calls.map(([id, head]) => [id, head])).toEqual([
+    [verdicts[0], heads[0]],
+    [verdicts[1], heads[1]],
+  ])
+  const subjects = logRecords(outcome).map((record) => record.subject)
+  expect(subjects.filter((subject) => subject === "publication-cto-verdict")).toHaveLength(2)
+  expect(subjects).not.toContain("train-suffix-deferred")
+}, 60_000)
+
+it.each([
+  ["has no verdict", undefined, "requires an exact-head CTO GO"],
+  ["has a verdict the reader refuses", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11", "a later NO-GO revokes it"],
+])(
+  "stops the batch when a verdict-paths member %s, lands the member before it and fails that one by name",
+  async (_label, second, reason) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const [first, refused] = ["task/train-a", "task/train-b"]
+    await submitCommit(w, first!, "train-0.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57")
+    const refusedHead = await submitCommit(w, refused!, "train-1.txt", second)
+    const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (id, head) =>
+      id === second
+        ? { kind: "refuse", reason: "a later NO-GO revokes it" }
+        : { kind: "go", journalPath: "/journal", approvedHead: head }
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+
+    expect(outcome).toMatchObject({ exitCode: 1, merged: [first], failed: [refused] })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "batch-verdict-refused", branch: refused, head: refusedHead }),
+    )
+    const ended = await readStatus(store, "main", refused!)
+    expect(ended.status).toBe("failed")
+    expect(ended.reason).toContain("@gate/yrd-cto-verdict")
+    expect(ended.reason).toContain(reason)
+    expect((await readStatus(store, "main", first!)).status).toBe("merged")
+  },
+  60_000,
+)
+
 it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)

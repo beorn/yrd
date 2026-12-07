@@ -57,6 +57,8 @@ export type QueueRunOptions = Readonly<{
   checks: readonly CheckSpec[]
   /** Target-declared paths whose publication requires a review by the host authority. */
   publicationReviewPaths?: readonly string[]
+  /** Target-declared paths that need the same verdict but may land in a batch (`verdict-paths`). */
+  verdictPaths?: readonly string[]
   readPublicationVerdict?: (
     receipt: string,
     head: string,

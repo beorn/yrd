@@ -200,6 +200,8 @@ export type QueueConfig = Readonly<{
   admission?: Readonly<{ run: string; timeoutMs: number }>
   /** Root-relative Bun glob patterns protected by a review at publication. */
   publicationReviewPaths?: readonly string[]
+  /** Root-relative Bun glob patterns that need the same review but may land in a batch. */
+  verdictPaths?: readonly string[]
   /** Host authentication command read from the installed landing's committed declaration. */
   githubCredentialHelper?: readonly string[]
   /**
@@ -338,7 +340,8 @@ export function parseConfig(
   const deriveRootPaths = readDeriveRootPaths(declared["derive-root-paths"])
   const teardown = optionalString(declared, "teardown")
   const admission = readAdmission(declared.admission)
-  const publicationReviewPaths = readPublicationReviewPaths(declared["publication-review-paths"])
+  const publicationReviewPaths = readReviewPaths("publication-review-paths", declared["publication-review-paths"])
+  const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
   const fixesMainMarkers = readFixesMainMarkers(declared["fixes-main-markers"])
   const retention = readRetention(declared.retention)
@@ -364,6 +367,7 @@ export function parseConfig(
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
+    ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
     ...(fixesMainMarkers === undefined ? {} : { fixesMainMarkers }),
     ...(retention === undefined ? {} : { retention }),
@@ -384,9 +388,7 @@ function readFixesMainMarkers(value: unknown): readonly string[] | undefined {
     !Array.isArray(value) ||
     value.some((seat) => typeof seat !== "string" || seat.trim() === "" || /[\s\0]/u.test(seat))
   ) {
-    throw new Error(
-      `.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`,
-    )
+    throw new Error(`.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`)
   }
   return value as readonly string[]
 }
@@ -683,6 +685,7 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
 const TOP_KEYS = [
   "admission",
   "publication-review-paths",
+  "verdict-paths",
   "archive-after",
   "checks",
   "derive",
@@ -719,7 +722,10 @@ function readGithubCredentialHelper(value: unknown): QueueConfig["githubCredenti
   return value as string[]
 }
 
-function readPublicationReviewPaths(value: unknown): QueueConfig["publicationReviewPaths"] {
+function readReviewPaths(
+  key: "publication-review-paths" | "verdict-paths",
+  value: unknown,
+): readonly string[] | undefined {
   if (value === undefined) return undefined
   if (
     !Array.isArray(value) ||
@@ -736,7 +742,7 @@ function readPublicationReviewPaths(value: unknown): QueueConfig["publicationRev
         path.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
     )
   ) {
-    throw new Error(".yrd.yml publication-review-paths: expected a non-empty list of root-relative glob patterns")
+    throw new Error(`.yrd.yml ${key}: expected a non-empty list of root-relative glob patterns`)
   }
   return [...new Set(value)]
 }

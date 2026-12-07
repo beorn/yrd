@@ -2567,6 +2567,25 @@ export async function eventQueueRun(
     })
     return stopRejectedMerge(branch, head, marker, parent, { reason: error.message, remoteReasons: error.reasons })
   }
+  const noteVerifiedVerdict = (
+    branch: string,
+    head: string,
+    review: Extract<NonNullable<Awaited<ReturnType<typeof reviewPublication>>>, { kind: "go" }>,
+  ): void => {
+    const equivalence =
+      review.approvedHead === head
+        ? ""
+        : `; approved ${review.approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`
+    log.write({
+      kind: "observation",
+      subject: "publication-cto-verdict",
+      branch,
+      head,
+      approvedHead: review.approvedHead,
+      verdictId: review.receipt,
+      reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
+    })
+  }
   const publish = async (
     branch: string,
     head: string,
@@ -2610,21 +2629,7 @@ export async function eventQueueRun(
       failed.push(branch)
       return result(1, observedMerged, failed)
     }
-    if (review?.kind === "go") {
-      const equivalence =
-        review.approvedHead === head
-          ? ""
-          : `; approved ${review.approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`
-      log.write({
-        kind: "observation",
-        subject: "publication-cto-verdict",
-        branch,
-        head,
-        approvedHead: review.approvedHead,
-        verdictId: review.receipt,
-        reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
-      })
-    }
+    if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
     const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
@@ -4225,7 +4230,9 @@ export async function eventQueueRun(
       const { branch, commit: head } = slot
       const leading = prepared.length === 0
       const verdict = changes.get(branch)?.ctoVerdict
-      if (slot.status === "merging" || verdict !== undefined) {
+      // A change that carries a verdict lands alone, unless the target declares `verdict-paths`: there every
+      // change carries one, and the batch reads each member's verdict itself before it lands (below).
+      if (slot.status === "merging" || (verdict !== undefined && options.verdictPaths === undefined)) {
         deferSuffix(branch, slots.slice(leading ? index + 1 : index), "candidate needs a singleton round")
         if (leading) {
           slots = [slot]
@@ -4303,6 +4310,21 @@ export async function eventQueueRun(
           reason: combined.combinedCheckFailure,
         })
         return judgeSerialPrefix(prepared, submissions)
+      }
+      // `verdict-paths` (41357, @cto 0948aa44): the one verdict read of the batch path, after every check and just
+      // before anything is published, so a missing verdict and a NO-GO that arrived while the checks ran both stop
+      // the batch. The serial path then lands the members before the refused one and fails that one by name.
+      if (options.verdictPaths !== undefined) {
+        for (const { selectedChange, candidate, base: targetParent } of prepared) {
+          const { branch, commit: head } = selectedChange
+          const receipt = changes.get(branch)?.ctoVerdict
+          const review = await reviewPublication(git, options, { head, candidate, targetParent, receipt })
+          if (review?.kind === "refuse") {
+            log.write({ kind: "observation", subject: "batch-verdict-refused", branch, head, reason: review.reason })
+            return judgeSerialPrefix(prepared, submissions)
+          }
+          if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
+        }
       }
       for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
         const { branch, commit: head } = selectedChange

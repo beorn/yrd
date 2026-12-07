@@ -68,7 +68,7 @@ async function world(branch: string, path: string): Promise<string> {
   await git(["checkout", "--quiet", "-b", "main"])
   writeFileSync(
     join(work, ".yrd.yml"),
-    "publication-review-paths:\n  - gated/**\nchecks:\n  - verify:\n      run: test -f .yrd.yml\n",
+    "publication-review-paths:\n  - gated/**\nverdict-paths:\n  - batched/**\nchecks:\n  - verify:\n      run: test -f .yrd.yml\n",
   )
   await git(["add", "."])
   await git(["commit", "--quiet", "-m", "initial main"])
@@ -103,6 +103,17 @@ describe("yrd submit names a missing --cto-verdict before anything is queued (hh
     const sent = await yrd(work, "submit", "task/gated", "--submitter", "@dev/5", "--cto-verdict", VERDICT, "--json")
     expect(sent.exitCode, sent.report).toBe(0)
     expect(JSON.parse(sent.stdout)).toMatchObject({ requested: true, branch: "task/gated", review: VERDICT })
+    expect(await filed(work)).toBe(1)
+  })
+
+  it("refuses a verdict-paths path without --cto-verdict the same way, and files it with one (hh 41357)", async () => {
+    const work = await world("task/batched", "batched/page.ts")
+    const refused = await yrd(work, "submit", "task/batched", "--submitter", "@dev/5", "--json")
+    expect(refused.exitCode, refused.report).not.toBe(0)
+    expect(refused.stderr, refused.report).toContain("batched/page.ts requires an exact-head CTO GO")
+    expect(await filed(work)).toBe(0)
+    const sent = await yrd(work, "submit", "task/batched", "--submitter", "@dev/5", "--cto-verdict", VERDICT, "--json")
+    expect(sent.exitCode, sent.report).toBe(0)
     expect(await filed(work)).toBe(1)
   })
 
