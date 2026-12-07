@@ -165,7 +165,8 @@ describe("what a round does with the standing mark", () => {
     expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: HEAD }, false)).toMatchObject({
       outcome: "ended",
     })
-    expect(decideFixesMainMark(mark(), markers, undefined, false)).toMatchObject({ kind: "wait" })
+    // The clock is passed in: read from the wall, this row went red 2 h after the fixture mark time (2026-12-06).
+    expect(decideFixesMainMark(mark(), markers, undefined, false, at)).toMatchObject({ kind: "wait" })
     expect(decideFixesMainMark(mark(), markers, { status: "merging", commit: HEAD }, false)).toMatchObject({
       kind: "wait",
     })

@@ -22,6 +22,7 @@ import {
   readFixesMainMark,
   readStatus,
   submit,
+  writeQueueIntent,
 } from "@yrd/queue-core"
 import * as removely from "removely"
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
@@ -322,4 +323,50 @@ describe("yrd queue mark refuses", () => {
       expect.objectContaining({ subject: "fixes-main-cleared", by: "@chief", markedBy: "@chief", branch: "task/cure" }),
     ])
   }, 60_000)
+
+  // @dev/fixer 528a64ad: a withdrawn head left its mark standing, and the queue's one mark refused every other cure
+  // for 40 minutes (Hightea, 2026-12-06). A withdrawn change that was in line already settles its mark "ended"; the
+  // gap was a head the queue never admitted, whose withdrawal settles refused and touched nothing.
+  /** A marked head on origin that the queue never admitted: mark it, then file a withdrawal naming `intentHead`. */
+  async function markedNeverAdmitted(intentHead?: string) {
+    const w = await world(MARKERS, "task/older")
+    await w.git(["checkout", "--quiet", "-b", "task/cure", "main"])
+    writeFileSync(join(w.work, "cure.txt"), "cure\n")
+    await w.git(["add", "cure.txt"])
+    await w.git(["commit", "--quiet", "-m", "task/cure: never admitted"])
+    const cure = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", "task/cure"])
+    await w.git(["checkout", "--quiet", "main"])
+    const marked = await yrd(w.work, "queue", "mark", "task/cure", "--head", cure, "--fixes-main", "red main", "--submitter", "@chief")
+    expect(marked.exitCode, marked.report).toBe(0)
+    writeQueueIntent(w.workdir, {
+      intent: "withdraw",
+      queue: "main",
+      branch: "task/cure",
+      head: intentHead ?? cure,
+      requester: "@dev/fixer",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+      reason: "its submit was refused",
+    })
+    return { w, cure }
+  }
+
+  it("is given up when the withdrawn head was never admitted, the case that held the Hightea mark", async () => {
+    const { w } = await markedNeverAdmitted()
+
+    expect(await round(w.work, w.workdir)).toEqual(["task/older"])
+    expect(readFixesMainMark(w.workdir, "main")).toBeUndefined()
+    expect(settled(w.workdir)).toEqual([
+      expect.objectContaining({ branch: "task/cure", outcome: "cleared", detail: expect.stringContaining("withdrawn by @dev/fixer") }),
+    ])
+    expect(journal(w.workdir, "fixes-main-settled")).toEqual([expect.objectContaining({ branch: "task/cure", outcome: "cleared" })])
+  }, 120_000)
+
+  it("stands when the withdrawal names another head than the mark", async () => {
+    const { w, cure } = await markedNeverAdmitted("e".repeat(40))
+
+    expect(await round(w.work, w.workdir)).toEqual(["task/older"])
+    expect(readFixesMainMark(w.workdir, "main")).toMatchObject({ branch: "task/cure", head: cure })
+  }, 120_000)
 })
