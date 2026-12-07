@@ -153,3 +153,37 @@ it("refuses loud a file whose key and intent disagree", () => {
   writeFileSync(closeFile, `${JSON.stringify(release("b".repeat(40)))}\n`)
   expect(() => readCloseRequest(closeFile)).toThrow(/malformed: a close-keyed file carries intent "close" or none/u)
 })
+
+// #41802 (@cto 90e2578f): every cleanup round re-files a close for each ended environment, about 50 a round. The file
+// is keyed on the environment's path alone, so a re-file finds the standing request and never adds a second one.
+it("keeps one close request per environment however many rounds re-file it", () => {
+  const workdir = store()
+  const ending = { remote: "origin", queue: "main", branch: "task/41802-fixture", event: "e".repeat(40) }
+  const refile = (at: string): EnvCloseRequest => ({
+    intent: "close",
+    name: "41802-fixture",
+    path,
+    requester: "yrd",
+    uid,
+    at,
+    predicate: "direct-admission",
+    options: { noRehome: true },
+    head: "a".repeat(40),
+    ending,
+  })
+  const first = writeCloseRequest(workdir, refile("2026-12-07T08:00:00.000Z"))
+  const second = writeCloseRequest(workdir, refile("2026-12-07T08:20:00.000Z"))
+  const third = writeCloseRequest(workdir, refile("2026-12-07T08:40:00.000Z"))
+  expect(first.alreadyStood).toBe(false)
+  expect([second.alreadyStood, third.alreadyStood]).toEqual([true, true])
+  expect([second.file, third.file]).toEqual([first.file, first.file])
+  expect(readdirSync(closeRequestsDirectory(workdir))).toHaveLength(1)
+  expect(readCloseRequest(first.file)?.at, "the standing request keeps its first filing").toBe(
+    "2026-12-07T08:00:00.000Z",
+  )
+  // A re-file naming another ending is refused by name, never stored beside the standing one.
+  expect(() =>
+    writeCloseRequest(workdir, { ...refile("2026-12-07T09:00:00.000Z"), ending: { ...ending, event: "f".repeat(40) } }),
+  ).toThrow("already stands")
+  expect(readdirSync(closeRequestsDirectory(workdir))).toHaveLength(1)
+})
