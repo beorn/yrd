@@ -89,9 +89,9 @@
     },
   },
   "overrides": {
-    "git-super": "github:beorn/git-super#0250cfba447444fd03ff56a03c772875fb804ed3",
-    "gitomic": "github:beorn/gitomic#f6903c87fa1c8823fb84a1fd86bfcc116eb6cd3b",
-    "loggily": "github:beorn/loggily#71d3010d76036d5f6694895b91e841ee65a77318",
+    "git-super": "github:beorn/git-super#f488fb4f15baf8c8e74461fc396de9506a5df62e",
+    "gitomic": "github:beorn/gitomic#3fb0a9cdaa12f68698be2b7ce9f305d583fd01d1",
+    "loggily": "github:beorn/loggily#5dbb30143d2d2cd7540d688eeb83b0919fdf119d",
   },
   "packages": {
     "@bearly/cli-process": ["@bearly/cli-process@0.1.0", "", {}, "sha512-rMue1/wZy0eO3mTTOqhiB48E54z1uDggW6qItP/BH9mJvFz//tJ8b1FrPv0TELwbd5oUIHz3QUt3x0AcrudLVA=="],
@@ -388,9 +388,9 @@
 
     "gifenc": ["gifenc@1.0.3", "", {}, "sha512-xdr6AdrfGBcfzncONUOlXMBuc5wJDtOueE3c5rdG0oNgtINLD+f2iFZltrBRZYzACRbKr+mSVU/x98zv2u3jmw=="],
 
-    "git-super": ["git-super@github:beorn/git-super#0250cfb", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.1.0", "@silvery/command": "0.23.2", "@silvery/commander": "0.23.2", "gitomic": "^0.4.0", "loggily": "^0.10.2", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.23.2" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-0250cfb", "sha512-oC4kFcWFhK36jHGWgweNr8/BipFboRoQFMndJxoQpeo3R3g7AdbE39RMFLW7MemmgJZJLalupLOhVTkg75FEOQ=="],
+    "git-super": ["git-super@github:beorn/git-super#f488fb4", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.1.0", "@silvery/command": "0.23.2", "@silvery/commander": "0.23.2", "gitomic": "^0.4.0", "loggily": "^0.10.2", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.23.2" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-f488fb4", "sha512-vjZdyMsRjiVduWKBDi04qUiOltMrxC/8X1srykdcJBY6d6Q/zRlYhHSqq7WllTGPBQEq4fJMl9BSHsFvoMzUFg=="],
 
-    "gitomic": ["gitomic@github:beorn/gitomic#f6903c8", { "dependencies": { "@bearly/cli-process": "^0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.1.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-f6903c8", "sha512-4sM6DOs3zlzjgAEgy5t418X9415+SxkVWZCFNDkgJZ1txxeoYdEymz5FRcBUL6VN4H6V4jLipmG/mectLlagGQ=="],
+    "gitomic": ["gitomic@github:beorn/gitomic#3fb0a9c", { "dependencies": { "@bearly/cli-process": "^0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.1.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-3fb0a9c", "sha512-OfBFuUZ25VNRA6/Z3ZhgrYa4d/C9QCK8ADX56oLzXlOf4BkIzQsyKOjCqSI8+i1ogVs3Qpuik4QDkwiNRgakEg=="],
 
     "hast-util-to-html": ["hast-util-to-html@9.0.5", "", { "dependencies": { "@types/hast": "^3.0.0", "@types/unist": "^3.0.0", "ccount": "^2.0.0", "comma-separated-tokens": "^2.0.0", "hast-util-whitespace": "^3.0.0", "html-void-elements": "^3.0.0", "mdast-util-to-hast": "^13.0.0", "property-information": "^7.0.0", "space-separated-tokens": "^2.0.0", "stringify-entities": "^4.0.0", "zwitch": "^2.0.4" } }, "sha512-OguPdidb+fbHQSU4Q4ZiLKnzWo8Wwsf5bZfbvu7//a9oTYoqD/fWpe96NuHkoS9h0ccGOTe0C4NGXdtS0iObOw=="],
 
@@ -426,7 +426,7 @@
 
     "lightningcss-win32-x64-msvc": ["lightningcss-win32-x64-msvc@1.32.0", "", { "os": "win32", "cpu": "x64" }, "sha512-Amq9B/SoZYdDi1kFrojnoqPLxYhQ4Wo5XiL8EVJrVsB8ARoC1PWW6VGtT0WKCemjy8aC+louJnjS7U18x3b06Q=="],
 
-    "loggily": ["loggily@github:beorn/loggily#71d3010", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-71d3010", "sha512-E55HBe6jrK90DzXBPJWfkHWJKyN4DpWj2z/7gWYfrkzPy5v+DU2YtqDHo/UdEaWk6ZKyAc03oLVDVFMEGH6vHQ=="],
+    "loggily": ["loggily@github:beorn/loggily#5dbb301", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-5dbb301", "sha512-X+W5y7qd5aYEV3EPmVWlcie9gNaqf31h0PBOEKpPCsShgnvuh1VyU7a+BQKUozmI1bjNkACC8Aej6xJ0WEuPMg=="],
 
     "lru-cache": ["lru-cache@11.5.3", "", {}, "sha512-U4N8FgzmWxc8k1VH8Kr6lQg18U7Fjvby6wXHVRX/ZZ7IwWbRMgrRbP0Wrb5q5NVinryp4SQampHKdvtecItxUg=="],
 
