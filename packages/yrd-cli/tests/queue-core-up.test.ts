@@ -10968,7 +10968,7 @@ describe("#41727 an idle round with nothing changed since the last empty round e
     await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
   }
 
-  it("the second and third idle rounds list and stop, naming the empty round they match", async () => {
+  it("once an empty round reads in full, later idle rounds list and stop, naming the round they match", async () => {
     const w = await world()
     const run = capture(w.work)
     const stop = new AbortController()
@@ -10982,20 +10982,27 @@ describe("#41727 an idle round with nothing changed since the last empty round e
         stop: stop.signal,
         afterRound: async (outcome) => {
           runs.push(outcome.run)
-          if (runs.length === 3) stop.abort()
+          if (runs.length === 4) stop.abort()
         },
       },
       { json: true, workdir: w.workdir },
     )
     expect(exit, run.stderr()).toBe(0)
-    expect(runs, run.stderr()).toHaveLength(3)
+    expect(runs, run.stderr()).toHaveLength(4)
+    const rowsOf = (id: string) => readRunLog(join(w.workdir, "logs"), id)
     // The instrument first: the opening round pays the full open, so its sites are recorded at all.
     expect(remoteSites(w.workdir, runs[0]!)).toContain("roundOpen")
-    for (const later of runs.slice(1)) {
+    // A new queue's first round mints its notify floors, which moves the queue ref, so the next round reads in full
+    // and says why: a write by an empty round is never mistaken for nothing having moved.
+    expect(remoteSites(w.workdir, runs[1]!)).toContain("roundOpen")
+    expect(
+      rowsOf(runs[1]!).find((row) => row.kind === "observation" && row.subject === "round-not-skipped"),
+    ).toMatchObject({ matched: runs[0], reason: "the opening listing moved since the last empty round" })
+    for (const later of runs.slice(2)) {
       expect(remoteSites(w.workdir, later), later).toEqual(["roundListing"])
-      const rows = readRunLog(join(w.workdir, "logs"), later)
+      const rows = rowsOf(later)
       expect(rows.find((row) => row.kind === "observation" && row.subject === "round-skipped")).toMatchObject({
-        matched: runs[0],
+        matched: runs[1],
       })
       expect(rows.find((row) => row.kind === "observation" && row.subject === "line")).toMatchObject({ waiting: 0 })
     }
