@@ -12,6 +12,8 @@ import { describe, expect, it, vi } from "vitest"
 import { isFlockHeld } from "@bearly/flock"
 import {
   ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS,
+  ISSUE_EVENT_WRITE_TIMEOUT_MS,
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
@@ -36,6 +38,13 @@ describe("the issue-event edge's keys", () => {
 })
 
 describe("the issue-event edge's launch", () => {
+  it("#37333: a receipt read keeps its own bound inside one recovery pass, apart from the event write's bound", () => {
+    // The write's bound is the project's declared event-timeout-ms (hh pins it above km's worst answer time in a
+    // dev-repo test); a receipt read never waits that long, so a pass is never held by one slow read.
+    expect(ISSUE_EVENT_EDGE_TIMEOUT_MS).toBeLessThanOrEqual(ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS)
+    expect(ISSUE_EVENT_EDGE_TIMEOUT_MS).toBeLessThan(ISSUE_EVENT_WRITE_TIMEOUT_MS)
+  })
+
   // hh #39506: under ahpd's process-compose the queue inherits the supervising unit's git identity
   // (`ahpd-codex-trial-services@main.hh.invalid`), so every merged event read "who wrote this" as the supervisor.
   it("stamps the declared queue identity on the child, keeping the habitat domain the launcher carries", () => {
@@ -160,8 +169,6 @@ describe("the issue-event edge's launch", () => {
       "yrd-submitted-abc",
       "--project-root",
       "/hh/dev",
-      "--timeout-ms",
-      String(ISSUE_EVENT_EDGE_TIMEOUT_MS),
       "--submitter",
       JSON.stringify(submitter),
     ])

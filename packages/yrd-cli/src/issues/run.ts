@@ -18,6 +18,7 @@ import {
   ISSUES_CLOSE_REASONS,
   ISSUES_CODES,
   ISSUES_EVENT_KINDS,
+  EVENT_TIMEOUT_KEY,
   ISSUES_DECLARATION_PATH,
   ISSUES_VERBS,
   ISSUES_VERB_NAMES,
@@ -29,6 +30,7 @@ import {
   substituteArgv,
   type CreateFields,
   type IssuesCode,
+  type IssuesDeclaration,
   type IssuesVerb,
 } from "./declaration.ts"
 import {
@@ -109,6 +111,11 @@ export type RunIssuesVerbOptions = Readonly<{
   env?: NodeJS.ProcessEnv
   /** Kill the provider after this long and fail with {@link ISSUES_CODES.providerTimedOut}. */
   timeoutMs?: number
+  /**
+   * hh #37333: an event write's bound when neither the caller (timeoutMs) nor the declaration (event-timeout-ms)
+   * names one. Yrd's own default, for projects that declare none.
+   */
+  defaultEventTimeoutMs?: number
   /** Kill the provider after this long without output, once it has written a byte; fails with
    * {@link ISSUES_CODES.providerStalled}. */
   noProgressTimeoutMs?: number
@@ -817,18 +824,29 @@ function readPageStream(stdout: string, verb: IssuesVerb, command: string): Page
   return { ok: true, pages }
 }
 
-/** Run one verb end to end and return the envelope or a named failure. Never throws for a provider's fault. */
-export function runIssuesVerb(options: RunIssuesVerbOptions & { readonly serve: true }): Promise<IssuesCommandOutcome>
-export function runIssuesVerb(options: RunIssuesVerbOptions): Promise<IssuesOutcome>
-export async function runIssuesVerb(
-  options: RunIssuesVerbOptions & { readonly serve?: true },
-): Promise<IssuesCommandOutcome> {
-  const request = checkRequest(options)
-  if (!request.ok) return request
-  const verb = options.verb as IssuesVerb
-  const env = options.env ?? process.env
-  const writeStderr = options.stderr ?? ((text: string) => void process.stderr.write(text))
+/** One read of a project's issues declaration, at the commit its caller pins. */
+export type IssuesDeclarationRead = Readonly<{
+  ok: true
+  declaration: IssuesDeclaration
+  /** `<repository>@<commit>:issues.yml`, the name every refusal and bound source uses. */
+  where: string
+  /** The repository and commit the declaration was read at: the pin every envelope carries. */
+  repository: string
+  commit: string
+  projectRoot: string
+}>
 
+/**
+ * Read and validate the issues declaration a verb would run under. hh #37333 (@cto 49d75c53): the runner and Yrd's
+ * event recovery read the one declared event bound through this, so the kill and the receipt window never disagree.
+ */
+export async function readIssuesDeclaration(
+  options: Pick<
+    RunIssuesVerbOptions,
+    "cwd" | "projectRoot" | "declarationRepository" | "declarationCommit" | "targetCommit" | "env"
+  >,
+): Promise<IssuesDeclarationRead | IssuesFailure> {
+  const env = options.env ?? process.env
   let root = options.projectRoot
   if (root === undefined) {
     const top = await git(["rev-parse", "--show-toplevel"], options.cwd, env)
@@ -905,6 +923,36 @@ export async function runIssuesVerb(
     }
     throw error
   }
+  return { ok: true, declaration, where, repository, commit, projectRoot }
+}
+
+/** Run one verb end to end and return the envelope or a named failure. Never throws for a provider's fault. */
+export function runIssuesVerb(options: RunIssuesVerbOptions & { readonly serve: true }): Promise<IssuesCommandOutcome>
+export function runIssuesVerb(options: RunIssuesVerbOptions): Promise<IssuesOutcome>
+export async function runIssuesVerb(
+  options: RunIssuesVerbOptions & { readonly serve?: true },
+): Promise<IssuesCommandOutcome> {
+  const request = checkRequest(options)
+  if (!request.ok) return request
+  const verb = options.verb as IssuesVerb
+  const env = options.env ?? process.env
+  const writeStderr = options.stderr ?? ((text: string) => void process.stderr.write(text))
+
+  const read = await readIssuesDeclaration(options)
+  if (!read.ok) return read
+  const { declaration, where, repository, commit, projectRoot } = read
+  const root = projectRoot
+  // hh #37333 (@cto 49d75c53): an event write's bound is the caller's, else the declared event-timeout-ms, else Yrd's
+  // default; the log names which, so a kill is never read against the wrong bound.
+  const bound: Readonly<{ ms: number; source: string }> | undefined =
+    options.timeoutMs !== undefined
+      ? { ms: options.timeoutMs, source: "the caller's --timeout-ms" }
+      : verb === "event" && declaration.eventTimeoutMs !== undefined
+        ? { ms: declaration.eventTimeoutMs, source: `declared ${EVENT_TIMEOUT_KEY} in ${where}` }
+        : verb === "event" && options.defaultEventTimeoutMs !== undefined
+          ? { ms: options.defaultEventTimeoutMs, source: `Yrd's default; ${where} declares no ${EVENT_TIMEOUT_KEY}` }
+          : undefined
+  if (verb === "event" && bound !== undefined) writeStderr(`yrd issues: event bound ${bound.ms} ms (${bound.source})\n`)
   const declared = declaration[verb]
   if (declared === undefined) {
     return fail(1, ISSUES_CODES.unsupported, verb, `${verb} is not declared in ${where} (unsupported)`)
@@ -1023,7 +1071,7 @@ export async function runIssuesVerb(
         cwd: options.cwd,
         env,
         signal: options.signal,
-        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(bound === undefined ? {} : { timeoutMs: bound.ms }),
         ...(options.noProgressTimeoutMs === undefined ? {} : { noProgressTimeoutMs: options.noProgressTimeoutMs }),
         onOutput: ({ stream, chunk }) => {
           if (stream === "stderr") writeStderr(decoder.decode(chunk, { stream: true }))
@@ -1052,7 +1100,7 @@ export async function runIssuesVerb(
         1,
         ISSUES_CODES.providerTimedOut,
         `${verb} ${command}`,
-        `killed after ${options.timeoutMs} ms (measured ${Date.now() - startedMs} ms)`,
+        `killed after ${bound?.ms} ms (measured ${Date.now() - startedMs} ms)`,
       )
     }
     if (result.stalled === true) {

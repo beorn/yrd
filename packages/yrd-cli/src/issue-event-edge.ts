@@ -16,10 +16,17 @@ import { normalizedRemote, selfInvocation } from "@yrd/queue-core"
 import type { ISSUES_EVENT_KINDS } from "@yrd/issues"
 import { resolveExecutable } from "@yrd/process"
 import { ISSUES_CODES } from "./issues/declaration.ts"
-import { runIssuesVerb } from "./issues/run.ts"
+import { readIssuesDeclaration, runIssuesVerb } from "./issues/run.ts"
 
-/** The bound the detached child hands its provider: generous, because the submit never waits for it. */
+/** The bound one receipt read may take: inside one recovery pass (ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS). */
 export const ISSUE_EVENT_EDGE_TIMEOUT_MS = 60_000
+/**
+ * hh #37333 (@cto 49d75c53): an event write's bound for a project whose issues.yml declares no `event-timeout-ms`.
+ * A project declares its provider's own worst answer time there (hh: km's readiness allowance plus its write deadline
+ * plus its read-back, pinned by a dev-repo test); this default is only for projects that declare none. The detached
+ * child and the receipt window both use the resolved bound; the submit never waits for it.
+ */
+export const ISSUE_EVENT_WRITE_TIMEOUT_MS = 180_000
 /**
  * hh 41249 (@cto 0837277b): what one post-merge pass may spend on recovery reads. A slow provider (40 to 60 s a read
  * was measured) would otherwise hold the live closes of that pass behind every retained event.
@@ -120,7 +127,7 @@ export type IssueEventReceiptWindow = Readonly<{ since: Date; through: Date }>
 
 export const issueEventReceiptWindow = (
   since: Date,
-  budgetMs: number = ISSUE_EVENT_EDGE_TIMEOUT_MS,
+  budgetMs: number = ISSUE_EVENT_WRITE_TIMEOUT_MS,
 ): IssueEventReceiptWindow => ({ since, through: new Date(since.getTime() + budgetMs) })
 
 /** What a test replaces in recovery: the write's attempt budget, the clock, and one pass's budget for reads. */
@@ -259,7 +266,26 @@ export async function recoverIssueEvent(
   // No absence can be proven while the original write may still be inside its attempt budget, so nothing is asked
   // before that budget has run out. The event is held and the next recovery asks; waiting here would hold up the
   // live merge events that share this pass.
-  const window = issueEventReceiptWindow(observedAt, clock.budgetMs)
+  // hh #37333 (@cto 49d75c53): the window is the bound the write ran under, the one its child read from the same
+  // declaration (event-timeout-ms, else Yrd's default), so an absence is never proven while km may still answer.
+  let budgetMs = clock.budgetMs
+  if (budgetMs === undefined) {
+    const read = await readIssuesDeclaration({
+      cwd: input.cwd,
+      projectRoot: input.projectRoot,
+      ...(input.env === undefined ? {} : { env: input.env }),
+      ...(input.declaration === undefined
+        ? {}
+        : {
+            declarationRepository: input.declaration.repository,
+            declarationCommit: input.declaration.commit,
+            targetCommit: input.declaration.target,
+          }),
+    })
+    if (!read.ok) return held(`the write's declared bound could not be read: ${read.message}`)
+    budgetMs = read.declaration.eventTimeoutMs ?? ISSUE_EVENT_WRITE_TIMEOUT_MS
+  }
+  const window = issueEventReceiptWindow(observedAt, budgetMs)
   if ((clock.now ?? Date.now)() < window.through.getTime()) {
     return held(
       `not yet provable: the original write's attempt window ends at ${window.through.toISOString()}; ` +
@@ -350,8 +376,6 @@ export function launchIssueEvent(input: IssueEventLaunchInput, priorWriter?: Flo
     input.opId,
     "--project-root",
     input.projectRoot,
-    "--timeout-ms",
-    String(ISSUE_EVENT_EDGE_TIMEOUT_MS),
     ...(input.submitter === undefined ? [] : ["--submitter", JSON.stringify(input.submitter)]),
     ...(input.fallback === undefined
       ? []
