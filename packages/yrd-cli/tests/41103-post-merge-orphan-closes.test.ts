@@ -89,7 +89,9 @@ it("refuses a closing line outside the trailer block at submit, naming the branc
   expect(refused?.message).toBe(
     `Closes: issue-orphan at ${landed} is in the body, not the last paragraph of task/orphan; ` +
       "move it under Co-Authored-By with no blank line between, then resubmit. " +
-      "Delete the body line, then make this the commit's last paragraph (git commit --amend):\n\n" +
+      "Without an editor, save the message after the blank line to <file> and run:\n" +
+      "  git commit --amend -F <file>\n\n" +
+      "test(rooms): a post the room never answers reaches the page composer as a refusal\n\n" +
       "Co-Authored-By: Fixture <fixture@yrd.test>\nCloses: issue-orphan",
   )
 }, 60_000)

@@ -1883,7 +1883,7 @@ export async function refuseBodyClosingLines(
   git: Git,
   revisions: readonly string[],
   branch: string,
-  tip?: string,
+  tip: string,
 ): Promise<void> {
   let first: AuditIssueReference | undefined
   const moved: string[] = []
@@ -1895,51 +1895,72 @@ export async function refuseBodyClosingLines(
     if (!moved.includes(line)) moved.push(line)
   }
   if (first === undefined) return
-  // hh 41863 (@cto 942e217e): the refusal carries the paragraph it expects, built from the commit's own lines, so the
-  // author pastes it rather than rebuilding it by hand.
+  // hh 41863 (@cto 942e217e): the refusal carries the corrected message, built from the commit's own lines, and an
+  // editor-free command that applies it, so the author (often an agent) pastes rather than rebuilds by hand.
   const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
   throw new Error(
     `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
       `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
-      howToRewrite(first.commit, tip) +
-      correctedTrailerParagraph(message, moved),
+      rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
   )
 }
 
 /**
- * How the author rewrites the offending commit's message: --amend only rewrites the branch tip, so a commit below it is
- * named and reworded instead (@dev/2 review of hh 41863).
+ * How the author rewrites the offending commit's message without an editor: --amend -F rewrites only the branch tip,
+ * so a commit below it gets an `amend! <sha>` commit that a non-interactive `git rebase --autosquash` (Git 2.44+)
+ * folds into it, leaving every later commit's content as it was (@dev/2 a5be1d7c, fe5b6403; @cto 90507c45).
  */
-function howToRewrite(commit: string, tip: string | undefined): string {
-  if (tip === undefined || tip === commit) {
-    return "Delete the body line, then make this the commit's last paragraph (git commit --amend):\n\n"
+function rewriteInstruction(commit: string, tip: string, corrected: string): string {
+  if (commit === tip) {
+    return (
+      "Without an editor, save the message after the blank line to <file> and run:\n" +
+      `  git commit --amend -F <file>\n\n${corrected}`
+    )
   }
   const short = commit.slice(0, 12)
   return (
-    `${short} is not the branch tip, so reword it (git rebase -i ${short}^, mark it reword): delete the body line, ` +
-    "then make this its last paragraph:\n\n"
+    `${short} is not the branch tip. Without an editor, with nothing staged, save the message after the blank line ` +
+    "to <file> and run:\n" +
+    `  git commit --allow-empty -F <file> && git rebase --autosquash '${short}^'\n\namend! ${short}\n\n${corrected}`
   )
 }
 
 const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
 
+/** A trailer-shaped line in one spelling, `Key: value`, so a body line and the reader's value compare equal. */
+function trailerSpelling(line: string): string {
+  return line
+    .trim()
+    .replace(/^([A-Za-z0-9-]+)[ \t]*:[ \t]*/u, "$1: ")
+    .toLowerCase()
+}
+
 /**
- * The final paragraph a commit needs once its body closing lines move into Git's trailer block (hh 41863): its own
- * last paragraph with each moved line directly under its last Co-Authored-By, or, where that paragraph is prose rather
- * than trailers, the moved lines as a paragraph of their own.
+ * The message a commit needs once its body closing lines move into Git's trailer block (hh 41863): the moved lines
+ * leave the body, and they go directly under the last Co-Authored-By of its final trailer paragraph, or, where the
+ * final paragraph is prose rather than trailers, into a paragraph of their own at the end.
  */
-export function correctedTrailerParagraph(message: string, moved: readonly string[]): string {
+export function correctedCommitMessage(message: string, moved: readonly string[]): string {
+  const isMoved = new Set(moved.map(trailerSpelling))
   const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
   const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
   const isTrailerBlock =
     last.length > 0 &&
     last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
     TRAILER_LINE.test(last[0]!)
-  if (!isTrailerBlock) return moved.join("\n")
-  const kept = last.filter((line) => !moved.includes(line.trim()))
+  const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
+    .map((paragraph) =>
+      paragraph
+        .split(/\r?\n/u)
+        .filter((line) => !isMoved.has(trailerSpelling(line)))
+        .join("\n"),
+    )
+    .filter((paragraph) => paragraph.trim() !== "")
+  if (!isTrailerBlock) return [...body, moved.join("\n")].join("\n\n")
+  const kept = last.filter((line) => !isMoved.has(trailerSpelling(line)))
   const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
   const at = coauthor === -1 ? kept.length : coauthor + 1
-  return [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")
+  return [...body, [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")].join("\n\n")
 }
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
