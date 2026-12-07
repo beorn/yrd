@@ -19,7 +19,7 @@ import {
   type TransientPush5xx,
   type TransientPushAttempt,
 } from "./transient-push.ts"
-import { readEventChain, readRetainedEvent } from "./event-read.ts"
+import { readEventChain, readEventsAbove, readRetainedEvent } from "./event-read.ts"
 
 import {
   appendChangeEvent,
@@ -522,10 +522,7 @@ type PreparedEventRound = Readonly<{
  */
 type AfterWork = { check?: () => Promise<IdleRound | undefined> }
 
-export async function eventQueueRun(
-  options: QueueRunOptions,
-  prepared: PreparedEventRound,
-): Promise<QueueRunOutcome> {
+export async function eventQueueRun(options: QueueRunOptions, prepared: PreparedEventRound): Promise<QueueRunOutcome> {
   const afterWork: AfterWork = {}
   const outcome = await eventQueueRound(options, prepared, afterWork)
   if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
@@ -1027,9 +1024,7 @@ async function eventQueueRound(
         return { why: move }
       }
       const chain = await openEvents({ ...store, ref })
-      const events = await withRemoteSeamGap("roundReceiptWalk", () =>
-        chain.events({ from, limit: RECEIPT_WALK_LIMIT, order: "newest-first" }),
-      )
+      const events = await withRemoteSeamGap("roundReceiptWalk", () => readEventsAbove(chain, from, RECEIPT_WALK_LIMIT))
       if (events[0]?.id !== listed) return { why: `${ref} moved again while it was read` }
       if (events.at(-1)?.parent !== from) {
         return { why: `${ref}: ${from} is not within ${String(RECEIPT_WALK_LIMIT)} events below ${listed}` }

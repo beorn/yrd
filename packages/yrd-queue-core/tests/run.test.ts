@@ -8230,7 +8230,12 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
         tip = await appendChangeEvent(store, "main", branch, tip, {
           type: "notified",
           at: new Date(),
-          notice: { for: ending.id, to: `recorder-${String(n)}`, key: `${ending.id}:recorder-${String(n)}`, result: "delivered" },
+          notice: {
+            for: ending.id,
+            to: `recorder-${String(n)}`,
+            key: `${ending.id}:recorder-${String(n)}`,
+            result: "delivered",
+          },
         })
       }
       for (let n = 0; n < 20; n++) await receipt(n)
