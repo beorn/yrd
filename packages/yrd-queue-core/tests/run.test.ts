@@ -8080,7 +8080,9 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
       run: working.run,
       line: { waiting: 0 },
     })
-    const next = await queueRun({ ...options, idle: working.idle!, now: () => now + 60_000 })
+    // The service reads the target afresh for every round; the merge moved it.
+    const after = { ...(await w.options({ exit: 0 })), notify: undefined }
+    const next = await queueRun({ ...after, idle: working.idle!, now: () => now + 60_000 })
     const rows = rowsOf(next)
     expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: working.run })
     expect(roundOpened(rows)).toBe(false)
@@ -8104,7 +8106,7 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
     expect(subjectRow(rowsOf(working), "idle-not-kept")).toMatchObject({
       reason: expect.stringContaining("task/41727-mid-round"),
     })
-    const next = await queueRun({ ...options, now: () => now + 60_000 })
+    const next = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => now + 60_000 })
     expect(next).toMatchObject({ exitCode: 0, merged: ["task/41727-mid-round"] })
   })
 

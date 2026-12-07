@@ -505,16 +505,68 @@ function roundHeaderPid(
   return { kind: "pid", ...(typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}) }
 }
 
+type PreparedEventRound = Readonly<{
+  git: Git
+  gitOptions: GitInvocationOptions
+  hooksPath: string
+  log: QueueRunLog
+  selected: GitRunner
+  url: string
+}>
+
+/**
+ * #41727 (@cto 8da0b29e): set by a round that merged and left nothing waiting. It lists the queue afresh after the
+ * round, and hands on an idle reading only when that listing shows nothing this round did not know.
+ */
+type AfterWork = { check?: () => Promise<IdleRound | undefined> }
+
 export async function eventQueueRun(
   options: QueueRunOptions,
-  prepared: Readonly<{
-    git: Git
-    gitOptions: GitInvocationOptions
-    hooksPath: string
-    log: QueueRunLog
-    selected: GitRunner
-    url: string
-  }>,
+  prepared: PreparedEventRound,
+): Promise<QueueRunOutcome> {
+  const afterWork: AfterWork = {}
+  const outcome = await eventQueueRound(options, prepared, afterWork)
+  if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
+  const idle = await afterWork.check()
+  return idle === undefined ? outcome : { ...outcome, idle }
+}
+
+/** The changes ref of a listed ref, or undefined for every other ref. */
+function listedChangeBranch(ref: string, changesPrefix: string): string | undefined {
+  return ref.startsWith(changesPrefix) ? ref.slice(changesPrefix.length) : undefined
+}
+
+/**
+ * #41727 (@cto 8da0b29e, (c)): what moved between two idle fingerprints, one `<ref> added|removed|moved` per ref, so
+ * a round that runs because "the opening listing moved" names what moved.
+ */
+export function fingerprintMoves(before: string, after: string): string[] {
+  const parse = (text: string): Map<string, string> =>
+    new Map(
+      text
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const at = line.lastIndexOf(" ")
+          return [line.slice(0, at), line.slice(at + 1)] as const
+        }),
+    )
+  const was = parse(before)
+  const now = parse(after)
+  const moves: string[] = []
+  for (const [ref, oid] of now) {
+    const prior = was.get(ref)
+    if (prior === undefined) moves.push(`${ref} added`)
+    else if (prior !== oid) moves.push(`${ref} moved`)
+  }
+  for (const ref of was.keys()) if (!now.has(ref)) moves.push(`${ref} removed`)
+  return moves.sort()
+}
+
+async function eventQueueRound(
+  options: QueueRunOptions,
+  prepared: PreparedEventRound,
+  afterWork: AfterWork,
 ): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
   const store = {
@@ -865,20 +917,22 @@ export async function eventQueueRun(
       `event queue ${url}#${queue}: target moved from ${options.targetSha} to ${target}; start a new round`,
     )
   }
-  // #41727: what this listing says about the queue: the target and every ref the queue owns, live or archived, less
+  // #41727: what a listing says about the queue: the target and every ref the queue owns, live or archived, less
   // the runner ref, which the service rewrites around every round, and the run index, which moves only with a change.
-  const idleFingerprint = [
-    `${targetRef} ${target}`,
-    ...[...listedAtOpen]
-      .filter(
-        ([ref]) =>
-          (ref.startsWith(`${prefix}/`) || ref.startsWith(archivedChangesPrefix(queue))) &&
-          ref !== runnerRef(queue) &&
-          ref !== runIndexRef(queue),
-      )
-      .map(([ref, oid]) => `${ref} ${oid}`)
-      .sort(),
-  ].join("\n")
+  const fingerprintOf = (listing: ReadonlyMap<string, string>, targetOid: string): string =>
+    [
+      `${targetRef} ${targetOid}`,
+      ...[...listing]
+        .filter(
+          ([ref]) =>
+            (ref.startsWith(`${prefix}/`) || ref.startsWith(archivedChangesPrefix(queue))) &&
+            ref !== runnerRef(queue) &&
+            ref !== runIndexRef(queue),
+        )
+        .map(([ref, oid]) => `${ref} ${oid}`)
+        .sort(),
+    ].join("\n")
+  const idleFingerprint = fingerprintOf(listedAtOpen, target)
   /** THE LINE's journal row (25669): one writer for the full round and the round #41727 ends after its listing. */
   const journalLine = (line: RoundLine): void => {
     log.write({
@@ -1112,6 +1166,33 @@ export async function eventQueueRun(
     deferred: string[] = [],
     stopped?: QueueRunOutcome["stopped"],
     targetAfter = target,
+  ): QueueRunOutcome => {
+    // #41727 (@cto 8da0b29e): a round that merged, failed nothing and left nothing it read waiting hands on an idle
+    // reading too, taken from a listing made after it, never from its opening one (keepIdleAfterWork).
+    afterWork.check =
+      exitCode === 0 &&
+      options.only === undefined &&
+      stopped === undefined &&
+      merged.length > 0 &&
+      failed.length + stuck.length === 0 &&
+      roundRead !== undefined &&
+      read.line !== undefined &&
+      idleRead.overrides !== undefined &&
+      !roundRead.some(
+        (change) => change.status === "queued" && change.commit !== undefined && !merged.includes(change.branch),
+      )
+        ? () => keepIdleAfterWork(targetAfter, read.line!)
+        : undefined
+    return resultOf(exitCode, merged, failed, stuck, deferred, stopped, targetAfter)
+  }
+  const resultOf = (
+    exitCode: 0 | 1 | 2,
+    merged: string[],
+    failed: string[],
+    stuck: string[],
+    deferred: string[],
+    stopped: QueueRunOutcome["stopped"],
+    targetAfter: string,
   ): QueueRunOutcome => ({
     observation,
     base: options.targetSha,
@@ -1164,6 +1245,44 @@ export async function eventQueueRun(
         }
       : {}),
   })
+  /**
+   * #41727 (@cto 8da0b29e): after a round that merged with nothing left waiting, list the queue again. Every live
+   * change ref must be where the round opened it or where the round itself left it; a submit that landed during the
+   * round moved a ref the round never saw, so no reading is handed on and the next poll reads in full. The override
+   * table is read after that listing, so a table written before it cannot be older than the fingerprint.
+   */
+  const keepIdleAfterWork = async (targetAfter: string, line: RoundLine): Promise<IdleRound | undefined> => {
+    const closing = await withRemoteSeamGap("roundCloseListing", () => refsList("refs/"))
+    const notKept = (reason: string): undefined => {
+      log.write({ kind: "observation", subject: "idle-not-kept", reason })
+      return undefined
+    }
+    const closingTarget = closing.get(targetRef)
+    if (closingTarget !== targetAfter) {
+      return notKept(`the target reads ${closingTarget ?? "absent"} after the round, not ${targetAfter}`)
+    }
+    const changesPrefix = `${prefix}/changes/`
+    const unknown = [...closing]
+      .filter(([ref, oid]) => {
+        const branch = listedChangeBranch(ref, changesPrefix)
+        if (branch === undefined) return false
+        const held = roundChains.chains.get(branch)
+        const heldTip = held?.ref === ref ? held.events.at(-1)?.id : undefined
+        return oid !== heldTip && oid !== listedAtOpen.get(ref)
+      })
+      .map(([ref]) => ref)
+    if (unknown.length > 0) {
+      return notKept(`a change ref moved during the round that it did not write: ${unknown.slice(0, 5).join(", ")}`)
+    }
+    const overrides = (await readOps("roundCloseOps")).overrides
+    log.write({ kind: "observation", subject: "idle-kept-after-work", target: targetAfter })
+    return {
+      run: log.id,
+      fingerprint: fingerprintOf(closing, closingTarget),
+      overrides,
+      line: { waiting: 0, ...(line.lastJudgedAt === undefined ? {} : { lastJudgedAt: line.lastJudgedAt }) },
+    }
+  }
   // The run records one `notify-floors` snapshot before any delivery; every name it
   // declares then has a floor. A missing floor is a loud error, never a silent skip.
   let notifyFloors: EventQueue["notifyFloors"]
@@ -1542,7 +1661,15 @@ export async function eventQueueRun(
       idleRead.run = idle.run
       return result(0)
     }
-    log.write({ kind: "observation", subject: "round-not-skipped", matched: idle.run, reason: owed })
+    // (c) (@cto 8da0b29e): name what moved, so a ref that moves without changing what can be taken shows itself.
+    const moved = idle.fingerprint === idleFingerprint ? [] : fingerprintMoves(idle.fingerprint, idleFingerprint)
+    log.write({
+      kind: "observation",
+      subject: "round-not-skipped",
+      matched: idle.run,
+      reason: owed,
+      ...(moved.length === 0 ? {} : { moved: moved.slice(0, 12), movedCount: moved.length }),
+    })
   }
   let operational = await withRemoteSeam("roundOpen", () => readOps())
   // No override can expire or need a reminder when the table is empty. Keep
