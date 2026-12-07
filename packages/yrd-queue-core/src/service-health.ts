@@ -510,16 +510,28 @@ export const OPEN_CLOSE_PAGES_AFTER_MS = 30 * 60_000
 /** The page's code carries the close it is about, so one stuck close pages once, never once a pass. */
 export const OPEN_CLOSE_CODE = "queue-close-open"
 
+/** The document without {@link withOpenCloses}'s fact and page; one no open close ever paged was healthy beneath it. */
+function withoutOpenCloses(document: QueueHealthDocument): QueueHealthDocument {
+  if (document.facts?.openCloses === undefined) return document
+  const { openCloses: _dropped, ...facts } = document.facts
+  if (document.error?.code.startsWith(`${OPEN_CLOSE_CODE}:`) !== true) return { ...document, facts }
+  const { error: _page, ...rest } = document
+  return { ...rest, state: "healthy", facts }
+}
+
 /**
  * The open closes as a fact every reader of the health document sees, beside any other fault the document carries.
  * The oldest close open past {@link OPEN_CLOSE_PAGES_AFTER_MS} pages, keyed by its own branch, unless a
  * line fault already pages; the fact clears when the close settles or is given up on by name.
  */
 export function withOpenCloses(
-  document: QueueHealthDocument,
+  given: QueueHealthDocument,
   open: OpenCloses | undefined,
   now: Date = new Date(),
 ): QueueHealthDocument {
+  // Health is restated on top of the last document written, which may already carry this fact and its page: both come
+  // off first, so a close that settled leaves health and a changed oldest close re-pages by its own name (hh 41733).
+  const document = withoutOpenCloses(given)
   if (open === undefined || open.count === 0) return document
   const facts = { ...document.facts, openCloses: open }
   const overdue = open.closes

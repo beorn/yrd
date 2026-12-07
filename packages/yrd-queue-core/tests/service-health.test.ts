@@ -850,4 +850,25 @@ describe("open closes (41733)", () => {
     const base = roundHealthDocument("yrd", undefined, INTERVAL, NOW)
     expect(withOpenCloses(base, undefined, NOW)).toBe(base)
   })
+
+  test("restating a document that already carries the fact clears it once the close settles, page included", () => {
+    // Health is restated on top of the last document written (hh 41733): its fact and page must not outlive the close.
+    const base = roundHealthDocument("yrd", undefined, INTERVAL, NOW)
+    const paged = withOpenCloses(base, { count: 1, closes: [close("task/one", 45)] }, NOW)
+    expect(paged.error?.code).toBe(`${OPEN_CLOSE_CODE}:task/one`)
+    const settled = withOpenCloses(paged, undefined, NOW)
+    expect(settled.state).toBe("healthy")
+    expect(settled.error).toBeUndefined()
+    expect(settled.facts?.openCloses).toBeUndefined()
+    // A different oldest close re-pages by its own name, never under the settled one's.
+    const next = withOpenCloses(paged, { count: 1, closes: [close("task/two", 50)] }, NOW)
+    expect(next.error?.code).toBe(`${OPEN_CLOSE_CODE}:task/two`)
+    // A line fault's own page is never stripped with the fact.
+    const stuck = withOpenCloses(
+      roundHealthDocument("yrd", stuckStop, INTERVAL, NOW),
+      { count: 1, closes: [close("task/one", 45)] },
+      NOW,
+    )
+    expect(withOpenCloses(stuck, undefined, NOW).error?.code).toBe("queue-round-stuck")
+  })
 })
