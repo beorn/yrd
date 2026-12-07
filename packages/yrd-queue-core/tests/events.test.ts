@@ -3434,6 +3434,55 @@ describe("the queue-format boundary", () => {
   })
 
   /**
+   * @failure 41283 slice 2B (2C): a held chain is used only while it ends at the caller's selected tip. A write that
+   * lands outside the held path (a merged-batch write) moves the chain to Y while the round still holds it ending at X;
+   * the caller's fresh selected tip is Y. Deciding on the held history would decide on X, and the lease would refuse a
+   * write that a fresh reading accepts. Every test above passes the held tip or an older one, so none shows this.
+   * @level l1 @consumer the queue round's appends (event-run.ts appendOwnedChange after a merged-batch write)
+   */
+  it("reads afresh, and lands, when the caller's selected tip is newer than the held chain's last event", async () => {
+    const round = await heldRound("yrd-held-fresh-tip")
+    const { location, held, chain, ref } = round
+    try {
+      const verifying = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      expect(held.chains.get("task/42")?.events.at(-1)?.id).toBe(verifying)
+      // A write outside the held path lands; the caller now selects its tip, which the held chain does not end at.
+      const outside = await appendChangeEvent(location, "lab", "task/42", verifying, {
+        type: "checking",
+        at: new Date("2026-09-22T14:03:00.000Z"),
+      })
+      round.clear()
+      const merging = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        outside,
+        { type: "merging", at: new Date("2026-09-22T14:04:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      // It read the remote afresh rather than leasing the held chain, and landed on the tip it was given.
+      expect(round.remoteReads()).toBeGreaterThan(0)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking", "merging"])
+      expect((await chain.events()).at(-1)?.id).toBe(merging)
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", merging),
+      })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
    * @failure 41283 slice 2B (@cto bb68d2c8): a held queue tip goes stale when the queue ref moves mid-round. On every
    * event but `stuck` that is harmless: `Queue:` names a tip of the queue chain and no reader takes it as the newest.
    * `stuck` is the one event whose `Queue:` is leased, so it never rides the held tip.
