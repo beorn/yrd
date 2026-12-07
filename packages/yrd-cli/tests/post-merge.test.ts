@@ -2994,7 +2994,16 @@ it.each(["stop", "kill"] as const)(
           intervalSeconds: 0,
           stop: secondStop.signal,
           afterRound: async () => {
-            await vi.waitFor(() => expect(existsSync(calls)).toBe(true), { timeout: 20000 })
+            // Stop only once the close AND its trailer effect are recorded: the worker writes the effect after the close
+            // returns, so stopping on the close alone races that write under load (hh 41733, seen red at 8-12 s rows).
+            await vi.waitFor(
+              async () => {
+                expect(existsSync(calls)).toBe(true)
+                const recorded = Object.values((await readEventQueue(store, "main")).issueEffects)
+                expect(recorded.filter(({ effect }) => effect.trailer !== undefined)).toHaveLength(1)
+              },
+              { timeout: 20000 },
+            )
             secondStop.abort()
           },
         },
