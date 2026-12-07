@@ -2830,6 +2830,7 @@ const closeAcrossStarts = async (issue: string) => {
             if (how === "hang") {
               // The queue's own stop aborts the close mid-flight, as a landing promotion's restart does.
               await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 15000 })
+              if (until !== undefined) await vi.waitFor(until, { timeout: 15000 })
             } else {
               await vi.waitFor(until ?? (() => expect(closeRecords(retired).length).toBeGreaterThan(0)), {
                 timeout: 15000,
@@ -2861,6 +2862,37 @@ it("a close that fails on three starts is given up on by name, and no later star
   await fixture.start("fail", () => expect(fixture.abandonedRecords()).toHaveLength(1))
   expect(fixture.diagnostics.join("")).toContain(`${fixture.branch} failed 3 attempts and is no longer carried`)
   expect(existsSync(fixture.calls), "no start closed the issue").toBe(false)
+}, 120000)
+
+/**
+ * @failure A close carried after a failure was told to nobody who reads health: the open callback could stop being
+ *   called after a restart and line health would read healthy while the issue stayed open (hh 41733, @cto 99888326).
+ * @level l2 @consumer Yrd line health (facts.openCloses) @testonly none
+ */
+it("line health states a carried close after a failure and after a restart, and drops it once the close lands", async () => {
+  const fixture = await closeAcrossStarts("issue-shown-open")
+  const openCloses = () =>
+    (
+      JSON.parse(readFileSync(join(fixture.workdir, "service-health.json"), "utf8")) as {
+        facts: { openCloses?: { count: number; closes: Array<{ branch: string; error: string }> } }
+      }
+    ).facts.openCloses
+  const shownOpen = () =>
+    expect(openCloses()).toEqual({
+      count: 1,
+      closes: [
+        expect.objectContaining({ branch: fixture.branch, error: expect.stringContaining("km daemon is not running") }),
+      ],
+    })
+  // The service that saw the close fail states it.
+  await fixture.start("fail", shownOpen)
+  // A new service holds nothing in memory: only the records recover() reads can state it while its retry runs.
+  await fixture.start("hang", shownOpen)
+  // The close lands: the fact leaves health.
+  await fixture.start("close", () => {
+    expect(readFileSync(fixture.calls, "utf8")).toContain("issue-shown-open")
+    expect(openCloses()).toBeUndefined()
+  })
 }, 120000)
 
 /**
