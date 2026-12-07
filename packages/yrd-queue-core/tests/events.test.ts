@@ -839,6 +839,24 @@ describe("ADR-0016 event fold", () => {
     )
     expect(single.issue).toBe("25040")
     expect(single.issues).toEqual(["25040"])
+    // #41303 row 2: a hand-written row whose Issues: does not start with its Issue: is refused by name when the
+    // event is read back, not silently taken as a stack (the reader path, distinct from changeInput's writer guard).
+    expect(() =>
+      evolve(
+        initial,
+        event(
+          "opened",
+          "7".repeat(40),
+          [
+            ["Commit", B],
+            ["Issue", "a"],
+            ["Issues", "b"],
+            ["Issues", "a"],
+          ],
+          [B],
+        ),
+      ),
+    ).toThrow(/Issues: must start with its Issue:/)
     expect(() =>
       changeInput("opened", { queueTip: A, at, commit: B, issue: "b", issues: ["a", "b"], by: "@dev/2" }),
     ).toThrow(/Issues: must start with/)

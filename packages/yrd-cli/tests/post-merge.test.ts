@@ -3008,6 +3008,7 @@ it("settles a planned close only on its branch completion row, never a per-key r
     mergeSha: "",
     providerId: "",
     status: "fulfilled",
+    phase: "complete",
   })
 
   // A stop after one branch's completion row keeps that branch done; the unrun branch stays carried.
@@ -3202,6 +3203,179 @@ it("leaves a plan open as failed when a key refuses, and the retry re-sends only
     "the refusal settles the plan failed",
   ).toEqual([["failed"]])
   expect(await closeEffects()).toHaveLength(2)
+}, 120000)
+
+/**
+ * @failure A graceful stop between the two closes of ONE stacked branch reads the plan as succeeded, so recover() has
+ *   nothing left that would ask for the second close (hh 41303 row 3; @cto 797012b6 after @dev/13 6a35f161, @dev/1
+ *   note zesy). settlePlanned must settle a plan only on its branch-level completion row, and the replay must close the
+ *   remaining key once, skip the key already recorded, and never report the attempt succeeded before the completion row.
+ * @level l2 @consumer Yrd post-merge recovery of a plan stopped between two closes @testonly none
+ */
+it("closes only the remaining issue after a stop between two closes, then recover() settles the plan once", async () => {
+  const fixture = await eventQueue((providerCalls) => ({
+    ...eventDeclared(providerCalls + ".event"),
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\n" "$1" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const { repo, workdir, calls, git, store } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+  }
+  const branch = "task/stack"
+  // ONE branch, TWO closing keys: each commit binds its own issue (the shipped stacked landing, hh #41245).
+  await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+  writeFileSync(join(repo, "lower.txt"), "lower")
+  await git(["add", "."])
+  await git(["commit", "--quiet", "-m", "lower\n\nCloses: issue-stack-a"])
+  writeFileSync(join(repo, "upper.txt"), "upper")
+  await git(["add", "."])
+  await git(["commit", "--quiet", "-m", "upper\n\nCloses: issue-stack-b"])
+  await git(["push", "--quiet", "origin", branch])
+  await submit(git, "origin", { branch, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+  await git(["checkout", "--quiet", "main"])
+  // Land the branch WITHOUT auto-close (no projectRoot): the closer runs only in the controlled passes below.
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      { command: "merge", branch, submitter: "fixture" },
+      { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW },
+    ),
+  ).toBe(0)
+  const history = (await readBranchHistory(store, "main", branch)).history
+  const mergeSha = history?.state.merge
+  if (mergeSha === undefined) throw new Error("fixture did not merge the stacked branch")
+  const attempts = (): Array<Record<string, unknown>> =>
+    readdirSync(join(workdir, "post-merge"))
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => JSON.parse(readFileSync(join(workdir, "post-merge", name), "utf8")) as Record<string, unknown>)
+  const closeCalls = (): string[] =>
+    existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n").filter(Boolean) : []
+
+  // Pass 1: abort the round's own stop the instant the first key's effects are recorded, so the closer returns at the
+  // stop check before the second reference without writing its branch-level completion row.
+  const stop = new AbortController()
+  const publish = store.backend.publish
+  if (publish === undefined) throw new Error("fixture lacks an existing publish seam")
+  let queuePublishes = 0
+  const abortingStore = {
+    ...store,
+    backend: {
+      ...store.backend,
+      publish: async (...args: Parameters<typeof publish>) => {
+        const published = await publish(...args)
+        if (args[1].some((update) => update.ref === queueRef("main"))) {
+          queuePublishes += 1
+          // Each closing reference writes one queue effect (its trailer) once its key is recorded. Abort after the
+          // first, so the closer returns at the stop check before the second reference and writes no completion row.
+          if (queuePublishes === 1) stop.abort("fixture stop between two closes")
+        }
+        return published
+      },
+    },
+  }
+  await using first = createPostMerge({
+    workdir,
+    cwd: repo,
+    git,
+    store: abortingStore,
+    stop: stop.signal,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    cleanup: async () => {},
+    report: (message) => diagnostics.push(message),
+  })
+  first.nudge({ ...context, target: mergeSha, merged: [branch], projectRoot: repo, queueBranch: "main" })
+  await first[Symbol.asyncDispose]()
+  const firstCalls = closeCalls()
+  expect(firstCalls, "the stop landed after exactly one key of the two").toHaveLength(1)
+  const closedFirst = firstCalls[0]!
+  const stoppedAttempts = attempts()
+  // The attempt that planned this close never claims success while the plan is still owed: its plan row is carried,
+  // no branch-level completion row exists, and the run is recorded interrupted (the pre-fix bug read it as succeeded).
+  const planAttempts = stoppedAttempts.filter((attempt) =>
+    ((attempt.issueActions ?? []) as Array<Record<string, unknown>>).some(
+      (action) =>
+        action.verb === "close" &&
+        action.branch === branch &&
+        (action.status === "pending" || action.status === "not-attempted"),
+    ),
+  )
+  expect(planAttempts.length, "the stopped pass carried its plan").toBeGreaterThan(0)
+  expect(
+    planAttempts.map((attempt) => attempt.status),
+    "an interrupted plan is never recorded succeeded",
+  ).not.toContain("succeeded")
+  for (const attempt of stoppedAttempts) {
+    const closeActions = ((attempt.issueActions ?? []) as Array<Record<string, unknown>>).filter(
+      (action) => action.branch === branch,
+    )
+    expect(
+      closeActions.some((action) => action.phase === "complete"),
+      "no branch-level completion row exists before the last close",
+    ).toBe(false)
+  }
+  expect(stoppedAttempts.some((attempt) => attempt.status === "interrupted")).toBe(true)
+
+  // recover(): the carried plan re-runs every merged segment, skips the recorded key, and closes the second one once.
+  await using second = createPostMerge({
+    workdir,
+    cwd: repo,
+    git,
+    store,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    cleanup: async () => {},
+    report: (message) => diagnostics.push(message),
+  })
+  const staleCloses = second.recover()
+  expect(staleCloses.map(({ branch: carried }) => carried)).toEqual([branch])
+  second.nudge({
+    ...context,
+    target: mergeSha,
+    merged: [branch],
+    projectRoot: repo,
+    queueBranch: "main",
+    staleCloses,
+  })
+  await second[Symbol.asyncDispose]()
+
+  const finalCalls = closeCalls()
+  expect(finalCalls.filter((key) => key === closedFirst), "the recorded key is not re-sent").toHaveLength(1)
+  expect(
+    finalCalls.filter((key) => key !== closedFirst),
+    "the remaining key closes exactly once",
+  ).toHaveLength(1)
+  expect(finalCalls, diagnostics.join(" ")).toHaveLength(2)
+  // The plan settles on the branch-level completion row, declaring its phase, and the attempt reports succeeded.
+  const settled = attempts().find(
+    (attempt) =>
+      attempt.status === "succeeded" &&
+      ((attempt.issueActions ?? []) as Array<Record<string, unknown>>).some(
+        (action) => action.branch === branch && action.phase === "complete" && action.status === "fulfilled",
+      ),
+  )
+  expect(settled, diagnostics.join(" ")).toBeDefined()
+  expect(
+    Object.values((await readEventQueue(store, "main")).issueEffects).filter(
+      ({ effect }) => effect.verb === "close",
+    ),
+    "both keys recorded their applied effect",
+  ).toHaveLength(2)
 }, 120000)
 
 /** The `event` rows of every finished post-merge attempt under `workdir`. */
