@@ -1211,6 +1211,7 @@ async function eventQueueRound(
   ): QueueRunOutcome => {
     // #41727 (@cto 8da0b29e): a round that merged, failed nothing and left nothing it read waiting hands on an idle
     // reading too, taken from a listing made after it, never from its opening one (keepIdleAfterWork).
+    const lineNow = read.line
     afterWork.check =
       exitCode === 0 &&
       options.only === undefined &&
@@ -1218,12 +1219,12 @@ async function eventQueueRound(
       merged.length > 0 &&
       failed.length + stuck.length === 0 &&
       roundRead !== undefined &&
-      read.line !== undefined &&
+      lineNow !== undefined &&
       idleRead.overrides !== undefined &&
       !roundRead.some(
         (change) => change.status === "queued" && change.commit !== undefined && !merged.includes(change.branch),
       )
-        ? () => keepIdleAfterWork(targetAfter, read.line!)
+        ? () => keepIdleAfterWork(targetAfter, lineNow)
         : undefined
     return resultOf(exitCode, merged, failed, stuck, deferred, stopped, targetAfter)
   }

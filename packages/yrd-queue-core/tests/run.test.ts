@@ -8212,5 +8212,37 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
       })
       expect(roundOpened(rows)).toBe(true)
     })
+
+    // @dev/21 PASS f8184f0d: the walk's bound is the one place a wrong limit would skip a round silently.
+    it("twenty receipts are walked and skipped; a twenty-first runs the round", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const branch = "task/41727-many-receipts"
+      const idle = await mergedThenIdle(w, branch, now)
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      const status = await readStatus(store, "main", branch)
+      if (status.tip === undefined) throw new Error(`${branch}: the merged chain has no tip`)
+      const ending = (await readChangeEvents(store, "main", branch, status.tip)).findLast((e) => e.type === "merged")
+      if (ending === undefined) throw new Error(`${branch}: no merged event to receipt`)
+      let tip = status.tip
+      const receipt = async (n: number): Promise<void> => {
+        tip = await appendChangeEvent(store, "main", branch, tip, {
+          type: "notified",
+          at: new Date(),
+          notice: { for: ending.id, to: `recorder-${String(n)}`, key: `${ending.id}:recorder-${String(n)}`, result: "delivered" },
+        })
+      }
+      for (let n = 0; n < 20; n++) await receipt(n)
+      expect(subjectRow(await nextPoll(w, idle, now), "round-skipped")).toMatchObject({
+        receiptsOnly: [changesRef("main", branch)],
+      })
+      await receipt(20)
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        movedBy: expect.stringMatching(/is not within 20 events below/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
   })
 })
