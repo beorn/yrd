@@ -83,13 +83,19 @@ export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest,
 }
 
 /**
- * #41781 (@dev/fixer a998c1e8): git-super derives a child's timeout from a shared deadline on a performance.now clock,
- * so it is often a fraction, and git-super's own runner rounds it up. Yrd's Process takes whole positive milliseconds
- * only, so this door rounds up the same way for every caller. Rounding up never turns a live budget into 0; a spent
- * one (0 or less) passes through unchanged, so Process still refuses it by name.
+ * #41781 (@cto edcbfc6d): git-super derives a child's timeout from a shared deadline on a performance.now clock, so it
+ * is often a fraction, and Process takes whole positive milliseconds only. This door is the one home of that unit
+ * conversion: a live budget rounds up, never down to 0. A spent (0 or less) or non-finite one is not a timeout, and is
+ * refused here by name; git-super's callers refuse a spent deadline before they call.
  */
 function wholeTimeoutMs(timeoutMs: number | undefined): number | undefined {
-  return timeoutMs === undefined || timeoutMs <= 0 ? timeoutMs : Math.ceil(timeoutMs)
+  if (timeoutMs === undefined) return undefined
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(
+      `yrd: git-super handed Process a timeout of ${String(timeoutMs)} ms; a spent or unbounded deadline is refused before the call, never run`,
+    )
+  }
+  return Math.ceil(timeoutMs)
 }
 
 /** Yrd's only adapter from its supervised process port to git-super's Git port. */

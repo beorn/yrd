@@ -138,6 +138,25 @@ describe("adaptProcessGit", () => {
     },
   )
 
+  test.each([0, -5, Number.POSITIVE_INFINITY, Number.NaN])(
+    "a spent or unbounded timeout (%s ms) is refused by name and starts no process, for run and stream (#41781)",
+    async (timeoutMs) => {
+      let started = 0
+      const git = adaptProcessGit({
+        async run() {
+          started += 1
+          return { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false }
+        },
+      })
+      const request = { repo: "/repo", args: ["for-each-ref"], timeoutMs }
+      await expect(git.run(request)).rejects.toThrow(/a spent or unbounded deadline is refused before the call/u)
+      if (git.stream === undefined) throw new Error("adaptProcessGit must provide streamed Git reads")
+      const stream = git.stream
+      expect(() => stream(request)).toThrow(/a spent or unbounded deadline is refused before the call/u)
+      expect(started).toBe(0)
+    },
+  )
+
   test.each(["run", "stream"] as const)(
     "%s preserves the selected executable and transport policy while scrubbing repository routing",
     async (mode) => {
