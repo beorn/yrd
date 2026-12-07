@@ -65,6 +65,8 @@ export type QueueRunOptions = Readonly<{
   publicationReviewPaths?: readonly string[]
   /** Target-declared paths that need the same verdict but may land in a batch (`verdict-paths`). */
   verdictPaths?: readonly string[]
+  /** The target's `verdict-seat:` (@cto d22c6eab), handed to the verdict reader; absent, @cto alone. */
+  verdictSeat?: string
   readPublicationVerdict?: (
     receipt: string,
     head: string,
@@ -76,6 +78,8 @@ export type QueueRunOptions = Readonly<{
      * process from the current revision proves equivalence there itself, read-only, with `proveCommitEquivalence`.
      */
     equivalence: Readonly<{ gitDir: string; submitted: string; base: string; candidate: string }>,
+    /** The target's declared verdict seat from its main tip, or undefined: @cto alone (d22c6eab). */
+    verdictSeat?: string,
   ) => Promise<
     | {
         kind: "go"

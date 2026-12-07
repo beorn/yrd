@@ -62,6 +62,16 @@ describe("the queue declaration grammar", () => {
     expect(() => parseConfig("verdict-paths: ['/abs']\n", SOURCE)).toThrow(".yrd.yml verdict-paths:")
   })
 
+  it("reads verdict-seat as one seat name and refuses anything else by name (@cto d22c6eab)", () => {
+    expect(parseConfig('verdict-seat: "@cto/hightea"\n', SOURCE).verdictSeat).toBe("@cto/hightea")
+    expect(parseConfig("checks: []\n", SOURCE).verdictSeat).toBeUndefined()
+    for (const value of ['"cto"', '""', '["@cto/hightea"]', '"@cto hightea"', "7"]) {
+      expect(() => parseConfig(`verdict-seat: ${value}\n`, SOURCE)).toThrow(
+        '.yrd.yml verdict-seat: expected one seat name such as "@cto/hightea"',
+      )
+    }
+  })
+
   it("reads a bounded pre-submit admission command", () => {
     expect(
       parseConfig("admission:\n  run: bun tools/yrd-admission.ts\n  timeoutMs: 15000\n", SOURCE).admission,

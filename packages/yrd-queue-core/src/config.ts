@@ -209,6 +209,12 @@ export type QueueConfig = Readonly<{
    * The seat is self-declared, so this is an ordering rule whose journal line is the audit record, not access control.
    */
   fixesMainMarkers?: readonly string[]
+  /**
+   * `verdict-seat:` the one seat whose verified GO also approves a verdict-gated publication (@cto d22c6eab), read
+   * like every key from the target's main tip, so a head cannot name its own approver. @cto stays the fallback and
+   * a NO-GO from either seat blocks. Absent, @cto alone.
+   */
+  verdictSeat?: string
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
@@ -344,6 +350,7 @@ export function parseConfig(
   const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
   const fixesMainMarkers = readFixesMainMarkers(declared["fixes-main-markers"])
+  const verdictSeat = readVerdictSeat(declared["verdict-seat"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
@@ -370,6 +377,7 @@ export function parseConfig(
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
     ...(fixesMainMarkers === undefined ? {} : { fixesMainMarkers }),
+    ...(verdictSeat === undefined ? {} : { verdictSeat }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
@@ -391,6 +399,17 @@ function readFixesMainMarkers(value: unknown): readonly string[] | undefined {
     throw new Error(`.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`)
   }
   return value as readonly string[]
+}
+
+/** One Tribe seat name ("@cto/hightea"); a list, an empty string or a name without its @ is refused by name. */
+function readVerdictSeat(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !/^@[^\s\0@]+$/u.test(value)) {
+    throw new Error(
+      `.yrd.yml verdict-seat: expected one seat name such as "@cto/hightea", received ${JSON.stringify(value)}`,
+    )
+  }
+  return value
 }
 
 function readTrainWidth(value: unknown): number {
@@ -686,6 +705,7 @@ const TOP_KEYS = [
   "admission",
   "publication-review-paths",
   "verdict-paths",
+  "verdict-seat",
   "archive-after",
   "checks",
   "derive",

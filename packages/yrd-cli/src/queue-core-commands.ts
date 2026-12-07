@@ -6935,6 +6935,11 @@ export async function coreQueueCommand(
                         ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),
                         ...(reverted.length === 0 ? [] : [`  diagnostic: ${reverted.join("; ")}`]),
                         `  queue: ${config.target.branch}`,
+                        // #41915 (@cto f2c0bb3b): the GO this opening holds, by its Tribe id, newest submit's.
+                        ...events
+                          .flatMap((event) => event.props.filter(([key]) => key === "Cto-Verdict").map(([, id]) => id))
+                          .slice(-1)
+                          .map((id) => `  verdict: Tribe ${id}, the GO this opening holds`),
                         ...events.map((event) => {
                           const at = event.props.find(([key]) => key === "Time")?.[1]
                           const reason = event.props.find(([key]) => key === "Reason")?.[1]
@@ -7661,6 +7666,7 @@ function runOptions(
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
     ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),
+    ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
     configBlob: config.blob,
     env,
     populateReference,

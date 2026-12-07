@@ -26,6 +26,8 @@ const QUEUE_KEYS = {
   githubCredentialHelper: "supported",
   // queue-30s phase 0(e): the round reads it to order a marked change first (fixes-main-mark.ts).
   fixesMainMarkers: "supported",
+  // @cto d22c6eab: the publication review passes it to the verdict reader.
+  verdictSeat: "supported",
   blob: "supported",
   notify: "supported",
   queueRoot: "supported",

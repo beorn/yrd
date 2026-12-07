@@ -328,7 +328,7 @@ export function verdictGatedPaths(
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
-  options: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths" | "readPublicationVerdict">,
+  options: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict">,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   const paths = verdictGatedPaths(options)
@@ -348,6 +348,8 @@ export async function reviewPublication(
       change.head,
       proveCommitEquivalence(git, change.head, change.targetParent, change.candidate),
       { gitDir, submitted: change.head, base: change.targetParent, candidate: change.candidate },
+      // Only a declared seat is passed, so a target without one calls the reader as before.
+      ...(options.verdictSeat === undefined ? [] : [options.verdictSeat]),
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
     if (verdict.approvedHead !== change.head) {
