@@ -14,6 +14,7 @@ import { join } from "node:path"
 import { createLogger } from "loggily"
 import { safeRemoveSync } from "removely"
 import { shellQuote } from "git-super/shell-command"
+import { selectedCustodyAdapters } from "git-super/worktree"
 import { adaptProcessGit, gitTransportEnvironment } from "../src/git-super.ts"
 import { createProcess } from "../src/index.ts"
 
@@ -137,6 +138,38 @@ describe("adaptProcessGit", () => {
       expect(timeouts).toEqual([1235])
     },
   )
+
+  /**
+   * #41781 (@cto edcbfc6d, @dev/fixer e3d200b9): the custody gate one step past gate 4 reads through git-super's
+   * selectedCustodyAdapters (componentHeads' own run), whose budget is a deadline minus a clock. A fractional deadline
+   * there reached the real Process as a fraction and died "must be a positive integer"; through this door it runs.
+   */
+  test("a custody read through selectedCustodyAdapters with a fractional deadline runs under the real Process (#41781)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "yrd-41781-custody-"))
+    try {
+      execFileSync("git", ["-C", root, "init", "-q"], { stdio: "pipe" })
+      execFileSync(
+        "git",
+        ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"],
+        { stdio: "pipe" },
+      )
+      const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+      await using child = createProcess({ inject: { log: silentLog } })
+      const adapters = selectedCustodyAdapters(
+        adaptProcessGit(child),
+        root,
+        process.env,
+        undefined,
+        Date.now() + 60_000.7,
+      )
+      const read = await adapters.run(["rev-parse", "HEAD"], { timeoutMs: 30_000.25 })
+      expect(read.stderr).not.toContain("must be a positive integer")
+      expect(read.code, read.stderr).toBe(0)
+      expect(read.stdout.trim()).toBe(head)
+    } finally {
+      safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
 
   test.each([0, -5, Number.POSITIVE_INFINITY, Number.NaN])(
     "a spent or unbounded timeout (%s ms) is refused by name and starts no process, for run and stream (#41781)",
