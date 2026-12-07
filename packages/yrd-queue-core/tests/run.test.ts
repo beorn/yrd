@@ -418,7 +418,15 @@ it.each([
     readPublicationVerdict,
   })
   expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
-  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function))
+  // #41679: the fourth argument is plain shas and the git dir, so a host reader in a child proves equivalence itself.
+  if (scenario.reads > 0) {
+    expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function), {
+      gitDir: expect.stringMatching(/\.git$/u),
+      submitted: head,
+      base: expect.stringMatching(/^[0-9a-f]{40}$/u),
+      candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
+    })
+  }
   const records = logRecords(outcome)
   const proof = records.findIndex((record) => record.subject === "publication-cto-verdict")
   if (scenario.case === "exact GO" || scenario.case === "equivalent GO") {
@@ -2063,7 +2071,12 @@ it("applies CTO publication review after recovery of an interrupted merging mark
     publicationReviewPaths: ["task-cto-recovery.txt"],
     readPublicationVerdict,
   })
-  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function))
+  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function), {
+    gitDir: expect.stringMatching(/\.git$/u),
+    submitted: interrupted.head,
+    base: expect.stringMatching(/^[0-9a-f]{40}$/u),
+    candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
+  })
   expect(await remoteTarget(w)).toBe(w.target)
   expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
   expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")
