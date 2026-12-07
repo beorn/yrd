@@ -32,11 +32,7 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import {
-  readIssueEventSubmitter,
-  runIssuesVerb,
-  type IssuesCommandOutcome,
-} from "./issues/run.ts"
+import { readIssueEventSubmitter, runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
 import {
   issueEventOperationId,
   issueEventSource,
@@ -76,6 +72,9 @@ const abandonedRecord = (each: AbandonedPostMerge): AbandonedRecord => ({
   abandonedAt: new Date().toISOString(),
   ...each,
 })
+
+/** Not `.json`: every reader of the attempts lists `.json` files, and a give-up is not an attempt. */
+const ABANDONED_SUFFIX = ".abandoned"
 
 const isAbandonedRecord = (value: unknown): value is AbandonedRecord =>
   typeof value === "object" &&
@@ -1999,12 +1998,13 @@ export function createPostMerge<C extends Context>(
     const attempts = new Map<string, number>()
     const since = new Map<string, string>()
     for (const name of previousNames) {
-      if (!name.endsWith(".json")) continue
+      const abandoned = name.endsWith(ABANDONED_SUFFIX)
+      if (!name.endsWith(".json") && !abandoned) continue
       const path = join(directory, name)
       try {
         const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
         // An abandoned branch is an end state shown by name (hh 41733): never carried again by a later start.
-        if (isAbandonedRecord(raw)) {
+        if (abandoned && isAbandonedRecord(raw)) {
           for (const [identity, row] of stale) if (row.branch === raw.branch) stale.delete(identity)
           attempts.delete(raw.branch)
           since.delete(raw.branch)
@@ -2484,7 +2484,10 @@ export function createPostMerge<C extends Context>(
     if (given.length === 0) return
     for (const each of given) {
       // hh 41733: the give-up is recorded where recover() reads, so no later start carries the branch again.
-      const marker = join(directory, `${new Date().toISOString().replaceAll(":", "-")}-abandoned-${randomUUID()}.json`)
+      const marker = join(
+        directory,
+        `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID()}${ABANDONED_SUFFIX}`,
+      )
       evidence(marker, () => {
         atomicWriteFileSync(marker, JSON.stringify(abandonedRecord(each)) + "\n")
       })

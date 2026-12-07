@@ -5,7 +5,16 @@
  * @consumer Yrd post-merge provider and cleanup lifecycle
  * @testonly none
  */
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync, rmSync, unlinkSync } from "node:fs"
+import {
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+  existsSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
@@ -2430,7 +2439,11 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     } finally {
       stop.abort()
     }
-    expect(existsSync(ordinaryRetry), "a stale close cannot authorize replay of its neighbor").toBe(false)
+    // hh 41733 (@cto dd2fe3c7): every failed close is carried on its own failure, so the neighbor's ordinary refusal is
+    // retried at the restart too (it refuses again and stays owed, below); before, only the stale close was carried.
+    expect(existsSync(ordinaryRetry), "the neighbor's failed close is retried on its own failure").toBe(
+      ending === "neighbor",
+    )
     const effects = Object.values((await readEventQueue(store, "main")).issueEffects).map(({ effect }) => effect)
     expect(effects.filter(({ trailer }) => trailer === undefined)).toEqual([
       expect.objectContaining({ issueKey: "issue-stale", semanticEnding: "completed", providerId: id }),
@@ -2798,7 +2811,7 @@ const closeAcrossStarts = async (issue: string) => {
       const attempt = attemptAt(join(directory, name)) as Attempt & { merged?: string[] }
       return attempt.status !== "running" && (attempt.merged ?? []).includes(branch)
     })
-  const abandonedRecords = () => readdirSync(directory).filter((name) => name.includes("-abandoned-"))
+  const abandonedRecords = () => readdirSync(directory).filter((name) => name.endsWith(".abandoned"))
   const start = async (how: "fail" | "hang" | "close", until?: () => void): Promise<void> => {
     if (how === "close") rmSync(mode, { force: true })
     else writeFileSync(mode, how)
@@ -3584,7 +3597,10 @@ it("closes only the remaining issue after a stop between two closes, then recove
   await second[Symbol.asyncDispose]()
 
   const finalCalls = closeCalls()
-  expect(finalCalls.filter((key) => key === closedFirst), "the recorded key is not re-sent").toHaveLength(1)
+  expect(
+    finalCalls.filter((key) => key === closedFirst),
+    "the recorded key is not re-sent",
+  ).toHaveLength(1)
   expect(
     finalCalls.filter((key) => key !== closedFirst),
     "the remaining key closes exactly once",
@@ -3600,9 +3616,7 @@ it("closes only the remaining issue after a stop between two closes, then recove
   )
   expect(settled, diagnostics.join(" ")).toBeDefined()
   expect(
-    Object.values((await readEventQueue(store, "main")).issueEffects).filter(
-      ({ effect }) => effect.verb === "close",
-    ),
+    Object.values((await readEventQueue(store, "main")).issueEffects).filter(({ effect }) => effect.verb === "close"),
     "both keys recorded their applied effect",
   ).toHaveLength(2)
 }, 120000)

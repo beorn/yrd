@@ -4599,7 +4599,10 @@ export async function coreQueueCommand(
       restateLineHealth = () => {
         if (stated === undefined || stated.state === "absent" || stopped()) return
         writeHealth(
-          withOpenCloses(withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs), openCloses),
+          withOpenCloses(
+            withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs),
+            openCloses,
+          ),
         )
       }
       /**
