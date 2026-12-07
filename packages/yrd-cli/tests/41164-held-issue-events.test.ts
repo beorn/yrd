@@ -78,6 +78,31 @@ describe("held issue events, by cause (hh 41164)", () => {
     expect(heldIssueEventsLine(result!)).toContain("NO CURE NAMED")
   })
 
+  // hh 41283 (@dev/5 05:21): a merged event whose writer lock is gone has no custody to replay it. The receipt read
+  // answers whether the dead writer delivered it, so it is a holds-only cause and the queue stays up. Every other
+  // custody loss keeps its own words and stays loud.
+  it("names an unrecorded-custody hold as cured by the receipt read, and only that exact cause", () => {
+    const result = heldIssueEvents(
+      [
+        held(
+          `yrd-merged-${sha("f")}`,
+          "no local writer lock at /q/logs/issue-events/yrd-merged-a.lock; prior writer custody was not recorded here; evidence /q/e",
+        ),
+        held(`yrd-merged-${sha("a")}`, "writer custody could not be established at /q/l: EACCES; evidence /q/e"),
+      ],
+      NOW,
+    )
+    const custody = result?.causes.find((row) => row.cause.includes("prior writer custody cannot be proven"))
+    expect(custody).toEqual({
+      cause: "the event's writer lock is gone, so its prior writer custody cannot be proven",
+      count: 1,
+      cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it",
+    })
+    const other = result?.causes.find((row) => row.cause.includes("could not be established"))
+    expect(other?.cure).toBeUndefined()
+    expect(heldIssueEventsLine(result!)).toContain("NO CURE NAMED")
+  })
+
   // @failure hh 41167: an answer that is only not provable yet reads as a cause with no cure, and the queue turns unhealthy.
   it("names a not-yet-provable answer as curing itself at the next recovery", () => {
     const result = heldIssueEvents(

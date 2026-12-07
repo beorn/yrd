@@ -1372,6 +1372,14 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
     cause: "the issues provider declares no receipt verb",
     cure: "hh 41167: km answers the receipt envelope and issues.yml declares receipt",
   },
+  // hh 41283 (@dev/5 05:21): a writer lock gone without recorded custody is a question for the receipt read, not a
+  // fault of the event. An applied answer settles it with no replay and no custody. Keep this match exact to the
+  // unrecorded-custody phrase: any other custody loss must keep its own words and stay loud.
+  {
+    match: /no local writer lock at .*; prior writer custody was not recorded here/u,
+    cause: "the event's writer lock is gone, so its prior writer custody cannot be proven",
+    cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it",
+  },
   {
     match: /retained openings describe different requests for this original operation key/u,
     cause: "one head was submitted twice for a different issue or by a different author",
