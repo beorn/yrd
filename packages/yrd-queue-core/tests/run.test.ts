@@ -3797,7 +3797,7 @@ it("keeps a local post-append error loud after an event ending lands", async () 
  * @level l3 @consumer the queue operator's round time: state writes were 33 s of a 145 s round
  * The events tests prove an append on a held chain is one push; only a round shows it hands its held chains over.
  */
-it("fetches a change's chain for the round's first append and not again for the appends that follow it", async () => {
+it("fetches a change's chain for none of the round's appends, the first one included (41355)", async () => {
   const w = await world()
   await createWorldEventQueue(w)
   await submitCommit(w, "task/held", "held.txt")
@@ -3811,10 +3811,10 @@ it("fetches a change's chain for the round's first append and not again for the 
   )
   const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/held"] })
-  // One merged change: the first append's read, and the reads the publication itself makes. Each later append of the
-  // round (checking, merging) fetched this chain once more before 2B, and the status read before the publication
-  // fetched it again before 2C.
-  expect(fetches).toBe(3)
+  // One merged change: only the reads the round makes outside its appends are left. Each later append of the round
+  // (checking, merging) fetched this chain once more before 2B, the status read before the publication fetched it
+  // again before 2C, and the first (numbered) append fetched it before #41355 seeded the round from prePick.
+  expect(fetches).toBe(2)
 })
 
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
