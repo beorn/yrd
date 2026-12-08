@@ -96,6 +96,24 @@ async function readRootDiff(git: Git, base: string, submitted: string): Promise<
 export function proveCommitEquivalence(git: Git, submitted: string, base: string, candidate: string): ProveEquivalent {
   let submittedDiff: ReturnType<typeof readRootDiff> | undefined
   let candidateIdentity: ReturnType<typeof readCommitIdentity> | undefined
+  /**
+   * @chief 0e2c0bde (@dev/fixer e8065357): the change's OWN diff, read from its merge base with the target. `base`
+   * is the commit the queue merges onto, and the target normally moves ahead of that merge base — so `base..head`
+   * lists the target's own commits as if the change had touched them, which is what made a stale-base diagnosis
+   * look real. The landing diff below still starts at the target, because that is what the round composes.
+   */
+  let changeBase: Promise<string> | undefined
+  const fromChangeBase = (): Promise<string> =>
+    (changeBase ??= (async () => {
+      const bases = await mergeBases(git, submitted, base)
+      const [boundary] = bases
+      if (boundary === undefined || bases.length !== 1) {
+        throw new Error(
+          `the submitted head has ${String(bases.length)} merge bases with the target, so its own change is not one diff`,
+        )
+      }
+      return boundary
+    })())
   return async (name) => {
     if (!/^[0-9a-f]{12,64}$/u.test(name)) return { kind: "refuse", reason: `invalid commit name ${name}` }
     const matches = (await git([...localObjects, "rev-parse", `--disambiguate=${name}`]))
@@ -107,7 +125,7 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
       // The approved commit is not an object of this repository, so no tree can be read for it.
       // The only proof left is the change's own root diff: exactly one moved gitlink whose new
       // value IS the approved sha.
-      const diff = await (submittedDiff ??= readRootDiff(git, base, submitted))
+      const diff = await (submittedDiff ??= readRootDiff(git, await fromChangeBase(), submitted))
       const [only] = diff
       if (
         diff.length === 1 &&
@@ -145,7 +163,7 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
     // not what the verdict covered and needs a root-carrier GO (@cto 221b7a57 revise of a4a80725).
     // The base is the commit the queue merges onto, never the head's parent: a change of several
     // commits must have its WHOLE diff judged, or a rider hides in commit one (@cto 74bdbbb0).
-    const change = await (submittedDiff ??= readRootDiff(git, base, submitted))
+    const change = await (submittedDiff ??= readRootDiff(git, await fromChangeBase(), submitted))
     const [moved] = change
     const composed = await readRootDiff(git, base, candidate)
     const [publishing] = composed

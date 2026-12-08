@@ -104,6 +104,25 @@ describe("proveCommitEquivalence", () => {
     })
   })
 
+  // @chief 0e2c0bde (@dev/fixer e8065357): the change's own diff is merge-base(target, head)..head. Reading
+  // target..head listed the TARGET's own later commits as paths "this change also touches" — it made a stale-base
+  // diagnosis look real. A target that moved on its own must name no path here.
+  it("names the change's own rider, never a path only the target moved", async () => {
+    const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    await git(["switch", "--quiet", "-c", "task"])
+    await movePin(git, "vendor/fake", COMPONENT)
+    const head = await commit(git, root, "rider on a root file")
+    await git(["switch", "--quiet", "main"])
+    await commit(git, root, "main moved on")
+    const target = (await git(["rev-parse", "HEAD"])).trim()
+    expect(target).not.toBe(base)
+    const refused = await proveCommitEquivalence(git, head, target, target)(COMPONENT)
+    expect(refused).toMatchObject({ kind: "refuse" })
+    // The rider is the change's own; the target's own later commit is not this change's business.
+    expect(JSON.stringify(refused)).toContain("rider-on-a-root-file.txt")
+    expect(JSON.stringify(refused)).not.toContain("main-moved-on.txt")
+  })
+
   it("keeps the root-commit form: a real commit with a different tree is still refused", async () => {
     const { git, root, base } = await carrierRepo([])
     const head = await commit(git, root, "later")
