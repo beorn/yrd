@@ -14,6 +14,7 @@ import { join } from "node:path"
 import { createLogger } from "loggily"
 import { safeRemoveSync } from "removely"
 import { shellQuote } from "git-super/shell-command"
+import { selectedCustodyAdapters } from "git-super/worktree"
 import { adaptProcessGit, gitTransportEnvironment } from "../src/git-super.ts"
 import { createProcess } from "../src/index.ts"
 
@@ -108,6 +109,86 @@ describe("adaptProcessGit", () => {
     for (const args of [...fullReads, ...otherReads]) await git.run({ repo: "/repo", args })
     expect(limits).toEqual([...fullReads.map(() => 128 * 1024 * 1024), ...otherReads.map(() => undefined)])
   })
+
+  test.each(["run", "stream"] as const)(
+    "%s hands Process a whole-ms timeout when git-super's deadline leaves a fraction (#41781)",
+    async (mode) => {
+      const timeouts: (number | undefined)[] = []
+      const git = adaptProcessGit({
+        async run(request) {
+          timeouts.push(request.timeoutMs)
+          // Process's own check, as yrd-process/src/index.ts enforces it.
+          if (request.timeoutMs !== undefined && (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 1)) {
+            throw new RangeError("yrd: Process timeoutMs must be a positive integer")
+          }
+          return { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false }
+        },
+      })
+      const request = { repo: "/repo", args: ["for-each-ref"], timeoutMs: 1234.56 }
+      if (mode === "run") {
+        await expect(git.run(request)).resolves.toMatchObject({ code: 0 })
+      } else {
+        if (git.stream === undefined) throw new Error("adaptProcessGit must provide streamed Git reads")
+        const stream = git.stream(request)
+        for await (const _line of stream.lines) {
+          /* drain before settlement */
+        }
+        expect(await stream.outcome).toMatchObject({ code: 0 })
+      }
+      expect(timeouts).toEqual([1235])
+    },
+  )
+
+  /**
+   * #41781 (@cto edcbfc6d, @dev/fixer e3d200b9): the custody gate one step past gate 4 reads through git-super's
+   * selectedCustodyAdapters (componentHeads' own run), whose budget is a deadline minus a clock. A fractional deadline
+   * there reached the real Process as a fraction and died "must be a positive integer"; through this door it runs.
+   */
+  test("a custody read through selectedCustodyAdapters with a fractional deadline runs under the real Process (#41781)", async () => {
+    const root = await mkdtemp(join(tmpdir(), "yrd-41781-custody-"))
+    try {
+      execFileSync("git", ["-C", root, "init", "-q"], { stdio: "pipe" })
+      execFileSync(
+        "git",
+        ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"],
+        { stdio: "pipe" },
+      )
+      const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+      await using child = createProcess({ inject: { log: silentLog } })
+      const adapters = selectedCustodyAdapters(
+        adaptProcessGit(child),
+        root,
+        process.env,
+        undefined,
+        Date.now() + 60_000.7,
+      )
+      const read = await adapters.run(["rev-parse", "HEAD"], { timeoutMs: 30_000.25 })
+      expect(read.stderr).not.toContain("must be a positive integer")
+      expect(read.code, read.stderr).toBe(0)
+      expect(read.stdout.trim()).toBe(head)
+    } finally {
+      safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
+  test.each([0, -5, Number.POSITIVE_INFINITY, Number.NaN])(
+    "a spent or unbounded timeout (%s ms) is refused by name and starts no process, for run and stream (#41781)",
+    async (timeoutMs) => {
+      let started = 0
+      const git = adaptProcessGit({
+        async run() {
+          started += 1
+          return { exitCode: 0, signal: null, stdout: "", stderr: "", durationMs: 1, timedOut: false }
+        },
+      })
+      const request = { repo: "/repo", args: ["for-each-ref"], timeoutMs }
+      await expect(git.run(request)).rejects.toThrow(/a spent or unbounded deadline is refused before the call/u)
+      if (git.stream === undefined) throw new Error("adaptProcessGit must provide streamed Git reads")
+      const stream = git.stream
+      expect(() => stream(request)).toThrow(/a spent or unbounded deadline is refused before the call/u)
+      expect(started).toBe(0)
+    },
+  )
 
   test.each(["run", "stream"] as const)(
     "%s preserves the selected executable and transport policy while scrubbing repository routing",

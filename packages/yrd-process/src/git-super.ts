@@ -82,6 +82,22 @@ export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest,
   return headTree || fullTree ? { maxStdoutBytes: 128 * 1024 * 1024 } : {}
 }
 
+/**
+ * #41781 (@cto edcbfc6d): git-super derives a child's timeout from a shared deadline on a performance.now clock, so it
+ * is often a fraction, and Process takes whole positive milliseconds only. This door is the one home of that unit
+ * conversion: a live budget rounds up, never down to 0. A spent (0 or less) or non-finite one is not a timeout, and is
+ * refused here by name; git-super's callers refuse a spent deadline before they call.
+ */
+function wholeTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined) return undefined
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(
+      `yrd: git-super handed Process a timeout of ${String(timeoutMs)} ms; a spent or unbounded deadline is refused before the call, never run`,
+    )
+  }
+  return Math.ceil(timeoutMs)
+}
+
 /** Yrd's only adapter from its supervised process port to git-super's Git port. */
 export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProcessDefaults = {}): GitProcess {
   return {
@@ -97,7 +113,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...((request.signal ?? defaults.signal) === undefined ? {} : { signal: request.signal ?? defaults.signal }),
         ...((request.timeoutMs ?? defaults.timeoutMs) === undefined
           ? {}
-          : { timeoutMs: request.timeoutMs ?? defaults.timeoutMs }),
+          : { timeoutMs: wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs) }),
       })
       const truncation = truncationFailure(argv, result.outputTruncation ?? [])
       const settlement =
@@ -139,7 +155,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...(request.onQueueHighWater === undefined ? {} : { onQueueHighWater: request.onQueueHighWater }),
         onCap: () => stop.abort(),
       })
-      const timeoutMs = request.timeoutMs ?? defaults.timeoutMs
+      const timeoutMs = wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs)
       void process
         .run({
           argv,
