@@ -4390,6 +4390,31 @@ it("names the missing verdict-paths declaration when a verdict-carrying change d
   ])
 }, 60_000)
 
+/** @failure hh #41357 (@cto residual on the GO for 2ebcb06b): a train deferred behind a change still merging under its
+ *   live round must name that cause, so a measurement can tell a mid-merge recovery from a missing `verdict-paths`.
+ * @level l3 @consumer The queue-round measurement (`train-suffix-deferred` observations).
+ */
+it("names the mid-merge recovery when a change still merging defers the train behind it", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await mergingUnderRound(w, store, "task/live-merge", process.pid)
+  const behind = "task/train-behind"
+  await submitCommit(w, behind, "train-behind.txt")
+
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined, train: 4 })
+
+  expect(outcome.exitCode).toBe(0)
+  const deferred = logRecords(outcome).filter((record) => record.subject === "train-suffix-deferred")
+  expect(deferred).toEqual([
+    expect.objectContaining({
+      branch: "task/live-merge",
+      branches: [behind],
+      reason: "candidate is mid-merge and finishes alone",
+    }),
+  ])
+}, 60_000)
+
 it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
