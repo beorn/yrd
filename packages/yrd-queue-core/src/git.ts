@@ -1219,7 +1219,11 @@ export function seamProcess(
         rootGitDirs.set(root, read)
       }
       const gitDir = await read
-      if (gitDir !== undefined && asked.startsWith(join(gitDir, "modules") + sep)) return root
+      // A MAIN checkout's git dir IS the common dir, whose `modules/` holds the stores every worktree shares:
+      // those are never one root's own, so such a root owns no store here (@dev/22 88fd7022, @cto 0538c332).
+      // An unread common dir cannot tell the two apart, so it owns none either; the refusal names that cause.
+      if (gitDir === undefined || commonDir === undefined || gitDir === commonDir) continue
+      if (asked.startsWith(join(gitDir, "modules") + sep)) return root
     }
     return undefined
   }

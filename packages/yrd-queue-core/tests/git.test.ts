@@ -2202,6 +2202,21 @@ it("seamProcess answers for the reference repository's own git dir, and never a 
   ).rejects.toThrow(/someone-else/u)
 })
 
+// @failure #42261 review (@dev/22 88fd7022): a MAIN checkout's own git dir IS the common dir, so treating
+// `<git-dir>/modules/` as "own" would answer the stores every worktree shares, in the removal path that reads
+// custody and then destroys. The 28665 shape (a root whose git dir is the common dir, outside the root) must
+// still refuse `<common>/modules/*`.
+it("seamProcess owns no module store for a root whose git dir is the common dir (#42261)", async () => {
+  const common = "/fixture/super/.git"
+  const main: gitRunner.Git = async (args) =>
+    args.includes("--git-common-dir") || args.includes("--absolute-git-dir") ? `${common}\n` : ""
+  const process = gitRunner.seamProcess(main, "/fixture/main", { also: ["/fixture/tree"], at: () => main })
+
+  await expect(process.run({ args: ["rev-parse", "HEAD"], repo: `${common}/modules/other` })).rejects.toThrow(
+    /modules\/other/u,
+  )
+})
+
 describe("a captured git invocation keeps its raw output only when something went wrong (hh 38654)", () => {
   const seed = (root: string): void => {
     const init = spawnSync("git", ["init", "--quiet", "--initial-branch=main", root], { encoding: "utf8" })
