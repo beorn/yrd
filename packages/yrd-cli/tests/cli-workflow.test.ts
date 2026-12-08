@@ -105,6 +105,18 @@ describe("yrd workflow (hh #42032)", () => {
     expect(show.stdout, show.report).toBe("release: idle\n")
   })
 
+  /** @failure `yrd workflow clear-hold ../x` reaches a .json outside <workdir>/workflows (@cto cd5f9efe). */
+  it("refuses a workflow name that is not a slug on both verbs, naming it", async () => {
+    const { work } = await queueWithARelease()
+    vi.stubEnv("YRD_DEFAULT_SUBMITTER", "@dev/7")
+    const clear = await yrd(work, "workflow", "clear-hold", "../x")
+    expect(clear.exitCode, clear.report).toBe(1)
+    expect(clear.stderr).toContain('workflow name "../x" is not a slug')
+    const run = await yrd(work, "workflow", "run", "../x")
+    expect(run.exitCode, run.report).toBe(1)
+    expect(run.stderr).toContain('workflow name "../x" is not a slug')
+  })
+
   it("names the declared workflows when asked for one that is not", async () => {
     const { work } = await queueWithARelease()
     vi.stubEnv("YRD_DEFAULT_SUBMITTER", "@dev/7")

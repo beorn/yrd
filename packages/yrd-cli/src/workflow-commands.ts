@@ -9,6 +9,7 @@
 import type { Command as CliCommand } from "@silvery/commander"
 import { join } from "node:path"
 import {
+  assertWorkflowName,
   clearWorkflowHold,
   gitIn,
   normalizedRemote,
@@ -58,6 +59,18 @@ function actorOf(deps: WorkflowCommandDeps, verb: string): string | undefined {
 }
 
 const short = (sha: string): string => sha.slice(0, 12)
+
+/** A name from the command line is checked before anything reads its state (@cto cd5f9efe); a refusal names it. */
+function slugOf(deps: WorkflowCommandDeps, verb: string, name: string): boolean {
+  try {
+    assertWorkflowName(name, `yrd workflow ${verb}`)
+    return true
+  } catch (error) {
+    deps.io.stderr(`yrd: ${error instanceof Error ? error.message : String(error)}\n`)
+    deps.setExit(1)
+    return false
+  }
+}
 
 /** One workflow's state as one line, holds first in `show`. */
 function describe(name: string, state: WorkflowState): string {
@@ -112,6 +125,7 @@ export function registerWorkflowCommands(program: CliCommand, deps: WorkflowComm
     .description("end a workflow's hold; the service's next pass runs the merge waiting behind it")
     .option("--queue <value>", deps.queueHelp)
     .action(async (name: string, options) => {
+      if (!slugOf(deps, "clear-hold", name)) return
       const by = actorOf(deps, "clear-hold")
       if (by === undefined) return
       const { queue } = options as { queue?: string }
@@ -139,6 +153,7 @@ export function registerWorkflowCommands(program: CliCommand, deps: WorkflowComm
     .option("--merge-sha <sha>", "the merge to run for; default the target's head")
     .option("--queue <value>", deps.queueHelp)
     .action(async (name: string, options) => {
+      if (!slugOf(deps, "run", name)) return
       const startedBy = actorOf(deps, "run")
       if (startedBy === undefined) return
       const { queue, mergeSha: given } = options as { queue?: string; mergeSha?: string }

@@ -12,6 +12,7 @@ import { assertPlainEventQueueConfig } from "../src/event-config.ts"
 import {
   clearWorkflowHold,
   createWorkflows,
+  queueWorkflowMerge,
   readWorkflowState,
   runWorkflowByHand,
   workflowLockPath,
@@ -108,6 +109,14 @@ describe("workflows: in .yrd.yml", () => {
     ["an unknown key", "      on: [merged]\n      run: x\n      timeout: 1m\n      page: me\n", "page"],
   ])("refuses a workflow with %s", (_case, body, refusal) => {
     expect(() => parseConfig(`workflows:\n  - release:\n${body}`, SOURCE)).toThrow(refusal)
+  })
+
+  /** @failure A workflow name with `/` or `..` reads or writes a .json outside <workdir>/workflows (@cto cd5f9efe). */
+  it.each(["../x", "a/b", "..", "Release", "-lead", "rel ease"])("refuses the workflow name %j, naming it", (name) => {
+    const body = "      on: [merged]\n      run: x\n      timeout: 1m\n"
+    expect(() => parseConfig(`workflows:\n  - ${JSON.stringify(name)}:\n${body}`, SOURCE)).toThrow(
+      `workflow name ${JSON.stringify(name)} is not a slug`,
+    )
   })
 
   it("refuses two workflows of one name", () => {
@@ -264,6 +273,23 @@ describe("a workflow run", () => {
     expect(ran(root)).toEqual([merge(1).mergeSha, merge(2).mergeSha])
     expect(() => clearWorkflowHold(root, "release", "@cto/hightea", () => undefined)).toThrow("is not held")
     await second.runner[Symbol.asyncDispose]()
+  })
+
+  /** @failure `yrd workflow clear-hold ../x` reads and rewrites <workdir>/x.json, outside the workflows dir. */
+  it("refuses a state read or clear for a name that is not a slug, and touches no file outside the dir", () => {
+    const root = workdir()
+    // A hold-shaped file where `../x` would point: a path-joining clear would find it held and rewrite it.
+    const outside = join(root, "x.json")
+    const held = `${JSON.stringify({ hold: { ...merge(1), since: "2026-12-08T05:01:01.000Z", reason: "decoy" } })}\n`
+    writeFileSync(outside, held)
+    expect(() => clearWorkflowHold(root, "../x", "@cto/hightea", () => undefined)).toThrow(
+      'workflow name "../x" is not a slug',
+    )
+    expect(() => readWorkflowState(root, "../x")).toThrow('workflow name "../x" is not a slug')
+    expect(() => queueWorkflowMerge(root, [{ ...workflow(root, "exit 0"), name: "../x" }], merge(1), () => {})).toThrow(
+      'workflow name "../x" is not a slug',
+    )
+    expect(readFileSync(outside, "utf8")).toBe(held)
   })
 
   it("a run the service ended during has no recorded exit, so recovery holds and pages", async () => {

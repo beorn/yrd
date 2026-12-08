@@ -16,7 +16,7 @@ import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
 import { createProcess, shellCommand, type Process } from "@yrd/process"
-import type { Workflow } from "./config.ts"
+import { assertWorkflowName, type Workflow } from "./config.ts"
 
 /** The exits a workflow chooses from. Any other exit, and a timeout, pages and holds (@cto 7e1b8acc). */
 export const WORKFLOW_EXIT = { done: 0, page: 4, hold: 5 } as const
@@ -98,6 +98,8 @@ export function workflowsDirectory(workdir: string): string {
 }
 
 function statePath(workdir: string, name: string): string {
+  // Every read and write of one workflow's state comes through here, so the slug rule holds for each verb.
+  assertWorkflowName(name, "workflow")
   return join(workflowsDirectory(workdir), `${name}.json`)
 }
 

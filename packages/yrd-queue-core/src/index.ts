@@ -265,6 +265,7 @@ export {
 } from "./config.ts"
 export { parseDuration } from "./duration.ts"
 export type { Ending, Notifier, QueueConfig, QueueHealthConfig, Target, Workflow } from "./config.ts"
+export { assertWorkflowName, WORKFLOW_NAME } from "./config.ts"
 export { clocks, endingInstants, subjects, watchRows, watchRowKey } from "./table.ts"
 export type { Clocks, NextOwner, Row, WatchRow, WatchRowOptions } from "./table.ts"
 export { resolveRemote } from "./remote.ts"

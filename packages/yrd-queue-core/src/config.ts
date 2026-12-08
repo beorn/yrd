@@ -645,9 +645,21 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
 }
 
 /**
- * `checks:`, the same named list. `on:` names the phases, `submit`, `merge` or
- * both; absent means merge.
+ * A workflow's name is a file name: its pending merge, running record and hold live at
+ * `<workdir>/workflows/<name>.json` (hh #42032, @cto cd5f9efe). So it is a slug, never a path: a `/` or `..` in it
+ * would read and write a .json outside that directory, from `.yrd.yml` or from `yrd workflow clear-hold <name>`.
  */
+export const WORKFLOW_NAME = /^[a-z0-9][a-z0-9-]*$/
+
+/** Refuse a workflow name that is not a slug, naming it and where it came from. */
+export function assertWorkflowName(name: string, where: string): void {
+  if (WORKFLOW_NAME.test(name)) return
+  throw new Error(
+    `${where}: workflow name ${JSON.stringify(name)} is not a slug; a workflow name is lowercase letters, digits and ` +
+      `dashes, starting with a letter or digit (${WORKFLOW_NAME.source}), because it names <workdir>/workflows/<name>.json`,
+  )
+}
+
 /**
  * `workflows:` (hh #42032), the same named list as `notify:`. `on:` and `timeout:` are both required: a workflow
  * that names no trigger never runs, and one with no bound is the 60 s kill this replaces in another form.
@@ -656,6 +668,7 @@ function readWorkflows(value: unknown): readonly Workflow[] {
   const seen = new Set<string>()
   return namedCommands(value, "workflows", WORKFLOW_TRIGGERS, ["timeout"]).map((entry) => {
     const where = `.yrd.yml workflows ${entry.name}`
+    assertWorkflowName(entry.name, ".yrd.yml workflows")
     // A workflow keeps its pending merge, hold and journal under its name, so two entries of one name would share them.
     if (seen.has(entry.name)) throw new Error(`${where}: is declared twice; each workflow needs its own name`)
     seen.add(entry.name)
@@ -679,6 +692,10 @@ function readWorkflows(value: unknown): readonly Workflow[] {
   })
 }
 
+/**
+ * `checks:`, the same named list. `on:` names the phases, `submit`, `merge` or
+ * both; absent means merge.
+ */
 function readChecks(value: unknown): readonly CheckSpec[] {
   return namedCommands(
     value,
