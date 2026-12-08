@@ -184,10 +184,11 @@ async function world(
  */
 function deriveScript(
   root: string,
-  variant: "ok" | "root" | "fail" | "quiet" | "perfile" | "staged" | "declared" = "ok",
+  variant: "ok" | "root" | "fail" | "quiet" | "perfile" | "staged" | "declared" | "dirty" = "ok",
 ): string {
   const script = join(root, `derive-${variant}.sh`)
-  const touchesLib = variant === "ok" || variant === "root" || variant === "fail" || variant === "declared"
+  const touchesLib =
+    variant === "ok" || variant === "root" || variant === "fail" || variant === "declared" || variant === "dirty"
   writeFileSync(
     script,
     [
@@ -196,6 +197,11 @@ function deriveScript(
       touchesLib ? 'pin=$(git -C "$YRD_REPO/lib" show HEAD:lib.txt)' : "",
       variant === "fail" ? 'echo "derive broke on purpose" >&2; exit 7' : "",
       touchesLib ? 'printf "derived-from: %s\\n" "$pin" > "$YRD_REPO/lib/derived.txt"' : "",
+      // Keyed on lib's commit COUNT, not its content: the second run on the derived candidate sees one more commit and
+      // writes different bytes, so this derive is not a function of the merged gitlinks.
+      variant === "dirty"
+        ? 'printf "derived-from: %s commits\\n" "$(git -C "$YRD_REPO/lib" rev-list --count HEAD)" > "$YRD_REPO/lib/derived.txt"'
+        : "",
       variant === "root" ? 'printf "root\\n" > "$YRD_REPO/root-derived.txt"' : "",
       variant === "declared" ? 'printf "declared\\n" > "$YRD_REPO/target.txt"' : "",
       variant === "quiet" ? 'echo "chore: nothing to derive"' : "",
@@ -630,6 +636,25 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     await expect(compose(w, deriveScript(w.root, "root"), "root")).rejects.toThrow(
       /root-derived\.txt outside every submodule; a derive may only regenerate files inside a submodule and the root paths the target declares/u,
     )
+  })
+
+  /** @cto ad64e4ba condition 2: the derive-again proof holds only while it runs, so the compose proves it on the final
+   * candidate — a derive that writes different bytes on the second run is not a function of the merged gitlinks, and
+   * the change is stuck by name before any candidate exists to publish. Remove the derive-again block in
+   * verifying.ts and this row fails: the compose returns a candidate instead of refusing.
+   */
+  it("a derive that changes again on the derived candidate stops the compose by name, before any candidate", async () => {
+    const w = await world()
+    const failure = await compose(w, deriveScript(w.root, "dirty"), "dirty").catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(DeriveFailed)
+    if (!(failure instanceof DeriveFailed)) {
+      throw new Error("expected DeriveFailed")
+    }
+    expect(failure.message).toMatch(
+      /a second run on the derived candidate changed lib again; derive must be a function of the merged gitlinks/u,
+    )
+    // The compose discarded its worktree instead of returning a candidate: nothing publishable was left behind.
+    expect(existsSync(join(w.root, "candidates", "dirty"))).toBe(false)
   })
 
   /** hh #38155, @cto dcf4a12e condition 1: the target names exactly one root path, and the file the derive regenerates
