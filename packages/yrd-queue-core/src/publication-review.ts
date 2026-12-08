@@ -114,24 +114,29 @@ export function proveCommitEquivalence(
    * composed ONTO is the compose's first parent. Reading `compose..candidate` would see only the carrier and call
    * the approved change missing, so every landing diff below reads from the pre-derive target.
    */
-  let preDeriveTarget: Promise<string> | undefined
-  const fromTarget = (): Promise<string> =>
-    (preDeriveTarget ??= (async () => {
+  /** The queue's derive recompose, when the candidate is one, and the commit its compose stands on. */
+  let composedOnto: Promise<Readonly<{ compose: string; parent: string }> | undefined> | undefined
+  const deriveCompose = (): Promise<Readonly<{ compose: string; parent: string }> | undefined> =>
+    (composedOnto ??= (async () => {
       const recompose = await readCommitObject(git, candidate)
-      if (recompose === undefined || recompose.parents.length !== 2) return base
+      if (recompose === undefined || recompose.parents.length !== 2) return undefined
       const compose = recompose.parents[0]
       const carrierSha = recompose.parents[1]
-      if (compose === undefined || carrierSha === undefined) return base
+      if (compose === undefined || carrierSha === undefined) return undefined
       const carrier = await readCommitObject(git, carrierSha)
-      if (carrier === undefined) return base
+      if (carrier === undefined) return undefined
       // A carrier reachable from the submitted head is the submitter's own work wearing the carrier's shape: its
       // author name is free text. Reading the landing diff from the target's parent for it would move the base
       // the round's own change is judged against, so the carrier is not followed at all.
-      if ((await mergeBases(git, carrierSha, submitted)).includes(carrierSha)) return base
-      if (/^Derived-From: ([0-9a-f]{40,64})$/mu.exec(carrier.message)?.[1] !== compose) return base
+      if ((await mergeBases(git, carrierSha, submitted)).includes(carrierSha)) return undefined
+      if (/^Derived-From: ([0-9a-f]{40,64})$/mu.exec(carrier.message)?.[1] !== compose) return undefined
       const composed = await readCommitObject(git, compose)
-      return composed?.parents[0] ?? base
+      const parent = composed?.parents[0]
+      return parent === undefined ? undefined : { compose, parent }
     })())
+  let preDeriveTarget: Promise<string> | undefined
+  const fromTarget = (): Promise<string> =>
+    (preDeriveTarget ??= (async () => (await deriveCompose())?.parent ?? base)())
   let changeBase: Promise<string> | undefined
   const fromChangeBase = (): Promise<string> =>
     (changeBase ??= (async () => {
@@ -145,6 +150,16 @@ export function proveCommitEquivalence(
       return boundary
     })())
   return async (name) => {
+    // The round composes onto the target it names; a derive recompose whose compose stands on any other commit
+    // would move the base every read below is judged against. Assert it here instead of reading it back from
+    // the candidate, and refuse by name rather than proving against a substituted base.
+    const derive = await deriveCompose()
+    if (derive !== undefined && derive.parent !== base) {
+      return {
+        kind: "refuse",
+        reason: `the derive compose ${derive.compose} is based on ${derive.parent}, not this round's target ${base}`,
+      }
+    }
     if (!/^[0-9a-f]{12,64}$/u.test(name)) return { kind: "refuse", reason: `invalid commit name ${name}` }
     const matches = (await git([...localObjects, "rev-parse", `--disambiguate=${name}`]))
       .trim()
@@ -195,7 +210,8 @@ export function proveCommitEquivalence(
     // commits must have its WHOLE diff judged, or a rider hides in commit one (@cto 74bdbbb0).
     const change = await (submittedDiff ??= readRootDiff(git, await fromChangeBase(), submitted))
     const [moved] = change
-    const published = await readRootDiff(git, await fromTarget(), candidate)
+    const landingTarget = await fromTarget()
+    const published = await readRootDiff(git, landingTarget, candidate)
     const publishing = published.find((entry) => moved !== undefined && entry.path === moved.path)
     if (
       change.length === 1 &&
@@ -217,6 +233,7 @@ export function proveCommitEquivalence(
           [publishing.path],
           declaredRootPaths ?? [],
           submitted,
+          landingTarget,
         )
         if (riders === undefined) return { kind: "equivalent", head: publishing.newSha }
         return { kind: "refuse", reason: `commit ${head} publishes ${publishing.path} as approved, but ${riders}` }
@@ -333,6 +350,7 @@ async function deriveCarrier(
   candidate: string,
   declaredRootPaths: readonly string[],
   submitted: string,
+  target: string,
 ): Promise<DeriveCarrierProof | undefined> {
   const notReproduced = (condition: string): DeriveCarrierProof => ({
     kind: "refuse",
@@ -358,9 +376,21 @@ async function deriveCarrier(
     return notReproduced(`the carrier's Derived-From is ${derivedFrom ?? "(absent)"}, not the composed ${compose}`)
   }
   if (carrier.author !== "yrd") return notReproduced(`the carrier is authored by ${carrier.author}, not yrd`)
-  const [base] = carrier.parents
-  if (base === undefined) return notReproduced("the carrier has no parent to read its own change from")
-  const change = await readRootDiff(git, base, carrierSha)
+  const [carrierParent] = carrier.parents
+  if (carrierParent === undefined) return notReproduced("the carrier has no parent to read its own change from")
+  // The carrier stands on this round's target, or on the compose it derives from in a train round. Any other base
+  // would let its own diff read a pin move the landing never makes, so the base is asserted, never inferred.
+  if (carrierParent !== target && carrierParent !== compose) {
+    return notReproduced(
+      "the carrier " +
+        carrierSha.slice(0, 12) +
+        " stands on " +
+        carrierParent.slice(0, 12) +
+        ", not this round's target " +
+        target.slice(0, 12),
+    )
+  }
+  const change = await readRootDiff(git, carrierParent, carrierSha)
   if (change.length === 0) return notReproduced("the carrier changes nothing")
   const paths: string[] = []
   for (const entry of change) {
@@ -387,12 +417,13 @@ async function unexplainedRiders(
   approvedPaths: readonly string[],
   declaredRootPaths: readonly string[],
   submitted: string,
+  target: string,
 ): Promise<string | undefined> {
   const approved = new Set(approvedPaths)
   const riders = landing.filter((entry) => !approved.has(entry.path))
   if (riders.length === 0) return undefined
   const paths = riders.map((entry) => entry.path)
-  const carrier = await deriveCarrier(git, candidate, declaredRootPaths, submitted)
+  const carrier = await deriveCarrier(git, candidate, declaredRootPaths, submitted, target)
   if (carrier === undefined) {
     return riders.some((entry) => entry.newMode === "160000")
       ? `carrier not reproduced by derive-again (the candidate carries no derive carrier); the landing also changes ${paths.join(", ")}`
@@ -433,7 +464,7 @@ async function carryPatch(
   if (moved.length > 0) return `patch: the target itself changed ${moved.join(", ")} since the approved base`
   const landed = await readRootDiff(git, target, candidate)
   const landing = new Map(landed.map((entry) => [entry.path, entry]))
-  const riders = await unexplainedRiders(git, candidate, landed, [...paths], declaredRootPaths, submitted)
+  const riders = await unexplainedRiders(git, candidate, landed, [...paths], declaredRootPaths, submitted, target)
   if (riders !== undefined) return `patch: ${riders}`
   const differing = own
     .filter((entry) => {
