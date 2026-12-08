@@ -18,9 +18,12 @@ import {
   envCustodyRef,
   mintEnvCustodyGroup,
   mintEnvCustodyRef,
+  moveToRetainedCustody,
   parseEnvCustodyRef,
   readCustodyCensus,
   resolveCustodyInputs,
+  retainedCustodyKey,
+  retainedCustodyRef,
   retireEnvCustodyRef,
   retireEnvCustodyGroup,
   sweepCustodyStores,
@@ -31,6 +34,8 @@ import {
 
 const scratch: string[] = []
 const OWNER = "0123456789ab"
+/** A retained-custody key: the env admin dir name and its opening instant, each one percent-encoded segment. */
+const RKEY = retainedCustodyKey("env-admin", "2026-12-01T01:00:00.000Z")
 const ref = (bay: string, at: string, sha: string): string => envCustodyRef(OWNER, bay, at, sha)
 
 function git(cwd: string, args: readonly string[]): string {
@@ -584,5 +589,91 @@ describe("env custody refs (#39966)", () => {
     } finally {
       chmodSync(modules, 0o755)
     }
+  })
+
+  /** A git reader that feeds stdin, the shape `gitIn` gives a move transaction. */
+  const atIn: GitAt = (cwd) => async (args, input) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe", ...(input === undefined ? {} : { input }) })
+
+  // #39966 (@cto 5330f3e3) condition 1: the move is one transaction per store, so a refused move leaves every old ref
+  // and creates nothing; only a whole move leaves the new refs and no old ones.
+  it("moves a group into the entry namespace in one transaction: refused leaves old, never neither", async () => {
+    const root = repo("retained-move")
+    const gitDir = commonDir(root)
+    const first = git(root, ["rev-parse", "HEAD"]).trim()
+    git(root, ["commit", "--quiet", "--allow-empty", "-m", "two"])
+    const second = git(root, ["rev-parse", "HEAD"]).trim()
+    const at0 = "2026-12-01T01:00:00.000Z"
+    for (const commit of [first, second]) {
+      await mintEnvCustodyRef({ git: run(gitDir), gitDir, owner: OWNER, bay: "bay", at: at0, sha: commit })
+    }
+    const refs = [first, second].map((commit) => ({ gitDir, ref: ref("bay", at0, commit), sha: commit }))
+    // A foreign writer moved the second ref: its exact-value delete must refuse, and with it the whole move.
+    git(root, ["update-ref", ref("bay", at0, second), first])
+    await expect(moveToRetainedCustody({ gitAt: atIn, key: RKEY, owner: OWNER, refs })).rejects.toThrow(
+      /every old ref there stays/u,
+    )
+    expect(allRefs(gitDir).filter((name) => name.startsWith("refs/yrd/"))).toEqual(
+      [ref("bay", at0, first), ref("bay", at0, second)].sort(),
+    )
+    git(root, ["update-ref", ref("bay", at0, second), second])
+    const moved = await moveToRetainedCustody({ gitAt: atIn, key: RKEY, owner: OWNER, refs })
+    const expected = [first, second].map((commit) => retainedCustodyRef(RKEY, OWNER, commit)).sort()
+    expect(moved.map((entry) => entry.ref).sort()).toEqual(expected)
+    expect(allRefs(gitDir).filter((name) => name.startsWith("refs/yrd/"))).toEqual(expected)
+    // The registry sweep lists refs/yrd/env/ only: an entry's namespace is never residue to it.
+    const outcome = await sweepEnvCustodyRefs({ git: run(gitDir), gitDir, owner: OWNER })
+    expect(outcome.retired).toEqual([])
+    expect(allRefs(gitDir).filter((name) => name.startsWith("refs/yrd/"))).toEqual(expected)
+  })
+
+  // #39966 (@cto 5330f3e3) condition 2: gc counts the entry namespace as reachability, so a lender gc keeps the base a
+  // borrowing store needs; the arm with no ref is the red: the same gc prunes it and the borrower cannot resolve it.
+  it.each([
+    { arm: "a retained-custody ref", held: true },
+    { arm: "no ref", held: false },
+  ])("lender gc --prune=now with $arm keeps a borrowed base: $held", ({ held }) => {
+    const root = tmp("retained-gc")
+    const lender = join(root, "lender.git")
+    const borrower = join(root, "borrower.git")
+    git(root, ["init", "--quiet", "--bare", lender])
+    git(root, ["init", "--quiet", "--bare", borrower])
+    const env = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@example.com",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@example.com",
+    }
+    const blob = execFileSync("git", ["--git-dir", lender, "hash-object", "-w", "--stdin"], {
+      input: "base\n",
+      encoding: "utf8",
+    }).trim()
+    const tree = execFileSync("git", ["--git-dir", lender, "mktree"], {
+      input: `100644 blob ${blob}\tbase.txt\n`,
+      encoding: "utf8",
+    }).trim()
+    const base = execFileSync("git", ["--git-dir", lender, "commit-tree", tree, "-m", "base"], {
+      env,
+      encoding: "utf8",
+    }).trim()
+    writeFileSync(join(borrower, "objects", "info", "alternates"), `${join(lender, "objects")}\n`)
+    const child = execFileSync("git", ["--git-dir", borrower, "commit-tree", tree, "-p", base, "-m", "child"], {
+      env,
+      encoding: "utf8",
+    }).trim()
+    git(root, ["--git-dir", borrower, "update-ref", "refs/heads/main", child])
+    if (held) git(root, ["--git-dir", lender, "update-ref", retainedCustodyRef(RKEY, OWNER, base), base])
+    git(root, ["--git-dir", lender, "gc", "--quiet", "--prune=now"])
+    const resolves = (): boolean => {
+      try {
+        git(root, ["--git-dir", borrower, "rev-list", "--objects", "refs/heads/main"])
+        return true
+      } catch {
+        // silent-fallback-allow: a failed rev-list IS the observation (the borrower cannot resolve its base).
+        return false
+      }
+    }
+    expect(resolves()).toBe(held)
   })
 })
