@@ -501,8 +501,6 @@ export type EnvCustodySweep = Readonly<{
   /** Foreign-owner groups, and groups minted inside the grace window: preserved and named, never retired. */
   graced: readonly string[]
   foreign: readonly string[]
-  /** Refs the caller asked this pass to keep (a close's refused custody move): preserved and named. */
-  kept: readonly string[]
 }>
 
 /**
@@ -521,8 +519,6 @@ export async function sweepEnvCustodyRefs(
     liveAt?: ReadonlyMap<string, ReadonlySet<string>>
     unknown?: ReadonlySet<string>
     preserveAll?: boolean
-    /** Ref names in this store this pass must not retire, whatever the census says. */
-    keep?: ReadonlySet<string>
   }>,
 ): Promise<EnvCustodySweep> {
   const git: GitRun = (args) => options.git(["--git-dir", options.gitDir, ...args])
@@ -531,7 +527,6 @@ export async function sweepEnvCustodyRefs(
   const preserved: string[] = []
   const graced: string[] = []
   const foreign: string[] = []
-  const kept: string[] = []
   const graceFloor = options.graceStart === undefined ? undefined : Date.parse(options.graceStart) - CUSTODY_GRACE_MS
   const readable = new Map<string, { ref: string; sha: string; at: string }[]>()
   for (const line of listed.stdout.split("\n")) {
@@ -562,11 +557,6 @@ export async function sweepEnvCustodyRefs(
         preserved.push(entry.ref)
         continue
       }
-      if (options.keep?.has(entry.ref) === true) {
-        kept.push(entry.ref)
-        preserved.push(entry.ref)
-        continue
-      }
       if (graceFloor !== undefined && Date.parse(entry.at) >= graceFloor) {
         graced.push(entry.ref)
         preserved.push(entry.ref)
@@ -582,7 +572,7 @@ export async function sweepEnvCustodyRefs(
       else preserved.push(entry.ref)
     }
   }
-  return { retired, preserved, graced, foreign, kept }
+  return { retired, preserved, graced, foreign }
 }
 
 export type CustodySweepReport = Readonly<{
@@ -591,8 +581,6 @@ export type CustodySweepReport = Readonly<{
   /** Presumed-racing groups (inside the grace window) and foreign-owner groups, both preserved. */
   graced: readonly string[]
   foreign: readonly string[]
-  /** Refs the caller asked this pass to keep, as `<store>: <ref>`. */
-  kept: readonly string[]
   /** Stores the sweep could not read or lease, and worktrees it could not walk; their groups were left alone. */
   skipped: readonly Readonly<{ store: string; why: string }>[]
 }>
@@ -604,15 +592,12 @@ export async function sweepCustodyStores(
     stores: readonly string[]
     census: CustodyCensus
     owner: string
-    /** Refs this pass must not retire (a close's refused custody move); each is named in `kept`. */
-    keep?: readonly MintedCustodyRef[]
   }>,
 ): Promise<CustodySweepReport> {
   const retired: string[] = []
   const preserved: string[] = []
   const graced: string[] = []
   const foreign: string[] = []
-  const kept: string[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
   const seen = new Set<string>()
   for (const store of options.stores) {
@@ -628,19 +613,17 @@ export async function sweepCustodyStores(
           liveAt: options.census.liveAt,
           unknown: options.census.unknownBays,
           preserveAll: options.census.preserveAll,
-          keep: new Set((options.keep ?? []).filter((entry) => entry.gitDir === store).map((entry) => entry.ref)),
         }),
       )
       retired.push(...outcome.retired.map((ref) => `${store}: ${ref}`))
       preserved.push(...outcome.preserved.map((ref) => `${store}: ${ref}`))
       graced.push(...outcome.graced.map((ref) => `${store}: ${ref}`))
       foreign.push(...outcome.foreign.map((ref) => `${store}: ${ref}`))
-      kept.push(...outcome.kept.map((ref) => `${store}: ${ref}`))
     } catch (error) {
       skipped.push({ store, why: error instanceof Error ? error.message : String(error) })
     }
   }
-  return { retired, preserved, graced, foreign, kept, skipped }
+  return { retired, preserved, graced, foreign, skipped }
 }
 
 /**

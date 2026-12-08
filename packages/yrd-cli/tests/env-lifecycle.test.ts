@@ -5577,31 +5577,45 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     expect(await refsUnder(w, lender, "refs/yrd/"), run.stderr()).toEqual([held])
   }, 60_000)
 
-  // @cto 1f329d70 required test 2 (review of cb2e901c): a refused move leaves the old refs under refs/yrd/env/, and
-  // neither this close's retirement nor its OWN sweep retires them; the close says so and exits 1.
-  it("a refused move leaves the old lender refs in place through the close's own sweep, and the close exits 1", async () => {
-    const { w, path, lender, opened, retain } = await openBorrowing("custody-refused", true)
+  // #39966 (@dev/13 73e2b6c5, @cto 3f2618be): a refused move STOPS the close before removal. Removing the environment
+  // would drop its bay from the census, and the next sweep would retire the old lender refs a retained copy borrows
+  // through. So the environment stays registered with its files, the old refs stay and no new ref exists, the close
+  // exits 1 naming custodyNotMoved, a later sweep keeps the group, and the next close with the store free moves the
+  // refs and removes the environment.
+  it("a refused move keeps the environment and its old refs; the next close moves them and removes it", async () => {
+    const { w, path, lender, opened, held, retain } = await openBorrowing("custody-refused", true)
     const [oldRef = "", sha = ""] = opened.split(" ")
-    // A concurrent writer holds the old ref's lock while the move runs, so its exact-value delete is refused; the
-    // lock is gone again by the time the close retires and sweeps.
+    // A concurrent writer holds the old ref's lock while the move runs (update-ref takes it after the store's lease;
+    // holding the lease itself would only refuse after its 4-minute wait), so the store's transaction is refused.
     const lock = join(lender, `${oldRef}.lock`)
     const run = capture(w.work)
-    const exit = await closeEnvironment(
-      path,
-      { json: true, retain },
-      run.io,
-      undefined,
-      "delegate",
-      async () => writeFileSync(lock, ""),
-      () => rmSync(lock, { force: true }),
+    const exit = await closeEnvironment(path, { json: true, retain }, run.io, undefined, "delegate", async () =>
+      writeFileSync(lock, ""),
     )
-    expect(await refsUnder(w, lender, "refs/yrd/env/"), run.stderr()).toEqual([`${oldRef} ${sha}`])
+    rmSync(lock, { force: true })
+    expect(existsSync(join(path, "unpublished-work.txt")), run.stderr()).toBe(true)
+    expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${path}\n`)
+    expect(await refsUnder(w, lender, "refs/yrd/env/")).toEqual([`${oldRef} ${sha}`])
+    expect(await refsUnder(w, lender, "refs/yrd/retained-custody/")).toEqual([])
     expect(exit, run.stderr()).toBe(1)
-    expect(run.stderr()).toContain("LENDER CUSTODY NOT MOVED")
-    expect(run.stderr()).toContain("the NEXT env open or close sweep retires them unless they are moved by hand")
-    expect(run.stderr()).toContain(`custody sweep kept ${lender}: ${oldRef}`)
-    expect(JSON.parse(run.stdout())).toMatchObject({ custodyNotMoved: [{ gitDir: lender, ref: oldRef, sha }] })
-  }, 60_000)
+    expect(run.stderr()).toContain(`LENDER CUSTODY NOT MOVED in ${lender}`)
+    expect(run.stderr()).toContain(`environment kept; run env close again once ${lender} is free`)
+    expect(JSON.parse(run.stdout())).toMatchObject({
+      kept: path,
+      reason: "custody-not-moved",
+      custodyNotMoved: [{ store: lender, refs: [oldRef] }],
+    })
+    // The environment is still registered, so a later registry sweep (its opening is past the grace window) keeps it.
+    const census = await readCustodyCensus({ gitAt, root: w.work })
+    const { stores } = await custodyStoreUniverse({ gitAt, root: w.work })
+    await sweepCustodyStores({ gitAt, stores, census, owner: await ownerOf(w) })
+    expect(await refsUnder(w, lender, "refs/yrd/env/")).toEqual([`${oldRef} ${sha}`])
+    // With the store free, the next close moves the refs under the key and removes the environment.
+    const again = capture(w.work)
+    expect(await closeEnvironment(path, { json: true, retain }, again.io), again.stderr()).toBe(0)
+    expect(existsSync(path)).toBe(false)
+    expect(await refsUnder(w, lender, "refs/yrd/")).toEqual([held])
+  }, 90_000)
 
   // @cto 1f329d70 required test 3: a close that retains nothing deletes the moved prefix right away and says so. The
   // removal is a fixture GitSuper that proves the copy unnecessary (#38198), as the not-retained row above does.

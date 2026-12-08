@@ -731,8 +731,6 @@ async function sweepCustodyRegistry(
   root: string,
   io: YrdCliIO | undefined,
   where: string,
-  /** #39966: refs this pass must not retire: a close's refused custody move left them under refs/yrd/env/. */
-  keep: readonly MintedCustodyRef[] = [],
 ): Promise<void> {
   try {
     const census = await readCustodyCensus({ gitAt, root })
@@ -744,10 +742,7 @@ async function sweepCustodyRegistry(
     for (const skipped of universe.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.path}: ${skipped.why}\n`)
     }
-    const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner, keep })
-    for (const ref of report.kept) {
-      io?.stderr(`${where}: custody sweep kept ${ref}: this close could not move it (LENDER CUSTODY NOT MOVED above)\n`)
-    }
+    const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
     for (const ref of report.graced) {
       io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
@@ -769,8 +764,11 @@ type CustodyMove = Readonly<{
   key: string | undefined
   /** Refs now under refs/yrd/retained-custody/<key>/<owner>/: moved by this close, or by an earlier one whose removal failed. */
   held: readonly MintedCustodyRef[]
-  /** Old refs a refused move left under refs/yrd/env/: this close neither retires nor sweeps them, and exits 1. */
-  refused: readonly MintedCustodyRef[]
+  /**
+   * Per lender store, the old refs a refused move left under refs/yrd/env/ and why. Any refusal stops the close BEFORE
+   * removal (@dev/13 73e2b6c5): the environment stays registered, so its group stays in every sweep's census.
+   */
+  refused: readonly Readonly<{ gitDir: string; refs: readonly MintedCustodyRef[]; why: string }>[]
   /** Every group ref the move handled, old names included: this close's own retirement skips them. */
   handled: readonly MintedCustodyRef[]
 }>
@@ -806,39 +804,26 @@ async function moveCustodyBeforeRemoval(
     )
   }
   if (lenders.length === 0) return { key: undefined, held: [], refused: [], handled: [] }
-  const notMoved = (refs: readonly MintedCustodyRef[], why: string, target: string): MintedCustodyRef[] => {
-    const left = refs.filter((entry) => !entry.ref.startsWith(`${RETAINED_CUSTODY_ROOT}/`))
-    if (left.length > 0) {
-      io.stderr(
-        `environment ${path}: LENDER CUSTODY NOT MOVED: ${why}; its old refs stay under refs/yrd/env/ and neither this ` +
-          "close's retirement nor its own registry sweep touches them, but the NEXT env open or close sweep retires them " +
-          `unless they are moved by hand first: ${left
-            .map(
-              (entry) =>
-                `git --git-dir ${entry.gitDir} update-ref ${target}/${entry.sha} ${entry.sha} && ` +
-                `git --git-dir ${entry.gitDir} update-ref -d ${entry.ref} ${entry.sha}`,
-            )
-            .join("; ")}; this close exits 1\n`,
-      )
-    }
-    return left
-  }
+  const notMoved = (refs: readonly MintedCustodyRef[]): MintedCustodyRef[] =>
+    refs.filter((entry) => !entry.ref.startsWith(`${RETAINED_CUSTODY_ROOT}/`))
   let key: string
   try {
     key = retainedCustodyKey(basename(adminDir), openedAt)
   } catch (error) {
     const why = `no retained-custody key: ${error instanceof Error ? error.message : String(error)}`
+    const byStore = new Map<string, MintedCustodyRef[]>()
+    for (const entry of notMoved(lenders)) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
     return {
       key: undefined,
       held: [],
-      refused: notMoved(lenders, why, `${RETAINED_CUSTODY_ROOT}/<admin>/<openedAt>/${owner}`),
+      refused: [...byStore].map(([gitDir, refs]) => ({ gitDir, refs, why })),
       handled: lenders,
     }
   }
   const byStore = new Map<string, MintedCustodyRef[]>()
   for (const entry of lenders) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
   const held: MintedCustodyRef[] = []
-  const refused: MintedCustodyRef[] = []
+  const refused: Array<Readonly<{ gitDir: string; refs: readonly MintedCustodyRef[]; why: string }>> = []
   for (const [gitDir, refs] of byStore) {
     try {
       for (const entry of await moveToRetainedCustody({ gitAt, key, owner, refs })) {
@@ -850,13 +835,10 @@ async function moveCustodyBeforeRemoval(
       }
     } catch (error) {
       held.push(...refs.filter((entry) => entry.ref.startsWith(`${RETAINED_CUSTODY_ROOT}/`)))
-      refused.push(
-        ...notMoved(
-          refs,
-          error instanceof Error ? error.message : String(error),
-          `${RETAINED_CUSTODY_ROOT}/${key}/${owner}`,
-        ),
-      )
+      const left = notMoved(refs)
+      if (left.length > 0) {
+        refused.push({ gitDir, refs: left, why: error instanceof Error ? error.message : String(error) })
+      }
     }
   }
   return { key, held, refused, handled: lenders }
@@ -3354,8 +3336,8 @@ export async function closeEnvironment(
       )
     }
   }
-  // #39966 (@cto 1f329d70): the lender refs the pre-removal move handled (held under the retained namespace, or left in
-  // place by a refused move); this close's own retirement never touches them.
+  // #39966 (@cto 1f329d70): the lender refs the pre-removal move handled (held under the retained namespace); this
+  // close's own retirement never touches them. A refused move stops the close before removal, so none reach it.
   let custodyMove: CustodyMove | undefined
   const retireOpenedCustody = async (): Promise<void> => {
     const handled = new Set((custodyMove?.handled ?? []).map(custodyKeyOf))
@@ -3805,6 +3787,38 @@ export async function closeEnvironment(
         (cwd) => git.at(cwd),
         io,
       )
+      // #39966 (@dev/13 73e2b6c5): a refused move STOPS the close before removal. Removing the environment would drop its
+      // bay from the census, and the next sweep would retire the old refs a retained copy still borrows through. Kept
+      // live, its group stays named; refs already moved for other stores stay under the key, where the next close finds
+      // them.
+      if (custodyMove.refused.length > 0) {
+        await restoreAlignedGitlinks()
+        const refused = custodyMove.refused
+        for (const store of refused) {
+          io.stderr(
+            `environment ${path}: LENDER CUSTODY NOT MOVED in ${store.gitDir}: ${store.why}; refused ` +
+              `${store.refs.map((entry) => entry.ref).join(", ")}; environment kept; run env close again once ` +
+              `${store.gitDir} is free\n`,
+          )
+        }
+        const kept = {
+          kept: path,
+          reason: "custody-not-moved",
+          custodyNotMoved: refused.map((store) => ({
+            store: store.gitDir,
+            refs: store.refs.map((entry) => entry.ref),
+            why: store.why,
+          })),
+          stages: stageReceipt(),
+        }
+        io.stdout(
+          options.json === true
+            ? `${JSON.stringify(kept)}\n`
+            : `kept environment ${path}: lender custody not moved in ${refused.map((store) => store.gitDir).join(", ")}; ` +
+                "run env close again once that store is free\n",
+        )
+        return 1
+      }
     }
     try {
       if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined) {
@@ -4052,12 +4066,11 @@ export async function closeEnvironment(
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
   await retireOpenedCustody()
-  await sweepCustodyRegistry((cwd) => git.at(cwd), root, io, `environment ${path}`, custodyMove?.refused)
+  await sweepCustodyRegistry((cwd) => git.at(cwd), root, io, `environment ${path}`)
   markStage("retirement")
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded
-  const notMoved = custodyMove?.refused ?? []
   // 34787: where each retained component's commits now live: its store inside the removal proof's retained copy, or,
   // when its store was outside this environment's modules and still exists (never copied, never removed), that live
   // store. A store that was neither copied nor survived (embedded in the removed checkout) is never named: git-super
@@ -4083,13 +4096,11 @@ export async function closeEnvironment(
           ...(skipped === undefined ? {} : { skipped }),
           ...(incomplete ? { retirement: "incomplete" } : {}),
           ...(failed.length > 0 ? { failed } : {}),
-          ...(notMoved.length === 0 ? {} : { custodyNotMoved: notMoved }),
         })}\n`
-      : `closed environment ${path}${cleanupRemainder.length === 0 ? "" : `; removed-with-remainder: ${cleanupRemainder.join(", ")}`}${discarded.length === 0 ? "" : `; discarded ${discarded.map((entry) => `${entry.sha.slice(0, 12)} (${entry.subject})${entry.gitlinks === undefined || entry.gitlinks.length === 0 ? "" : ` [${entry.gitlinks.map((g) => `${g.path}@${g.pin.slice(0, 12)}`).join(", ")}]`}`).join(", ")}`}${retainedReceipt.length === 0 ? "" : `; retained ${retainedReceipt.map((entry) => `${entry.path}@${entry.pin.slice(0, 12)} in ${entry.store}`).join(", ")}`}${failed.length > 0 ? `; branch retirement failed: ${failed.join("; ")}` : ""}${notMoved.length === 0 ? "" : `; LENDER CUSTODY NOT MOVED: ${notMoved.map((entry) => `${entry.ref} in ${entry.gitDir}`).join(", ")}`}\n`,
+      : `closed environment ${path}${cleanupRemainder.length === 0 ? "" : `; removed-with-remainder: ${cleanupRemainder.join(", ")}`}${discarded.length === 0 ? "" : `; discarded ${discarded.map((entry) => `${entry.sha.slice(0, 12)} (${entry.subject})${entry.gitlinks === undefined || entry.gitlinks.length === 0 ? "" : ` [${entry.gitlinks.map((g) => `${g.path}@${g.pin.slice(0, 12)}`).join(", ")}]`}`).join(", ")}`}${retainedReceipt.length === 0 ? "" : `; retained ${retainedReceipt.map((entry) => `${entry.path}@${entry.pin.slice(0, 12)} in ${entry.store}`).join(", ")}`}${failed.length > 0 ? `; branch retirement failed: ${failed.join("; ")}` : ""}\n`,
   )
   // The environment is gone either way; a failed retirement left a branch behind, so the close is not a success (30642).
-  // #39966: nor is one whose lender custody a sweep will retire unless it is moved by hand.
-  return failed.length > 0 || notMoved.length > 0 || (incomplete && removalProof === undefined) ? 1 : 0
+  return failed.length > 0 || (incomplete && removalProof === undefined) ? 1 : 0
 }
 
 /** The loud refusal a queue-round caller makes when its own census cannot certify. */
