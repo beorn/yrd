@@ -314,6 +314,7 @@ export {
   QueueIntentConflictError,
   readQueueIntent,
   settleQueueIntent,
+  settledQueueIntentFile,
   stageQueueIntent,
   unstageQueueIntent,
   writeQueueIntent,

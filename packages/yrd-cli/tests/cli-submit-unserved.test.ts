@@ -11,7 +11,14 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { HEARTBEAT_GRACE_MS, listQueueIntents, QUEUE_HEALTH_DOCUMENT, ROUND_LOCK } from "@yrd/queue-core"
+import {
+  HEARTBEAT_GRACE_MS,
+  listQueueIntents,
+  QUEUE_HEALTH_DOCUMENT,
+  ROUND_LOCK,
+  settleQueueIntent,
+  stageQueueIntent,
+} from "@yrd/queue-core"
 import { afterAll, expect, it, vi } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
@@ -132,5 +139,41 @@ it("accepts a queue that has only ever run single rounds: the round lock alone s
   expect(accepted.exitCode, accepted.stdout + accepted.stderr).toBe(0)
   expect(accepted.stdout).toContain("submit requested locally")
   expect(accepted.stderr).not.toContain("may be down")
+  expect(listQueueIntents(workdir)).toHaveLength(1)
+}, 60_000)
+
+/**
+ * @failure 2026-12-08 (@dev/16 d4f3b33d, @chief): after a submit was settled refused, resubmitting the same branch
+ *          printed the same "submit requested locally (request <id>)" line as a fresh filing, so a caller reading a
+ *          stale refusal could not tell that a new request stood. The request did reach the queue; the words said
+ *          nothing new had happened.
+ * @level   l2 (the public CLI against a real service root)
+ * @consumer seats resubmitting a head after a refused submit
+ * @testonly none
+ */
+it("a resubmit after a refused request names the settled receipt it supersedes", async () => {
+  const { work, run } = await submitting()
+  await run("--dry-run")
+  const { workdir } = await resolveQueueWorkdir(work, "main", process.env)
+  markQueueServed(workdir)
+
+  const first = await run()
+  expect(first.exitCode, first.stderr).toBe(0)
+  const [file] = listQueueIntents(workdir)
+  expect(file).toBeDefined()
+  const settled = settleQueueIntent(stageQueueIntent(file!), {
+    kind: "refused",
+    reason: "task/change: a withdrawal already stands; this local submit will not reopen it",
+    at: "2026-12-08T06:56:21.226Z",
+  })
+  expect(existsSync(settled)).toBe(true)
+
+  const again = await run()
+  expect(again.exitCode, again.stderr).toBe(0)
+  expect(again.stdout).toContain("submit requested locally")
+  expect(again.stderr).toContain(
+    `request ${basename(file!, ".json")} supersedes the refused submit request for task/change`,
+  )
+  expect(again.stderr).toContain("settled at 2026-12-08T06:56:21.226Z: task/change: a withdrawal already stands")
   expect(listQueueIntents(workdir)).toHaveLength(1)
 }, 60_000)

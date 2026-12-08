@@ -63,6 +63,8 @@ import {
   HEARTBEAT_GRACE_MS,
   QUEUE_HEALTH_DOCUMENT,
   ROUND_LOCK,
+  readQueueIntent,
+  settledQueueIntentFile,
   writeFixesMainMark,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
@@ -915,8 +917,13 @@ function buildProgram(
       )
       return
     }
-    const { file } = writeQueueIntent(location.workdir, intent)
+    const { file, alreadyStood } = writeQueueIntent(location.workdir, intent)
     const id = basename(file, ".json")
+    const standing = alreadyStood ? readQueueIntent(file) : undefined
+    // A settled receipt is the record of the last request that occupied this slot. Naming it on a fresh filing
+    // tells the caller that a refusal on file was superseded, not repeated (hh 39966-custody, 2026-12-08).
+    const earlier = alreadyStood ? undefined : readQueueIntent(settledQueueIntentFile(file))
+    const earlierOutcome = earlier?.intent === "submit" ? earlier.outcome : undefined
     // The running queue starts its next round now, not at its next interval (queue-30s phase 0(a)). The request is
     // already recorded, so a wake that fails costs one interval: said, never thrown and never silent.
     try {
@@ -927,10 +934,19 @@ function buildProgram(
           `${cause instanceof Error ? cause.message : String(cause)}; its next interval round picks the request up\n`,
       )
     }
+    if (earlierOutcome !== undefined) {
+      io.stderr(
+        `yrd: request ${id} supersedes the ${earlierOutcome.kind} submit request for ${requestedBranch} settled at ` +
+          `${earlierOutcome.at}${earlierOutcome.kind === "refused" ? `: ${earlierOutcome.reason}` : ""}\n`,
+      )
+    }
     io.stdout(
       options.json === true
-        ? `${JSON.stringify({ ...intent, requested: true, id, file })}\n`
-        : `submit requested locally (request ${id})\n`,
+        ? `${JSON.stringify({ ...intent, requested: true, alreadyStood, id, file, ...(earlierOutcome === undefined ? {} : { supersedes: earlierOutcome }) })}\n`
+        : alreadyStood
+          ? `submit request ${id} already stands for ${requestedBranch} at ${head}` +
+            `${standing?.at === undefined ? "" : ` (filed ${standing.at})`}; nothing new was written; the queue's next round reads it\n`
+          : `submit requested locally (request ${id})\n`,
     )
   }
   const queue = program.command("queue").description("the line of changes for the target branch")
