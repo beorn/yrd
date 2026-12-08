@@ -466,6 +466,30 @@ describe("the derive carrier", () => {
     })
   })
 
+  it("refuses a submitted head wearing the carrier's shape in a round with no derive", async () => {
+    const { git, base, approved } = await derivedRound()
+    // No derive ran: the candidate is the plain compose [target, submitted head]. The submitted head is authored
+    // by yrd and names the target in Derived-From:, which is exactly the carrier's shape — but it is the
+    // submitter's own work, so the author name proves nothing and the round must refuse it.
+    const submittedTree = await treeWith(git, base, { "vendor/fake": { sha: approved } })
+    const tree = await treeWith(git, base, {
+      "vendor/fake": { sha: approved },
+      "generated.lock": { sha: await blob(git, "derived\n"), mode: "100644" },
+    })
+    const submittedHead = await commitTree(
+      git,
+      submittedTree,
+      `move the reviewed pin\n\nDerived-From: ${base}\n`,
+      [base],
+      "yrd",
+    )
+    const candidate = await commitTree(git, tree, "merge task into target", [base, submittedHead], "yrd")
+    expect(await proveCommitEquivalence(git, submittedHead, base, candidate)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/is the submitted head or one of its ancestors/u),
+    })
+  })
+
   it("refuses a derived commit whose package.json changes more than overrides", async () => {
     const { git, compose, head, candidate, approved } = await derivedRound({
       manifest: { name: "fake", dependencies: { a: "3.0.0" }, overrides: { a: "2.0.0" } },
