@@ -386,6 +386,8 @@ async function implicitIssueName(
     compareAlias?: SameIssue
     sameIssue: SameIssue
   }>,
+  /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
+  unread: string[],
 ): Promise<string> {
   const { root, git, issue, base, originUnreachable, compareAlias, sameIssue } = input
   const prefix = "refs/heads/task/"
@@ -425,7 +427,6 @@ async function implicitIssueName(
     const matchingCommits = new Set(bindings.get(sigilSpelling(issue)))
     if (matchingCommits.size === 0 && compareAlias !== undefined) {
       const keys = [...bindings.keys()]
-      const unread: string[] = []
       // Reuse the provider's opaque-key comparer. One request may see many branches sharing an old key.
       // Bound the number of provider processes while the comparer memoizes both sides for this invocation.
       const concurrency = 4
@@ -442,12 +443,8 @@ async function implicitIssueName(
           }
         }
       }
-      if (matchingCommits.size === 0 && unread.length > 0) {
-        throw new Error(
-          `yrd env open: could not compare ${unread.length} recorded issue key(s) to ${issue}: ${unread.join("; ")}. ` +
-            `No environment was created. Retry when the provider can resolve those keys, or name the intended branch with --bay <name> --issue ${issue}.`,
-        )
-      }
+      // #42029 (@chief): one key the store cannot answer for is not a difference and must never block every open.
+      // The caller names these keys loudly and the rest were compared; a resolvable equal key still refuses below.
     }
     const matchingHeads = new Set<string>()
     for (const commit of matchingCommits) {
@@ -1086,6 +1083,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       : { sha: commit, baseSource: "commit" as const, originUnreachable: false }
   const base = resolvedBase.sha
   const sameIssue = issueComparer({ projectRoot: root, cwd: root, stderr: (text) => io.stderr(text) })
+  const skippedIssueKeys: string[] = []
   const name = (
     options.bay ??
     (options.issue === undefined
@@ -1098,10 +1096,15 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
           originUnreachable: resolvedBase.originUnreachable,
           ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
           sameIssue,
-        })) ??
+        }, skippedIssueKeys)) ??
     (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))
   ).trim()
   if (name === "") throw new Error("yrd: --bay needs a name")
+  if (skippedIssueKeys.length > 0) {
+    io.stderr(
+      `yrd: env open: skipped ${skippedIssueKeys.length} recorded issue key(s) the issues store could not resolve for ${String(options.issue)}: ${skippedIssueKeys.join("; ")}; every other recorded key was compared\n`,
+    )
+  }
   const branch = commit === undefined ? `task/${name}` : undefined
   if (commit !== undefined) {
     // A ^{commit} peel of a blob or tree rethrew git's own error in place of this refusal (31210, @cto 21ebb13f):
@@ -1305,7 +1308,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   // environment happens to stand at: a reused branch's head is reported as `head`, not as `base` (27165).
   if (options.json === true) {
     io.stdout(
-      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path })}\n`,
+      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path, ...(skippedIssueKeys.length === 0 ? {} : { skippedIssueKeys }) })}\n`,
     )
   } else {
     if (!reused) {
