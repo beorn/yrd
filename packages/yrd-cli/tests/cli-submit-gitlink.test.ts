@@ -275,7 +275,7 @@ async function authorPins(w: World, branch: string, pins: World["components"] = 
 /** @failure Removing seat-side --prepare must not strand a locally authored component pin.
  * @level l2 @consumer queue import of ordinary local root carriers; prior tests start with remote-held child refs.
  */
-it.each(["present", "missing", "drifted"] as const)(
+it.each(["present", "missing", "reparked"] as const)(
   "imports an unpublished child from the local carrier author (%s)",
   async (source) => {
     const w = await world()
@@ -307,10 +307,13 @@ it.each(["present", "missing", "drifted"] as const)(
     if (source === "missing") {
       // Remove only the fixture's source checkout; its objects remain elsewhere but are not the requested source.
       safeRemoveSync(authorChild, { within: w.root })
-    } else if (source === "drifted") {
+    } else if (source === "reparked") {
+      // The author committed the pin, then parked that checkout elsewhere. HEAD is not the
+      // pin but the object is there, so the import must resolve the object instead of
+      // demanding the checkout move (the shared-main km outage of 2026-12-08 07:13Z).
       await child(["checkout", "--quiet", "--detach", component.old])
     }
-    if (source !== "present") {
+    if (source === "missing") {
       await expect(importSubmitIntent(queue, queuePath, intent, w.base)).rejects.toThrow(
         `${component.path}: head ${component.unheld} not found at ${authorChild}`,
       )
