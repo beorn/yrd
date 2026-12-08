@@ -329,6 +329,60 @@ describe("yrd issues", () => {
   })
 
   /**
+   * @failure A certified absence for an event whose writer lock file is gone (retained before locks, or its log dir
+   *          cleaned) is held as "no local writer lock" on every pass forever: nothing redelivers it and nothing pages
+   *          (hh 41167, found curing 41283).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("redelivers a certified absence under a fresh writer lock when no lock file is left", async () => {
+    const key = `yrd-merged-${"9".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    const lock = join(workdir, "logs", "issue-events", `${key}.lock`)
+    expect(existsSync(lock)).toBe(false)
+    const launches: string[] = []
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      (input) => {
+        launches.push(input.opId)
+        return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+      },
+    )
+    expect(outcome.status).toBe("fulfilled")
+    expect(launches).toEqual([key])
+    expect(existsSync(lock)).toBe(true)
+  })
+
+  /**
+   * @failure A fresh lock is taken while another writer still holds the existing one, so the same event is written by two processes.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("still holds a certified absence while another writer holds the lock", async () => {
+    const key = `yrd-merged-${"8".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    const holder = tryAcquireFlock(join(workdir, "logs", "issue-events", `${key}.lock`))
+    if (holder === null) throw new Error("fixture writer lock was already held")
+    using _holder = holder
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      () => {
+        throw new Error("a held lock is never redispatched")
+      },
+    )
+    expect(outcome).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining("a writer still holds"),
+    })
+  })
+
+  /**
    * @failure A receipt read the runner killed at its bound is held under the runner's kill text, which matches no cause, so health shows a held event with no cure named (hh 41249: km reads took 40 to 60 s).
    * @level l2
    * @consumer Yrd startup issue-event recovery

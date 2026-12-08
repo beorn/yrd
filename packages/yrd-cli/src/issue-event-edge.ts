@@ -254,13 +254,24 @@ export async function recoverIssueEvent(
   })
   let owned: FlockHandle | null = null
   let custody = `a writer still holds ${writerPath}`
+  let lockMissing = false
   try {
     owned = tryAcquireFlock(writerPath, { create: false, noFollow: true })
   } catch (error) {
-    custody =
-      (error as NodeJS.ErrnoException).code === "ENOENT"
-        ? `no local writer lock at ${writerPath}; prior writer custody was not recorded here`
-        : `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
+    lockMissing = (error as NodeJS.ErrnoException).code === "ENOENT"
+    custody = lockMissing
+      ? `no local writer lock at ${writerPath}; prior writer custody was not recorded here`
+      : `writer custody could not be established at ${writerPath}: ${messageOf(error)}`
+  }
+  const freshWriter = (): Readonly<{ writer: FlockHandle } | { refused: string }> => {
+    try {
+      const taken = tryAcquireFlock(writerPath, { noFollow: true })
+      return taken === null ? { refused: `a writer took ${writerPath} while the receipt was read` } : { writer: taken }
+    } catch (error) {
+      return {
+        refused: `no local writer lock at ${writerPath}, and a fresh one could not be taken: ${messageOf(error)}`,
+      }
+    }
   }
   using writer = owned
   // No absence can be proven while the original write may still be inside its attempt budget, so nothing is asked
@@ -309,9 +320,17 @@ export async function recoverIssueEvent(
     const evidence = writer === null ? `${custody}; evidence ${log}` : `evidence ${log}`
     return { status: "unavailable", ...answered, diagnostic: `${receipt.reason}; ${evidence}` }
   }
-  if (writer === null) return held(custody)
+  // hh 41167: a certified absence whose lock file is gone (retained before locks, or its log dir cleaned) took no
+  // custody above and was held on every pass forever. The absence is proven through the end of the write's attempt
+  // budget and the replay reuses its operation id, which the provider applies at most once, so a fresh lock may carry
+  // it. A lock file that exists and is held stays held: that writer may still be running.
+  const taken = writer === null && lockMissing ? freshWriter() : undefined
+  if (taken !== undefined && "refused" in taken) return held(taken.refused)
+  using fresh = taken?.writer ?? null
+  const custodian = writer ?? fresh
+  if (custodian === null) return held(custody)
   if (signal?.aborted) return held("startup stopped before redispatch")
-  const result = launch(input, writer)
+  const result = launch(input, custodian)
   const failed = (reason: string) => ({
     status: "failed" as const,
     diagnostic: `${input.opId}: ${reason}; evidence ${log}`,
