@@ -18,8 +18,10 @@ import {
   envCustodyRef,
   mintEnvCustodyGroup,
   mintEnvCustodyRef,
+  openCustodyHold,
   parseEnvCustodyRef,
   readCustodyCensus,
+  readCustodyHolds,
   resolveCustodyInputs,
   retireEnvCustodyRef,
   retireEnvCustodyGroup,
@@ -584,5 +586,45 @@ describe("env custody refs (#39966)", () => {
     } finally {
       chmodSync(modules, 0o755)
     }
+  })
+
+  // #39966 (@cto b9bc1ccd) rule 2: a group a close holds for a retained entry is live to the sweep from BEFORE the
+  // removal (pending) through the entry's life (held), and residue again once that entry is gone (stale).
+  it("keeps pending and held custody holds' groups and sweeps a stale hold's group", async () => {
+    const root = repo("custody-holds")
+    const gitDir = commonDir(root)
+    const commit = git(root, ["rev-parse", "HEAD"]).trim()
+    const groups = {
+      pending: "2026-12-01T01:00:00.000Z",
+      held: "2026-12-01T02:00:00.000Z",
+      stale: "2026-12-01T03:00:00.000Z",
+    }
+    const entry = tmp("custody-holds-entry")
+    for (const [bay, at] of Object.entries(groups)) {
+      await mintEnvCustodyRef({ git: run(gitDir), gitDir, owner: OWNER, bay, at, sha: commit })
+      const refs = [{ ref: ref(bay, at, commit), gitDir, sha: commit }]
+      const hold = openCustodyHold({ commonDir: gitDir, bay, at, refs })
+      if (bay === "held") hold.record(join(entry, "manifest.json"))
+      if (bay === "stale") hold.record(join(entry, "gone", "manifest.json"))
+      if (bay === "pending") hold.keep()
+      hold[Symbol.dispose]()
+    }
+    writeFileSync(join(entry, "manifest.json"), "{}")
+    const census = await readCustodyCensus({ gitAt: at, root, holds: gitDir })
+    expect(census.holds?.held).toBe(1)
+    expect(census.holds?.pending.map((hold) => hold.bay)).toEqual(["pending"])
+    expect(census.holds?.stale.map((hold) => hold.bay)).toEqual(["stale"])
+    const report = await sweepCustodyStores({ gitAt: at, stores: [gitDir], census, owner: OWNER })
+    expect(report.retired).toEqual([`${gitDir}: ${ref("stale", groups.stale, commit)}`])
+    expect(allRefs(gitDir)).toEqual(
+      expect.arrayContaining([ref("pending", groups.pending, commit), ref("held", groups.held, commit)]),
+    )
+    // A hold disposed without record or keep (the close kept its environment, or retained nothing) is gone.
+    openCustodyHold({ commonDir: gitDir, bay: "dropped", at: groups.held, refs: [] })[Symbol.dispose]()
+    expect(
+      readCustodyHolds(gitDir)
+        .holds.map((hold) => hold.bay)
+        .sort(),
+    ).toEqual(["held", "pending", "stale"])
   })
 })

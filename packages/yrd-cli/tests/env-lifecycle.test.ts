@@ -5433,3 +5433,151 @@ it("a slow rank walk shrinks the retained batch's deadline: the command has one 
   // A walk that spent it all leaves the batch a token second, which GitSuper reports as kept unknown, never unbounded.
   expect(retainedBudgetSeconds(deadlineAt, started + 3_600_000)).toBe(1)
 })
+
+/**
+ * @failure #39966 (@cto b9bc1ccd, option a): `env close` retired the environment's lender custody refs right after a
+ *          removal that RETAINED a component store borrowing from that lender through its alternates, so a lender gc
+ *          could prune objects the retained store still needed (the live terminfo.dev entry survived on a manual pin).
+ * @level   l2 (real env open/close, real GitSuper retention, real retire-batch)
+ * @consumer every retained entry whose store borrows a durable lender, and the nightly retained drain
+ */
+describe("retained stores keep their lender custody refs (#39966)", () => {
+  const envRefs = async (w: World, gitDir: string): Promise<string[]> =>
+    (await w.git(["--git-dir", gitDir, "for-each-ref", "--format=%(refname) %(objectname)", "refs/yrd/env/"]))
+      .trim()
+      .split("\n")
+      .filter((line) => line !== "")
+
+  /** An attached environment with unpublished work over a materialized component, closed into a retained entry. */
+  async function closedBorrowingEntry(bay: string) {
+    const w = await world(":")
+    await addMaterializedDependency(w)
+    const { path } = await openUnpublishedEnvironment(w.work, bay)
+    const lender = join(w.work, ".git", "modules", "vendor", "dependency")
+    const lenderRefs = await envRefs(w, lender)
+    const rootRefs = await envRefs(w, join(w.work, ".git"))
+    expect(lenderRefs, "the open minted the component's custody ref in the lender").toHaveLength(1)
+    expect(rootRefs, "the open minted the root HEAD's custody ref in the root").toHaveLength(1)
+    const retain = join(dirname(w.work), "retained-modules")
+    const run = capture(w.work)
+    let manifest: string | undefined
+    expect(
+      await closeEnvironment(path, { json: true, retain }, run.io, undefined, "delegate", undefined, (proof) => {
+        manifest = retainedManifestIn(proof)
+      }),
+      run.stderr(),
+    ).toBe(0)
+    if (manifest === undefined) throw new Error(`close retained no entry:\n${run.stderr()}`)
+    const retained = (JSON.parse(readFileSync(manifest, "utf8")) as { retained: string }).retained
+    // The precondition this issue is about: the retained component store borrows from the lender.
+    expect(readFileSync(join(retained, "vendor/dependency/objects/info/alternates"), "utf8").trim()).toBe(
+      realpathSync(join(lender, "objects")),
+    )
+    return { w, lender, lenderRefs, retain, manifest, run }
+  }
+
+  // Requirement 1: close keeps the lender refs a retained borrowing store needs and records them on the entry.
+  it("close keeps the lender custody refs a retained store borrows and records them on its entry", async () => {
+    const { w, lender, lenderRefs, manifest, run } = await closedBorrowingEntry("custody-kept")
+    expect(await envRefs(w, lender)).toEqual(lenderRefs)
+    // The root HEAD ref backs nothing the retained store borrows, so it retires as before.
+    expect(await envRefs(w, join(w.work, ".git"))).toEqual([])
+    const attribution = (JSON.parse(readFileSync(manifest, "utf8")) as { attribution: { custodyRefs?: string } })
+      .attribution
+    const [refName, sha] = (lenderRefs[0] as string).split(" ")
+    const recorded = JSON.parse(attribution.custodyRefs ?? "[]") as { ref: string; gitDir: string; sha: string }[]
+    expect(recorded.map((entry) => ({ ...entry, gitDir: realpathSync(entry.gitDir) }))).toEqual([
+      { ref: refName, gitDir: realpathSync(lender), sha },
+    ])
+    expect(run.stderr()).toContain(`kept lender custody ref ${refName}`)
+  }, 60_000)
+
+  // Requirement 2: the registry sweep (every later open and close) leaves refs recorded on a live retained entry.
+  it("the registry sweep of a later open and close leaves the refs a live retained entry records", async () => {
+    const { w, lender, lenderRefs } = await closedBorrowingEntry("custody-swept")
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const { path } = await openEnvironment(w.work, head)
+    expect(await envRefs(w, lender)).toEqual(expect.arrayContaining(lenderRefs))
+    const closed = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(0)
+    expect(closed.stderr()).toContain("held by retained entries")
+    // The second environment may retain a borrowing entry of its own; the first entry's ref is what must survive.
+    expect(await envRefs(w, lender)).toEqual(expect.arrayContaining(lenderRefs))
+  }, 90_000)
+
+  // Requirement 3: `env retained --retire-expired --apply` retires the entry's recorded refs together with the entry.
+  it("retire-expired --apply retires the recorded custody refs with the entry it removes", async () => {
+    const { w, lender, lenderRefs, retain, manifest } = await closedBorrowingEntry("custody-expired")
+    const stored = JSON.parse(readFileSync(manifest, "utf8")) as Record<string, unknown>
+    writeFileSync(manifest, JSON.stringify({ ...stored, retainUntil: "2020-01-01T00:00:00Z" }))
+    for (const store of [join(w.work, ".git"), lender]) {
+      mkdirSync(join(store, "yrd-worktree-mutations"), { recursive: true })
+      writeFileSync(join(store, "yrd-worktree-mutations", "writer.lock"), "")
+    }
+    const entry = dirname(manifest)
+    expect(await envRefs(w, lender)).toEqual(lenderRefs)
+    const run = capture(w.work)
+    expect(
+      await runYrdProcess(
+        [
+          "bun",
+          "yrd",
+          "env",
+          "retained",
+          "--retire-expired",
+          "--apply",
+          "--entry",
+          basename(entry),
+          "--retain",
+          retain,
+          "--namespace",
+          dirname(w.work),
+          "--artifact-dir",
+          join(dirname(w.work), "proof"),
+          "--json",
+        ],
+        run.io,
+      ),
+      `${run.stdout()}\n${run.stderr()}`,
+    ).toBe(0)
+    expect(existsSync(entry), run.stdout()).toBe(false)
+    expect(await envRefs(w, lender)).toEqual([])
+    expect(run.stderr()).toContain(
+      `retained entry ${entry} retired: custody ref ${(lenderRefs[0] as string).split(" ")[0]}`,
+    )
+    expect(existsSync(join(w.work, ".git", "yrd-env-custody-holds", "custody-expired"))).toBe(false)
+  }, 120_000)
+
+  // Requirement 4: an entry with no recorded custody refs is named, dry run and apply alike, never silently skipped.
+  it.each([false, true])("names a retained entry that records no custody refs (apply %s)", async (apply) => {
+    const w = await world(":")
+    mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
+    writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
+    const retain = join(dirname(w.work), "retained-modules")
+    mkdirSync(join(retain, "legacy"), { recursive: true })
+    writeFileSync(
+      join(retain, "legacy", "manifest.json"),
+      JSON.stringify({ retainUntil: "2020-01-01T00:00:00Z", writerLocks: [], notCompared: [] }),
+    )
+    const run = capture(w.work)
+    await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "env",
+        "retained",
+        "--retire-expired",
+        ...(apply ? ["--apply", "--entry", "legacy"] : []),
+        "--retain",
+        retain,
+        "--namespace",
+        dirname(w.work),
+        "--artifact-dir",
+        join(dirname(w.work), "proof"),
+        "--json",
+      ],
+      run.io,
+    )
+    expect(run.stderr()).toContain(`retained entry ${join(retain, "legacy")} records no lender custody refs`)
+  })
+})

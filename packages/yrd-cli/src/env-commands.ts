@@ -99,11 +99,17 @@ import {
   type EnvOpenRecord,
 } from "./env-open-record.ts"
 import {
+  CUSTODY_HOLDS,
   custodyOwner,
   custodyStoreUniverse,
   findEnvCustodyGroup,
+  lenderCustodyRefs,
   mintEnvCustodyGroup,
+  openCustodyHold,
+  parseCustodyRefList,
   readCustodyCensus,
+  readCustodyHolds,
+  removeCustodyHold,
   resolveCustodyInputs,
   retireEnvCustodyGroup,
   sweepCustodyStores,
@@ -719,11 +725,27 @@ async function sweepCustodyRegistry(
   where: string,
 ): Promise<void> {
   try {
-    const census = await readCustodyCensus({ gitAt, root })
+    const commonDir = (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+    // #39966 (@cto b9bc1ccd): a group a live retained entry holds is as live as one a registered worktree names.
+    const census = await readCustodyCensus({ gitAt, root, holds: commonDir })
     if (census.preserveAll) {
       io?.stderr(`${where}: custody sweep preserved every group: ${census.unreadable.join("; ")}\n`)
+    } else {
+      for (const line of census.unreadable.filter((text) => text.startsWith("custody hold "))) {
+        io?.stderr(`${where}: preserved the group of an unreadable ${line}\n`)
+      }
     }
-    const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+    if ((census.holds?.held ?? 0) > 0) {
+      io?.stderr(`${where}: kept the custody refs of ${census.holds?.held} group(s) held by retained entries\n`)
+    }
+    for (const hold of census.holds?.pending ?? []) {
+      io?.stderr(
+        `${where}: preserved custody group ${hold.bay}@${hold.at}: hold ${hold.path} names no retained entry yet ` +
+          "(a close in progress, or one interrupted between removal and recording its entry); delete the hold " +
+          "once no retained entry borrows these refs\n",
+      )
+    }
+    const owner = custodyOwner(commonDir)
     const universe = await custodyStoreUniverse({ gitAt, root })
     for (const skipped of universe.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.path}: ${skipped.why}\n`)
@@ -737,11 +759,106 @@ async function sweepCustodyRegistry(
     for (const skipped of report.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)
     }
+    // A stale hold's entry is gone, so its group was residue to the sweep above; the pointer goes with it.
+    for (const hold of census.holds?.stale ?? []) {
+      removeCustodyHold(hold.path)
+      io?.stderr(`${where}: dropped custody hold ${hold.path}: its retained entry ${hold.manifest} is gone\n`)
+    }
   } catch (error) {
     io?.stderr(
       `${where}: the custody sweep failed: ${error instanceof Error ? error.message : String(error)}; a later open or close runs it again\n`,
     )
   }
+}
+
+/** #39966: one selected retained entry's recorded lender custody, read from its manifest's `custodyRefs` attribution. */
+type RetainedCustody = Readonly<
+  { entry: string; manifest: string } & (
+    | { state: "recorded"; refs: readonly MintedCustodyRef[] }
+    | { state: "none" }
+    | { state: "unreadable"; why: string }
+  )
+>
+
+function readRetainedCustody(entries: readonly string[]): RetainedCustody[] {
+  return entries.map((entry): RetainedCustody => {
+    const manifest = join(entry, "manifest.json")
+    try {
+      const value: unknown = JSON.parse(readFileSync(manifest, "utf8"))
+      const attribution =
+        typeof value === "object" && value !== null ? (value as { attribution?: unknown }).attribution : undefined
+      const recorded =
+        typeof attribution === "object" && attribution !== null
+          ? (attribution as Record<string, unknown>).custodyRefs
+          : undefined
+      if (recorded === undefined || recorded === null) return { entry, manifest, state: "none" }
+      if (typeof recorded !== "string") throw new Error("attribution custodyRefs is not a JSON string")
+      return { entry, manifest, state: "recorded", refs: parseCustodyRefList(JSON.parse(recorded), manifest) }
+    } catch (error) {
+      return { entry, manifest, state: "unreadable", why: error instanceof Error ? error.message : String(error) }
+    }
+  })
+}
+
+/** Every selected entry is named with what its retirement does to custody, dry run and apply alike (rule 4). */
+function reportRetainedCustody(custody: readonly RetainedCustody[], apply: boolean, io: YrdCliIO): void {
+  for (const row of custody) {
+    if (row.state === "none") {
+      io.stderr(
+        `retained entry ${row.entry} records no lender custody refs (closed before #39966, or nothing in it borrowed); ` +
+          `${apply ? "retiring it retires" : "retiring it would retire"} no custody ref\n`,
+      )
+    } else if (row.state === "unreadable") {
+      io.stderr(
+        `retained entry ${row.entry}: its custody record is unreadable (${row.why}); this command never retires its custody refs\n`,
+      )
+    } else {
+      io.stderr(
+        `retained entry ${row.entry} records ${row.refs.length} lender custody ref(s): ` +
+          `${row.refs.map((entry) => `${entry.ref} in ${entry.gitDir}`).join(", ")}; ` +
+          `${apply ? "they are retired once the entry is" : "an --apply that retires the entry retires them"}\n`,
+      )
+    }
+  }
+}
+
+/**
+ * After an --apply batch: retire the recorded custody of each entry GitSuper actually removed (its directory is gone),
+ * exact-value under each store's lease, and drop the holds that pointed at it. A kept entry keeps its refs. False
+ * when any retirement failed; every outcome is named.
+ */
+async function retireRetiredEntriesCustody(
+  custody: readonly RetainedCustody[],
+  commonDir: string,
+  gitAt: GitAt,
+  io: YrdCliIO,
+): Promise<boolean> {
+  let ok = true
+  for (const row of custody) {
+    if (row.state !== "recorded") continue
+    if (existsSync(row.entry)) {
+      io.stderr(`retained entry ${row.entry} was kept, so its ${row.refs.length} lender custody ref(s) stay\n`)
+      continue
+    }
+    try {
+      for (const outcome of await retireEnvCustodyGroup({ gitAt, refs: row.refs })) {
+        io.stderr(
+          `retained entry ${row.entry} retired: custody ref ${outcome.ref} in ${outcome.gitDir} ${outcome.outcome}\n`,
+        )
+      }
+      for (const hold of readCustodyHolds(commonDir).holds.filter((entry) => entry.manifest === row.manifest)) {
+        removeCustodyHold(hold.path)
+        io.stderr(`retained entry ${row.entry} retired: dropped custody hold ${hold.path}\n`)
+      }
+    } catch (error) {
+      ok = false
+      io.stderr(
+        `retained entry ${row.entry} was retired but its custody refs were not all retired: ` +
+          `${error instanceof Error ? error.message : String(error)}; the registry sweep at the next open or close retires what its hold no longer keeps\n`,
+      )
+    }
+  }
+  return ok
 }
 
 async function recordOpenedLifetime(
@@ -1694,11 +1811,12 @@ export async function retainedEnvironments(
     // #41781: one deadline for the whole command; the custody adapters, the rank walk and the batch all draw on it.
     const deadlineAt = retainedDeadlineAt()
     const batch = retainedRunner(root, process, env, selection.executable, deadlineAt)
+    const commonDir = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
     const scope = [
       "--root",
       retentionRoot,
       "--common",
-      (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      commonDir,
       ...(options.namespace ?? []).flatMap((path) => ["--namespace", resolve(io.cwd, path)]),
       "--artifact-dir",
       resolve(io.cwd, options.artifactDir as string),
@@ -1760,17 +1878,26 @@ export async function retainedEnvironments(
       ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(retainedBudgetSeconds(deadlineAt))]),
       ...entries,
     ]
+    // #39966 (@cto b9bc1ccd): read each entry's recorded lender custody BEFORE GitSuper may delete its manifest.
+    const custody = readRetainedCustody(entries)
+    reportRetainedCustody(custody, options.apply === true, io)
     let result: Awaited<ReturnType<SuperRun>> | undefined
+    let exit: YrdCliExitCode
     try {
       result = await batch(args)
       io.stdout(result.stdout)
       if (result.stderr) io.stderr(result.stderr)
       if (result.code !== 0) throw new Error(`GitSuper retained batch exited ${result.code}`)
-      return 0
+      exit = 0
     } catch (error) {
       io.stderr(`retained batch under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}\n`)
-      return 2
+      exit = 2
     }
+    // A failed or cut batch may still have retired some entries; each entry's own absence is what decides.
+    if (options.apply === true) {
+      if (!(await retireRetiredEntriesCustody(custody, commonDir, (cwd) => git.at(cwd), io))) exit = 2
+    }
+    return exit
   }
   if (options.json === true) {
     io.stdout(`${JSON.stringify(census)}\n`)
@@ -2965,17 +3092,17 @@ export async function closeEnvironment(
   // knows it (the launched seat, else "unknown"); it is never the owner. No yrd ownership evidence exists yet, so
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
-  const opening = readEnvOpenRecord((await treeGit(["rev-parse", "--absolute-git-dir"])).trim())
+  const opening = readEnvOpenRecord(adminDir)
   // #39966 (CTO 9cfa65b4): resolve the whole group while the environment still exists — each component store resolves
   // through its checkout and its alternates. What survives the removal is retired exact-value afterwards.
   let openedCustody: readonly MintedCustodyRef[] = []
+  let openedGroup: Readonly<{ commonDir: string; bay: string; at: string }> | undefined
   if (opening.status === "recorded") {
     try {
       const bay = opening.record.bay ?? basename(path)
       const gitAt: GitAt = (cwd) => git.at(cwd)
-      const owner = custodyOwner(
-        (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
-      )
+      const commonDir = (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+      const owner = custodyOwner(commonDir)
       // The env's HEAD may have moved since the open, so the group is found by its exact (owner, bay, instant) prefix
       // in the stores the sweep would visit — never recomputed from today's commit.
       const universe = await custodyStoreUniverse({ gitAt, root })
@@ -2984,6 +3111,7 @@ export async function closeEnvironment(
         io.stderr(`environment ${path}: custody group listing skipped ${entry.store}: ${entry.why}\n`)
       }
       openedCustody = group.refs
+      openedGroup = { commonDir, bay, at: opening.record.at }
     } catch (error) {
       io.stderr(
         `environment ${path}: its custody refs could not be resolved (${error instanceof Error ? error.message : String(error)}); ` +
@@ -2991,12 +3119,33 @@ export async function closeEnvironment(
       )
     }
   }
+  // #39966 (@cto b9bc1ccd, option a): a retained copy of this environment's module stores keeps their alternates into
+  // each durable lender, so the group's refs in those lenders are what keep the borrowed base objects alive. They are
+  // recorded on the retained entry (its manifest's `custodyRefs` attribution) and KEPT while it lives; `yrd env
+  // retained --retire-expired --apply` retires them with the entry. Read now, while the module stores still exist.
+  let lenderCustody: readonly MintedCustodyRef[] = []
+  if (openedCustody.length > 0) {
+    try {
+      lenderCustody = lenderCustodyRefs({ adminDir, refs: openedCustody })
+    } catch (error) {
+      // delete-fallback-allow: the fallback is the WHOLE group kept, so a failed read can only shrink what the close
+      // retires; the entry's own retirement retires those refs later.
+      lenderCustody = openedCustody
+      io.stderr(
+        `environment ${path}: could not tell which custody refs its module stores borrow (${error instanceof Error ? error.message : String(error)}); ` +
+          "a retained entry keeps every one of them and its retirement retires them\n",
+      )
+    }
+  }
+  let keptCustody: readonly MintedCustodyRef[] = []
   const retireOpenedCustody = async (): Promise<void> => {
-    if (openedCustody.length === 0) return
+    const kept = new Set(keptCustody.map((entry) => `${entry.gitDir}\u0000${entry.ref}`))
+    const retiring = openedCustody.filter((entry) => !kept.has(`${entry.gitDir}\u0000${entry.ref}`))
+    if (retiring.length === 0) return
     // After removal the environment's own path is gone: every command here runs from the surviving root.
     const survivors: GitAt = (cwd) => git.at(cwd)
     try {
-      const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: openedCustody })
+      const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: retiring })
       for (const entry of outcomes) {
         io.stderr(`environment ${path}: custody ref ${entry.ref} in ${entry.gitDir} ${entry.outcome}\n`)
       }
@@ -3018,6 +3167,8 @@ export async function closeEnvironment(
           ...(opening.record.bay === undefined ? {} : { bay: opening.record.bay }),
         }
       : { opening: opening.why }),
+    // GitSuper records attribution as given and refuses anything but strings, so the ref list is one JSON string.
+    ...(lenderCustody.length === 0 ? {} : { custodyRefs: JSON.stringify(lenderCustody) }),
   }
   const dropped = (): Promise<string> => droppedIssueRoutes(path, treeGit, commit, root)
   if (closeState.heldOn !== undefined) {
@@ -3418,6 +3569,20 @@ export async function closeEnvironment(
       }
       alignedGitlinks.length = 0
     }
+    // #39966 (@cto b9bc1ccd): the lender refs this removal may retain a borrower of are held BEFORE it runs, so no
+    // sweep between the removal and the record below can retire them. Leaving this block unrecorded drops the hold.
+    using hold = (() => {
+      if (lenderCustody.length === 0 || openedGroup === undefined) return undefined
+      try {
+        return openCustodyHold({ ...openedGroup, refs: lenderCustody })
+      } catch (error) {
+        throw new Error(
+          `environment ${path} kept: its lender custody refs could not be held before removal (${error instanceof Error ? error.message : String(error)}); ` +
+            `a retained copy would borrow objects nothing then protects; inspect ${join(openedGroup.commonDir, CUSTODY_HOLDS)} and retry`,
+          { cause: error },
+        )
+      }
+    })()
     if (preservedRefs.length === 0) {
       for (const entry of closeState.admissibleGitlinks) {
         const subGit = git.at(entry.root)
@@ -3656,6 +3821,24 @@ export async function closeEnvironment(
         ? `retained environment removal proof ${retention.manifest}\n`
         : `retained environment removal kept no copy: ${retention?.kind === "not-retained" ? retention.reason : "no retention record"}\n`,
     )
+    if (hold !== undefined && retention?.kind === "retained") {
+      // The entry's manifest records these refs (its `custodyRefs` attribution); they stay until it is retired.
+      keptCustody = lenderCustody
+      try {
+        hold.record(retention.manifest)
+      } catch (error) {
+        hold.keep()
+        io.stderr(
+          `environment ${path}: could not point custody hold ${hold.path} at ${retention.manifest} (${error instanceof Error ? error.message : String(error)}); ` +
+            "the pending hold still preserves the refs; record the manifest in it or delete it once that entry is retired\n",
+        )
+      }
+      for (const entry of lenderCustody) {
+        io.stderr(
+          `environment ${path}: kept lender custody ref ${entry.ref} in ${entry.gitDir}: retained entry ${retention.manifest} borrows from it\n`,
+        )
+      }
+    }
     io.stderr(`${retainedCloseLine(retain)}\n`)
   } else {
     // No submodules recorded at this commit, so there is no gitlink for
