@@ -315,11 +315,15 @@ export type AdmissionOutcome = Readonly<
  * conflicting binding, so a retirement may stand in a present issue and record the rebinding (38941); a provider
  * that is merely slow, down or undeclared never lists a key, so a real mismatch can never be waved through. A key
  * the provider resolved — even to an issue other than the requested one — is never listed.
+ *
+ * `names` on that variant is the answer's own content when the provider returned several concrete keys instead of
+ * one: it lists them, so a caller can tell "this record may be the requested issue" from silence, and refuse by
+ * name rather than treat the record as a difference or skip it (#42029).
  */
 export type IssueSameness = Readonly<
   | { same: true }
   | { same: false; resolved: true }
-  | { same: false; resolved: false; why: string; absent?: readonly string[] }
+  | { same: false; resolved: false; why: string; absent?: readonly string[]; names?: readonly string[] }
 >
 
 /** Asked only for byte-unequal keys. */

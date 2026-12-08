@@ -1753,8 +1753,80 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
     await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", "Refs: unanswered"])
     await w.git(["switch", "--quiet", "main"])
     const refused = capture(w.work)
-    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "other-issue", "--json"], refused.io)).toBe(2)
-    expect(refused.stderr()).toContain("could not compare 1 recorded issue key(s) to other-issue: unanswered")
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "other-issue", "--json"], refused.io),
+      refused.stderr(),
+    ).toBe(0)
+    const refusedBody = JSON.parse(refused.stdout()) as { branch: string; skippedIssueKeys: string[] }
+    expect(refusedBody.branch).toBe("task/other-issue")
+    expect(refusedBody.skippedIssueKeys).toHaveLength(1)
+    expect(refusedBody.skippedIssueKeys[0]).toContain("unanswered")
+    expect(refused.stderr()).toContain("skipped 1 recorded issue key(s) the issues store could not resolve for other-issue: unanswered")
+  })
+
+  // #42029 (@chief): the live repro (41996-open.log) refused fleet-wide with "No environment was created" because
+  // one recorded key hit a km read past its budget and another was a numbered key the saved index could not name.
+  // One bad record must not block everyone: skip it, name it, compare the rest; a resolvable equal key still refuses.
+  it("opens while naming recorded keys the store cannot resolve, and still refuses a resolvable equal key", async () => {
+    const w = await world(":")
+    const provider = join(w.work, "unresolvable.ts")
+    writeFileSync(
+      provider,
+      `const raw = process.argv[2]
+if (raw === "33632-timeout") {
+  console.error("km: the daemon accepted this read and is still running it, past its result budget (10000ms); km will not start the same read here a second time.")
+  process.exit(1)
+}
+if (raw === "@hh/tooling/41938") {
+  console.error('"@hh/tooling/41938": No numbered file 41938 among direct children of directory @hh/tooling; nearest candidate: @hh/tooling/41946-typecheck-names-say-bun-check.md')
+  process.exit(1)
+}
+if (raw === "@cto 019ac528") {
+  console.error('"019ac528": issue not found in saved state')
+  process.exit(1)
+}
+console.log(JSON.stringify({keys: [raw]}))\n`,
+    )
+    await w.git(["add", "unresolvable.ts"])
+    await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    for (const [branch, key] of [
+      ["task/k-timeout", "33632-timeout"],
+      ["task/k-numbered", "@hh/tooling/41938"],
+      ["task/k-prose", "@cto 019ac528"],
+      ["task/k-bound", "41996"],
+      ["task/k-bound2", "41996"],
+    ] as const) {
+      await w.git(["switch", "--quiet", "-c", branch, base])
+      await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", `Refs: ${key}`])
+    }
+    await w.git(["switch", "--quiet", "main"])
+    const run = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "new-issue", "--json"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
+    const skipped: string[] = JSON.parse(run.stdout()).skippedIssueKeys
+    expect(skipped).toHaveLength(2)
+    expect(skipped.some((row) => row.startsWith("33632-timeout: "))).toBe(true)
+    expect(skipped.some((row) => row.startsWith("@hh/tooling/41938: "))).toBe(true)
+    expect(run.stderr()).toContain("skipped 2 recorded issue key(s) the issues store could not resolve for new-issue")
+
+    // A recorded key that DOES resolve to the requested issue still refuses when two branches name it:
+    // the skip is never a difference.
+    const bound = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41996", "--json"], bound.io)).toBe(2)
+    expect(bound.stderr()).toContain("task/k-bound")
+    expect(bound.stderr()).toContain("task/k-bound2")
+
+    // @cto 029f8059: a number the text carries is a NAME, not silence. A record the store cannot resolve but whose
+    // own text names the requested issue refuses by name — km stalling every read must never switch the
+    // two-branches-one-issue guard off fleet-wide. Only a record that is unresolvable AND textually unrelated skips.
+    const named = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41938", "--json"], named.io)).toBe(2)
+    expect(named.stderr()).toContain("recorded key @hh/tooling/41938 could not be resolved")
+    expect(named.stderr()).toContain("but it names issue 41938; refusing")
   })
 
   it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
@@ -1808,12 +1880,14 @@ console.log(JSON.stringify({keys}))\n`,
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else if (mode === "ambiguous-leaf") {
+        // #42029 (@cto 029f8059): when the answer's own keys name the requested issue the record may BE this
+        // issue's, so it blocks this issue's opens only — refuse by name; skip only an answer that names it nowhere.
         expect(code, run.stderr()).toBe(2)
-        expect(run.stderr()).toContain("could not compare 1 recorded issue key(s) to new-issue")
         expect(run.stderr()).toContain(`resolve ${movedLeaf} returned 2 keys`)
-        expect(run.stdout()).toBe("")
+        expect(run.stderr()).toContain("could not be resolved")
+        expect(run.stderr()).toContain("but it names issue new-issue; refusing")
+        expect(await w.git(["branch", "--list", "task/new-issue"])).toBe("")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
-        expect((await w.git(["branch", "--list", "task/new-issue"])).trim()).toBe("")
       } else {
         expect(code, run.stderr()).toBe(0)
         expect(JSON.parse(run.stdout())).toMatchObject({ branch: createNewBranch ? "task/new-issue" : "task/renamed" })
