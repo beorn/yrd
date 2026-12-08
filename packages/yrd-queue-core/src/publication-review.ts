@@ -34,6 +34,7 @@ const singletonPaths = [
 async function readCommitIdentity(git: Git, head: string): Promise<{ tree: string; parents: string[] } | undefined> {
   if (!oid.test(head)) throw new Error(`invalid full commit ID ${head}`)
   const raw = await git([...localObjects, "cat-file", "--batch"], `${head}\n`)
+  if (raw.includes("Derived-From")) console.error("DEBUG raw2", JSON.stringify(raw.split("\n\n", 2)), "len", raw.length)
   const [metadata, ...headers] = (raw.split("\n\n", 1)[0] ?? "").split("\n")
   const [object, kind] = (metadata ?? "").split(" ")
   if (object !== head || kind !== "commit") return undefined
@@ -46,23 +47,24 @@ async function readCommitIdentity(git: Git, head: string): Promise<{ tree: strin
   return { tree, parents }
 }
 
-/** One entry of a raw `diff-tree` between a change's base and its head. */
-type RawDiffEntry = Readonly<{ oldMode: string; newMode: string; newSha: string; path: string }>
+/** One entry of a raw `diff-tree` between two commits. */
+type RawDiffEntry = Readonly<{ oldMode: string; newMode: string; oldSha: string; newSha: string; path: string }>
 
 /** What the change's own root diff is, read from the root repository alone. */
 async function readRootDiff(git: Git, base: string, submitted: string): Promise<readonly RawDiffEntry[]> {
   if (!oid.test(submitted) || !oid.test(base)) throw new Error(`invalid full commit ID ${submitted} or ${base}`)
   const raw = await git([...localObjects, "diff-tree", "-r", "--no-commit-id", "--raw", base, submitted])
   return raw.split("\n").flatMap((line) => {
-    const match = /^:([0-9]{6}) ([0-9]{6}) [0-9a-f]+ ([0-9a-f]+) [A-Z]\t(.+)$/u.exec(line)
+    const match = /^:([0-9]{6}) ([0-9]{6}) ([0-9a-f]+) ([0-9a-f]+) [A-Z]\t(.+)$/u.exec(line)
     return match === null
       ? []
       : [
           {
             oldMode: match[1] ?? "",
             newMode: match[2] ?? "",
-            newSha: match[3] ?? "",
-            path: match[4] ?? "",
+            oldSha: match[3] ?? "",
+            newSha: match[4] ?? "",
+            path: match[5] ?? "",
           },
         ]
   })
@@ -93,7 +95,13 @@ async function readRootDiff(git: Git, base: string, submitted: string): Promise<
  * changed since its merge base with the target land with the approved content, the landing touches
  * no other path, and the target's movement touches none of them.
  */
-export function proveCommitEquivalence(git: Git, submitted: string, base: string, candidate: string): ProveEquivalent {
+export function proveCommitEquivalence(
+  git: Git,
+  submitted: string,
+  base: string,
+  candidate: string,
+  declaredRootPaths: readonly string[] | undefined = undefined,
+): ProveEquivalent {
   let submittedDiff: ReturnType<typeof readRootDiff> | undefined
   let candidateIdentity: ReturnType<typeof readCommitIdentity> | undefined
   /**
@@ -102,10 +110,29 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
    * lists the target's own commits as if the change had touched them, which is what made a stale-base diagnosis
    * look real. The landing diff below still starts at the target, because that is what the round composes.
    */
+  /**
+   * @cto ad64e4ba (c): when the candidate is the derive's recompose `[compose, carrier]`, the commit the round
+   * composed ONTO is the compose's first parent. Reading `compose..candidate` would see only the carrier and call
+   * the approved change missing, so every landing diff below reads from the pre-derive target.
+   */
+  let preDeriveTarget: Promise<string> | undefined
+  const fromTarget = (): Promise<string> =>
+    (preDeriveTarget ??= (async () => {
+      const recompose = await readCommitObject(git, candidate)
+      if (recompose === undefined || recompose.parents.length !== 2) return base
+      const compose = recompose.parents[0]
+      const carrierSha = recompose.parents[1]
+      if (compose === undefined || carrierSha === undefined) return base
+      const carrier = await readCommitObject(git, carrierSha)
+      if (carrier === undefined) return base
+      if (/^Derived-From: ([0-9a-f]{40,64})$/mu.exec(carrier.message)?.[1] !== compose) return base
+      const composed = await readCommitObject(git, compose)
+      return composed?.parents[0] ?? base
+    })())
   let changeBase: Promise<string> | undefined
   const fromChangeBase = (): Promise<string> =>
     (changeBase ??= (async () => {
-      const bases = await mergeBases(git, submitted, base)
+      const bases = await mergeBases(git, submitted, await fromTarget())
       const [boundary] = bases
       if (boundary === undefined || bases.length !== 1) {
         throw new Error(
@@ -165,34 +192,34 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
     // commits must have its WHOLE diff judged, or a rider hides in commit one (@cto 74bdbbb0).
     const change = await (submittedDiff ??= readRootDiff(git, await fromChangeBase(), submitted))
     const [moved] = change
-    const composed = await readRootDiff(git, base, candidate)
-    const [publishing] = composed
+    const published = await readRootDiff(git, await fromTarget(), candidate)
+    const publishing = published.find((entry) => moved !== undefined && entry.path === moved.path)
     if (
       change.length === 1 &&
-      composed.length === 1 &&
       moved !== undefined &&
       publishing !== undefined &&
-      moved.path === publishing.path &&
       (moved.oldMode === "160000" || moved.oldMode === "000000") &&
       moved.newMode === "160000" &&
       publishing.newMode === "160000"
     ) {
       // FILES, component carrier: the gitlink the round would publish is the approved component
-      // commit, or the queue's re-cut of it (24977) whose tree is identical.
-      if (publishing.newSha.startsWith(name)) return { kind: "equivalent", head: publishing.newSha }
-      const recut = await readCommitIdentity(git, publishing.newSha).catch(() => undefined)
-      if (recut !== undefined && recut.tree === approved.tree) {
-        return { kind: "equivalent", head: publishing.newSha }
+      // commit, or the queue's re-cut of it (24977) whose tree is identical. A carrier the queue's
+      // own derive composed may ride beside it (@cto ad64e4ba (c)).
+      const readable = await readCommitIdentity(git, publishing.newSha).catch(() => undefined)
+      if (publishing.newSha.startsWith(name) || readable?.tree === approved.tree) {
+        const riders = await unexplainedRiders(git, candidate, published, [publishing.path], declaredRootPaths ?? [])
+        if (riders === undefined) return { kind: "equivalent", head: publishing.newSha }
+        return { kind: "refuse", reason: `commit ${head} publishes ${publishing.path} as approved, but ${riders}` }
       }
       return {
         kind: "refuse",
         reason:
           `commit ${head} approved ${moved.path} at ${name}, but this change would publish ` +
           `${publishing.newSha}, whose files are not the approved ones` +
-          `${recut === undefined ? " (and it is not readable here, so no equality can be proven)" : ""}`,
+          `${readable === undefined ? " (and it is not readable here, so no equality can be proven)" : ""}`,
       }
     }
-    const patch = await carryPatch(git, head, base, candidate)
+    const patch = await carryPatch(git, head, await fromTarget(), candidate, declaredRootPaths ?? [])
     if (patch === undefined) return { kind: "equivalent", head }
     const others = change
       .filter((entry) => !(entry.oldMode === "160000" && entry.newMode === "160000" && entry.newSha.startsWith(name)))
@@ -206,6 +233,161 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
   }
 }
 
+/** The parts of a stored commit the derive-carrier proof reads beyond `readCommitIdentity`: who wrote it, and its message. */
+type CommitObject = Readonly<{ tree: string; parents: string[]; author: string; message: string }>
+
+async function readCommitObject(git: Git, head: string): Promise<CommitObject | undefined> {
+  if (!oid.test(head)) throw new Error(`invalid full commit ID ${head}`)
+  // `show --format` rather than a batch-header read: a batch body served through the queue's git seam has come back
+  // cut at the message's first paragraph, and a carrier is recognised by the trailer in that second paragraph.
+  let metadata: string
+  try {
+    metadata = await git([...localObjects, "show", "-s", "--format=%T%n%P%n%an", head])
+  } catch (error) {
+    const stored = await git([...localObjects, "cat-file", "-e", `${head}^{commit}`]).then(
+      () => true,
+      () => false,
+    )
+    if (stored) throw error
+    // silent-fallback-allow: a commit the queue's store does not hold is a named carrier refusal at every caller
+    // ("carrier not reproduced by derive-again: … is unavailable"), never a pass.
+    return undefined
+  }
+  const [tree, parentLine = "", author] = metadata.split("\n")
+  const parents = parentLine.split(" ").filter(Boolean)
+  if (tree === undefined || author === undefined || !oid.test(tree) || parents.some((hash) => !oid.test(hash))) {
+    throw new Error(`could not read the stored tree, parents and author for commit ${head}`)
+  }
+  const message = await git([...localObjects, "show", "-s", "--format=%B", head])
+  return { tree, parents, author, message }
+}
+
+/** A JSON value with object keys sorted at every depth, so two revisions compare by content and never by key order. */
+function stableJson(value: unknown): string {
+  const sortKeys = (_key: string, item: unknown): unknown =>
+    item !== null && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)))
+      : item
+  return JSON.stringify(value, sortKeys)
+}
+
+/**
+ * Whether two revisions of a component's package.json differ only in `overrides` — the one field the queue's
+ * derive writes. A change to any other field, the dependency ranges included, is an author's edit, not a carrier.
+ */
+async function overridesOnly(git: Git, from: string, to: string): Promise<string | undefined> {
+  const read = async (commit: string): Promise<string | undefined> => {
+    const text = await git([...localObjects, "show", `${commit}:package.json`])
+    const parsed: unknown = JSON.parse(text)
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined
+    const { overrides: _overrides, ...rest } = parsed as Record<string, unknown>
+    return stableJson(rest)
+  }
+  const [before, after] = await Promise.all([read(from), read(to)])
+  if (before === undefined || after === undefined) return "its package.json is not a JSON object"
+  return before === after ? undefined : "its package.json changes more than overrides"
+}
+
+/** The carrier's commit inside one pin: yrd-authored, and only the override entries it exists to write. */
+async function pinIsDerived(git: Git, path: string, from: string, to: string): Promise<string | undefined> {
+  const commit = await readCommitObject(git, to)
+  if (commit === undefined) return `${path}: the derived commit ${to} is unreadable`
+  if (commit.author !== "yrd") return `${path}: the derived commit is authored by ${commit.author}, not yrd`
+  const change = await readRootDiff(git, from, to)
+  const unexpected = change.filter((entry) => entry.path !== "package.json" && entry.path !== "bun.lock")
+  if (unexpected.length > 0) {
+    return `${path}: the derived commit touches ${unexpected.map((entry) => entry.path).join(", ")}, not only package.json/bun.lock`
+  }
+  return change.some((entry) => entry.path === "package.json") ? overridesOnly(git, from, to) : undefined
+}
+
+type DeriveCarrier = Readonly<{ kind: "carrier"; paths: readonly string[] }>
+type DeriveCarrierProof = DeriveCarrier | Readonly<{ kind: "refuse"; reason: string }>
+
+/**
+ * The derive carrier the queue itself composed into this candidate (@cto ad64e4ba (c), f5b1da79 (v)).
+ *
+ * A round's own derive output may ride its landing, but only as facts read from the commits the gate already
+ * holds — never from a stored event row, and never from a yrd-authored commit inside the submitted head. The
+ * candidate is the recompose `[compose, carrier]`; the carrier's message names that same compose in
+ * `Derived-From:`, the carrier is authored by yrd, its own diff is only pins and the target's declared
+ * `derive-root-paths:` files, and each pin's internal commit is yrd-authored and touches only the override
+ * entries in package.json/bun.lock.
+ *
+ * `derive-again` on the final candidate is the content proof and is enforced by the verifier before publish: a
+ * dirty second run throws `DeriveFailed`, so no such candidate reaches this gate. Every missing or mismatched
+ * fact refuses by that name, and the rider stays named as a rider.
+ */
+async function deriveCarrier(
+  git: Git,
+  candidate: string,
+  declaredRootPaths: readonly string[],
+): Promise<DeriveCarrierProof | undefined> {
+  const notReproduced = (condition: string): DeriveCarrierProof => ({
+    kind: "refuse",
+    reason: `carrier not reproduced by derive-again: ${condition}`,
+  })
+  const landing = await readCommitObject(git, candidate)
+  if (landing === undefined) return notReproduced(`the candidate ${candidate} is unavailable`)
+  if (landing.parents.length !== 2) return undefined
+  const compose = landing.parents[0]
+  const carrierSha = landing.parents[1]
+  if (compose === undefined || carrierSha === undefined) {
+    return notReproduced(`the candidate ${candidate} is not a two-parent recompose`)
+  }
+  const carrier = await readCommitObject(git, carrierSha)
+  if (carrier === undefined) return notReproduced(`the carrier ${carrierSha} is unavailable`)
+  const derivedFrom = /^Derived-From: ([0-9a-f]{40,64})$/mu.exec(carrier.message)?.[1]
+  if (derivedFrom !== compose) {
+    return notReproduced(`the carrier's Derived-From is ${derivedFrom ?? "(absent)"}, not the composed ${compose}`)
+  }
+  if (carrier.author !== "yrd") return notReproduced(`the carrier is authored by ${carrier.author}, not yrd`)
+  const [base] = carrier.parents
+  if (base === undefined) return notReproduced("the carrier has no parent to read its own change from")
+  const change = await readRootDiff(git, base, carrierSha)
+  if (change.length === 0) return notReproduced("the carrier changes nothing")
+  const paths: string[] = []
+  for (const entry of change) {
+    if (entry.newMode === "160000") {
+      if (entry.oldMode !== "160000") return notReproduced(`the carrier adds the submodule ${entry.path}`)
+      const why = await pinIsDerived(git, entry.path, entry.oldSha, entry.newSha)
+      if (why !== undefined) return notReproduced(why)
+    } else if (!declaredRootPaths.includes(entry.path)) {
+      return notReproduced(`the carrier touches ${entry.path}, which the target's derive-root-paths: does not declare`)
+    }
+    paths.push(entry.path)
+  }
+  return { kind: "carrier", paths }
+}
+
+/**
+ * The paths a landing publishes beyond the approved change. Undefined when there are none or when every one is the
+ * queue's own derive carrier; otherwise the named refusal, so a rider never disappears into a carrier claim.
+ */
+async function unexplainedRiders(
+  git: Git,
+  candidate: string,
+  landing: readonly RawDiffEntry[],
+  approvedPaths: readonly string[],
+  declaredRootPaths: readonly string[],
+): Promise<string | undefined> {
+  const approved = new Set(approvedPaths)
+  const riders = landing.filter((entry) => !approved.has(entry.path))
+  if (riders.length === 0) return undefined
+  const paths = riders.map((entry) => entry.path)
+  const carrier = await deriveCarrier(git, candidate, declaredRootPaths)
+  if (carrier === undefined) {
+    return riders.some((entry) => entry.newMode === "160000")
+      ? `carrier not reproduced by derive-again (the candidate carries no derive carrier); the landing also changes ${paths.join(", ")}`
+      : `the landing also changes ${paths.join(", ")}`
+  }
+  if (carrier.kind === "refuse") return `${carrier.reason}; the landing also changes ${paths.join(", ")}`
+  const unexplained = paths.filter((path) => !carrier.paths.includes(path))
+  return unexplained.length === 0
+    ? undefined
+    : `the derive carrier does not explain ${unexplained.join(", ")}; the landing also changes ${paths.join(", ")}`
+}
+
 /**
  * Whether the round's candidate publishes exactly the approved commit's own change onto this target
  * (41053, @chief 737fb37a). Returns undefined when it does, else the condition that failed:
@@ -214,7 +396,13 @@ export function proveCommitEquivalence(git: Git, submitted: string, base: string
  *  - TARGET MAKE-UP: the landing diff from the target touches no other path (no rider), and the
  *    target's movement since A touches none of those paths (content the GO never saw).
  */
-async function carryPatch(git: Git, approved: string, target: string, candidate: string): Promise<string | undefined> {
+async function carryPatch(
+  git: Git,
+  approved: string,
+  target: string,
+  candidate: string,
+  declaredRootPaths: readonly string[],
+): Promise<string | undefined> {
   const bases = await mergeBases(git, approved, target)
   const [boundary] = bases
   if (boundary === undefined || bases.length !== 1) {
@@ -225,9 +413,10 @@ async function carryPatch(git: Git, approved: string, target: string, candidate:
   const paths = new Set(own.map((entry) => entry.path))
   const moved = (await readRootDiff(git, boundary, target)).map((entry) => entry.path).filter((path) => paths.has(path))
   if (moved.length > 0) return `patch: the target itself changed ${moved.join(", ")} since the approved base`
-  const landing = new Map((await readRootDiff(git, target, candidate)).map((entry) => [entry.path, entry]))
-  const riders = [...landing.keys()].filter((path) => !paths.has(path))
-  if (riders.length > 0) return `patch: the landing also changes ${riders.join(", ")}`
+  const landed = await readRootDiff(git, target, candidate)
+  const landing = new Map(landed.map((entry) => [entry.path, entry]))
+  const riders = await unexplainedRiders(git, candidate, landed, [...paths], declaredRootPaths)
+  if (riders !== undefined) return `patch: ${riders}`
   const differing = own
     .filter((entry) => {
       const lands = landing.get(entry.path)
@@ -346,7 +535,10 @@ export function verdictGatedPaths(
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
-  options: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict">,
+  options: Pick<
+    QueueRunOptions,
+    "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict" | "deriveRootPaths"
+  >,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   const paths = verdictGatedPaths(options)
@@ -364,7 +556,7 @@ export async function reviewPublication(
     const verdict = await options.readPublicationVerdict(
       change.receipt,
       change.head,
-      proveCommitEquivalence(git, change.head, change.targetParent, change.candidate),
+      proveCommitEquivalence(git, change.head, change.targetParent, change.candidate, options.deriveRootPaths),
       { gitDir, submitted: change.head, base: change.targetParent, candidate: change.candidate },
       // Only a declared seat is passed, so a target without one calls the reader as before.
       ...(options.verdictSeat === undefined ? [] : [options.verdictSeat]),

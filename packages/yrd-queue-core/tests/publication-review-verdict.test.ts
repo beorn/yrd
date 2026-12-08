@@ -284,3 +284,213 @@ describe("proveCommitEquivalence", () => {
     })
   })
 })
+
+// @cto ad64e4ba (c) and f5b1da79 (v): the round's OWN derive output may ride its landing, but only as facts read
+// from the commits the gate holds. The candidate is the recompose [compose, carrier]; the carrier names the compose
+// in Derived-From:, is authored yrd, changes only pins and the target's declared derive-root-paths:, and every pin's
+// internal commit is yrd-authored and touches only package.json/bun.lock with the manifest difference in overrides.
+// derive-again is the content proof and is enforced by the verifier before publish (a dirty second run throws), so
+// the gate refuses any carrier whose facts do not line up — it never trusts a stored row or an author string alone.
+describe("the derive carrier", () => {
+  async function mktree(git: ReturnType<typeof gitIn>, entries: readonly (readonly [string, string, string])[]) {
+    return (
+      await git(["mktree"], entries.map(([mode, sha, name]) => `${mode} blob ${sha}\t${name}`).join("\n") + "\n")
+    ).trim()
+  }
+
+  async function blob(git: ReturnType<typeof gitIn>, text: string) {
+    return (await git(["hash-object", "-w", "--stdin"], text)).trim()
+  }
+
+  async function commitTree(
+    git: ReturnType<typeof gitIn>,
+    tree: string,
+    message: string,
+    parents: readonly string[],
+    author = "yrd",
+  ) {
+    const args = ["-c", `user.name=${author}`, "-c", `user.email=${author}@derive.test`, "commit-tree", tree]
+    for (const parent of parents) args.push("-p", parent)
+    // One `-m` per paragraph: git joins them with a blank line, and a runner that rewrites the argv keeps both.
+    for (const paragraph of message.split("\n\n")) args.push("-m", paragraph.replace(/\n+$/u, ""))
+    return (await git(args)).trim()
+  }
+
+  /** `from`'s tree with the named entries replaced: a gitlink unless the mode says otherwise. */
+  async function treeWith(
+    git: ReturnType<typeof gitIn>,
+    from: string,
+    updates: Readonly<Record<string, Readonly<{ sha: string; mode?: string }>>>,
+  ) {
+    await git(["read-tree", from])
+    for (const [path, update] of Object.entries(updates)) {
+      await git(["update-index", "--add", "--cacheinfo", `${update.mode ?? "160000"},${update.sha},${path}`])
+    }
+    const tree = (await git(["write-tree"])).trim()
+    await git(["read-tree", "HEAD"])
+    return tree
+  }
+
+  /** The queue's own round: an approved pin, the derive's carrier on the target, and the recompose the gate sees. */
+  async function derivedRound(
+    options: Readonly<{ author?: string; manifest?: Record<string, unknown>; extra?: readonly [string, string] }> = {},
+  ) {
+    const { git, root, base: empty } = await carrierRepo([])
+    const componentBase = await commitTree(
+      git,
+      await mktree(git, [
+        ["100644", await blob(git, JSON.stringify({ name: "fake", dependencies: { a: "1.0.0" } })), "package.json"],
+        ["100644", await blob(git, "lock\n"), "bun.lock"],
+      ]),
+      "component main",
+      [],
+      "someone",
+    )
+    // The identity travels on the runner: git's environment wins over `-c user.name` in this fixture.
+    const derivedGit =
+      options.author === undefined
+        ? git
+        : gitIn(root, undefined, undefined, {
+            author: { name: options.author, email: `${options.author}@derive.test` },
+          })
+    const derived = await commitTree(
+      derivedGit,
+      await mktree(git, [
+        [
+          "100644",
+          await blob(
+            git,
+            JSON.stringify(
+              options.manifest ?? { name: "fake", dependencies: { a: "1.0.0" }, overrides: { a: "2.0.0" } },
+            ),
+          ),
+          "package.json",
+        ],
+        ["100644", await blob(git, "lock 2\n"), "bun.lock"],
+      ]),
+      "chore(deps): overrides follow the pinned component",
+      [componentBase],
+      "unused",
+    )
+    const approved = await commitTree(
+      git,
+      await mktree(git, [["100644", await blob(git, "approved\n"), "file.txt"]]),
+      "the reviewed component commit",
+      [],
+      "author",
+    )
+    const baseTree = await treeWith(git, empty, {
+      "vendor/fake": { sha: OLD_PIN },
+      "vendor/yrd": { sha: componentBase },
+    })
+    const base = await commitTree(git, baseTree, "target with pins", [empty], "yrd")
+    const composeTree = await treeWith(git, base, { "vendor/fake": { sha: approved } })
+    const compose = await commitTree(git, composeTree, "merge task into target", [base], "yrd")
+    const extraEntry =
+      options.extra === undefined
+        ? {}
+        : { [options.extra[0]]: { sha: await blob(git, options.extra[1]), mode: "100644" } }
+    const carrierTree = await treeWith(git, base, { "vendor/yrd": { sha: derived }, ...extraEntry })
+    const carrierMessage = `chore(deps): overrides follow the pinned component\n\nDerived-From: ${compose}\n`
+    const carrier = await commitTree(git, carrierTree, carrierMessage, [base], "yrd")
+    const candidateTree = await treeWith(git, base, {
+      "vendor/fake": { sha: approved },
+      "vendor/yrd": { sha: derived },
+      ...extraEntry,
+    })
+    const candidate = await commitTree(git, candidateTree, "Derived: overrides", [compose, carrier], "yrd")
+    const head = await commitTree(git, composeTree, "move the reviewed pin", [base], "@dev/3")
+    return { git, base, head, candidate, approved, compose, carrier }
+  }
+
+  it("admits the queue's own derive carrier beside an approved component pin", async () => {
+    const { git, compose, head, candidate, approved } = await derivedRound()
+    expect(await proveCommitEquivalence(git, head, compose, candidate)(approved)).toEqual({
+      kind: "equivalent",
+      head: approved,
+    })
+  })
+
+  it("refuses a carrier that touches a root file the target never declared", async () => {
+    const { git, compose, carrier, head, candidate, approved } = await derivedRound({
+      extra: ["generated.lock", "derived\n"],
+    })
+    const refused = await proveCommitEquivalence(git, head, compose, candidate)(approved)
+    expect(refused).toMatchObject({ kind: "refuse" })
+    expect(refused).toMatchObject({
+      reason: expect.stringMatching(/carrier not reproduced by derive-again: the carrier touches generated\.lock/u),
+    })
+  })
+
+  it("admits a declared derive-root-paths file and refuses the same carrier when it is not declared", async () => {
+    const { git, compose, head, candidate, approved } = await derivedRound({ extra: ["generated.lock", "derived\n"] })
+    expect(await proveCommitEquivalence(git, head, compose, candidate, ["generated.lock"])(approved)).toEqual({
+      kind: "equivalent",
+      head: approved,
+    })
+    expect(await proveCommitEquivalence(git, head, compose, candidate, [])(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/generated\.lock/u),
+    })
+  })
+
+  it("refuses a derived commit authored by anyone but yrd", async () => {
+    const { git, compose, head, candidate, approved } = await derivedRound({ author: "dev/3" })
+    expect(await proveCommitEquivalence(git, head, compose, candidate)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/the derived commit is authored by dev\/3, not yrd/u),
+    })
+  })
+
+  it("refuses a carrier whose Derived-From names anything but the composed commit", async () => {
+    const { git, base, head, candidate, approved, compose, carrier } = await derivedRound()
+    // Same carrier tree, but its trailer points at the target instead of the compose the candidate landed on: the
+    // queue's own round names the compose, so a carrier that names anything else is not this round's derivation.
+    const tree = (await git(["rev-parse", `${carrier}^{tree}`])).trim()
+    const misnamed = await commitTree(
+      git,
+      tree,
+      `chore(deps): overrides follow the pinned component\n\nDerived-From: ${base}\n`,
+      [base],
+      "yrd",
+    )
+    const candidateTree = (await git(["rev-parse", `${candidate}^{tree}`])).trim()
+    const withMisnamed = await commitTree(git, candidateTree, "Derived: overrides", [compose, misnamed], "yrd")
+    // Passed the target it composed onto: when the trailer names something else the gate cannot learn the pre-derive
+    // target from the carrier, so it reads the landing diff from the base it was given and the carrier stays a rider.
+    expect(await proveCommitEquivalence(git, head, base, withMisnamed)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(
+        /carrier not reproduced by derive-again: the carrier's Derived-From is \S+, not the composed \S+/u,
+      ),
+    })
+  })
+
+  it("refuses a derived commit whose package.json changes more than overrides", async () => {
+    const { git, compose, head, candidate, approved } = await derivedRound({
+      manifest: { name: "fake", dependencies: { a: "3.0.0" }, overrides: { a: "2.0.0" } },
+    })
+    expect(await proveCommitEquivalence(git, head, compose, candidate)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/its package\.json changes more than overrides/u),
+    })
+  })
+
+  it("reads the derive command the target declares, never the candidate's own .yrd.yml", async () => {
+    const { git, compose, carrier, head, candidate, approved } = await derivedRound({
+      extra: ["generated.lock", "derived\n"],
+    })
+    // The candidate's tree carries a .yrd.yml that declares generated.lock; that is the candidate changing its own
+    // derive command and must not admit its own carrier. Only the declaration handed in (the target's) counts.
+    await git(["read-tree", candidate])
+    const command = await blob(git, "derive-root-paths:\n  - generated.lock\n")
+    await git(["update-index", "--add", "--cacheinfo", `100644,${command},.yrd.yml`])
+    const declared = (await git(["write-tree"])).trim()
+    await git(["read-tree", "HEAD"])
+    const withCommand = await commitTree(git, declared, "Derived: overrides", [compose, carrier], "yrd")
+    expect(await proveCommitEquivalence(git, head, compose, withCommand, [])(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/generated\.lock/u),
+    })
+  })
+})
