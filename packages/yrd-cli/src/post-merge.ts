@@ -1861,6 +1861,30 @@ export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly
   return conflicts
 }
 
+/** An event the way a change segment hands it back: its Type, its identity, and the properties recovery reads. */
+type SegmentEvent = Parameters<typeof trailer>[0] & Readonly<{ type: string; id?: string }>
+
+/**
+ * A segment whose opening `yrd drop` wrote for a branch it had to give a chain (hh 41999). Nothing was ever
+ * submitted, so the opening names the change's issue but carries no `Base:`: no provider submit pinned a target.
+ * Drop appends its `cancelled`/`Reason: dropped` event in the same write, immediately after the opening and keeping
+ * its commit. Submit has written Base since cb7b1c755, so inside the read horizon an opening without Base is drop's
+ * alone; startup recovery owes no submitted event for it and holds nothing.
+ */
+export function openingWrittenByDrop(segment: Readonly<{ opened: string; events: readonly SegmentEvent[] }>): boolean {
+  const opening = segment.events.find((event) => event.id === segment.opened && event.type === "opened")
+  if (opening === undefined || trailer(opening, "Base") !== undefined) return false
+  const commit = trailer(opening, "Commit")
+  const next = segment.events[segment.events.indexOf(opening) + 1]
+  return (
+    commit !== undefined &&
+    next !== undefined &&
+    next.type === "cancelled" &&
+    trailer(next, "Reason") === "dropped" &&
+    trailer(next, "Commit") === commit
+  )
+}
+
 async function recoverSubmittedEvent(
   input: Parameters<typeof recordMergedEvents>[0],
   startup: NonNullable<Context["startupEvents"]>,
@@ -1896,7 +1920,12 @@ async function recoverSubmittedEvent(
   })
   if (conflicts.has(head)) return held("retained openings describe different requests for this original operation key")
   const base = trailer(opening, "Base")
-  if (base === undefined) return held("opening did not retain the provider's target pin")
+  if (base === undefined) {
+    // hh 41999: `yrd drop` gives a never-submitted branch its first chain by writing this opening itself; no
+    // submit ever pinned a target, so no submitted event is owed and nothing is held.
+    if (openingWrittenByDrop(segment)) return undefined
+    return held("opening did not retain the provider's target pin")
+  }
   try {
     if (!(await declaresEvent(input.git, base))) return undefined
   } catch (error) {
