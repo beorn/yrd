@@ -597,7 +597,8 @@ it.each(["held", "reader-failure", "reader-undefined"] as const)(
         })
         expect(kept?.why).toContain("no locked close attempted")
         expect(kept?.why).toContain("close refused 1 of 3")
-        expect(summary?.consumer).toEqual({ attempted: 2, closed: 1 })
+        // #41802 (a): the live-use row never reached the closer, so the summary counts one locked close, not two.
+        expect(summary?.consumer).toEqual({ attempted: 1, closed: 1 })
         expect(listCloseRequests(w.workdir)).toEqual([files[0]])
       } else {
         // #41802: with no live-use reader neither close can be admitted; the budget lets the round try both.

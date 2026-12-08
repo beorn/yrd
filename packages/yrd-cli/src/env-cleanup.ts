@@ -704,8 +704,6 @@ async function consumeCloseRequests(
     }
     // Stage before the close so two consumers cannot both act on one request and
     // a crash mid-close leaves the row in a named place.
-    attempted++
-    inventoryStale = true
     const staged = stageCloseRequest(file)
     const ending = request.ending
     let exit: YrdCliExitCode
@@ -760,6 +758,10 @@ async function consumeCloseRequests(
       keepRefusedClose(`${liveUseRefusal}; no locked close attempted`)
       continue
     }
+    // #41802 (a): a live-use refusal never reaches the closer, so the consumer summary must count only the
+    // attempts that actually reached it — one locked close per staged request, never a kept row with no close.
+    attempted++
+    inventoryStale = true
     try {
       exit = await closeEnvironment(
         request.path,
