@@ -2848,6 +2848,8 @@ const closeAcrossStarts = async (issue: string) => {
         'touch "$6"',
         'case "$(cat "$5" 2>/dev/null)" in',
         '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
+        // km's own refusal while hab holds km-daemon desired-stopped (tools/km-cli-host.ts, #37333 waste @chief 5d2aebbb).
+        '  stopped) echo "state-writer""-stopped: /hh/pm/.km/km.sock; desired stopped by @dev/luna3, reason=km recovery, verb=down, at=2026-12-08T05:41:00Z; observed=absent; nothing was written" >&2; exit 1 ;;',
         "  hang) sleep 30; exit 1 ;;",
         "esac",
         'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
@@ -2886,7 +2888,7 @@ const closeAcrossStarts = async (issue: string) => {
       return attempt.status !== "running" && (attempt.merged ?? []).includes(branch)
     })
   const abandonedRecords = () => readdirSync(directory).filter((name) => name.endsWith(".abandoned"))
-  const start = async (how: "fail" | "hang" | "close", until?: () => void): Promise<void> => {
+  const start = async (how: "fail" | "hang" | "close" | "stopped", until?: () => void): Promise<void> => {
     if (how === "close") rmSync(mode, { force: true })
     else writeFileSync(mode, how)
     rmSync(started, { force: true })
@@ -2968,6 +2970,34 @@ it("line health states a carried close after a failure and after a restart, and 
     expect(openCloses()).toBeUndefined()
   })
 }, 120000)
+
+/**
+ * @failure While hab held km-daemon desired-stopped on purpose, every queue restart spent a close attempt against the
+ *   stopped writer, gave the close up after three, and paged @dev/fixer "gave up closing" again: the same three issues
+ *   four times in one night, 12 balls (@chief 5d2aebbb, 2026-12-07). A close km refuses as state-writer-stopped is held,
+ *   not failed: it spends no attempt, stays carried (line health names it once, by its own code), and closes when km
+ *   answers again.
+ * @level l2 @consumer Yrd post-merge-abandoned notice and line health @testonly none
+ */
+it("a close km refuses as state-writer-stopped spends no attempt across restarts and lands once km is back", async () => {
+  const fixture = await closeAcrossStarts("issue-writer-stopped")
+  for (let n = 0; n < 3; n += 1) await fixture.start("stopped")
+  // Three refusals were the limit before: a held close is still carried, so a fourth start retries it.
+  expect(fixture.abandonedRecords(), "a held close is never given up on").toEqual([])
+  await fixture.start("stopped")
+  expect(fixture.abandonedRecords()).toEqual([])
+  expect(fixture.diagnostics.join("")).not.toContain("no longer carried")
+  const openCloses = (
+    JSON.parse(readFileSync(join(fixture.workdir, "service-health.json"), "utf8")) as {
+      facts: { openCloses?: { count: number; closes: Array<{ branch: string; error: string }> } }
+    }
+  ).facts.openCloses
+  // Line health still names the held close (its error is capped at 300 characters, which this fixture's long shell
+  // command fills before km's message).
+  expect(openCloses?.closes).toEqual([expect.objectContaining({ branch: fixture.branch })])
+  await fixture.start("close", () => expect(readFileSync(fixture.calls, "utf8")).toContain("issue-writer-stopped"))
+  expect(fixture.abandonedRecords()).toEqual([])
+}, 240000)
 
 /**
  * @failure Counting a close the queue's own stop aborted would give up on a close that never failed, since Yrd restarts

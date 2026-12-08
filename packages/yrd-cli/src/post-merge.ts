@@ -113,6 +113,14 @@ const SETTLED_RETRY_SUFFIX = "-settled"
 const TRANSIENT_PROVIDER_FAULT =
   /operation was aborted|AbortError|ECONNREFUSED|connection refused|connection reset|temporarily unavailable/iu
 
+/**
+ * km's refusal while hab holds km-daemon desired-stopped on purpose (tools/km-cli-host.ts: "state-writer-stopped:
+ * <socket>; desired stopped by <actor>, ..."). Not a fault of the close: it is HELD, spending no attempt, so a night of
+ * queue restarts against a stopped writer never gives the close up and re-pages "gave up closing" (@chief 5d2aebbb:
+ * 12 balls for 3 issues). It stays carried, line health names it once by its own code, and it closes when km answers.
+ */
+const STATE_WRITER_STOPPED = /provider ended with exit \d+: state-writer-stopped: /u
+
 /** The gates after the first answer: a replaced daemon answers again in seconds, and a real fault still fails. */
 const PROVIDER_READ_GATE_MS = [400, 1_200] as const
 
@@ -2079,7 +2087,8 @@ export function createPostMerge<C extends Context>(
               providerId: action.providerId,
               ...(resumeWholeAttempt ? { resume: true as const } : {}),
             })
-            if (!abortedMidFlight) failedHere.add(action.branch)
+            // A close km refused because its writer is stopped on purpose is held, not failed: it spends no attempt.
+            if (!abortedMidFlight && !STATE_WRITER_STOPPED.test(action.diagnostic)) failedHere.add(action.branch)
             const at = typeof previous.startedAt === "string" ? previous.startedAt : new Date().toISOString()
             since.set(action.branch, since.get(action.branch) ?? at)
             openClose(action.branch, action.mergeSha, action.diagnostic, since.get(action.branch) ?? at)
@@ -2487,8 +2496,10 @@ export function createPostMerge<C extends Context>(
     }
     const again: string[] = []
     const given: AbandonedPostMerge[] = []
+    // A close km refused as state-writer-stopped is held: carried, named in health, and charged no attempt.
+    const held = STATE_WRITER_STOPPED.test(outcome.reason)
     for (const branch of outcome.failed) {
-      const count = (failures.get(branch) ?? 0) + 1
+      const count = (failures.get(branch) ?? 0) + (held ? 0 : 1)
       if (count < POST_MERGE_ATTEMPTS) {
         failures.set(branch, count)
         again.push(branch)
