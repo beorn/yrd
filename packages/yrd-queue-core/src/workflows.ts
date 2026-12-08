@@ -256,7 +256,15 @@ async function runOnce(
     })
     const ms = Math.round(performance.now() - started)
     if (pid === undefined) {
-      context.journal({ kind: "workflow-started", workflow: workflow.name, ...merge, by, ...starter, startedAt, lockWaitMs })
+      context.journal({
+        kind: "workflow-started",
+        workflow: workflow.name,
+        ...merge,
+        by,
+        ...starter,
+        startedAt,
+        lockWaitMs,
+      })
     }
     const said = lastLine(result.stdout)
     const exit = result.exitCode
@@ -439,7 +447,7 @@ export function createWorkflows(options: WorkflowsOptions) {
   }
 
   const drain = async (): Promise<void> => {
-    while (active.size > 0) await Promise.all([...active.values()])
+    while (active.size > 0) await Promise.all(active.values())
   }
 
   const close = async (): Promise<void> => {

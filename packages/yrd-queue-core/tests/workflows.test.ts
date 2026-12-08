@@ -85,13 +85,15 @@ describe("workflows: in .yrd.yml", () => {
     expect(parseConfig("{}\n", SOURCE).workflows).toBeUndefined()
   })
 
-  it("is refused by name on an event queue, whose runner has no executor for it", () => {
+  /** @failure A queue that declares a workflow refuses every round, submit and create, so nothing merges at all. */
+  it("is admitted on an event queue: the up service runs it, never the round", () => {
     const config = parseConfig(
       "workflows:\n  - release:\n      on: [merged]\n      run: bash deploy/release.sh\n      timeout: 30m\n",
       SOURCE,
     )
-    expect(() => assertPlainEventQueueConfig(config, "run")).toThrow("queue key workflows:")
-    expect(() => assertPlainEventQueueConfig(parseConfig("{}\n", SOURCE), "run")).not.toThrow()
+    for (const action of ["create", "run", "submit"] as const) {
+      expect(() => assertPlainEventQueueConfig(config, action)).not.toThrow()
+    }
   })
 
   it.each([

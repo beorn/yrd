@@ -278,7 +278,6 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
-  type Workflow,
   type WorkflowJournalRow,
   createWorkflows,
   queueWorkflowMerge,
