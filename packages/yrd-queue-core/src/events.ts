@@ -2609,9 +2609,19 @@ export async function queueFormat(
   )
 }
 
-/** Read one existing branch chain; a missing selected chain is a data error. */
-export async function readStatus(store: QueueLocation, queue: string, branch: string): Promise<EventChange> {
-  await readEventQueue(store, queue)
+/**
+ * Read one existing branch chain; a missing selected chain is a data error. A caller that already read the
+ * queue once for a whole pass passes it as `knownQueue`, so the full queue-chain read does not run once per
+ * branch: a post-merge cleanup pass over 197 merged branches spent 11 minutes projecting the queue before its
+ * first environment close (hh 41966).
+ */
+export async function readStatus(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  options: Readonly<{ knownQueue?: EventQueue }> = {},
+): Promise<EventChange> {
+  if (options.knownQueue === undefined) await readEventQueue(store, queue)
   const ref = changesRef(queue, branch)
   const { history } = await readBranchHistory(store, queue, branch)
   if (history === undefined) throw new Error(`missing event chain ${ref} in ${store.repo}`)

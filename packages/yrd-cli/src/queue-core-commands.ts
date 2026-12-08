@@ -1607,13 +1607,30 @@ export async function coreQueueCommand(
     }
     const authorGit = gitIn(authorRepo, undefined, selection, { env })
     const componentAuthors: Awaited<ReturnType<typeof captureMergedComponentAuthors>>[number][] = []
+    /**
+     * hh 41966: the queue is fixed once the round is durable, so every status read in this pass shares one
+     * projection. `readStatus` otherwise re-read the whole queue chain per merged branch — 197 branches cost
+     * 11 minutes before the pass reached its first environment close. Unreadable here, each read falls back to
+     * its own read and fails as loudly as before.
+     */
+    let queueSnapshot: EventQueue | undefined
+    try {
+      queueSnapshot = await readEventQueue(eventStore, config.target.branch)
+    } catch (error) {
+      retirementLog.write({
+        kind: "warning",
+        scope: "local-branch-retirement",
+        reason: `queue snapshot kept: ${String(error)}`,
+      })
+    }
+    const knownQueue = queueSnapshot === undefined ? {} : { knownQueue: queueSnapshot }
     if (outcome.merged.length > 0) {
       try {
         // Capture native identities before cleanup can destroy their checkout metadata.
         await authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
         for (const branch of outcome.merged) {
           if (postMergeSignal?.aborted) break
-          const change = await readStatus(eventStore, config.target.branch, branch)
+          const change = await readStatus(eventStore, config.target.branch, branch, knownQueue)
           let base = outcome.base
           if (change.componentAuthors?.length) {
             if (change.merge === undefined) throw new Error(`${branch}: merged history has no component landing commit`)
@@ -1775,7 +1792,7 @@ export async function coreQueueCommand(
               }
               continue
             }
-            const change = await readStatus(eventStore, config.target.branch, branch)
+            const change = await readStatus(eventStore, config.target.branch, branch, knownQueue)
             await retireMergedRootAuthor({
               repo: authorRepo,
               git: authorGit,
