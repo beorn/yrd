@@ -24,18 +24,8 @@
  * preserves everything and says why.
  */
 import { createExclusive, DEFAULT_MUTATION_LOCK_WAIT_MS, type Exclusive } from "git-super/exclusive"
-import { createHash, randomUUID } from "node:crypto"
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  rmdirSync,
-  writeFileSync,
-} from "node:fs"
+import { createHash } from "node:crypto"
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { registeredWorktrees, walkRecordedClosure } from "@yrd/queue-core"
 import { readEnvOpenRecord } from "./env-open-record.ts"
@@ -45,7 +35,7 @@ export const ENV_REF_ROOT = "refs/yrd/env"
 export type GitRun = (args: readonly string[]) => Promise<Readonly<{ code: number; stdout: string; stderr: string }>>
 
 /** A git reader that throws on failure: the shape `gitIn(path, process, selection)` already has. */
-export type GitAt = (cwd: string) => (args: readonly string[]) => Promise<string>
+export type GitAt = (cwd: string) => (args: readonly string[], input?: string) => Promise<string>
 
 /** A bay name is one ref path segment: everything outside the unreserved set is percent-encoded. */
 export function encodeEnvBay(bay: string): string {
@@ -425,62 +415,13 @@ export type CustodyCensus = Readonly<{
   missing: readonly string[]
   /** Worktrees whose read failed; the sweep under-covers, and this is printed rather than swallowed. */
   skipped: readonly Readonly<{ path: string; why: string }>[]
-  /**
-   * #39966: groups a retained entry holds (their (bay, at) is in liveAt too), groups a close left pending (also live,
-   * and named), and stale holds whose entry is gone (not live; the sweep drops them).
-   */
-  holds?: Readonly<{ held: number; pending: readonly CustodyHold[]; stale: readonly CustodyHold[] }>
 }>
 
 /**
  * Read every registered worktree's opening record. The main checkout is a registered worktree too; that it never ran
- * `yrd env open` is a real answer (it names no custody), not an unknown. With `holds` (the minting root's common dir)
- * every group a live retained entry holds is live as well (#39966).
+ * `yrd env open` is a real answer (it names no custody), not an unknown.
  */
-export async function readCustodyCensus(
-  options: Readonly<{ gitAt: GitAt; root: string; holds?: string }>,
-): Promise<CustodyCensus> {
-  const census = await readWorktreeCensus(options)
-  if (options.holds === undefined) return census
-  const liveAt = new Map([...census.liveAt].map(([bay, ats]) => [bay, new Set(ats)]))
-  const unreadable = [...census.unreadable]
-  let preserveAll = census.preserveAll
-  let read: ReturnType<typeof readCustodyHolds>
-  try {
-    read = readCustodyHolds(options.holds)
-  } catch (error) {
-    return {
-      ...census,
-      preserveAll: true,
-      unreadable: [...unreadable, `custody holds under ${options.holds} unreadable: ${errorText(error)}`],
-    }
-  }
-  const live = (bay: string, at: string): void => {
-    const group = liveAt.get(bay) ?? new Set<string>()
-    group.add(at)
-    liveAt.set(bay, group)
-  }
-  let held = 0
-  const pending: CustodyHold[] = []
-  const stale: CustodyHold[] = []
-  for (const hold of read.holds) {
-    if (hold.state === "stale") {
-      stale.push(hold)
-      continue
-    }
-    live(hold.bay, hold.at)
-    if (hold.state === "pending") pending.push(hold)
-    else held++
-  }
-  for (const entry of read.unreadable) {
-    unreadable.push(`custody hold ${entry.path}: ${entry.why}`)
-    if (entry.bay !== undefined && entry.at !== undefined) live(entry.bay, entry.at)
-    else preserveAll = true
-  }
-  return { ...census, liveAt, preserveAll, unreadable, holds: { held, pending, stale } }
-}
-
-async function readWorktreeCensus(options: Readonly<{ gitAt: GitAt; root: string }>): Promise<CustodyCensus> {
+export async function readCustodyCensus(options: Readonly<{ gitAt: GitAt; root: string }>): Promise<CustodyCensus> {
   const startedAt = new Date().toISOString()
   const liveAt = new Map<string, Set<string>>()
   const unknownBays = new Set<string>()
@@ -807,7 +748,7 @@ function within(parent: string, path: string): boolean {
   return part === "" || (part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part))
 }
 
-/** Every git store below an environment's modules dir, nested components included (a dir holding HEAD and objects). */
+/** Every git store below a modules dir, nested components included (a dir holding HEAD and objects). */
 function moduleStoresBelow(dir: string, depth = 16): string[] {
   if (depth < 0 || !existsSync(dir)) return []
   let entries
@@ -830,194 +771,134 @@ function moduleStoresBelow(dir: string, depth = 16): string[] {
 }
 
 /**
- * #39966 (@cto b9bc1ccd, option a): the refs of one opening's group that sit in a LENDER its own module stores borrow
- * from. `env close` retains those stores with their alternates into each durable lender, so a lender ref is the only
- * thing keeping the borrowed base objects alive once the environment is gone. A ref in a store nothing in the
- * environment borrows from (the root's own HEAD ref, normally) is not a lender ref.
+ * #39966 (@cto b9bc1ccd): the refs of one opening's group that sit in a LENDER a retained copy borrows from. GitSuper
+ * keeps each retained store's alternates into its durable lenders, so a lender ref is the only thing keeping the
+ * borrowed base objects alive once the environment is gone. Read from the retained copy itself (the removal proof's
+ * `retained` modules dir), so "borrows" is what the copy declares, not a prediction. A ref in a store the copy does not
+ * borrow from (the root's own HEAD ref, normally) is not a lender ref.
  */
 export function lenderCustodyRefs(
   options: Readonly<{
-    /** The environment's own git dir (`rev-parse --absolute-git-dir`); its `modules` are what a close retains. */
-    adminDir: string
+    /** The retained copy's modules dir. */
+    retained: string
     refs: readonly MintedCustodyRef[]
   }>,
 ): readonly MintedCustodyRef[] {
-  const admin = realOrResolved(options.adminDir)
+  const copy = realOrResolved(options.retained)
   const lenders = new Set<string>()
-  for (const store of moduleStoresBelow(join(options.adminDir, "modules"))) {
+  for (const store of moduleStoresBelow(options.retained)) {
     for (const owner of physicalOwners(store)) {
       const real = realOrResolved(owner)
-      if (!within(admin, real)) lenders.add(real)
+      if (!within(copy, real)) lenders.add(real)
     }
   }
   return options.refs.filter((entry) => lenders.has(realOrResolved(entry.gitDir)))
 }
 
 /**
- * #39966 (@cto b9bc1ccd): where a retained entry's kept custody is findable without reading every manifest. The
- * entry's manifest (its `custodyRefs` attribution) is the record; a hold is the minting root's pointer to it, one file
- * per closing under `<common>/yrd-env-custody-holds/<bay>/<instant>/<close id>.json`, so the registry sweep (run at
- * every open and close, which must stay fast) learns which groups a live retained entry holds by listing one small
- * directory. A hold is written PENDING (no manifest) before the removal and names its manifest once the entry exists:
- * a crash in between leaves a pending hold, which preserves its group and is named every sweep, never a group silently
- * retired under a retained store. A hold whose entry directory is gone is stale: its entry was retired, so the group is
- * residue again and the sweep drops the hold.
+ * #39966 (@cto 5330f3e3): custody a retained entry holds lives under its own ref namespace, and the ref name is the
+ * only record:
+ *
+ *   refs/yrd/retained-custody/<entry>/<owner>/<sha>
+ *
+ * `<entry>` is the retained entry's directory name (GitSuper's `<admin dir name>-XXXXXX`, unique within a retention
+ * root), percent-encoded to one ref segment; `<owner>` is the minting root's namespace as in refs/yrd/env, so a lender
+ * shared by two roots never mixes their entries. The registry sweep lists only refs/yrd/env/ and so never sees these;
+ * gc and reachability count them like any ref. `yrd env retained --retire-expired --apply` deletes an entry's prefix
+ * once GitSuper has removed the entry.
  */
-export const CUSTODY_HOLDS = "yrd-env-custody-holds"
+export const RETAINED_CUSTODY_ROOT = "refs/yrd/retained-custody"
 
-export type CustodyHoldBody = Readonly<{ refs: readonly MintedCustodyRef[]; manifest?: string }>
-
-export type CustodyHold = Readonly<{
-  path: string
-  bay: string
-  at: string
-  state: "pending" | "held" | "stale"
-  manifest?: string
-  refs: readonly MintedCustodyRef[]
-}>
-
-export function custodyHoldPath(commonDir: string, bay: string, at: string, id: string): string {
-  if (!/^[A-Za-z0-9-]+$/u.test(id)) throw new Error(`yrd env custody: ${JSON.stringify(id)} is not a hold id`)
-  return join(commonDir, CUSTODY_HOLDS, encodeEnvBay(bay), compactOpenInstant(at), `${id}.json`)
+export function retainedCustodyKey(entryDir: string): string {
+  return encodeEnvBay(basename(entryDir))
 }
 
-/** Atomic write: a reader sees the old hold or the new one, never a torn file. */
-export function writeCustodyHold(path: string, body: CustodyHoldBody): void {
-  mkdirSync(dirname(path), { recursive: true })
-  const staged = `${path}.${randomUUID()}.tmp`
-  writeFileSync(staged, `${JSON.stringify({ version: 1, ...body })}\n`, { flag: "wx" })
-  renameSync(staged, path)
+export function retainedCustodyRef(entryKey: string, owner: string, sha: string): string {
+  if (!CUSTODY_OWNER.test(owner)) throw new Error(`yrd env custody: ${JSON.stringify(owner)} is not an owner namespace`)
+  return `${RETAINED_CUSTODY_ROOT}/${entryKey}/${owner}/${sha}`
 }
 
-/** Remove one hold and the group directories it leaves empty. An absent hold is success. */
-export function removeCustodyHold(path: string): void {
-  rmSync(path, { force: true })
-  for (const dir of [dirname(path), dirname(dirname(path))]) {
-    try {
-      if (readdirSync(dir).length === 0) rmdirSync(dir)
-    } catch {
-      // silent-fallback-allow: only the tidy-up of an EMPTY group directory; a sibling hold or a concurrent writer
-      // keeps it, and an empty directory left behind holds and preserves nothing.
+const RETAINED_REF = new RegExp(`^${RETAINED_CUSTODY_ROOT}/([^/]+)/([0-9a-f]{12,64})/([0-9a-f]{40,64})$`, "u")
+
+export type RetainedCustodyRef = MintedCustodyRef & Readonly<{ entryKey: string; owner: string }>
+
+/**
+ * Move each lender ref into the entry's namespace: per store, ONE `update-ref --stdin` transaction that creates the new
+ * ref and deletes the old one exact-value, under that store's lease. Git applies a transaction whole or not at all, so
+ * a crash or refusal leaves the old ref or the new one, never neither. Throws naming the store on a refused move.
+ */
+export async function moveToRetainedCustody(
+  options: Readonly<{
+    gitAt: GitAt
+    entryKey: string
+    owner: string
+    refs: readonly MintedCustodyRef[]
+  }>,
+): Promise<readonly RetainedCustodyRef[]> {
+  const byStore = new Map<string, MintedCustodyRef[]>()
+  for (const entry of options.refs) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
+  const moved: RetainedCustodyRef[] = []
+  for (const [gitDir, refs] of byStore) {
+    const created = new Map<string, string>()
+    const lines: string[] = []
+    for (const entry of refs) {
+      const target = retainedCustodyRef(options.entryKey, options.owner, entry.sha)
+      if (!created.has(target)) {
+        created.set(target, entry.sha)
+        lines.push(`create ${target} ${entry.sha}`)
+      }
+      lines.push(`delete ${entry.ref} ${entry.sha}`)
+    }
+    await envCustodyLease(gitDir).run(async () => {
+      try {
+        await options.gitAt(gitDir)(["--git-dir", gitDir, "update-ref", "--stdin"], `${lines.join("\n")}\n`)
+      } catch (error) {
+        throw new Error(
+          `yrd env custody: moving ${refs.length} ref(s) into ${RETAINED_CUSTODY_ROOT}/${options.entryKey}/ in ${gitDir} ` +
+            `was refused, so every old ref there stays as it was: ${errorText(error)}`,
+          { cause: error },
+        )
+      }
+    })
+    for (const [ref, sha] of created) {
+      moved.push({ gitDir, ref, sha, entryKey: options.entryKey, owner: options.owner })
     }
   }
+  return moved
 }
 
-export type PendingCustodyHold = Disposable &
+/** Every refs/yrd/retained-custody ref in the given stores; a store whose listing fails is named, never empty. */
+export async function listRetainedCustody(options: Readonly<{ gitAt: GitAt; stores: readonly string[] }>): Promise<
   Readonly<{
-    path: string
-    /** The entry now exists: name its manifest, so the hold is held rather than pending. */
-    record(manifest: string): void
-    /** Leave the hold as it stands (a failed record): a pending hold still preserves its group. */
-    keep(): void
+    refs: readonly RetainedCustodyRef[]
+    unparsed: readonly string[]
+    skipped: readonly Readonly<{ store: string; why: string }>[]
   }>
-
-/**
- * Write a PENDING hold before a removal that may retain a borrowing store. Disposing it without `record` or `keep`
- * removes it: the close kept the environment, or retained nothing, so the group needs no hold.
- */
-export function openCustodyHold(
-  options: Readonly<{ commonDir: string; bay: string; at: string; refs: readonly MintedCustodyRef[] }>,
-): PendingCustodyHold {
-  const path = custodyHoldPath(options.commonDir, options.bay, options.at, randomUUID())
-  writeCustodyHold(path, { refs: options.refs })
-  let settled = false
-  return {
-    path,
-    record(manifest) {
-      writeCustodyHold(path, { refs: options.refs, manifest })
-      settled = true
-    },
-    keep() {
-      settled = true
-    },
-    [Symbol.dispose]() {
-      if (!settled) removeCustodyHold(path)
-    },
-  }
-}
-
-function parseHoldBody(text: string, path: string): CustodyHoldBody {
-  const value: unknown = JSON.parse(text)
-  const record = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined
-  if (record === undefined || record.version !== 1 || !Array.isArray(record.refs)) {
-    throw new Error(`hold ${path} is not a version 1 custody hold`)
-  }
-  if (record.manifest !== undefined && (typeof record.manifest !== "string" || !isAbsolute(record.manifest))) {
-    throw new Error(`hold ${path} names no absolute manifest`)
-  }
-  return {
-    refs: parseCustodyRefList(record.refs, `hold ${path}`),
-    ...(record.manifest === undefined ? {} : { manifest: record.manifest as string }),
-  }
-}
-
-/** The `{ref, gitDir, sha}` list a hold or a manifest's `custodyRefs` attribution records; malformed throws. */
-export function parseCustodyRefList(value: unknown, where: string): readonly MintedCustodyRef[] {
-  if (!Array.isArray(value)) throw new Error(`${where}: custody refs are not a list`)
-  return value.map((item, index) => {
-    const entry = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {}
-    if (
-      typeof entry.ref !== "string" ||
-      typeof entry.gitDir !== "string" ||
-      typeof entry.sha !== "string" ||
-      parseEnvCustodyRef(entry.ref)?.sha !== entry.sha
-    ) {
-      throw new Error(`${where}: custody ref ${index} is not {ref, gitDir, sha} naming one env custody ref`)
-    }
-    return { ref: entry.ref, gitDir: entry.gitDir, sha: entry.sha }
-  })
-}
-
-/**
- * Every hold under a root's common dir. A hold that cannot be read still names its group by its path, so it is
- * returned as unreadable WITH that group and the caller preserves it; a path that names no group preserves everything.
- */
-export function readCustodyHolds(commonDir: string): Readonly<{
-  holds: readonly CustodyHold[]
-  unreadable: readonly Readonly<{ path: string; why: string; bay?: string; at?: string }>[]
-}> {
-  const root = join(commonDir, CUSTODY_HOLDS)
-  const holds: CustodyHold[] = []
-  const unreadable: Array<Readonly<{ path: string; why: string; bay?: string; at?: string }>> = []
-  if (!existsSync(root)) return { holds, unreadable }
-  for (const encoded of readdirSync(root)) {
-    const bayDir = join(root, encoded)
-    let bay: string
-    try {
-      bay = decodeURIComponent(encoded)
-      encodeEnvBay(bay)
-    } catch (error) {
-      unreadable.push({ path: bayDir, why: `names no bay: ${errorText(error)}` })
+> {
+  const refs: RetainedCustodyRef[] = []
+  const unparsed: string[] = []
+  const skipped: Array<Readonly<{ store: string; why: string }>> = []
+  for (const store of new Set(options.stores)) {
+    const listed = await runIn(
+      options.gitAt,
+      store,
+    )(["--git-dir", store, "for-each-ref", "--format=%(refname) %(objectname)", `${RETAINED_CUSTODY_ROOT}/`])
+    if (listed.code !== 0) {
+      skipped.push({ store, why: listed.stderr.trim() || `for-each-ref exited ${listed.code}` })
       continue
     }
-    for (const compact of readdirSync(bayDir)) {
-      const atDir = join(bayDir, compact)
-      const at = parseEnvCustodyRef(`${ENV_REF_ROOT}/${"0".repeat(12)}/${encoded}/${compact}/${"0".repeat(40)}`)?.at
-      if (at === undefined) {
-        unreadable.push({ path: atDir, why: "names no opening instant" })
+    for (const line of listed.stdout.split("\n")) {
+      const [ref, sha] = line.trim().split(" ")
+      if (ref === undefined || sha === undefined || ref === "") continue
+      const match = RETAINED_REF.exec(ref)
+      if (match === null || match[3] !== sha) {
+        unparsed.push(`${store}: ${ref}`)
         continue
       }
-      for (const name of readdirSync(atDir)) {
-        const path = join(atDir, name)
-        if (name.endsWith(".tmp")) continue // An interrupted write; its rename never happened.
-        try {
-          const body = parseHoldBody(readFileSync(path, "utf8"), path)
-          const state = body.manifest === undefined ? "pending" : existsSync(dirname(body.manifest)) ? "held" : "stale"
-          holds.push({
-            path,
-            bay,
-            at,
-            state,
-            refs: body.refs,
-            ...(body.manifest === undefined ? {} : { manifest: body.manifest }),
-          })
-        } catch (error) {
-          unreadable.push({ path, why: errorText(error), bay, at })
-        }
-      }
+      refs.push({ gitDir: store, ref, sha, entryKey: match[1] as string, owner: match[2] as string })
     }
   }
-  return { holds, unreadable }
+  return { refs, unparsed, skipped }
 }
 
 /** The lease every custody write in one store takes, shared with git-super's own mutations. */
