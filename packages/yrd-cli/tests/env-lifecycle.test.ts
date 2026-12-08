@@ -322,8 +322,13 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
   // 34127: a default run reports in chunks, so the dry-run verdict and its rows are the single chunk's.
   const report = JSON.parse(run.stdout()) as {
     chunks?: readonly { apply: boolean; rows: readonly { entry: string; outcome: string }[] }[]
+    estateScan?: { budgetMs?: number }
   }
   expect(report.chunks).toHaveLength(1)
+  // #41781 (@cto 27f7d9a5): GitSuper gets what is left of this command's one budget (3,600 s less the 120 s rank
+  // headroom, less the seconds already spent), never its own 960 s default, which the estate scan alone outgrew.
+  expect(report.estateScan?.budgetMs).toBeGreaterThan(3_400_000)
+  expect(report.estateScan?.budgetMs).toBeLessThanOrEqual(3_480_000)
   expect(report.chunks?.[0]).toMatchObject({
     apply: false,
     rows: [{ entry: join(retain, "old"), outcome: "kept" }],
