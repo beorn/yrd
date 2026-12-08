@@ -22,6 +22,7 @@ import {
   parseEnvCustodyRef,
   readCustodyCensus,
   resolveCustodyInputs,
+  retainedCustodyKey,
   retainedCustodyRef,
   retireEnvCustodyRef,
   retireEnvCustodyGroup,
@@ -33,6 +34,8 @@ import {
 
 const scratch: string[] = []
 const OWNER = "0123456789ab"
+/** A retained-custody key: the env admin dir name and its opening instant, each one percent-encoded segment. */
+const RKEY = retainedCustodyKey("env-admin", "2026-12-01T01:00:00.000Z")
 const ref = (bay: string, at: string, sha: string): string => envCustodyRef(OWNER, bay, at, sha)
 
 function git(cwd: string, args: readonly string[]): string {
@@ -607,15 +610,15 @@ describe("env custody refs (#39966)", () => {
     const refs = [first, second].map((commit) => ({ gitDir, ref: ref("bay", at0, commit), sha: commit }))
     // A foreign writer moved the second ref: its exact-value delete must refuse, and with it the whole move.
     git(root, ["update-ref", ref("bay", at0, second), first])
-    await expect(moveToRetainedCustody({ gitAt: atIn, entryKey: "entry-AbC123", owner: OWNER, refs })).rejects.toThrow(
+    await expect(moveToRetainedCustody({ gitAt: atIn, key: RKEY, owner: OWNER, refs })).rejects.toThrow(
       /every old ref there stays/u,
     )
     expect(allRefs(gitDir).filter((name) => name.startsWith("refs/yrd/"))).toEqual(
       [ref("bay", at0, first), ref("bay", at0, second)].sort(),
     )
     git(root, ["update-ref", ref("bay", at0, second), second])
-    const moved = await moveToRetainedCustody({ gitAt: atIn, entryKey: "entry-AbC123", owner: OWNER, refs })
-    const expected = [first, second].map((commit) => retainedCustodyRef("entry-AbC123", OWNER, commit)).sort()
+    const moved = await moveToRetainedCustody({ gitAt: atIn, key: RKEY, owner: OWNER, refs })
+    const expected = [first, second].map((commit) => retainedCustodyRef(RKEY, OWNER, commit)).sort()
     expect(moved.map((entry) => entry.ref).sort()).toEqual(expected)
     expect(allRefs(gitDir).filter((name) => name.startsWith("refs/yrd/"))).toEqual(expected)
     // The registry sweep lists refs/yrd/env/ only: an entry's namespace is never residue to it.
@@ -660,7 +663,7 @@ describe("env custody refs (#39966)", () => {
       encoding: "utf8",
     }).trim()
     git(root, ["--git-dir", borrower, "update-ref", "refs/heads/main", child])
-    if (held) git(root, ["--git-dir", lender, "update-ref", retainedCustodyRef("entry-AbC123", OWNER, base), base])
+    if (held) git(root, ["--git-dir", lender, "update-ref", retainedCustodyRef(RKEY, OWNER, base), base])
     git(root, ["--git-dir", lender, "gc", "--quiet", "--prune=now"])
     const resolves = (): boolean => {
       try {

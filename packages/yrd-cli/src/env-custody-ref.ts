@@ -356,16 +356,25 @@ export async function findEnvCustodyGroup(
     owner: string
     bay: string
     at: string
+    /**
+     * #39966 (@cto 1f329d70): the environment's retained-custody key (`retainedCustodyKey(admin, at)`). A close moves the
+     * group's lender refs there BEFORE removal, so a close whose removal then failed left them there; the next close
+     * finds them under that key too.
+     */
+    retainedKey?: string
   }>,
 ): Promise<CustodyGroupFind> {
-  const prefix = `${ENV_REF_ROOT}/${options.owner}/${encodeEnvBay(options.bay)}/${compactOpenInstant(options.at)}/`
+  const prefixes = [
+    `${ENV_REF_ROOT}/${options.owner}/${encodeEnvBay(options.bay)}/${compactOpenInstant(options.at)}/`,
+    ...(options.retainedKey === undefined ? [] : [`${RETAINED_CUSTODY_ROOT}/${options.retainedKey}/${options.owner}/`]),
+  ]
   const refs: MintedCustodyRef[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
   const seen = new Set<string>()
   for (const store of options.stores) {
     if (seen.has(store)) continue
     seen.add(store)
-    const listed = await runIn(options.gitAt, store)(["for-each-ref", "--format=%(refname) %(objectname)", prefix])
+    const listed = await runIn(options.gitAt, store)(["for-each-ref", "--format=%(refname) %(objectname)", ...prefixes])
     if (listed.code !== 0) {
       // Not a silent absence: the later sweep still retires it, but the close names the store it could not read.
       skipped.push({ store, why: listed.stderr.trim() || `for-each-ref exited ${listed.code}` })
@@ -373,7 +382,7 @@ export async function findEnvCustodyGroup(
     }
     for (const line of listed.stdout.split("\n")) {
       const [ref, sha] = line.trim().split(" ")
-      if (ref === undefined || sha === undefined || !ref.startsWith(prefix)) continue
+      if (ref === undefined || sha === undefined || !prefixes.some((prefix) => ref.startsWith(prefix))) continue
       refs.push({ gitDir: store, ref, sha })
     }
   }
@@ -492,6 +501,8 @@ export type EnvCustodySweep = Readonly<{
   /** Foreign-owner groups, and groups minted inside the grace window: preserved and named, never retired. */
   graced: readonly string[]
   foreign: readonly string[]
+  /** Refs the caller asked this pass to keep (a close's refused custody move): preserved and named. */
+  kept: readonly string[]
 }>
 
 /**
@@ -510,6 +521,8 @@ export async function sweepEnvCustodyRefs(
     liveAt?: ReadonlyMap<string, ReadonlySet<string>>
     unknown?: ReadonlySet<string>
     preserveAll?: boolean
+    /** Ref names in this store this pass must not retire, whatever the census says. */
+    keep?: ReadonlySet<string>
   }>,
 ): Promise<EnvCustodySweep> {
   const git: GitRun = (args) => options.git(["--git-dir", options.gitDir, ...args])
@@ -518,6 +531,7 @@ export async function sweepEnvCustodyRefs(
   const preserved: string[] = []
   const graced: string[] = []
   const foreign: string[] = []
+  const kept: string[] = []
   const graceFloor = options.graceStart === undefined ? undefined : Date.parse(options.graceStart) - CUSTODY_GRACE_MS
   const readable = new Map<string, { ref: string; sha: string; at: string }[]>()
   for (const line of listed.stdout.split("\n")) {
@@ -548,6 +562,11 @@ export async function sweepEnvCustodyRefs(
         preserved.push(entry.ref)
         continue
       }
+      if (options.keep?.has(entry.ref) === true) {
+        kept.push(entry.ref)
+        preserved.push(entry.ref)
+        continue
+      }
       if (graceFloor !== undefined && Date.parse(entry.at) >= graceFloor) {
         graced.push(entry.ref)
         preserved.push(entry.ref)
@@ -563,7 +582,7 @@ export async function sweepEnvCustodyRefs(
       else preserved.push(entry.ref)
     }
   }
-  return { retired, preserved, graced, foreign }
+  return { retired, preserved, graced, foreign, kept }
 }
 
 export type CustodySweepReport = Readonly<{
@@ -572,6 +591,8 @@ export type CustodySweepReport = Readonly<{
   /** Presumed-racing groups (inside the grace window) and foreign-owner groups, both preserved. */
   graced: readonly string[]
   foreign: readonly string[]
+  /** Refs the caller asked this pass to keep, as `<store>: <ref>`. */
+  kept: readonly string[]
   /** Stores the sweep could not read or lease, and worktrees it could not walk; their groups were left alone. */
   skipped: readonly Readonly<{ store: string; why: string }>[]
 }>
@@ -583,12 +604,15 @@ export async function sweepCustodyStores(
     stores: readonly string[]
     census: CustodyCensus
     owner: string
+    /** Refs this pass must not retire (a close's refused custody move); each is named in `kept`. */
+    keep?: readonly MintedCustodyRef[]
   }>,
 ): Promise<CustodySweepReport> {
   const retired: string[] = []
   const preserved: string[] = []
   const graced: string[] = []
   const foreign: string[] = []
+  const kept: string[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
   const seen = new Set<string>()
   for (const store of options.stores) {
@@ -604,17 +628,19 @@ export async function sweepCustodyStores(
           liveAt: options.census.liveAt,
           unknown: options.census.unknownBays,
           preserveAll: options.census.preserveAll,
+          keep: new Set((options.keep ?? []).filter((entry) => entry.gitDir === store).map((entry) => entry.ref)),
         }),
       )
       retired.push(...outcome.retired.map((ref) => `${store}: ${ref}`))
       preserved.push(...outcome.preserved.map((ref) => `${store}: ${ref}`))
       graced.push(...outcome.graced.map((ref) => `${store}: ${ref}`))
       foreign.push(...outcome.foreign.map((ref) => `${store}: ${ref}`))
+      kept.push(...outcome.kept.map((ref) => `${store}: ${ref}`))
     } catch (error) {
       skipped.push({ store, why: error instanceof Error ? error.message : String(error) })
     }
   }
-  return { retired, preserved, graced, foreign, skipped }
+  return { retired, preserved, graced, foreign, kept, skipped }
 }
 
 /**
@@ -771,22 +797,22 @@ function moduleStoresBelow(dir: string, depth = 16): string[] {
 }
 
 /**
- * #39966 (@cto b9bc1ccd): the refs of one opening's group that sit in a LENDER a retained copy borrows from. GitSuper
- * keeps each retained store's alternates into its durable lenders, so a lender ref is the only thing keeping the
- * borrowed base objects alive once the environment is gone. Read from the retained copy itself (the removal proof's
- * `retained` modules dir), so "borrows" is what the copy declares, not a prediction. A ref in a store the copy does not
- * borrow from (the root's own HEAD ref, normally) is not a lender ref.
+ * #39966 (@cto b9bc1ccd, 1f329d70): the refs of one opening's group that sit in a LENDER the module stores under
+ * `modules` borrow from through their alternates. Close reads it twice: from the environment's own modules dir BEFORE
+ * removal (what to move while the stores still exist), and from the removal proof's retained copy after it (what the
+ * copy still borrows, so what stays held). A ref in a store nothing under `modules` borrows from (the root's own HEAD
+ * ref, normally) is not a lender ref.
  */
 export function lenderCustodyRefs(
   options: Readonly<{
-    /** The retained copy's modules dir. */
-    retained: string
+    /** A modules dir: the environment's `<admin>/modules`, or the retained copy's. */
+    modules: string
     refs: readonly MintedCustodyRef[]
   }>,
 ): readonly MintedCustodyRef[] {
-  const copy = realOrResolved(options.retained)
+  const copy = realOrResolved(options.modules)
   const lenders = new Set<string>()
-  for (const store of moduleStoresBelow(options.retained)) {
+  for (const store of moduleStoresBelow(options.modules)) {
     for (const owner of physicalOwners(store)) {
       const real = realOrResolved(owner)
       if (!within(copy, real)) lenders.add(real)
@@ -796,75 +822,102 @@ export function lenderCustodyRefs(
 }
 
 /**
- * #39966 (@cto 5330f3e3): custody a retained entry holds lives under its own ref namespace, and the ref name is the
- * only record:
+ * #39966 (@cto 5330f3e3, 1f329d70): custody a retained environment holds lives under its own ref namespace, and the ref
+ * name is the only record:
  *
- *   refs/yrd/retained-custody/<entry>/<owner>/<sha>
+ *   refs/yrd/retained-custody/<admin>/<openedAt>/<owner>/<sha>
  *
- * `<entry>` is the retained entry's directory name (GitSuper's `<admin dir name>-XXXXXX`, unique within a retention
- * root), percent-encoded to one ref segment; `<owner>` is the minting root's namespace as in refs/yrd/env, so a lender
- * shared by two roots never mixes their entries. The registry sweep lists only refs/yrd/env/ and so never sees these;
- * gc and reachability count them like any ref. `yrd env retained --retire-expired --apply` deletes an entry's prefix
- * once GitSuper has removed the entry.
+ * `<admin>` is the environment's worktree admin dir name and `<openedAt>` its opening instant, each percent-encoded to
+ * one ref segment. Both are known before removal, so `env close` moves the lender refs there BEFORE GitSuper removes the
+ * environment: no sweep ever sees a gone environment's lender refs under refs/yrd/env/. A retained entry maps back to
+ * its key through its manifest: `modules` is `<admin dir>/modules`, and `attribution.openedAt` is the instant.
+ * `<owner>` is the minting root's namespace as in refs/yrd/env, so a lender shared by two roots never mixes them. The
+ * registry sweep lists only refs/yrd/env/ and so never sees these; gc and reachability count them like any ref.
  */
 export const RETAINED_CUSTODY_ROOT = "refs/yrd/retained-custody"
 
-export function retainedCustodyKey(entryDir: string): string {
-  return encodeEnvBay(basename(entryDir))
+export function retainedCustodyKey(admin: string, openedAt: string): string {
+  return `${encodeEnvBay(admin)}/${encodeEnvBay(openedAt)}`
 }
 
-export function retainedCustodyRef(entryKey: string, owner: string, sha: string): string {
+export function retainedCustodyRef(key: string, owner: string, sha: string): string {
   if (!CUSTODY_OWNER.test(owner)) throw new Error(`yrd env custody: ${JSON.stringify(owner)} is not an owner namespace`)
-  return `${RETAINED_CUSTODY_ROOT}/${entryKey}/${owner}/${sha}`
+  return `${RETAINED_CUSTODY_ROOT}/${key}/${owner}/${sha}`
 }
 
-const RETAINED_REF = new RegExp(`^${RETAINED_CUSTODY_ROOT}/([^/]+)/([0-9a-f]{12,64})/([0-9a-f]{40,64})$`, "u")
+const RETAINED_REF = new RegExp(`^${RETAINED_CUSTODY_ROOT}/([^/]+)/([^/]+)/([0-9a-f]{12,64})/([0-9a-f]{40,64})$`, "u")
 
-export type RetainedCustodyRef = MintedCustodyRef & Readonly<{ entryKey: string; owner: string }>
+export type RetainedCustodyRef = MintedCustodyRef &
+  Readonly<{ key: string; admin: string; openedAt: string; owner: string }>
+
+export function parseRetainedCustodyRef(gitDir: string, ref: string, sha: string): RetainedCustodyRef | undefined {
+  const match = RETAINED_REF.exec(ref)
+  if (match === null || match[4] !== sha) return undefined
+  const [, admin = "", openedAt = "", owner = ""] = match
+  try {
+    return {
+      gitDir,
+      ref,
+      sha,
+      key: `${admin}/${openedAt}`,
+      admin: decodeURIComponent(admin),
+      openedAt: decodeURIComponent(openedAt),
+      owner,
+    }
+  } catch {
+    // silent-fallback-allow: undefined is "not one of ours"; every caller names an unparsed ref and leaves it alone.
+    return undefined
+  }
+}
 
 /**
- * Move each lender ref into the entry's namespace: per store, ONE `update-ref --stdin` transaction that creates the new
- * ref and deletes the old one exact-value, under that store's lease. Git applies a transaction whole or not at all, so
- * a crash or refusal leaves the old ref or the new one, never neither. Throws naming the store on a refused move.
+ * Move one store's lender refs into the key's namespace: ONE `update-ref --stdin` transaction that creates each new
+ * ref and deletes each old one exact-value, under that store's lease. Git applies a transaction whole or not at all,
+ * so a crash or refusal leaves the old refs or the new ones, never neither. Refs already under the namespace (a close
+ * whose removal failed) are kept as they are. Throws naming the store on a refused move.
  */
 export async function moveToRetainedCustody(
   options: Readonly<{
     gitAt: GitAt
-    entryKey: string
+    key: string
     owner: string
     refs: readonly MintedCustodyRef[]
   }>,
-): Promise<readonly RetainedCustodyRef[]> {
+): Promise<readonly MintedCustodyRef[]> {
   const byStore = new Map<string, MintedCustodyRef[]>()
   for (const entry of options.refs) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
-  const moved: RetainedCustodyRef[] = []
+  const held: MintedCustodyRef[] = []
   for (const [gitDir, refs] of byStore) {
     const created = new Map<string, string>()
     const lines: string[] = []
     for (const entry of refs) {
-      const target = retainedCustodyRef(options.entryKey, options.owner, entry.sha)
+      const target = retainedCustodyRef(options.key, options.owner, entry.sha)
+      if (entry.ref === target) {
+        created.set(target, entry.sha)
+        continue
+      }
       if (!created.has(target)) {
         created.set(target, entry.sha)
         lines.push(`create ${target} ${entry.sha}`)
       }
       lines.push(`delete ${entry.ref} ${entry.sha}`)
     }
-    await envCustodyLease(gitDir).run(async () => {
-      try {
-        await options.gitAt(gitDir)(["--git-dir", gitDir, "update-ref", "--stdin"], `${lines.join("\n")}\n`)
-      } catch (error) {
-        throw new Error(
-          `yrd env custody: moving ${refs.length} ref(s) into ${RETAINED_CUSTODY_ROOT}/${options.entryKey}/ in ${gitDir} ` +
-            `was refused, so every old ref there stays as it was: ${errorText(error)}`,
-          { cause: error },
-        )
-      }
-    })
-    for (const [ref, sha] of created) {
-      moved.push({ gitDir, ref, sha, entryKey: options.entryKey, owner: options.owner })
+    if (lines.length > 0) {
+      await envCustodyLease(gitDir).run(async () => {
+        try {
+          await options.gitAt(gitDir)(["--git-dir", gitDir, "update-ref", "--stdin"], `${lines.join("\n")}\n`)
+        } catch (error) {
+          throw new Error(
+            `yrd env custody: moving ${refs.length} ref(s) into ${RETAINED_CUSTODY_ROOT}/${options.key}/ in ${gitDir} ` +
+              `was refused, so every old ref there stays as it was: ${errorText(error)}`,
+            { cause: error },
+          )
+        }
+      })
     }
+    for (const [ref, sha] of created) held.push({ gitDir, ref, sha })
   }
-  return moved
+  return held
 }
 
 /** Every refs/yrd/retained-custody ref in the given stores; a store whose listing fails is named, never empty. */
@@ -890,12 +943,9 @@ export async function listRetainedCustody(options: Readonly<{ gitAt: GitAt; stor
     for (const line of listed.stdout.split("\n")) {
       const [ref, sha] = line.trim().split(" ")
       if (ref === undefined || sha === undefined || ref === "") continue
-      const match = RETAINED_REF.exec(ref)
-      if (match === null || match[3] !== sha) {
-        unparsed.push(`${store}: ${ref}`)
-        continue
-      }
-      refs.push({ gitDir: store, ref, sha, entryKey: match[1] as string, owner: match[2] as string })
+      const parsed = parseRetainedCustodyRef(store, ref, sha)
+      if (parsed === undefined) unparsed.push(`${store}: ${ref}`)
+      else refs.push(parsed)
     }
   }
   return { refs, unparsed, skipped }
