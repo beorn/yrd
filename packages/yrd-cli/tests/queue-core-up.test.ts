@@ -8725,12 +8725,14 @@ esac
     expect(exit, `${run.stderr()}\n${run.stdout()}`).toBe(0)
     expect(records(run)).toHaveLength(1)
     expect(records(run)[0]).toMatchObject({ exitCode: 0, merged: [], stuck: [] })
-    expect(readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))).toContainEqual(
-      expect.objectContaining({ kind: "warning", subject: "change-ref-moved-during-history-read", branch, ref }),
-    )
-    expect(readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))).toContainEqual(
+    // Since 57d0645e8 (41355) the round leases the change chain from prePick and does not re-read its history
+    // before the push, so the rival is caught by that lease, never by a history-read warning: the round discards
+    // the change at the rival's tip and up stays alive.
+    const log = readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))
+    expect(log).toContainEqual(
       expect.objectContaining({ kind: "discarded", branch, reason: expect.stringContaining(`at ${resumedTip} while`) }),
     )
+    expect(log.filter((row) => row.kind === "discarded" && row.branch === branch)).toHaveLength(1)
   }, 60_000)
 
   // 25669 row 2: an event round held open is named on each beat with the phase
