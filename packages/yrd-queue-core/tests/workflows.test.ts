@@ -8,6 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { afterAll, describe, expect, it } from "vitest"
 import { tryAcquireFlock } from "@bearly/flock"
 import { parseConfig, type Workflow } from "../src/config.ts"
+import { assertPlainEventQueueConfig } from "../src/event-config.ts"
 import {
   clearWorkflowHold,
   createWorkflows,
@@ -80,7 +81,17 @@ describe("workflows: in .yrd.yml", () => {
     expect(config.workflows).toEqual([
       { name: "release", on: ["merged"], run: "bash deploy/release.sh", timeoutMs: 1_800_000 },
     ])
-    expect(parseConfig("{}\n", SOURCE).workflows).toEqual([])
+    // Absent when the declaration names none, as every other optional key is.
+    expect(parseConfig("{}\n", SOURCE).workflows).toBeUndefined()
+  })
+
+  it("is refused by name on an event queue, whose runner has no executor for it", () => {
+    const config = parseConfig(
+      "workflows:\n  - release:\n      on: [merged]\n      run: bash deploy/release.sh\n      timeout: 30m\n",
+      SOURCE,
+    )
+    expect(() => assertPlainEventQueueConfig(config, "run")).toThrow("queue key workflows:")
+    expect(() => assertPlainEventQueueConfig(parseConfig("{}\n", SOURCE), "run")).not.toThrow()
   })
 
   it.each([
