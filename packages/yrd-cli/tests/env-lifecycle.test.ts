@@ -5459,8 +5459,9 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
       .trim()
       .split("\n")
       .filter((line) => line !== "")
-  const ownerOf = async (w: World): Promise<string> =>
-    custodyOwner((await w.git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+  const commonOf = async (w: World): Promise<string> =>
+    (await w.git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+  const ownerOf = async (w: World): Promise<string> => custodyOwner(await commonOf(w))
   const gitAt: GitAt = (cwd) => (args) => gitIn(cwd)(args)
 
   /**
@@ -5574,7 +5575,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     // The sweep any later open or close runs: the environment is unregistered and its opening is past the grace window.
     const census = await readCustodyCensus({ gitAt, root: w.work })
     const { stores } = await custodyStoreUniverse({ gitAt, root: w.work })
-    await sweepCustodyStores({ gitAt, stores, census, owner: await ownerOf(w) })
+    await sweepCustodyStores({ gitAt, rootStore: await commonOf(w), stores, census, owner: await ownerOf(w) })
     expect(await refsUnder(w, lender, "refs/yrd/"), run.stderr()).toEqual([held])
   }, 60_000)
 
@@ -5609,7 +5610,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     // The environment is still registered, so a later registry sweep (its opening is past the grace window) keeps it.
     const census = await readCustodyCensus({ gitAt, root: w.work })
     const { stores } = await custodyStoreUniverse({ gitAt, root: w.work })
-    await sweepCustodyStores({ gitAt, stores, census, owner: await ownerOf(w) })
+    await sweepCustodyStores({ gitAt, rootStore: await commonOf(w), stores, census, owner: await ownerOf(w) })
     expect(await refsUnder(w, lender, "refs/yrd/env/")).toEqual([`${oldRef} ${sha}`])
     // With the store free, the next close moves the refs under the key and removes the environment.
     const again = capture(w.work)
@@ -5617,6 +5618,42 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     expect(existsSync(path)).toBe(false)
     expect(await refsUnder(w, lender, "refs/yrd/")).toEqual([held])
   }, 90_000)
+
+  // #42467: git's `worktree remove --force` lost its delete after the retained copy verified (a concurrent sweep put a
+  // lock dir back into a module store), leaving the admin dir without HEAD and a module store with only its lock dir.
+  // Every later close died on its first git call. The state is rebuilt here from a real close's own verified copy.
+  it("a close restores a half-removed registration from its verified retained copy and removes it", async () => {
+    const { w, path, retain } = await openBorrowing("half-removed", true)
+    const admin = (await w.git(["-C", path, "rev-parse", "--absolute-git-dir"])).trim()
+    const before = join(dirname(w.work), "half-removed-before")
+    cpSync(admin, join(before, "admin"), { recursive: true })
+    cpSync(path, join(before, "checkout"), { recursive: true })
+    const first = capture(w.work)
+    expect(await closeEnvironment(path, { json: true, retain }, first.io), first.stderr()).toBe(0)
+    // What git left at 41996: the checkout restored, the admin dir without HEAD or commondir, one store reduced to
+    // the lock dir the sweep recreated.
+    cpSync(join(before, "admin"), admin, { recursive: true })
+    cpSync(join(before, "checkout"), path, { recursive: true })
+    rmSync(join(admin, "HEAD"))
+    rmSync(join(admin, "commondir"))
+    const store = join(admin, "modules", "vendor", "dependency")
+    rmSync(store, { recursive: true })
+    mkdirSync(join(store, "yrd-worktree-mutations"), { recursive: true })
+    writeFileSync(join(store, "yrd-worktree-mutations", "writer.lock"), "")
+    expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${path}\n`)
+    // A deleted store holding anything but its lock dir is refused, and nothing is restored.
+    writeFileSync(join(store, "stray"), "")
+    const refused = capture(w.work)
+    await expect(closeEnvironment(path, { json: true, retain }, refused.io)).rejects.toThrow(/still holds stray/u)
+    expect(existsSync(join(admin, "HEAD"))).toBe(false)
+    rmSync(join(store, "stray"))
+    const again = capture(w.work)
+    expect(await closeEnvironment(path, { json: true, retain }, again.io), again.stderr()).toBe(0)
+    expect(again.stderr()).toMatch(/was half-removed by an earlier close .*module stores vendor\/dependency/u)
+    expect(existsSync(path)).toBe(false)
+    expect(existsSync(admin)).toBe(false)
+    expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(`worktree ${path}\n`)
+  }, 120_000)
 
   // #39966 (@cto ec29710a follow-up): a close whose move succeeds in one lender store and is refused in another. The
   // moved store's refs stay under the retained key, the refused store's old refs stay put, the environment stays, and
@@ -5669,7 +5706,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     // (5) a registry sweep (the opening is past the grace window) keeps B's old refs and A's retained refs.
     const census = await readCustodyCensus({ gitAt, root: w.work })
     const { stores } = await custodyStoreUniverse({ gitAt, root: w.work })
-    await sweepCustodyStores({ gitAt, stores, census, owner: await ownerOf(w) })
+    await sweepCustodyStores({ gitAt, rootStore: await commonOf(w), stores, census, owner: await ownerOf(w) })
     expect(await refsUnder(w, lenderA, "refs/yrd/")).toEqual([heldA])
     expect(await refsUnder(w, lenderB, "refs/yrd/")).toEqual([`${oldB} ${shaB}`])
     // With the lock released, the next close finishes.

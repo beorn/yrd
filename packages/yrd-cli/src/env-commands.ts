@@ -78,6 +78,7 @@ import {
   type PrivateStoreRefusal,
 } from "git-super/worktree"
 import { unaddressedRepository as findRepository } from "./declaration.ts"
+import { halfRemovedAdmin, restoreHalfRemoved } from "./env-half-removed.ts"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
 import { issueComparer, namesIssueInText, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
@@ -737,12 +738,13 @@ async function sweepCustodyRegistry(
     if (census.preserveAll) {
       io?.stderr(`${where}: custody sweep preserved every group: ${census.unreadable.join("; ")}\n`)
     }
-    const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+    const rootStore = (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+    const owner = custodyOwner(rootStore)
     const universe = await custodyStoreUniverse({ gitAt, root })
     for (const skipped of universe.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.path}: ${skipped.why}\n`)
     }
-    const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
+    const report = await sweepCustodyStores({ gitAt, rootStore, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
     for (const ref of report.graced) {
       io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
@@ -1409,15 +1411,18 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     options.bay ??
     (options.issue === undefined
       ? undefined
-      : await implicitIssueName({
-          root,
-          git,
-          issue: options.issue,
-          base,
-          originUnreachable: resolvedBase.originUnreachable,
-          ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
-          sameIssue,
-        }, skippedIssueKeys)) ??
+      : await implicitIssueName(
+          {
+            root,
+            git,
+            issue: options.issue,
+            base,
+            originUnreachable: resolvedBase.originUnreachable,
+            ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
+            sameIssue,
+          },
+          skippedIssueKeys,
+        )) ??
     (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))
   ).trim()
   if (name === "") throw new Error("yrd: --bay needs a name")
@@ -3177,6 +3182,25 @@ export async function closeEnvironment(
     )
   }
   const { path, registered } = await resolveEnvironmentOperand(operand, io, git, root, roots, "close")
+  // #42467: a close that lost git's delete leaves an admin dir without HEAD; restore it from that close's verified
+  // retained copy and close it normally, so every check below runs again. A dry run says so and changes nothing.
+  const halfRemoved = halfRemovedAdmin(path)
+  if (halfRemoved !== undefined) {
+    if (options.dryRun === true) {
+      throw new Error(
+        `environment ${path} is half-removed (its admin dir ${halfRemoved} has no HEAD); a dry run restores nothing. Run yrd env close ${shellQuote(path)} without --dry-run to restore it from its verified retained copy and close it`,
+      )
+    }
+    const restored = await restoreHalfRemoved({
+      path,
+      admin: halfRemoved,
+      common: (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      retentionRoot: options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain),
+    })
+    io.stderr(
+      `yrd: ${path} was half-removed by an earlier close (admin dir ${halfRemoved} had no HEAD); restored HEAD ${restored.head}${restored.stores.length === 0 ? "" : ` and module stores ${restored.stores.join(", ")}`} from verified retained copy ${restored.copy}; closing it normally\n`,
+    )
+  }
   const treeGit = git.at(path)
   if (registered.locked !== undefined) {
     const lockPath = join((await treeGit(["rev-parse", "--absolute-git-dir"])).trim(), "locked")
