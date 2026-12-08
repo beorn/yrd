@@ -123,6 +123,24 @@ describe("proveCommitEquivalence", () => {
     expect(JSON.stringify(refused)).not.toContain("main-moved-on.txt")
   })
 
+  // The ANDON shape (@chief d2a617d6, task/dev10-gitomic-readme@291d279b): one gitlink moved to a component commit
+  // the queue root cannot read, while the target moved on. Reading target..head made this look like an 18-path rider
+  // and refused it; the change's own diff is the one pin move, so the component carrier stands.
+  it("carries an unreadable component pin when the change's own diff is that one move", async () => {
+    const { git, root, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    await git(["switch", "--quiet", "-c", "task"])
+    await movePin(git, "vendor/fake", COMPONENT)
+    const head = await commitStaged(git, "move the pin")
+    await git(["switch", "--quiet", "main"])
+    await commit(git, root, "main moved on")
+    const target = (await git(["rev-parse", "HEAD"])).trim()
+    expect(target).not.toBe(base)
+    expect(await proveCommitEquivalence(git, head, target, head)(COMPONENT)).toEqual({
+      kind: "equivalent",
+      head: COMPONENT,
+    })
+  })
+
   it("keeps the root-commit form: a real commit with a different tree is still refused", async () => {
     const { git, root, base } = await carrierRepo([])
     const head = await commit(git, root, "later")
