@@ -323,10 +323,11 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
  * gone is an `already-removed` row and never a close attempt (23162: freshness at
  * destruction). The registry row is re-read, and a gone registration, a hold or a
  * moved HEAD retires the request as `stale`; stale and gone rows do not count as
- * an attempt. Only an incomplete census is
- * retryable — at most MAX_COVERAGE_ATTEMPTS rounds — after which the file is
- * DELETED with the whole request and the last refusal in its final journal row
- * (no archive directory). Every other refusal retires at once with its reason.
+ * an attempt. A refusal that leaves the environment in place — an incomplete census, a private store, a dirty
+ * tree, component custody, a borrowed checkout, a native exit or malformed output — is retryable at most
+ * MAX_COVERAGE_ATTEMPTS rounds: the request STANDS, bounded and named, and is retried the next round, then the
+ * file is DELETED with the whole request and the last refusal in its final journal row (no archive directory).
+ * A refusal whose environment is already gone retires at once with its reason.
  */
 async function consumeCloseRequests(
   input: Readonly<{
@@ -710,6 +711,42 @@ async function consumeCloseRequests(
       started_at: new Date(closeStartedAt).toISOString(),
       elapsed_ms: 0,
     }
+    // #41802 / 41966: a refusal that leaves the environment in place keeps its request STANDING, bounded and
+    // named, exactly like the coverage and private-store paths above — instead of retiring it, which made the
+    // standing count fall without a single environment removed. A genuinely gone environment still retires, and
+    // every ordinary refusal retires at the same MAX_COVERAGE_ATTEMPTS bound, naming the last cause.
+    const keepRefusedClose = (why: string): void => {
+      if (!existsSync(request.path)) {
+        journal(file, request, request.path, "retired", `${why}; environment is gone`, fingerprint, timing)
+        dropCloseRequest(staged)
+        return
+      }
+      const attempts = (request.coverageAttempts ?? 0) + 1
+      const refused = { ...request, coverageAttempts: attempts }
+      if (attempts >= MAX_COVERAGE_ATTEMPTS) {
+        journal(
+          file,
+          refused,
+          request.path,
+          "retired",
+          `${why}; close refused in ${attempts} rounds (bound ${MAX_COVERAGE_ATTEMPTS}); pending request retired`,
+          fingerprint,
+          timing,
+        )
+        dropCloseRequest(staged)
+      } else {
+        journal(
+          file,
+          refused,
+          request.path,
+          "kept",
+          `${why}; close refused ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; the request stands and is retried next round`,
+          fingerprint,
+          timing,
+        )
+        restoreCloseRequest(staged, file, attempts)
+      }
+    }
     try {
       exit = await closeEnvironment(
         request.path,
@@ -834,30 +871,19 @@ async function consumeCloseRequests(
         }
         continue
       }
-      journal(file, request, request.path, "retired", String(cause), fingerprint, timing)
-      dropCloseRequest(staged)
+      keepRefusedClose(reasonText(cause))
       continue
     }
     const failed = failedRetirements(output, request.path)
     if (exit !== 0 && failed === undefined) {
-      journal(
-        file,
-        request,
-        request.path,
-        "retired",
-        `native close exited ${exit}: ${output.trim()}`,
-        fingerprint,
-        timing,
-      )
-      dropCloseRequest(staged)
+      keepRefusedClose(`native close exited ${exit}: ${output.trim()}`)
       continue
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(output)
     } catch {
-      journal(file, request, request.path, "retired", `malformed close result ${output.trim()}`, fingerprint, timing)
-      dropCloseRequest(staged)
+      keepRefusedClose(`malformed close result ${output.trim()}`)
       continue
     }
     if (typeof parsed === "object" && parsed !== null && "closed" in parsed && parsed.closed === request.path) {
@@ -917,8 +943,7 @@ async function consumeCloseRequests(
     } else {
       input.custodyRefusals.delete(request.path)
     }
-    journal(file, request, request.path, "retired", retiredWhy, fingerprint, timing)
-    dropCloseRequest(staged)
+    keepRefusedClose(retiredWhy)
   }
   return { attempted, closed, handled, proofs }
 }

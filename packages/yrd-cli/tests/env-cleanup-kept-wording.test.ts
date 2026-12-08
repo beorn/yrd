@@ -558,10 +558,11 @@ it("persists a refused registry even when the retained cursor points past a shru
   }
 })
 
-// #31360: consuming an intent is not a completed close. Exercise the existing request consumer,
-// with the direct verb results observed in production and its other unsuccessful terminal shapes.
+// #31360 / #41802: consuming an intent is not a completed close, and a refusal that leaves the environment in
+// place no longer discards the request — it keeps it STANDING, bounded and named, mirroring the coverage and
+// private-store paths. Exercise the consumer with the direct verb results observed in production.
 it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)(
-  "reports a terminal %s close request as not performed while the environment stays registered",
+  "keeps a refused %s close request standing, bounded and named, while the environment stays registered",
   async (kind) => {
     const w = await world(new Date().toISOString())
     const uid = process.getuid?.()
@@ -598,15 +599,16 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     })
 
     const rows = await runRound(w, createEnvironmentCleanup(), "terminal-" + kind, [])
-    const retired = rows.find((row) => row.result === "retired" && row.path === w.env)
-    expect(retired, JSON.stringify(rows)).toBeDefined()
-    const why = String(retired?.why)
-    expect(why).toMatch(/^close not performed:/)
+    const kept = rows.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(rows)).toBeDefined()
+    const why = String(kept?.why)
     expect(rows.filter((row) => row.result === "closed")).toEqual([])
-    expect(existsSync(file), "terminal intent is consumed once, never retried").toBe(false)
+    expect(rows.filter((row) => row.result === "retired")).toEqual([])
+    expect(existsSync(file), "the refused request stands and is retried next round").toBe(true)
     expect(existsSync(w.env), "no removal was certified").toBe(true)
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain("worktree " + w.env)
-    expect((retired?.request as { coverageAttempts?: number }).coverageAttempts).toBeUndefined()
+    expect((kept?.request as { coverageAttempts?: number }).coverageAttempts).toBe(1)
+    expect(why).toContain("close refused 1 of 3; the request stands and is retried next round")
     if (kind === "unknown" || kind === "blocked") {
       expect(why).toContain(custody.detail)
       expect(why).toContain(custody.source)
