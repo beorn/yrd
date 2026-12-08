@@ -22,6 +22,7 @@ import { tryAcquireFlock } from "@bearly/flock"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   chargedBranches,
+  heldBranches,
   createPostMerge,
   heldIssueEvents,
   issueIdOfReference,
@@ -2830,6 +2831,14 @@ it("retries a merge close that failed outright, when the next runner starts", as
 }, 60000)
 
 /**
+ * km's refusal while hab holds km-daemon desired-stopped, verbatim from Yrd's production record
+ * post-merge/2026-12-08T05-41-06.827Z-1c0d446f (the provider's stderr after "exit 1: "), so the held-close test is
+ * pinned to the text km really prints (@dev/4 45228ffc).
+ */
+const KM_WRITER_STOPPED =
+  'error: /hh/pm: state-writer-stopped: /hh/pm/.km/km.sock; desired stopped by "@dev/luna3", reason="<not stated>", verb="hab down", at=2026-12-08T05:41:… routed request: docs/runbooks/state-authority.md § Restart km-daemon.; state-writer-not-ready: /hh/pm/.km/km.sock; waited 782ms; nothing was written'
+
+/**
  * One merged closing trailer whose close the fixture provider answers by `close` (argv: key, reason, id, calls file,
  * mode file). The mode file says how each start's close ends: `fail` exits 1 with a provider error, `hang` waits for
  * the queue's stop to abort it, and no file closes. Each start runs one service until its close ended, then stops it.
@@ -2849,7 +2858,7 @@ const closeAcrossStarts = async (issue: string) => {
         'case "$(cat "$5" 2>/dev/null)" in',
         '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
         // km's own refusal while hab holds km-daemon desired-stopped (tools/km-cli-host.ts, #37333 waste @chief 5d2aebbb).
-        '  stopped) echo "state-writer""-stopped: /hh/pm/.km/km.sock; desired stopped by @dev/luna3, reason=km recovery, verb=down, at=2026-12-08T05:41:00Z; observed=absent; nothing was written" >&2; exit 1 ;;',
+        `  stopped) printf '%s\\n' '${KM_WRITER_STOPPED}' >&2; exit 1 ;;`,
         "  hang) sleep 30; exit 1 ;;",
         "esac",
         'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
@@ -4086,6 +4095,32 @@ it("charges a failed attempt to the branch its failure names, and to every branc
   // A failed attempt whose rows name no branch of its own still charges every branch it carried.
   expect(chargedBranches(merged, [{ branch: "task/elsewhere", status: "failed" }], false)).toEqual(merged)
   expect(chargedBranches(merged, [], false)).toEqual(merged)
+})
+
+/** @failure settle() took "held" from the round's FIRST failing diagnostic but charged every failed branch, so in a mixed
+ *   round a real failure was excused when a state-writer-stopped row came first, or a held close was charged
+ *   (@dev/4 45228ffc). @level l1 @consumer Yrd post-merge attempt charge @testonly none */
+it("holds only the branches whose own failing closes km refused as state-writer-stopped", () => {
+  const stopped = `yrd-issues-provider-failed: close km bd close <key>: provider ended with exit 1: ${KM_WRITER_STOPPED}`
+  const real =
+    "yrd-issues-provider-failed: close km bd close <key>: provider ended with exit 1: km daemon is not running"
+  const failed = ["task/held", "task/real", "task/both"]
+  const actions = [
+    { branch: "task/held", status: "failed", diagnostic: stopped },
+    { branch: "task/real", status: "failed", diagnostic: real },
+    { branch: "task/both", status: "failed", diagnostic: stopped },
+    { branch: "task/both", status: "failed", diagnostic: real },
+  ]
+  expect(heldBranches(failed, actions, false)).toEqual(["task/held"])
+  // Order never decides it: the real failure first holds the same branch only.
+  expect(heldBranches(failed, [...actions].reverse(), false)).toEqual(["task/held"])
+  // A whole-attempt failure names no branch, so it holds none.
+  expect(heldBranches(failed, actions, true)).toEqual([])
+  // The refusal quoted inside the provider command, not its reason, holds nothing.
+  const quoted = `yrd-issues-provider-failed: close sh -c "echo state-writer-stopped: x": provider ended with exit 1: oops`
+  expect(heldBranches(["task/held"], [{ branch: "task/held", status: "failed", diagnostic: quoted }], false)).toEqual(
+    [],
+  )
 })
 
 /** @failure A retired path is resolved as a whole and fails the round; or an id-form raw is re-resolved into something

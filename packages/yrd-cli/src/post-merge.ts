@@ -86,7 +86,12 @@ const isAbandonedRecord = (value: unknown): value is AbandonedRecord =>
 const isEventRow = (action: object): boolean => (action as { verb?: unknown }).verb === "event"
 
 /** What one attempt left owed: the branches its failure is charged to, and why. Empty when it settled. */
-type AttemptOutcome = Readonly<{ failed: readonly string[]; reason: string; evidence: string }>
+type AttemptOutcome = Readonly<{
+  failed: readonly string[]
+  held?: readonly string[]
+  reason: string
+  evidence: string
+}>
 
 /**
  * A provider refuses a replayed operation id whose recorded request differs from this attempt's: the identity moved
@@ -119,7 +124,7 @@ const TRANSIENT_PROVIDER_FAULT =
  * queue restarts against a stopped writer never gives the close up and re-pages "gave up closing" (@chief 5d2aebbb:
  * 12 balls for 3 issues). It stays carried, line health names it once by its own code, and it closes when km answers.
  */
-const STATE_WRITER_STOPPED = /provider ended with exit \d+: state-writer-stopped: /u
+const STATE_WRITER_STOPPED = /provider ended with exit \d+: (?:error: [^:\n]*: )?state-writer-stopped: /u
 
 /** The gates after the first answer: a replaced daemon answers again in seconds, and a real fault still fails. */
 const PROVIDER_READ_GATE_MS = [400, 1_200] as const
@@ -195,6 +200,26 @@ export function chargedBranches(
       .filter((branch): branch is string => typeof branch === "string" && merged.includes(branch)),
   )
   return named.size === 0 ? merged : merged.filter((branch) => named.has(branch))
+}
+
+/**
+ * The charged branches whose close km refused only as state-writer-stopped (@chief 5d2aebbb): each decided from that
+ * branch's own failing actions, never the round's first diagnostic, so a mixed round neither excuses a real failure
+ * nor charges a held close (@dev/4 45228ffc). A whole-attempt failure names no branch and holds none.
+ */
+export function heldBranches(
+  failed: readonly string[],
+  actions: ReadonlyArray<Readonly<{ status?: unknown; branch?: unknown; diagnostic?: unknown }>>,
+  whole: boolean,
+): readonly string[] {
+  if (whole) return []
+  return failed.filter((branch) => {
+    const own = actions.filter((action) => action.branch === branch && failingStatus(action.status))
+    return (
+      own.length > 0 &&
+      own.every((action) => typeof action.diagnostic === "string" && STATE_WRITER_STOPPED.test(action.diagnostic))
+    )
+  })
 }
 
 type Context = Readonly<{
@@ -2473,7 +2498,8 @@ export function createPostMerge<C extends Context>(
       ...(typeof settled.reason === "string" ? [settled.reason] : []),
       ...(diagnostic !== undefined && "diagnostic" in diagnostic ? [String(diagnostic.diagnostic)] : []),
     ].join(", ")
-    return { failed: chargedBranches(context.merged, roundActions, failedWhole), reason, evidence: path }
+    const failed = chargedBranches(context.merged, roundActions, failedWhole)
+    return { failed, held: heldBranches(failed, roundActions, failedWhole), reason, evidence: path }
   }
   /** Fold the carried branches into `pending`, whose newer context wins every field but `merged`. */
   const foldCarried = (): void => {
@@ -2497,9 +2523,9 @@ export function createPostMerge<C extends Context>(
     const again: string[] = []
     const given: AbandonedPostMerge[] = []
     // A close km refused as state-writer-stopped is held: carried, named in health, and charged no attempt.
-    const held = STATE_WRITER_STOPPED.test(outcome.reason)
+    const held = new Set(outcome.held ?? [])
     for (const branch of outcome.failed) {
-      const count = (failures.get(branch) ?? 0) + (held ? 0 : 1)
+      const count = (failures.get(branch) ?? 0) + (held.has(branch) ? 0 : 1)
       if (count < POST_MERGE_ATTEMPTS) {
         failures.set(branch, count)
         again.push(branch)
