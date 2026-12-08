@@ -520,6 +520,41 @@ describe("queue worktree removal shares git-super's worktree lock", () => {
     expect(existsSync(worktree.path)).toBe(false)
     expect(await registered(git)).not.toContain(worktree.path)
   })
+
+  // @failure #42261: a check worktree whose submodules keep their module stores under the tree's OWN git dir
+  // (`<common>/worktrees/<name>/modules/...`) was never removed: git-super's removal reads each store to prove
+  // its custody, the seam refused every path beneath the common dir, and each run left a 0.3-3.4 GB tree behind.
+  it("removes a composed tree whose submodule stores live under its own git dir (#42261)", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-worktree-module-stores-")))
+    roots.push(root)
+    const { product } = await superproject(root)
+    // A checked-out main clone whose components are initialized, like /hh/dev: git-super borrows every
+    // module store from the main checkout, so a `--no-checkout` queue clone would hold none to lend.
+    const clone = join(root, "main-clone")
+    await gitIn(root)(["clone", "--quiet", product, clone])
+    await gitIn(clone)(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"])
+    const commit = (await gitIn(clone)(["rev-parse", "HEAD"])).trim()
+    // Every yrd environment is a linked worktree, so the common dir - and every tree's own git dir beneath
+    // it - sits outside the reference checkout's root; a main-checkout reference would contain it and hide this.
+    const repo = join(root, "reference")
+    await gitIn(clone)(["worktree", "add", "--detach", "--quiet", repo, commit])
+    const git = composingGit(repo)
+    await git(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"])
+    const worktree = await freshWorktree(git, repo, commit, join(root, "candidate"), {
+      env: superEnv,
+      populateReference: true,
+    })
+    const treeGitDir = (await gitIn(worktree.path)(["rev-parse", "--absolute-git-dir"])).trim()
+    const store = (await gitIn(join(worktree.path, "vendor/dep"))(["rev-parse", "--absolute-git-dir"])).trim()
+    // The premise: the component's store sits under the tree's own git dir, which is beneath the common dir.
+    expect(store.startsWith(join(treeGitDir, "modules") + "/")).toBe(true)
+
+    await worktree.remove()
+
+    expect(existsSync(worktree.path)).toBe(false)
+    expect(existsSync(store)).toBe(false)
+    expect(await registered(git)).not.toContain(worktree.path)
+  }, 120_000)
 })
 
 describe("freshWorktree", () => {
