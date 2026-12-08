@@ -60,7 +60,16 @@ export function issueComparer(input: IssueComparerInput): SameIssue & { forBranc
     }
     const why = [left, right].flatMap((resolution) => ("why" in resolution ? [resolution.why] : []))
     const absent = [a, b].filter((raw, index) => "absent" in (index === 0 ? left : right)).map((raw) => raw.trim())
-    return { same: false, resolved: false, why: why.join("; "), ...(absent.length === 0 ? {} : { absent }) }
+    const names = [left, right].flatMap((resolution) =>
+      "why" in resolution && resolution.relatedKeys !== undefined ? [...resolution.relatedKeys] : [],
+    )
+    return {
+      same: false,
+      resolved: false,
+      why: why.join("; "),
+      ...(absent.length === 0 ? {} : { absent }),
+      ...(names.length === 0 ? {} : { names }),
+    }
   }
   const sameIssue: SameIssue = (a, b) => compare(a, b, false)
   return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true) })
@@ -69,6 +78,24 @@ export function issueComparer(input: IssueComparerInput): SameIssue & { forBranc
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
 export function sigilSpelling(raw: string): string {
   return raw.length > 1 && raw.startsWith("#") ? raw.slice(1) : raw
+}
+
+/**
+ * #42029 (@cto 029f8059): whether a recorded key NAMES the requested issue in its own text — the same issue number
+ * written with or without one leading `#`, read from the key's last `/` segment, or the same bead path or slug.
+ * Text never resolves a reference: this only keeps a record that names this issue refusing by name when the store
+ * cannot answer for it, instead of being skipped, so a stalled provider cannot switch the duplicate guard off
+ * fleet-wide. A prose key with no leading number ("approve-run G4 8f2c…") names no issue and stays skippable.
+ */
+export function namesIssueInText(raw: string, requested: string): boolean {
+  const recorded = sigilSpelling(raw.trim())
+  const wanted = sigilSpelling(requested.trim())
+  if (recorded === wanted) return true
+  const recordedLeaf = recorded.split("/").pop() ?? ""
+  const wantedLeaf = wanted.split("/").pop() ?? ""
+  if (recordedLeaf === wantedLeaf) return true
+  const recordedNumber = /^\d+/u.exec(recordedLeaf)?.[0]
+  return recordedNumber !== undefined && recordedNumber === /^\d+/u.exec(wantedLeaf)?.[0]
 }
 
 /** Appended to a mismatch receipt: what the comparer said beyond the two spellings it names. */
@@ -139,10 +166,13 @@ async function resolveRaw(
       const hint = found === undefined ? "" : "key" in found ? `; the current issue is ${found.key}` : `; ${found.why}`
       // The raw itself names no issue: it is not a stale path whose leaf still resolves.
       const absent = found === undefined || "absent" in found
+      // Whatever the leaf's own answer named stays named here: an answer of several concrete keys is the
+      // difference between "this record may be the requested issue" and silence (#42029).
+      const relatedKeys = found === undefined ? undefined : "key" in found ? [found.key] : found.relatedKeys
       return {
         why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
         ...(absent ? { absent: true as const } : {}),
-        ...(found !== undefined && "key" in found ? { relatedKeys: [found.key] } : {}),
+        ...(relatedKeys === undefined ? {} : { relatedKeys }),
       }
     }
     return { why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}` }
