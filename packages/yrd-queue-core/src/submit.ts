@@ -505,7 +505,15 @@ export async function collectMovedGitlinks(
       const path = prefix === "" ? row.path : `${prefix}/${row.path}`
       const checkout = join(root, row.path)
       const child = runnerFor(git).at(checkout)
-      if (localOnly) await requireLocalHead(child, checkout, path, row.sha, "HEAD")
+      // Local mode resolves the pin as an OBJECT: a checkout whose HEAD is parked elsewhere
+      // still holds it, and the root gitlink, not this checkout's HEAD, names the pin.
+      if (localOnly && !(await holdsCommit(child, row.sha))) {
+        const parked = await child(["rev-parse", "--verify", "HEAD^{commit}"]).then(
+          (value) => `HEAD now names ${value.trim()}`,
+          () => "its HEAD is unreadable",
+        )
+        throw new Error(`${path}: head ${row.sha} not found at ${checkout}; ${parked}`)
+      }
       // A local import's source is this checkout; reading its remote config
       // would disclose credentials the queue neither needs nor owns.
       // Publication records instead name the DECLARED submodule URL.
@@ -1340,8 +1348,9 @@ export async function importSubmitIntent(
   if (base === undefined) {
     throw new Error(`${intent.branch}: head ${intent.head} has no common base with ${targetHead}`)
   }
-  // Existing pin discovery also validates nested author stores. Its local mode refuses
-  // drift or absence instead of asking a remote for an object the author did not hand over.
+  // Existing pin discovery also validates nested author stores. Its local mode resolves each
+  // pin as an object and never asks a checkout to move; absence still refuses loudly, so
+  // no local submit borrows a commit the author did not hand over.
   const pins = await collectMovedGitlinks(author, intent.authorPath, bases, intent.head, "", true)
   await refuseMovedPrivateGitlinks(git, repo, intent.branch, base, intent.head)
   await populateReferenceStores({
@@ -1358,7 +1367,11 @@ export async function importSubmitIntent(
   await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
   const observed: Pick<PublishedGitlink, "path" | "sha" | "author" | "authorUnavailable">[] = []
   for (const pin of pins) {
-    await requireLocalHead(pin.child, pin.checkout, pin.path, pin.sha, "HEAD")
+    if (!(await holdsCommit(pin.child, pin.sha))) {
+      throw new Error(
+        `${pin.path}: head ${pin.sha} not found at ${pin.checkout} after import; the author checkout no longer holds it`,
+      )
+    }
     const remoteGit = runnerFor(git).at(join(repo, pin.path))
     observed.push({ path: pin.path, sha: pin.sha, ...(await componentAuthor(pin, remoteGit, "origin")) })
   }
