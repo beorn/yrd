@@ -372,6 +372,45 @@ it("re-censuses before a removal and records each close decision's snapshot age"
   ).toBeGreaterThanOrEqual(0)
 })
 
+it("journals the closer's own per-stage timings with the close decision, and never fails a close over them", async () => {
+  const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
+  const w = await world(stale)
+  const close = vi.mocked(closeEnvironment)
+  const receipt = {
+    resolve: 12,
+    "private-check": 3,
+    admit: 4801,
+    inspect: 190_000,
+    removal: 476_000,
+    retirement: 2_100,
+    elapsed: 672_916,
+  }
+  close.mockImplementationOnce(async (path: string, _options: unknown, callIo: { stdout: (text: string) => void }) => {
+    callIo.stdout(JSON.stringify({ closed: path, stages: receipt }))
+    return 0
+  })
+  const rows = await runRound(w, createEnvironmentCleanup(), "stage-receipt", [])
+  const closed = rows.filter((row) => row.result === "closed")
+  expect(
+    closed.map((row) => row.path),
+    JSON.stringify(rows),
+  ).toEqual([w.env])
+  // 41966: the drain names its dominant stage from THIS row, never from a guess about the total.
+  expect(closed[0]?.stages, "the closer's stage receipt rides the same journal row as the decision").toEqual(receipt)
+
+  // Instrumentation never decides a close: a receipt this reader cannot read leaves the outcome untouched.
+  // The mocked close leaves its environment standing, so the next round charges the same eligible row.
+  close.mockImplementationOnce(async (path: string, _options: unknown, callIo: { stdout: (text: string) => void }) => {
+    callIo.stdout(JSON.stringify({ closed: path, stages: "slow" }))
+    return 0
+  })
+  const odd = await runRound(w, createEnvironmentCleanup(), "stage-receipt-odd", [])
+  const oddClosed = odd.filter((row) => row.result === "closed")
+  expect(oddClosed.length, JSON.stringify(odd)).toBeGreaterThan(0)
+  expect(oddClosed[0]?.stages, "an unreadable receipt is absent, never a thrown close").toBeUndefined()
+  expect(typeof oddClosed[0]?.elapsed_ms, "the total the round measured itself still lands").toBe("number")
+})
+
 it("reports a close request that already stands as a no-op naming it, never file-failed", async () => {
   const at = new Date().toISOString()
   const w = await world(at)
