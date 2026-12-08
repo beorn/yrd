@@ -1424,8 +1424,10 @@ export type EnvRetainedOptions = Readonly<{
   chunkSize?: number
 }>
 
-// The approved batch scan measured 469-665 s; this caller alone needs room beyond gitIn's normal 300 s ceiling.
-const RETAINED_BATCH_TIMEOUT_MS = 1_200_000
+// One budget for the whole retained batch (#41781, @cto 27f7d9a5): the custody adapters' deadline, and GitSuper's proof
+// and batch deadlines below, less the rank headroom. On 12-07 the estate scan alone read 264,981 alternates files in
+// 960 s, GitSuper's own default, so every entry was kept unknown; 3,600 s leaves the proofs the rest.
+const RETAINED_BATCH_TIMEOUT_MS = 3_600_000
 /**
  * 34127 (@cto 2026-11-24): entries per chunk, small enough that one chunk's proofs fit a share of the batch budget.
  * The cursor advances inside the artifact directory, so each pass starts after the entry the last one stopped at.
@@ -1433,11 +1435,17 @@ const RETAINED_BATCH_TIMEOUT_MS = 1_200_000
 const RETAINED_CHUNK_SIZE = 50
 
 /** Keep retention on GitSuper's parser and renderer with this command's supervised Git owner. */
-function retainedRunner(root: string, owner: Process, env: NodeJS.ProcessEnv, executable: string): SuperRun {
+function retainedRunner(
+  root: string,
+  owner: Process,
+  env: NodeJS.ProcessEnv,
+  executable: string,
+  deadlineAt = Date.now() + RETAINED_BATCH_TIMEOUT_MS,
+): SuperRun {
   const process = preflightGitProcess(owner, { cwd: root, env, executable })
   const gitProcess = adaptProcessGit(process, { env, executable })
   return async (args) => {
-    const adapters = selectedCustodyAdapters(gitProcess, root, env, undefined, Date.now() + RETAINED_BATCH_TIMEOUT_MS)
+    const adapters = selectedCustodyAdapters(gitProcess, root, env, undefined, deadlineAt)
     let stdout = ""
     let stderr = ""
     const code = await runGitSuper(
@@ -1498,6 +1506,20 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
 // serialize; a single stalled walk can outlast it and then fails through the hard timeout below (#34920).
 const RETAINED_RANK_HEADROOM_MS = 120_000
 
+/**
+ * The seconds a GitSuper call may still use of the command's one budget (#41781, @cto 27f7d9a5): what is left until
+ * `deadlineAt`, less the rank headroom. The rank walk and the batch after it draw on the same deadline, so a slow
+ * ranking leaves the batch less, and the whole command stays inside RETAINED_BATCH_TIMEOUT_MS.
+ */
+export function retainedBudgetSeconds(deadlineAt: number, now = Date.now()): number {
+  return Math.max(1, Math.floor((deadlineAt - now - RETAINED_RANK_HEADROOM_MS) / 1000))
+}
+
+/** The command's one deadline, fixed when it starts (#41781). */
+export function retainedDeadlineAt(startedAt = Date.now()): number {
+  return startedAt + RETAINED_BATCH_TIMEOUT_MS
+}
+
 interface RetainedRankingReply {
   ranked: { entry: string; bytes: number; sharedBytes: number; unreadable: number }[]
   unmeasured: { entry: string; reason: string }[]
@@ -1527,13 +1549,14 @@ function isRankingReply(value: unknown): value is RetainedRankingReply {
  */
 async function planLargestExpired(
   batch: SuperRun,
+  deadlineAt: number,
   scope: readonly string[],
   retentionRoot: string,
   expired: readonly string[],
   limit: number,
   io: YrdCliIO,
 ): Promise<string[] | undefined> {
-  const deadlineSeconds = (RETAINED_BATCH_TIMEOUT_MS - RETAINED_RANK_HEADROOM_MS) / 1000
+  const deadlineSeconds = retainedBudgetSeconds(deadlineAt)
   let reply: unknown
   let result: Awaited<ReturnType<SuperRun>> | undefined
   try {
@@ -1668,7 +1691,9 @@ export async function retainedEnvironments(
     }
   }
   async function retireExpiredBatch(): Promise<YrdCliExitCode> {
-    const batch = retainedRunner(root, process, env, selection.executable)
+    // #41781: one deadline for the whole command; the custody adapters, the rank walk and the batch all draw on it.
+    const deadlineAt = retainedDeadlineAt()
+    const batch = retainedRunner(root, process, env, selection.executable, deadlineAt)
     const scope = [
       "--root",
       retentionRoot,
@@ -1683,7 +1708,15 @@ export async function retainedEnvironments(
       // An explicit list is the granted list: never reranked, truncated or measured.
       names = [...options.entry]
     } else if (census.state === "read" && census.expiredEntries.length > 0) {
-      const planned = await planLargestExpired(batch, scope, retentionRoot, census.expiredEntries, limit, io)
+      const planned = await planLargestExpired(
+        batch,
+        deadlineAt,
+        scope,
+        retentionRoot,
+        census.expiredEntries,
+        limit,
+        io,
+      )
       if (planned === undefined) return 2
       names = planned
     }
@@ -1719,6 +1752,12 @@ export async function retainedEnvironments(
       // 34127: a chunked run proves and retires chunk by chunk and rotates its start through the artifact directory's
       // cursor, so the kept head of the census cannot eat every night's budget before anything is retired.
       ...(chunkSize === 0 ? [] : ["--chunk-size", String(chunkSize)]),
+      // #41781: GitSuper's 960 s default would bound the batch below this command's own budget, so what is left of it is
+      // handed down.
+      "--proof-deadline-seconds",
+      String(retainedBudgetSeconds(deadlineAt)),
+      // GitSuper's one-pass batch (chunk size 0) has no batch deadline and refuses one by name.
+      ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(retainedBudgetSeconds(deadlineAt))]),
       ...entries,
     ]
     let result: Awaited<ReturnType<SuperRun>> | undefined

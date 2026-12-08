@@ -47,7 +47,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { useFixtureService } from "./support/yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
-import { closeEnvironment } from "../src/env-commands.ts"
+import { closeEnvironment, retainedBudgetSeconds, retainedDeadlineAt } from "../src/env-commands.ts"
 import * as publicCli from "../src/index.ts"
 import {
   admitEnvironmentClose,
@@ -322,8 +322,13 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
   // 34127: a default run reports in chunks, so the dry-run verdict and its rows are the single chunk's.
   const report = JSON.parse(run.stdout()) as {
     chunks?: readonly { apply: boolean; rows: readonly { entry: string; outcome: string }[] }[]
+    estateScan?: { budgetMs?: number }
   }
   expect(report.chunks).toHaveLength(1)
+  // #41781 (@cto 27f7d9a5): GitSuper gets what is left of this command's one budget (3,600 s less the 120 s rank
+  // headroom, less the seconds already spent), never its own 960 s default, which the estate scan alone outgrew.
+  expect(report.estateScan?.budgetMs).toBeGreaterThan(3_400_000)
+  expect(report.estateScan?.budgetMs).toBeLessThanOrEqual(3_480_000)
   expect(report.chunks?.[0]).toMatchObject({
     apply: false,
     rows: [{ entry: join(retain, "old"), outcome: "kept" }],
@@ -5413,4 +5418,18 @@ it("names a component that holds no commit instead of asking for a preserve (377
   expect(failure.indexOf("checkout-index -a")).toBeLessThan(failure.indexOf("checkout -f --detach"))
   expect(failure).toContain("an interrupted open left files and no HEAD")
   expect(failure).not.toContain("preserve or commit these changes")
+})
+
+// #41781 (@cto e2295af1): one budget for the whole retained command. The batch's deadline is what the rank walk left of
+// it, so a slow ranking shrinks the batch instead of the command running for two budgets.
+it("a slow rank walk shrinks the retained batch's deadline: the command has one budget", () => {
+  const started = Date.parse("2026-12-07T19:00:00Z")
+  const deadlineAt = retainedDeadlineAt(started)
+  expect(deadlineAt - started).toBe(3_600_000)
+  // Fresh: the whole budget less the 120 s rank headroom.
+  expect(retainedBudgetSeconds(deadlineAt, started)).toBe(3_480)
+  // The rank walk took 1,000 s, so the batch launched after it gets 1,000 s less.
+  expect(retainedBudgetSeconds(deadlineAt, started + 1_000_000)).toBe(2_480)
+  // A walk that spent it all leaves the batch a token second, which GitSuper reports as kept unknown, never unbounded.
+  expect(retainedBudgetSeconds(deadlineAt, started + 3_600_000)).toBe(1)
 })
