@@ -47,6 +47,7 @@ import {
   readConfig,
   readStatus,
   submit,
+  drop,
   trailer,
   type GitRunner,
 } from "@yrd/queue-core"
@@ -2118,6 +2119,73 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
   },
   60000,
 )
+
+/**
+ * @failure `yrd drop` of a branch that was never submitted writes its own opening, naming the issue but with no
+ *   provider `Base:`; startup recovery held it as "opening did not retain the provider's target pin", a cause the
+ *   held table cannot name, so yrd-hightea read unhealthy after @design/builder3's five Dec 6 drops (hh 41999).
+ * @level l2 @consumer the queue service health document's heldIssueEvents fact
+ */
+it("owes no issue event for the opening yrd drop writes for a never-submitted branch (hh 41999)", async () => {
+  const fixture = await eventQueue(recoverableEvents)
+  const { repo, workdir, store, git } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: null,
+  }
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+  }
+  await git(["fetch", "--quiet", "origin"])
+  await git(["checkout", "--quiet", "-B", "task/unsubmitted", "origin/main"])
+  writeFileSync(join(repo, "draft.txt"), "draft")
+  await git(["add", "draft.txt"])
+  await git(["commit", "--quiet", "-m", "draft"])
+  await git(["push", "--quiet", "origin", "task/unsubmitted"])
+  await git(["checkout", "--quiet", "main"])
+  const head = (await git(["rev-parse", "task/unsubmitted"])).trim()
+  // Drop names the issue, and writes the branch's first chain itself: an opened with no provider Base, then its drop.
+  await drop(store, { queue: "main", branch: "task/unsubmitted", by: "fixture", issue: "issue-never-submitted" })
+  const history = (await readBranchHistory(store, "main", "task/unsubmitted")).history
+  if (history === undefined) throw new Error("fixture lost the dropped branch's chain")
+  const [opened, dropped] = history.events
+  expect(opened?.type).toBe("opened")
+  expect(opened === undefined ? undefined : trailer(opened, "Issue")).toBe("issue-never-submitted")
+  expect(opened === undefined ? undefined : trailer(opened, "Base")).toBeUndefined()
+  expect(dropped?.type).toBe("cancelled")
+  expect(dropped === undefined ? undefined : trailer(dropped, "Reason")).toBe("dropped")
+  expect(dropped === undefined ? undefined : trailer(dropped, "Commit")).toBe(head)
+
+  const stop = new AbortController()
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async () => {
+          try {
+            expect(eventActionsIn(workdir)).toEqual([])
+            expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
+          } finally {
+            stop.abort()
+          }
+        },
+      },
+      options,
+    ),
+    diagnostics.join("\n"),
+  ).toBe(0)
+})
 
 /** @failure Startup replay floods the issue writer, or waiting for one replay prevents a new merge. @level l2 @consumer Yrd queue service */
 it("waits for each startup issue event while a live merge goes through", async () => {
