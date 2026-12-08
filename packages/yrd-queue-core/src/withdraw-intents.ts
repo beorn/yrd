@@ -125,6 +125,12 @@ export type WithdrawOutcome =
   // The queue holds no change of that name (P0 86e06524): nothing to end, so the intent settles rather than wedging the line.
   | Readonly<{ kind: "refused"; reason: string; at: string }>
 
+/** Where a consumer keeps the settled receipt for one intent file: never consumed again. */
+export function settledQueueIntentFile(file: string): string {
+  const directory = basename(dirname(file)) === ".processing" ? dirname(dirname(file)) : dirname(file)
+  return join(directory, ".settled", basename(file))
+}
+
 export type StoredWithdrawIntent = WithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
 export type StoredRetireIntent = RetireIntent & Readonly<{ outcome?: RetireOutcome }>
 export type StoredQueueIntent =
@@ -584,7 +590,7 @@ export function unstageQueueIntent(staged: string, file: string): boolean {
  * `.settled/` so it is never consumed again.
  */
 export function settleQueueIntent(staged: string, outcome: WithdrawOutcome | SubmitOutcome | RetireOutcome): string {
-  const settled = join(dirname(dirname(staged)), ".settled", basename(staged))
+  const settled = settledQueueIntentFile(staged)
   try {
     mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
     const intent = readQueueIntent(staged)

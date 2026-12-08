@@ -167,7 +167,10 @@ describe("local submit request (hh 40878)", () => {
     })
     const retry = await w.run("submit", "--issue", "40878", "--cto-verdict", review)
     expect(retry.exitCode, retry.stderr).toBe(0)
-    expect(retry.stdout).toBe(`submit requested locally (request ${receipt.id})\n`)
+    // A re-file of the standing request is not a second request: it says what stands, never "requested locally".
+    expect(retry.stdout).toBe(
+      `submit request ${receipt.id} already stands for task/local-submit at ${w.head} (filed ${readQueueIntent(receipt.file)?.at}); nothing new was written; the queue's next round reads it\n`,
+    )
     expect(listQueueIntents(w.workdir)).toEqual(files)
     expect(existsSync(join(w.workdir, "repo"))).toBe(false)
     expect(git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
