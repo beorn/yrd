@@ -7,25 +7,25 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@bearly/durable-file": "0.1.0",
+    "@bearly/durable-file": "0.2.0",
     "@bearly/flock": "0.2.3",
-    "@silvery/ansi": "0.27.0",
-    "@silvery/commander": "0.27.0",
+    "@silvery/ansi": "0.30.0",
+    "@silvery/commander": "0.30.0",
     "@yrd/bay": "workspace:*",
     "@yrd/issues": "workspace:*",
     "@yrd/process": "workspace:*",
     "@yrd/queue-core": "workspace:*",
     "git-super": "0.10.0",
     "gitomic": "0.9.0",
-    "loggily": "0.13.0",
+    "loggily": "0.14.0",
     "react": "19.3.1",
     "removely": "0.5.0",
-    "silvery": "0.27.0"
+    "silvery": "0.30.0"
   },
   "devDependencies": {
-    "@termless/core": "0.10.2",
-    "@termless/ghostty": "^0.9.1",
-    "@termless/ghostty-native": "^0.9.1",
-    "@termless/xtermjs": "0.10.2"
+    "@termless/core": "0.11.0",
+    "@termless/ghostty": "0.11.0",
+    "@termless/ghostty-native": "0.11.0",
+    "@termless/xtermjs": "0.11.0"
   }
 }

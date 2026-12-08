@@ -39,21 +39,21 @@
     "fix": "oxlint --fix . && oxfmt --write ."
   },
   "dependencies": {
-    "@silvery/ansi": "0.27.0",
-    "@silvery/commander": "0.27.0",
-    "@silvery/scope": "0.27.0",
+    "@silvery/ansi": "0.30.0",
+    "@silvery/commander": "0.30.0",
+    "@silvery/scope": "0.30.0",
     "loggily": "github:beorn/loggily#f17cf656142e575bcc81eb19a496bae15439d9aa",
     "react": "19.3.1",
-    "silvery": "0.27.0",
+    "silvery": "0.30.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.3",
     "@yrd/queue-core": "workspace:*",
     "git-super": "0.10.0",
     "typescript": "6.0.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   },
   "overrides": {
     "git-super": "github:beorn/git-super#d38c50d6a02a8d92d2a1a11eb2f986d5c8480be3",
