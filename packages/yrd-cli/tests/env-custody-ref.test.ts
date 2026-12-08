@@ -676,4 +676,44 @@ describe("env custody refs (#39966)", () => {
     }
     expect(resolves()).toBe(held)
   })
+
+  // #42426: every env open and close sweeps custody across the whole worktree universe. On hab1 that is 536 worktrees
+  // and ~9,400 module stores, and the sweep spent 8-10 minutes spawning one git per store and per closure step. The
+  // git it runs must not grow with the number of worktrees that record the same pins and hold no custody refs.
+  it("spends the same git calls on a universe sweep whether one or many worktrees share the pins", async () => {
+    const { root } = superprojectWithComponent("sweep-cost")
+    const census = await readCustodyCensus({ gitAt: at, root })
+    const owner = custodyOwner(commonDir(root))
+    const sweepCalls = async (): Promise<readonly string[]> => {
+      const calls: string[] = []
+      const traced: GitAt = (cwd) => async (args, input) => {
+        calls.push(args.join(" "))
+        return execFileSync("git", args, {
+          cwd,
+          encoding: "utf8",
+          stdio: "pipe",
+          ...(input === undefined ? {} : { input }),
+        })
+      }
+      const universe = await custodyStoreUniverse({ gitAt: traced, root })
+      expect(universe.skipped).toEqual([])
+      await sweepCustodyStores({ gitAt: traced, stores: universe.stores, census, owner })
+      return calls
+    }
+    const addInitializedWorktree = (path: string): void => {
+      addWorktree(root, path)
+      git(path, ["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--quiet"])
+    }
+
+    addInitializedWorktree(join(tmp("sweep-cost-one"), "env"))
+    const one = await sweepCalls()
+    for (let index = 0; index < 6; index += 1) addInitializedWorktree(join(tmp(`sweep-cost-${index}`), "env"))
+    const many = await sweepCalls()
+
+    // Each worktree's own module store is still in the universe (custody may be minted there)...
+    const universe = await custodyStoreUniverse({ gitAt: at, root })
+    expect(universe.stores.filter((path) => path.includes(`${join("worktrees", "")}`)).length).toBeGreaterThanOrEqual(7)
+    // ...but finding and sweeping them costs no git per worktree.
+    expect(many).toEqual(one)
+  })
 })

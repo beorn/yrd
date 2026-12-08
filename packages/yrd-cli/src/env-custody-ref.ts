@@ -199,11 +199,76 @@ function custodyClosureGit(gitAt: GitAt, componentDirs: ReadonlyMap<string, stri
 }
 
 /**
+ * #42426: one closure walk's reads that name an exact object (`ls-tree <oid> …`, `config --blob <oid>:.gitmodules`)
+ * answer the same in every store that holds the object, so a sweep over hundreds of worktrees recording the same pins
+ * asks git once per object, not once per worktree. A failed read is not kept: the next asker runs it again.
+ */
+type ObjectReads = Map<string, Promise<string>>
+
+const EXACT_OBJECT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?(?::|$)/u
+
+function objectReadKey(args: readonly string[]): string | undefined {
+  const read = args[0] === "--git-dir" ? args.slice(2) : args
+  if (read[0] === "ls-tree" && EXACT_OBJECT.test(read[1] ?? "")) return read.join("\0")
+  if (read[0] === "config" && read.includes("--blob") && EXACT_OBJECT.test(read[read.indexOf("--blob") + 1] ?? "")) {
+    return read.join("\0")
+  }
+  return undefined
+}
+
+function sharingObjectReads(gitAt: GitAt, reads: ObjectReads): GitAt {
+  return (cwd) => {
+    const git = gitAt(cwd)
+    return (args, input) => {
+      const key = input === undefined ? objectReadKey(args) : undefined
+      if (key === undefined) return git(args, input)
+      const known = reads.get(key)
+      if (known !== undefined) return known
+      const answer = git(args)
+      reads.set(key, answer)
+      answer.catch(() => reads.delete(key))
+      return answer
+    }
+  }
+}
+
+/**
+ * #42426: the common dir as git computes it, read from the checkout's own `.git` (a directory, or a `gitdir:` file
+ * whose admin dir may name a `commondir`). `undefined` when the layout is anything else, so git answers it instead,
+ * with its own cause when it cannot read the path.
+ */
+function commonDirOnDisk(store: string): string | undefined {
+  const dotGit = join(store, ".git")
+  let text: string
+  try {
+    text = readFileSync(dotGit, "utf8")
+  } catch (error) {
+    // silent-fallback-allow: not a disk answer, so commonDirOf asks git, which names its own cause when it cannot read the path
+    if ((error as NodeJS.ErrnoException).code !== "EISDIR") return undefined
+    return realpathSync(dotGit)
+  }
+  const named = /^gitdir: (.+)\n?$/u.exec(text)?.[1]
+  if (named === undefined) return undefined
+  const admin = resolve(store, named)
+  if (!existsSync(join(admin, "HEAD"))) return undefined
+  let common = admin
+  try {
+    common = resolve(admin, readFileSync(join(admin, "commondir"), "utf8").trim())
+  } catch (error) {
+    // silent-fallback-allow: an unreadable commondir is handed to git, which reads it or names its own cause
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined
+  }
+  return existsSync(common) ? realpathSync(common) : undefined
+}
+
+/**
  * The store's common git dir. `undefined` means only one thing: the path does not exist (the expected absence of a
  * pruned worktree or an unchecked-out component). A path that exists but git cannot read throws with git's cause.
  */
 async function commonDirOf(gitAt: GitAt, store: string): Promise<string | undefined> {
   if (!existsSync(store)) return undefined
+  const onDisk = commonDirOnDisk(store)
+  if (onDisk !== undefined) return onDisk
   let out: string
   try {
     out = await gitAt(store)([
@@ -585,6 +650,33 @@ export type CustodySweepReport = Readonly<{
   skipped: readonly Readonly<{ store: string; why: string }>[]
 }>
 
+/**
+ * #42426: true only when the files ref backend PROVES the store holds nothing under refs/yrd/env — no loose directory
+ * and no packed entry. Most of a host's ~9,000 per-worktree module stores never held a group, and taking each one's
+ * lease to run for-each-ref cost a git per store on every open and close. Anything else (reftable, an unreadable file,
+ * a missing store) is false, so the lease and git read it and a failure is named as before.
+ */
+function holdsNoEnvCustodyRefs(gitDir: string): boolean {
+  const absent = (path: string): boolean | undefined => {
+    try {
+      readdirSync(path)
+      return false
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      return code === "ENOENT" ? true : code === "ENOTDIR" ? false : undefined
+    }
+  }
+  if (!existsSync(join(gitDir, "HEAD")) || existsSync(join(gitDir, "reftable"))) return false
+  if (absent(join(gitDir, ENV_REF_ROOT)) !== true) return false
+  let packed: string
+  try {
+    packed = readFileSync(join(gitDir, "packed-refs"), "utf8")
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+  }
+  return !packed.includes(` ${ENV_REF_ROOT}/`)
+}
+
 /** Run the general sweep over every store, each under its own lease, from one census taken before the first retire. */
 export async function sweepCustodyStores(
   options: Readonly<{
@@ -603,6 +695,7 @@ export async function sweepCustodyStores(
   for (const store of options.stores) {
     if (seen.has(store)) continue
     seen.add(store)
+    if (holdsNoEnvCustodyRefs(store)) continue
     try {
       const outcome = await envCustodyLease(store).run(() =>
         sweepEnvCustodyRefs({
@@ -639,6 +732,7 @@ export async function custodyStoreUniverse(
 ): Promise<Readonly<{ stores: readonly string[]; skipped: readonly Readonly<{ path: string; why: string }>[] }>> {
   const root = resolve(options.root)
   const stores = new Set<string>()
+  const reads: ObjectReads = new Map()
   const skipped: Array<Readonly<{ path: string; why: string }>> = []
   const addStore = (gitDir: string): void => {
     for (const owner of physicalOwners(gitDir)) stores.add(owner)
@@ -685,7 +779,7 @@ export async function custodyStoreUniverse(
     try {
       await walkRecordedClosure(
         {
-          gitIn: custodyClosureGit(options.gitAt, componentDirs),
+          gitIn: custodyClosureGit(sharingObjectReads(options.gitAt, reads), componentDirs),
           root: row.path,
           commit: row.head ?? "HEAD",
           excluded: [],
