@@ -1894,9 +1894,11 @@ describe("yrd queue up, the service", () => {
           run.stderr(),
         ).toBe(0)
         expect(existsSync(environment.path), run.stderr()).toBe(held)
-        expect(existsSync(file), run.stderr()).toBe(false)
+        // #41802 (a)+(b) c2 (@cto 76a8ecde (b)): a host-held environment's close request is not retired — it stays
+        // STANDING, bounded and named, so the seat's in-flight use does not erase who asked for the close.
+        expect(existsSync(file), run.stderr()).toBe(held)
         const outcome = allCleanupRows(workdir).find(
-          (row) => row.result === (held ? "retired" : "closed") && typeof row.request === "object",
+          (row) => row.result === (held ? "kept" : "closed") && typeof row.request === "object",
         )
         expect(outcome, JSON.stringify(allCleanupRows(workdir))).toBeDefined()
         expect(outcome?.path).toBe(environment.path)
@@ -1906,7 +1908,11 @@ describe("yrd queue up, the service", () => {
           head: selected,
           options: { noRehome: true },
         })
-        if (held) expect(JSON.stringify(outcome)).toContain("live use: active owner acquired after filing")
+        if (held) {
+          expect(JSON.stringify(outcome)).toContain("live use: active owner acquired after filing")
+          expect(String(outcome?.why)).toContain("close refused 1 of 3; the request stands and is retried next round")
+          expect((outcome?.request as { coverageAttempts?: number }).coverageAttempts).toBe(1)
+        }
       } finally {
         stop.abort()
         census.mockRestore()
