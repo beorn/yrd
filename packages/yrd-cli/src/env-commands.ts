@@ -79,7 +79,7 @@ import {
 } from "git-super/worktree"
 import { unaddressedRepository as findRepository } from "./declaration.ts"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
-import { issueComparer, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
+import { issueComparer, namesIssueInText, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import type { IssuesEnvironmentHold } from "./issues/in-progress.ts"
 import { runIssuesVerb } from "./issues/run.ts"
@@ -438,8 +438,19 @@ async function implicitIssueName(
         for (const { key, answer } of comparisons) {
           if (answer.same) {
             for (const commit of bindings.get(key) ?? []) matchingCommits.add(commit)
-          } else if (!answer.resolved && !namesNoBead(answer, key)) {
-            unread.push(`${key}: ${answer.why}`)
+          } else if (!answer.resolved) {
+            // #42029 (@cto 029f8059): when km itself stalls, every record answers nothing, so "skip the unread key"
+            // would switch the two-branches-one-issue guard off fleet-wide. Skip only a record that is unresolvable
+            // or ambiguous AND names this issue nowhere; a record whose own text, or whose answer's own keys, name
+            // THIS issue refuses by name — it blocks only this issue's opens, never the fleet.
+            const namesThisIssue =
+              namesIssueInText(key, issue) || (answer.names ?? []).some((named) => namesIssueInText(named, issue))
+            if (namesThisIssue) {
+              throw new Error(
+                `yrd env open: recorded key ${key} could not be resolved (${answer.why}), but it names issue ${issue}; refusing — retire that worktree's recorded key, or open the intended branch with --bay <name> --issue ${issue}`,
+              )
+            }
+            if (!namesNoBead(answer, key)) unread.push(`${key}: ${answer.why}`)
           }
         }
       }

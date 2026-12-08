@@ -1819,6 +1819,14 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
     expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41996", "--json"], bound.io)).toBe(2)
     expect(bound.stderr()).toContain("task/k-bound")
     expect(bound.stderr()).toContain("task/k-bound2")
+
+    // @cto 029f8059: a number the text carries is a NAME, not silence. A record the store cannot resolve but whose
+    // own text names the requested issue refuses by name — km stalling every read must never switch the
+    // two-branches-one-issue guard off fleet-wide. Only a record that is unresolvable AND textually unrelated skips.
+    const named = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41938", "--json"], named.io)).toBe(2)
+    expect(named.stderr()).toContain("recorded key @hh/tooling/41938 could not be resolved")
+    expect(named.stderr()).toContain("but it names issue 41938; refusing")
   })
 
   it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
@@ -1872,12 +1880,14 @@ console.log(JSON.stringify({keys}))\n`,
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else if (mode === "ambiguous-leaf") {
-        // #42029: a key the store answers with two issues is unreadable for this comparison, not a difference.
-        expect(code, run.stderr()).toBe(0)
-        expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
+        // #42029 (@cto 029f8059): when the answer's own keys name the requested issue the record may BE this
+        // issue's, so it blocks this issue's opens only — refuse by name; skip only an answer that names it nowhere.
+        expect(code, run.stderr()).toBe(2)
         expect(run.stderr()).toContain(`resolve ${movedLeaf} returned 2 keys`)
-        expect(run.stderr()).toContain("skipped 1 recorded issue key(s)")
-        expect(await w.git(["branch", "--list", "task/new-issue"])).not.toBe("")
+        expect(run.stderr()).toContain("could not be resolved")
+        expect(run.stderr()).toContain("but it names issue new-issue; refusing")
+        expect(await w.git(["branch", "--list", "task/new-issue"])).toBe("")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else {
         expect(code, run.stderr()).toBe(0)
         expect(JSON.parse(run.stdout())).toMatchObject({ branch: createNewBranch ? "task/new-issue" : "task/renamed" })
