@@ -2278,7 +2278,17 @@ it("waits for each startup issue event while a live merge goes through", async (
 
 /** @failure A restarted queue can dispatch the same replay while its prior writer is still in flight. @level l2 @consumer Yrd queue service */
 it("keeps a startup issue writer in custody through stop and restart", async () => {
-  const fixture = await eventQueue(recoverableEvents)
+  // Only the merged event's stopped writer is under test. The submitted event has no recorded lock, and a certified
+  // absence without one is redelivered under a fresh lock (hh 41167), so its receipt answers applied here.
+  const fixture = await eventQueue((calls) => ({
+    ...recoverableEvents(calls),
+    receipt: [
+      process.execPath,
+      "-e",
+      'const key=process.argv.at(-1); const at=new Date().toISOString(); console.log(JSON.stringify(key.startsWith("yrd-submitted-")?{status:"applied",key,at}:{status:"absent",key,asOf:at}))',
+      "<key>",
+    ],
+  }))
   const { repo, workdir, git, store } = fixture
   const diagnostics: string[] = []
   const io = {
