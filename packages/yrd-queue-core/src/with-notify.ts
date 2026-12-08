@@ -16,7 +16,10 @@ const NOBODY = "none"
 
 /** Show one re-cut with short commit names. */
 function shortRecut(row: string): string {
-  const parsed = /^(\S+) (\S+) \+ (\S+) -> (\S+)$/u.exec(row)
+  | ConflictNotice
+  | WorkflowPageNotice
+  | Readonly<{
+      record: Exclude<const parsed = /^(\S+) (\S+) \+ (\S+) -> (\S+)$/u.exec(row)
   if (parsed === null) return row
   const [, path, pin, main, composed] = parsed as unknown as [string, string, string, string, string]
   return `${path} ${pin.slice(0, 12)} + main ${main.slice(0, 12)} -> ${composed.slice(0, 12)}`
@@ -53,7 +56,9 @@ export function messageFor(
       const projMin = about.projectedMs !== undefined ? Math.round(about.projectedMs / 60_000) : undefined
       const boundMin = about.boundMs !== undefined ? Math.round(about.boundMs / 60_000) : undefined
       const rel =
-        about.projectedMs !== undefined && about.boundMs !== undefined
+        | "conflict"
+        | "workflow-page"
+      >about.projectedMs !== undefined && about.boundMs !== undefined
           ? about.projectedMs > about.boundMs
             ? ">"
             : about.projectedMs < about.boundMs
@@ -779,4 +784,32 @@ async function deliverWith(
       failure: `the notify entry ${entry.name} at queue commit ${targetSha} could not run: ${error instanceof Error ? error.message : String(error)}`,
     }
   }
+}
+
+/**
+ * The workflow-page occasion (hh #42032, @cto 7e1b8acc): a workflow run asked for a page (exit 4) or set a hold (exit 5,
+ * any other exit, a timeout, or a run the service ended). A hold pages once, when it is set. `endingId` is
+ * `workflow-page:<workflow>:<mergeSha>:<outcome>`, so a redelivery of one page is one notice.
+ */
+export type WorkflowPageNotice = Readonly<{
+  record: "workflow-page"
+  workflow: string
+  repo: string
+  mergeSha: string
+  mergedAt: string
+  /** `page` carries on; `hold` stops every later run of this workflow until `yrd workflow clear-hold`. */
+  outcome: "page" | "hold"
+  reason: string
+  exit?: number
+  timedOut?: boolean
+  endingId: string
+  endedAt: string
+}>
+
+/** Hand a workflow page to every `notify:` entry that names `workflow-page`, outside any round. */
+export async function notifyWorkflowPage(
+  context: OutsideRound,
+  notices: readonly WorkflowPageNotice[],
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications(context, "workflow-page", notices)
 }

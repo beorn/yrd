@@ -116,6 +116,9 @@ export const ENDINGS = [
   // hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b: a waiting head that no longer merges cleanly
   // into the main a round just moved. Not a change ending: the change stays in line.
   "conflict",
+  // hh #42032 (@cto 7e1b8acc): a workflow run paged: exit 4, or a hold (exit 5, any other exit, a timeout, a run cut
+  // off). Not a change ending: the merge stands. Only an entry that names it hears it.
+  "workflow-page",
 ] as const
 const DEFAULT_ENDINGS = ["merged", "failed", "stuck", "merged-direct", "cancelled"] as const
 
