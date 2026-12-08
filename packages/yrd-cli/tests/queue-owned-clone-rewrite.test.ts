@@ -55,6 +55,9 @@ async function fixture(): Promise<Fixture> {
     ...process.env,
     HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"),
+    // git reads HOME/.gitconfig only when GIT_CONFIG_GLOBAL is unset, and yrd's vitest pins it to /dev/null
+    // (hh 41725); name the test HOME's file so the rewrite this fixture declares is the one git reads.
+    GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
     // Its own state root, so the test never reads or writes the machine's queue.
     XDG_STATE_HOME: join(root, "state"),
     // The workdir that state root names, over the test pin's YRD_WORKDIR (hh 38659).
