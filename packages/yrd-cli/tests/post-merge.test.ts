@@ -3861,6 +3861,59 @@ it("reads the launched status the closer writes, and still refuses a launched ro
 })
 
 /**
+ * @failure The issue-event edge records an event the provider settled as `ended` (hh 41283: a write that ended without
+ *   landing, outcome `withdrawn`), but the decoder's status check did not know it: on 2026-12-08 `yrd ls` printed
+ *   "post-merge attempt evidence malformed … unknown issue action status ended", and the post-merge start skipped that
+ *   attempt as unavailable, so none of its rows (closes or their failure counts) were read. The reader must accept the
+ *   ended row the writer emits as a settled ending, and still refuse one that names no outcome or note.
+ * @level l2 @consumer Yrd post-merge evidence read back by `yrd ls` and the post-merge start (hh 41283 ended rows)
+ *   @testonly none
+ */
+it("reads the ended status the issue-event edge writes as a settled ending, and refuses one with no outcome", () => {
+  const workdir = world()
+  const directory = join(workdir, "post-merge")
+  mkdirSync(directory, { recursive: true })
+  const ended = {
+    branch: "task/41841",
+    mergedEvent: "event-ended",
+    mergeSha: "b".repeat(40),
+    providerId: "yrd-merged-b",
+  }
+  const failed = {
+    branch: "task/failed",
+    mergedEvent: "event-failed",
+    mergeSha: "c".repeat(40),
+    providerId: "yrd-merged-c",
+  }
+  writeFileSync(
+    join(directory, "attempt-1.json"),
+    JSON.stringify({
+      issueActions: [
+        // The row as the 2026-12-08T14:50:04Z attempt holds it, with the provider's own words.
+        {
+          ...ended,
+          verb: "event",
+          issue: "41841",
+          recovery: true,
+          status: "ended",
+          outcome: "withdrawn",
+          receiptDeclaredAt: "d".repeat(40),
+          note: "the merged event ended as withdrawn at the provider; nothing to close",
+        },
+        { ...failed, status: "failed", diagnostic: "provider ended with exit 1" },
+      ],
+    }),
+  )
+  // The provider settled the ended event: only the failed row stays a diagnostic.
+  expect(readPostMergeIssueDiagnostics(workdir)).toEqual([{ ...failed, diagnostic: "provider ended with exit 1" }])
+  writeFileSync(
+    join(directory, "attempt-2.json"),
+    JSON.stringify({ issueActions: [{ ...ended, status: "ended", note: "no outcome" }] }),
+  )
+  expect(() => readPostMergeIssueDiagnostics(workdir)).toThrow(/ended issue action lacks outcome or note/)
+})
+
+/**
  * @failure A .yrd.yml still holding the retired issuesProvider.update has it run on a landing, beside Yrd's own closer
  *   (the old provider closed issues first on every landing), or the retired key is ignored without a word.
  * @level l2 @consumer Yrd's post-merge closer as the only writer closing issues from merge trailers (29630, @cto 5a66fb46)
