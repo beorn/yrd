@@ -92,6 +92,36 @@ async function branchWithCommit(w: World, branch: string, file: string): Promise
   await w.git(["checkout", "--quiet", "main"])
   return head
 }
+/** One more commit on `branch`, which must exist; returns its sha and leaves main checked out. */
+async function commitOn(w: World, branch: string, file: string): Promise<string> {
+  await w.git(["checkout", "--quiet", branch])
+  writeFileSync(join(w.work, file), `${file}\n`)
+  await w.git(["add", file])
+  await w.git(["commit", "--quiet", "-m", file])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  return head
+}
+/** Move the target: one commit on main, pushed to origin. */
+async function commitOnMain(w: World, file: string): Promise<string> {
+  const head = await commitOn(w, "main", file)
+  await w.git(["push", "--quiet", "origin", "main"])
+  return head
+}
+/** A merge commit of `from` onto `branch` (first parent the branch's head); returns its sha. */
+async function mergeInto(w: World, branch: string, from: string): Promise<string> {
+  await w.git(["checkout", "--quiet", branch])
+  await w.git(["merge", "--quiet", "--no-ff", "--no-edit", from])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  return head
+}
+async function lastOpened(w: World, branch: string) {
+  const events = (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get(branch)?.events
+  const opened = events?.findLast((event) => event.type === "opened")
+  if (opened === undefined) throw new Error(`${branch} has no opened event`)
+  return opened
+}
 async function remoteRefs(w: World): Promise<readonly string[]> {
   return (await w.git(["ls-remote", "--refs", "origin"]))
     .split("\n")
@@ -2029,6 +2059,53 @@ describe("event submit", () => {
     expect(trailer(cancelled, "Reason")).toBe("resubmitted")
     expect((await readStatus(store(w), "main", "task/advance")).commit).toBe(second)
     expect(first).not.toBe(second)
+  })
+
+  // @failure a resubmit that only merges main into the queued head goes to the back of the line (41358, @cto 9c98d98e).
+  it("41358: a resubmit whose head merges main onto the queued head keeps its place", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/keep", "one.txt")
+    const request = { branch: "task/keep", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    const opened = await readStatus(store(w), "main", "task/keep")
+    await commitOnMain(w, "main-moved.txt")
+    const merged = await mergeInto(w, "task/keep", "main")
+    const result = await submit(w.git, "origin", request)
+    expect(result).toMatchObject({ head: merged, place: { replaces: queued, kept: true, since: opened.since } })
+    const status = await readStatus(store(w), "main", "task/keep")
+    expect(status).toMatchObject({ commit: merged, since: opened.since, replaced: { commit: queued, kept: true } })
+    const reopened = await lastOpened(w, "task/keep")
+    expect(trailer(reopened, "Replaces")).toBe(queued)
+    expect(new Date(trailer(reopened, "Time") ?? "").getTime()).toBeGreaterThan(opened.since?.getTime() ?? Infinity)
+  })
+
+  // @failure a resubmit that adds its own commits, or merges what main lacks, keeps a place it did not earn (41358).
+  it("41358: a resubmit that adds its own commits, or merges a branch not on main, goes to the back with the reason", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/back", "one.txt")
+    const request = { branch: "task/back", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    await commitOnMain(w, "main-moved.txt")
+    await mergeInto(w, "task/back", "main")
+    const own = await commitOn(w, "task/back", "two.txt")
+    const added = await submit(w.git, "origin", request)
+    const why = "not a merge of main onto it; queued as new"
+    const line = (head: string) => `replaces ${head.slice(0, 12)}: ${why}`
+    expect(added).toMatchObject({ head: own, place: { replaces: queued, kept: false, why } })
+    const ownOpened = await lastOpened(w, "task/back")
+    expect(trailer(ownOpened, "Replaces")).toBeUndefined()
+    expect(ownOpened.title).toContain(line(queued))
+    const ownStatus = await readStatus(store(w), "main", "task/back")
+    expect(ownStatus.replaced).toBeUndefined()
+    expect(ownStatus.since).toEqual(new Date(trailer(ownOpened, "Time") ?? ""))
+    // A side branch main does not hold, merged onto the queued head, is not a merge of main either.
+    await branchWithCommit(w, "side/unlanded", "side.txt")
+    const sideMerge = await mergeInto(w, "task/back", "side/unlanded")
+    const merged = await submit(w.git, "origin", request)
+    expect(merged).toMatchObject({ head: sideMerge, place: { replaces: own, kept: false, why } })
+    const sideOpened = await lastOpened(w, "task/back")
+    expect(trailer(sideOpened, "Replaces")).toBeUndefined()
+    expect(sideOpened.title).toContain(line(own))
   })
   /** @failure Submit fails to request local Equal reads while the queue round must keep its old argv.
    * @level l2 @consumer Yrd submit admission

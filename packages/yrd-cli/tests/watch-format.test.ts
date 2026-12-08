@@ -23,7 +23,9 @@ import {
   stateWord,
   withoutGitConflictsBlock,
   ageRunText,
+  replacedLine,
 } from "../src/watch-format.ts"
+import { queueLs } from "../src/queue-ls.ts"
 import { journalRun } from "../../../tests/support/journal-run.ts"
 
 describe("the compose revert finding’s one line (28195)", () => {
@@ -363,5 +365,33 @@ describe("runIdentifier and runShortName format (round 2)", () => {
 
   it("returns dash for undefined id", () => {
     expect(runIdentifier(undefined)).toBe("—")
+  })
+})
+
+describe("replacedLine (41358, @cto 9c98d98e)", () => {
+  // @failure a change that kept a replaced head's place shows no trace of it in yrd ls, so nobody can tell why it
+  // sits ahead of changes opened before its own head.
+  it("names the replaced head and its kept place in yrd ls, or why the place was not kept", () => {
+    const since = new Date("2026-12-08T14:00:00.000Z")
+    const kept: Row = {
+      branch: "task/keep",
+      head: "b".repeat(40),
+      state: "queued",
+      format: "event",
+      position: 1,
+      since,
+      replaces: { commit: "a".repeat(40), kept: true },
+    }
+    const line = "replaces aaaaaaaaaaaa (kept place since 2026-12-08T14:00:00.000Z)"
+    expect(replacedLine(kept)).toBe(line)
+    const listed = queueLs([{ row: kept }], { queueName: "main", now: since })
+    expect(listed.groups.find((group) => group.status === "waiting")?.changes[0]?.detail).toBe(`1 in line, ${line}`)
+    const ignored: Row = {
+      ...kept,
+      replaces: { commit: "a".repeat(40), kept: false, why: "not the queued head; queued as new" },
+    }
+    expect(replacedLine(ignored)).toBe("replaces aaaaaaaaaaaa: not the queued head; queued as new")
+    expect(replacedLine({ ...kept, replaces: undefined })).toBeUndefined()
+    expect(() => replacedLine({ ...kept, since: undefined })).toThrow(/kept the place of aaaaaaaaaaaa/u)
   })
 })

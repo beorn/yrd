@@ -57,7 +57,9 @@ import {
   changesRef,
   createEventQueue,
   decide,
+  decidedState,
   initial,
+  isOpen,
   project,
   queueFormat,
   queueRef,
@@ -67,6 +69,7 @@ import {
   readSubmitterProvenance,
   readCtoVerdict,
   type ComponentAuthor,
+  type EventChange,
   type SubmitterProvenance,
 } from "./events.ts"
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
@@ -373,7 +376,25 @@ export type Submitted = Readonly<{
   }>
   /** The stop the line stood under when this was accepted: the change waits behind it. */
   stop?: PauseRecord
+  /**
+   * Present when this submit replaced an open change's queued head (41358, @cto 9c98d98e): kept, with the place
+   * in line it kept, when the new head merges main onto that head; otherwise why it went to the back as new.
+   */
+  place?: SubmitPlace
 }>
+
+export type SubmitPlace = Readonly<
+  { replaces: string; kept: true; since: Date } | { replaces: string; kept: false; why: string }
+>
+
+/** Why a replaced head's place was not kept when the new head is not a merge of main onto it (41358). */
+const NOT_A_MERGE_OF_MAIN = "not a merge of main onto it; queued as new"
+
+/** Whether `head` merges the target onto `queued`: exactly two parents, the first `queued`, the other on `target`. */
+async function mergesMainOnto(git: Git, head: string, queued: string, target: string): Promise<boolean> {
+  const [first, other, ...more] = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u)
+  return first === queued && other !== undefined && more.length === 0 && (await isAncestor(git, other, target))
+}
 
 export type PublishedGitlink = Readonly<{
   /** Root-relative, nested paths joined: `km`, `km/apps/maddoc`. */
@@ -1466,6 +1487,32 @@ async function submitEvent(
     const componentAuthors = published.flatMap(({ path, author }) =>
       author !== undefined && "branch" in author ? [{ path, branch: author.branch, tip: author.tip }] : [],
     )
+    // One chain's state, or its fold's error named with the chain and its last event.
+    const projectChain = (events: readonly Event[]) => {
+      try {
+        return events.length === 0 ? initial : project(events, ref, root)
+      } catch (error) {
+        throw new Error(
+          `${ref}@${events.at(-1)?.id ?? "absent"}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    }
+    // 41358 (@cto 9c98d98e): a resubmit whose head is a merge of main onto the queued head keeps that head's place.
+    // Git answers the claim's half here, from the new head's parents; the fold answers the queue's half at append.
+    const before = selected.history === undefined ? undefined : projectChain(selected.history.events)
+    const replacing =
+      before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
+        ? before.commit
+        : undefined
+    const replaces =
+      replacing !== undefined && (await mergesMainOnto(git, head, replacing, inspected.targetHead))
+        ? replacing
+        : undefined
+    const placeLine =
+      replacing === undefined
+        ? ""
+        : `; replaces ${replacing.slice(0, 12)}${replaces === undefined ? `: ${NOT_A_MERGE_OF_MAIN}` : ", a merge of main onto it"}`
     const input = changeInput("opened", {
       queueTip: ops.queue.tip,
       base: inspected.targetHead,
@@ -1477,7 +1524,8 @@ async function submitEvent(
       ...(componentAuthors.length === 0 ? {} : { componentAuthors }),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue.issue }),
       ...(inspected.issue === undefined || inspected.issue.issues.length < 2 ? {} : { issues: inspected.issue.issues }),
-      title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}`,
+      ...(replaces === undefined ? {} : { replaces }),
+      title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}${placeLine}`,
     })
     const warningReason =
       inspected.admission.kind === "cannot-judge" || inspected.admission.kind === "warn"
@@ -1534,21 +1582,16 @@ async function submitEvent(
     let written: readonly PendingWarning[] = []
     // Lease the authoritative queue tip beside this change. A new maintenance
     // event between the read and publish makes the whole atomic push fail.
+    // The state this submit's append leaves, as the fold reads it: whether a replaced head kept its place.
+    let reopened: EventChange | undefined
     const decideSubmit = (events: readonly Event[]) => {
       // A chain selected hot may move to cold while transact refreshes. Never replay it as a new branch.
       if (selected.ref === ref && selected.history !== undefined && events.length === 0) {
         throw new Conflict(`${ref} moved after submit selected its history; retry submit`, { refs: [ref] })
       }
       written = []
-      let current
-      try {
-        current = events.length === 0 ? initial : project(events, ref, root)
-      } catch (error) {
-        throw new Error(
-          `${ref}@${events.at(-1)?.id ?? "absent"}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        )
-      }
+      reopened = undefined
+      const current = projectChain(events)
       refuseMergedSubmit(events, ref, root, request.branch, head)
       retry =
         current.commit === head &&
@@ -1579,7 +1622,9 @@ async function submitEvent(
         return written.map((warning) => warning.input)
       }
       written = warningInputs
-      return [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
+      const decided = [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
+      reopened = decidedState(current, decided)
+      return decided
     }
     const also = [
       { ref: branchRef, expect: branchAt, oid: head },
@@ -1674,6 +1719,13 @@ async function submitEvent(
     })
     const policyWarning = warningEvents.find((warning) => warning.kind !== "reverted-paths")
     const revertWarning = warningEvents.find((warning) => warning.kind === "reverted-paths")
+    const replaced = reopened?.replaced
+    const place: SubmitPlace | undefined =
+      replacing === undefined || retry
+        ? undefined
+        : replaced?.kept === true && reopened?.since !== undefined
+          ? { replaces: replacing, kept: true, since: reopened.since }
+          : { replaces: replacing, kept: false, why: replaced?.kept === false ? replaced.why : NOT_A_MERGE_OF_MAIN }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)
@@ -1711,6 +1763,7 @@ async function submitEvent(
         : {}),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue }),
       ...(ops.stop === undefined ? {} : { stop: ops.stop }),
+      ...(place === undefined ? {} : { place }),
     }
   }
   throw new Error(`${remote}#${request.target.branch} queue tip moved twice during submit; resubmit`)
