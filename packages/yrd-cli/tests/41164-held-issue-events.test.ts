@@ -96,7 +96,7 @@ describe("held issue events, by cause (hh 41164)", () => {
     expect(custody).toEqual({
       cause: "the event's writer lock is gone, so its prior writer custody cannot be proven",
       count: 1,
-      cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it",
+      cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it, and a certified absence redelivers it under a fresh lock",
     })
     const other = result?.causes.find((row) => row.cause.includes("could not be established"))
     expect(other?.cure).toBeUndefined()

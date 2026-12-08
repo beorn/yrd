@@ -1443,7 +1443,7 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
   {
     match: /no local writer lock at .*; prior writer custody was not recorded here/u,
     cause: "the event's writer lock is gone, so its prior writer custody cannot be proven",
-    cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it",
+    cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it, and a certified absence redelivers it under a fresh lock",
   },
   {
     match: /retained openings describe different requests for this original operation key/u,
