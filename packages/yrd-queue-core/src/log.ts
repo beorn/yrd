@@ -224,6 +224,16 @@ export const LOG_KINDS = [
   // and `threw` when it ended by throwing. One row per call, written as it ends. Timed at Yrd's own call, so it
   // holds on every transport; `remote-calls` above counts ssh children and reads 0 on an HTTPS remote.
   "remote",
+  // A workflow run (hh #42032, @cto 7e1b8acc), under <workdir>/logs/workflows: a merge queued for a workflow and the
+  // pending one it replaced, a run started (by merge or hand, with its wait on the repository lock), its exit with the
+  // outcome the exit chose, a hold set and cleared (with who and how long), and a page that could not be delivered.
+  "workflow-queued",
+  "workflow-superseded",
+  "workflow-started",
+  "workflow-exit",
+  "workflow-held",
+  "workflow-hold-cleared",
+  "workflow-page-failed",
 ] as const
 
 export type LogKind = (typeof LOG_KINDS)[number]

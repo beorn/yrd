@@ -42,6 +42,9 @@ const QUEUE_KEYS = {
   environments: "supported",
   // hh#39506: names the identity the queue's own event children carry; no executor needed, the launch reads it.
   eventActor: "supported",
+  // hh #42032: the `yrd queue up` service executes it (createWorkflows), outside every round; a round only hands it
+  // the merge. Refusing it here would refuse every round of a queue that declares one.
+  workflows: "supported",
   teardown: "refused",
 } as const satisfies Record<keyof QueueConfig, "supported" | "refused">
 const CHECK_KEYS = new Set([

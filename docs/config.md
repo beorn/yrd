@@ -28,6 +28,11 @@ notify: # the same shape as checks: a name, when it runs, what runs
   - admission-supervisor:
       on: admission-warning
       run: bun tools/notify.ts --to ops
+workflows: # commands the `yrd queue up` service runs on a merge, outside every round; see Workflows below
+  - release:
+      on: [merged] # the only trigger
+      run: bash deploy/release.sh
+      timeout: 30m # required
 health:
   stallAfter: 45m # waiting changes with none judged for this long is a stalled line; at least 10m
 event-actor: yrd # the name the queue's own km events (merged, and a superseded trailer's) are written under
@@ -97,3 +102,16 @@ Every ending runs the `notify` entries whose `on:` lists it. The command gets th
 - `admission-warning`: see [Admission](#admission).
 - `observed` (opt in with `on: [observed]`): a notice from the submodule tool about the child repositories, as `{ "record": "observed", "notice": { "id": "…", "text": "…" } }`. It can repeat on later rounds.
 - `retired-root-written`: the service found a new file under an old, retired queue directory spelling (`<root>/<host>/<path>%23<queue>`). It carries `root`, `address`, `path`, `writtenAt`, `cutover` (when the old spelling was retired), `branches` and `active`; `active: false` clears it once the newest write is a day old. The service only reads that directory, never deletes it.
+- `workflow-page`: a `workflows:` run paged or set a hold (see [Workflows](#workflows)). It names no change: it carries `workflow`, `repo`, `mergeSha`, `mergedAt`, `outcome` (`page` or `hold`), `reason`, `endingId` and `endedAt`, and `exit` or `timedOut` when they apply. With no submitter, the entry that hears it must name its own recipient.
+
+## Workflows
+
+A `workflows:` entry is a command Yrd runs on a merge, as its own supervised child, outside every round. A slow deploy never holds the line, and a failed one never reverts the merge.
+
+- **Its name** is a slug: lowercase letters, digits and dashes, starting with a letter or digit. It names the file `<workdir>/workflows/<name>.json`, so `.yrd.yml` and both verbs refuse any other name.
+- **When.** The `yrd queue up` service runs it after a round merges into the queue branch. The newest merge wins: a merge that arrives while a run is going waits, and a newer one replaces it (the journal says `workflow-superseded`). Workflows of one repository share one lock, `<workdir>/workflows/repository.lock`, so two never run at once. A round that merges several changes hands over one merge, its newest main, so it starts at most one run.
+- **What it gets.** The repository checkout as its working directory, and `YRD_WORKFLOW`, `YRD_WORKFLOW_REPO`, `YRD_WORKFLOW_MERGE_SHA` and `YRD_WORKFLOW_BY` in its environment, plus the same facts as one JSON line on stdin. A hand run adds `YRD_WORKFLOW_STARTED_BY` (and `startedBy` on stdin): the seat that ran it. Rounds keep moving that checkout while a run goes (a run never holds the round lock), so a workflow that reads files should first check out `$YRD_WORKFLOW_MERGE_SHA` into a tree it owns.
+- **How it ends.** Exit 0 is done. Exit 4 pages and carries on. Exit 5 sets a hold, with the reason on the last line of stdout. Any other exit, a run past `timeout:`, or a run the service stopped under pages and sets a hold. A page and a hold reach the `notify` entries that list `workflow-page`, once.
+- **A hold.** Later merges keep queueing behind it, and none runs over it. Only `yrd workflow clear-hold <name>` ends it; the service's next pass then runs the newest merge waiting.
+- **By hand.** `yrd workflow show` lists each workflow's hold, run and waiting merge, holds first. `yrd workflow run <name> [--merge-sha <sha>]` runs one now under the same lock, for the queue branch's head by default, and is refused while the workflow is held. Both `run` and `clear-hold` record who did it from the launcher's identity (`YRD_DEFAULT_SUBMITTER`), never from an argument, and refuse without one.
+- **The record.** Every step writes a row to `<workdir>/logs/workflows`: `workflow-queued`, `workflow-superseded`, `workflow-started`, `workflow-exit`, `workflow-held`, `workflow-hold-cleared` and `workflow-page-failed`.

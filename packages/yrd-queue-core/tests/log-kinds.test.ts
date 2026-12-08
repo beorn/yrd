@@ -47,6 +47,13 @@ describe("the journal record-kind vocabulary", () => {
       "notice-queued",
       "remote-calls",
       "remote",
+      "workflow-queued",
+      "workflow-superseded",
+      "workflow-started",
+      "workflow-exit",
+      "workflow-held",
+      "workflow-hold-cleared",
+      "workflow-page-failed",
     ])
   })
 })

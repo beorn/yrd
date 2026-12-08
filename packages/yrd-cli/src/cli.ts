@@ -100,6 +100,7 @@ import {
 import { retireRetiredRoot } from "./retire-root.ts"
 import { formatQueueAddress, parseQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
+import { registerWorkflowCommands } from "./workflow-commands.ts"
 import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
 import {
@@ -1901,6 +1902,7 @@ function buildProgram(
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
 
+  registerWorkflowCommands(program, { io, env, cwd, resolveQueueLocation, setExit, queueHelp: QUEUE_HELP })
   registerUriCommands(program, {
     io,
     env,
