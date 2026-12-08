@@ -245,11 +245,12 @@ function commonDirOnDisk(store: string): string | undefined {
   } catch (error) {
     // silent-fallback-allow: not a disk answer, so commonDirOf asks git, which names its own cause when it cannot read the path
     if ((error as NodeJS.ErrnoException).code !== "EISDIR") return undefined
-    return realpathSync(dotGit)
+    // silent-fallback-allow: a .git dir without HEAD is no repository of its own; git answers for the enclosing one
+    return existsSync(join(dotGit, "HEAD")) ? realpathSync(dotGit) : undefined
   }
   const named = /^gitdir: (.+)\n?$/u.exec(text)?.[1]
   if (named === undefined) return undefined
-  const admin = resolve(store, named)
+  const admin = resolve(realpathSync(store), named)
   if (!existsSync(join(admin, "HEAD"))) return undefined
   let common = admin
   try {
@@ -648,13 +649,15 @@ export type CustodySweepReport = Readonly<{
   foreign: readonly string[]
   /** Stores the sweep could not read or lease, and worktrees it could not walk; their groups were left alone. */
   skipped: readonly Readonly<{ store: string; why: string }>[]
+  /** Stores the files ref backend proved hold no refs/yrd/env ref, so neither leased nor read (#42426). */
+  refless: number
 }>
 
 /**
  * #42426: true only when the files ref backend PROVES the store holds nothing under refs/yrd/env — no loose directory
  * and no packed entry. Most of a host's ~9,000 per-worktree module stores never held a group, and taking each one's
- * lease to run for-each-ref cost a git per store on every open and close. Anything else (reftable, an unreadable file,
- * a missing store) is false, so the lease and git read it and a failure is named as before.
+ * lease to run for-each-ref cost a git per store on every open and close. Anything else (reftable, an unreadable file)
+ * is false, so the lease and git read it and a failure is named as before. The caller has already proved HEAD.
  */
 function holdsNoEnvCustodyRefs(gitDir: string): boolean {
   const absent = (path: string): boolean | undefined => {
@@ -666,7 +669,7 @@ function holdsNoEnvCustodyRefs(gitDir: string): boolean {
       return code === "ENOENT" ? true : code === "ENOTDIR" ? false : undefined
     }
   }
-  if (!existsSync(join(gitDir, "HEAD")) || existsSync(join(gitDir, "reftable"))) return false
+  if (existsSync(join(gitDir, "reftable"))) return false
   if (absent(join(gitDir, ENV_REF_ROOT)) !== true) return false
   let packed: string
   try {
@@ -677,10 +680,18 @@ function holdsNoEnvCustodyRefs(gitDir: string): boolean {
   return !packed.includes(` ${ENV_REF_ROOT}/`)
 }
 
-/** Run the general sweep over every store, each under its own lease, from one census taken before the first retire. */
+/**
+ * Run the general sweep over every store from one census taken before the first retire. #42467: the whole sweep runs
+ * under the ROOT store's writer lease, the one git-super holds while it deletes a worktree, so a sweep never enters a
+ * store mid-removal; under it each other store's lease is only TRIED, never waited on, so a removal holding a store
+ * and waiting for the root cannot deadlock against the sweep. A store without HEAD (removed, or half-removed by a
+ * failed close) is named and never leased: the lease's mkdir would put a directory back into a store being deleted.
+ */
 export async function sweepCustodyStores(
   options: Readonly<{
     gitAt: GitAt
+    /** The root's common git dir: its writer lease serializes this sweep against every worktree removal. */
+    rootStore: string
     stores: readonly string[]
     census: CustodyCensus
     owner: string
@@ -691,32 +702,52 @@ export async function sweepCustodyStores(
   const graced: string[] = []
   const foreign: string[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
+  let refless = 0
   const seen = new Set<string>()
-  for (const store of options.stores) {
-    if (seen.has(store)) continue
-    seen.add(store)
-    if (holdsNoEnvCustodyRefs(store)) continue
-    try {
-      const outcome = await envCustodyLease(store).run(() =>
-        sweepEnvCustodyRefs({
-          git: runIn(options.gitAt, store),
-          gitDir: store,
-          owner: options.owner,
-          graceStart: options.census.startedAt,
-          liveAt: options.census.liveAt,
-          unknown: options.census.unknownBays,
-          preserveAll: options.census.preserveAll,
-        }),
-      )
-      retired.push(...outcome.retired.map((ref) => `${store}: ${ref}`))
-      preserved.push(...outcome.preserved.map((ref) => `${store}: ${ref}`))
-      graced.push(...outcome.graced.map((ref) => `${store}: ${ref}`))
-      foreign.push(...outcome.foreign.map((ref) => `${store}: ${ref}`))
-    } catch (error) {
-      skipped.push({ store, why: error instanceof Error ? error.message : String(error) })
-    }
+  // The root lease is held by THIS process below, so a second try on the same store would read as busy: compare
+  // physical paths, since the universe names stores as git spelled them.
+  const rootStore = realpathSync(options.rootStore)
+  const isRoot = (store: string): boolean => existsSync(store) && realpathSync(store) === rootStore
+  const sweepOne = async (store: string): Promise<void> => {
+    const outcome = await sweepEnvCustodyRefs({
+      git: runIn(options.gitAt, store),
+      gitDir: store,
+      owner: options.owner,
+      graceStart: options.census.startedAt,
+      liveAt: options.census.liveAt,
+      unknown: options.census.unknownBays,
+      preserveAll: options.census.preserveAll,
+    })
+    retired.push(...outcome.retired.map((ref) => `${store}: ${ref}`))
+    preserved.push(...outcome.preserved.map((ref) => `${store}: ${ref}`))
+    graced.push(...outcome.graced.map((ref) => `${store}: ${ref}`))
+    foreign.push(...outcome.foreign.map((ref) => `${store}: ${ref}`))
   }
-  return { retired, preserved, graced, foreign, skipped }
+  await envCustodyLease(options.rootStore).run(async () => {
+    for (const store of options.stores) {
+      if (seen.has(store)) continue
+      seen.add(store)
+      if (!isRoot(store) && !existsSync(join(store, "HEAD"))) {
+        skipped.push({ store, why: "no HEAD (removed, or half-removed by a failed close); nothing leased or created" })
+        continue
+      }
+      if (holdsNoEnvCustodyRefs(store)) {
+        refless++
+        continue
+      }
+      try {
+        if (isRoot(store)) await sweepOne(store)
+        else await envCustodyLease(store, { timeoutMs: 0 }).run(() => sweepOne(store))
+      } catch (error) {
+        const why = errorText(error)
+        skipped.push({
+          store,
+          why: why.includes("busy") ? `busy (another writer holds it; a later sweep retries): ${why}` : why,
+        })
+      }
+    }
+  })
+  return { retired, preserved, graced, foreign, skipped, refless }
 }
 
 /**

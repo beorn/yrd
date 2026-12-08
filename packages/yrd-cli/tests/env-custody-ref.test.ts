@@ -5,7 +5,7 @@
  * @reach fs-walk <fixture-only: temporary repositories, worktrees, and retained custody directories created by these tests>
  */
 import { execFileSync } from "node:child_process"
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -15,6 +15,7 @@ import {
   custodyStoreUniverse,
   findEnvCustodyGroup,
   encodeEnvBay,
+  envCustodyLease,
   envCustodyRef,
   mintEnvCustodyGroup,
   mintEnvCustodyRef,
@@ -328,7 +329,13 @@ describe("env custody refs (#39966)", () => {
       "2026-12-01T02:00:00.000Z",
     ])
     const universe = await custodyStoreUniverse({ gitAt: at, root })
-    const report = await sweepCustodyStores({ gitAt: at, stores: universe.stores, census, owner: OWNER })
+    const report = await sweepCustodyStores({
+      gitAt: at,
+      rootStore: commonDir(root),
+      stores: universe.stores,
+      census,
+      owner: OWNER,
+    })
     expect(report.retired.filter((entry) => entry.includes("/shared/"))).toEqual([
       `${gitDir}: ${ref("shared", "2026-12-01T00:30:00.000Z", commit)}`,
     ])
@@ -361,7 +368,13 @@ describe("env custody refs (#39966)", () => {
     })
     const census = await readCustodyCensus({ gitAt: at, root })
     const universe = await custodyStoreUniverse({ gitAt: at, root })
-    const report = await sweepCustodyStores({ gitAt: at, stores: universe.stores, census, owner: OWNER })
+    const report = await sweepCustodyStores({
+      gitAt: at,
+      rootStore: commonDir(root),
+      stores: universe.stores,
+      census,
+      owner: OWNER,
+    })
     expect(report.retired).toContain(`${gitDir}: ${crashed}`)
     expect(allRefs(gitDir)).toContain(ref("next-bay", "2026-12-01T02:00:00.000Z", commit))
     expect(allRefs(gitDir)).not.toContain(crashed)
@@ -388,7 +401,13 @@ describe("env custody refs (#39966)", () => {
     expect(census.preserveAll).toBe(true)
     expect(census.unreadable.join("\n")).toMatch(/env.*unreadable/u)
     const universe = await custodyStoreUniverse({ gitAt: at, root })
-    const report = await sweepCustodyStores({ gitAt: at, stores: universe.stores, census, owner: OWNER })
+    const report = await sweepCustodyStores({
+      gitAt: at,
+      rootStore: commonDir(root),
+      stores: universe.stores,
+      census,
+      owner: OWNER,
+    })
     expect(report.retired).toEqual([])
     expect(report.preserved).toContain(`${gitDir}: ${residue}`)
     expect(allRefs(gitDir)).toContain(residue)
@@ -697,7 +716,7 @@ describe("env custody refs (#39966)", () => {
       }
       const universe = await custodyStoreUniverse({ gitAt: traced, root })
       expect(universe.skipped).toEqual([])
-      await sweepCustodyStores({ gitAt: traced, stores: universe.stores, census, owner })
+      await sweepCustodyStores({ gitAt: traced, rootStore: commonDir(root), stores: universe.stores, census, owner })
       return calls
     }
     const addInitializedWorktree = (path: string): void => {
@@ -716,4 +735,76 @@ describe("env custody refs (#39966)", () => {
     // ...but finding and sweeping them costs no git per worktree.
     expect(many).toEqual(one)
   })
+
+  // #42467: a close's sweep leased a module store git was deleting; the lease's mkdir -p put the store's lock dir
+  // back, git's rmdir failed with "Directory not empty", and the registration was left without HEAD.
+  it("never leases or recreates a store that has lost its HEAD, and names it", async () => {
+    const root = repo("headless-store")
+    const rootStore = commonDir(root)
+    const gone = join(tmp("headless-gone"), "modules", "ag")
+    const half = join(tmp("headless-half"), "modules", "km")
+    mkdirSync(join(half, "objects"), { recursive: true })
+    const census = await readCustodyCensus({ gitAt: at, root })
+    const report = await sweepCustodyStores({
+      gitAt: at,
+      rootStore,
+      stores: [gone, half, rootStore],
+      census,
+      owner: OWNER,
+    })
+    expect(existsSync(gone)).toBe(false)
+    expect(readdirSync(half)).toEqual(["objects"])
+    expect(report.skipped.map((entry) => entry.store).sort()).toEqual([gone, half].sort())
+    for (const entry of report.skipped) expect(entry.why).toMatch(/no HEAD/u)
+  })
+
+  it("sweeps no store while a removal holds the root writer lease", async () => {
+    const root = repo("root-serialized")
+    const rootStore = commonDir(root)
+    const lender = store("root-serialized-lender")
+    const stale = envCustodyRef(OWNER, "gone-bay", "2026-12-01T01:00:00.000Z", sha(lender))
+    await mintEnvCustodyRef({
+      git: run(lender),
+      gitDir: lender,
+      owner: OWNER,
+      bay: "gone-bay",
+      at: "2026-12-01T01:00:00.000Z",
+      sha: sha(lender),
+    })
+    const census = await readCustodyCensus({ gitAt: at, root })
+    let release!: () => void
+    const removing = new Promise<void>((resolve) => (release = resolve))
+    let sweep: ReturnType<typeof sweepCustodyStores> | undefined
+    await envCustodyLease(rootStore).run(async () => {
+      sweep = sweepCustodyStores({ gitAt: at, rootStore, stores: [lender, rootStore], census, owner: OWNER })
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      // The removal still holds the root lease: the lender's group must be untouched.
+      expect(allRefs(lender)).toContain(stale)
+      release()
+      await removing
+    })
+    const report = await sweep!
+    expect(report.retired).toEqual([`${lender}: ${stale}`])
+    expect(allRefs(lender)).not.toContain(stale)
+  })
+
+  it("skips a busy store at once instead of waiting on it while it holds the root lease", async () => {
+    const root = repo("busy-store")
+    const rootStore = commonDir(root)
+    const lender = store("busy-store-lender")
+    await mintEnvCustodyRef({
+      git: run(lender),
+      gitDir: lender,
+      owner: OWNER,
+      bay: "gone-bay",
+      at: "2026-12-01T01:00:00.000Z",
+      sha: sha(lender),
+    })
+    const census = await readCustodyCensus({ gitAt: at, root })
+    const report = await envCustodyLease(lender).run(() =>
+      sweepCustodyStores({ gitAt: at, rootStore, stores: [lender, rootStore], census, owner: OWNER }),
+    )
+    expect(report.retired).toEqual([])
+    expect(report.skipped).toEqual([{ store: lender, why: expect.stringMatching(/busy/u) }])
+  }, 5_000)
 })
