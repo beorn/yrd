@@ -1511,8 +1511,13 @@ const RETAINED_RANK_HEADROOM_MS = 120_000
  * `deadlineAt`, less the rank headroom. The rank walk and the batch after it draw on the same deadline, so a slow
  * ranking leaves the batch less, and the whole command stays inside RETAINED_BATCH_TIMEOUT_MS.
  */
-function retainedBudgetSeconds(deadlineAt: number): number {
-  return Math.max(1, Math.floor((deadlineAt - Date.now() - RETAINED_RANK_HEADROOM_MS) / 1000))
+export function retainedBudgetSeconds(deadlineAt: number, now = Date.now()): number {
+  return Math.max(1, Math.floor((deadlineAt - now - RETAINED_RANK_HEADROOM_MS) / 1000))
+}
+
+/** The command's one deadline, fixed when it starts (#41781). */
+export function retainedDeadlineAt(startedAt = Date.now()): number {
+  return startedAt + RETAINED_BATCH_TIMEOUT_MS
 }
 
 interface RetainedRankingReply {
@@ -1687,7 +1692,7 @@ export async function retainedEnvironments(
   }
   async function retireExpiredBatch(): Promise<YrdCliExitCode> {
     // #41781: one deadline for the whole command; the custody adapters, the rank walk and the batch all draw on it.
-    const deadlineAt = Date.now() + RETAINED_BATCH_TIMEOUT_MS
+    const deadlineAt = retainedDeadlineAt()
     const batch = retainedRunner(root, process, env, selection.executable, deadlineAt)
     const scope = [
       "--root",
@@ -1751,8 +1756,8 @@ export async function retainedEnvironments(
       // handed down.
       "--proof-deadline-seconds",
       String(retainedBudgetSeconds(deadlineAt)),
-      "--batch-deadline-seconds",
-      String(retainedBudgetSeconds(deadlineAt)),
+      // GitSuper's one-pass batch (chunk size 0) has no batch deadline and refuses one by name.
+      ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(retainedBudgetSeconds(deadlineAt))]),
       ...entries,
     ]
     let result: Awaited<ReturnType<SuperRun>> | undefined
