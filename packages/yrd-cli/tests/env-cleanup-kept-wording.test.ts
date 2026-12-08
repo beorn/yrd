@@ -39,7 +39,7 @@ import { remoteUrl } from "@yrd/queue-core"
 import { createLocalGitWorktreeStore } from "git-super/worktree"
 import { createEnvironmentCleanup } from "../src/env-cleanup.ts"
 import { closeEnvironment } from "../src/env-commands.ts"
-import { stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
+import { listCloseRequests, stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
 import { writeEnvOpenRecord } from "../src/env-open-record.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
@@ -558,10 +558,11 @@ it("persists a refused registry even when the retained cursor points past a shru
   }
 })
 
-// #31360: consuming an intent is not a completed close. Exercise the existing request consumer,
-// with the direct verb results observed in production and its other unsuccessful terminal shapes.
+// #31360 / #41802: consuming an intent is not a completed close, and a refusal that leaves the environment in
+// place no longer discards the request — it keeps it STANDING, bounded and named, mirroring the coverage and
+// private-store paths. Exercise the consumer with the direct verb results observed in production.
 it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)(
-  "reports a terminal %s close request as not performed while the environment stays registered",
+  "keeps a refused %s close request standing, bounded and named, while the environment stays registered",
   async (kind) => {
     const w = await world(new Date().toISOString())
     const uid = process.getuid?.()
@@ -598,15 +599,16 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     })
 
     const rows = await runRound(w, createEnvironmentCleanup(), "terminal-" + kind, [])
-    const retired = rows.find((row) => row.result === "retired" && row.path === w.env)
-    expect(retired, JSON.stringify(rows)).toBeDefined()
-    const why = String(retired?.why)
-    expect(why).toMatch(/^close not performed:/)
+    const kept = rows.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(rows)).toBeDefined()
+    const why = String(kept?.why)
     expect(rows.filter((row) => row.result === "closed")).toEqual([])
-    expect(existsSync(file), "terminal intent is consumed once, never retried").toBe(false)
+    expect(rows.filter((row) => row.result === "retired")).toEqual([])
+    expect(existsSync(file), "the refused request stands and is retried next round").toBe(true)
     expect(existsSync(w.env), "no removal was certified").toBe(true)
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain("worktree " + w.env)
-    expect((retired?.request as { coverageAttempts?: number }).coverageAttempts).toBeUndefined()
+    expect((kept?.request as { coverageAttempts?: number }).coverageAttempts).toBe(1)
+    expect(why).toContain("close refused 1 of 3; the request stands and is retried next round")
     if (kind === "unknown" || kind === "blocked") {
       expect(why).toContain(custody.detail)
       expect(why).toContain(custody.source)
@@ -729,8 +731,7 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
     fingerprint: initialFreshness.fingerprint,
     why: expect.stringContaining("cure: land or push packages/alpha, then re-request"),
   })
-  const recordedAt1 = state1.custodyRefusals?.[w.env]?.recordedAt
-  expect(typeof recordedAt1).toBe("string")
+  expect(typeof state1.custodyRefusals?.[w.env]?.recordedAt).toBe("string")
 
   // Noise case (Test a): unrelated commit and unrelated ref updates in primaryRoot and primary submodule.
   const rootTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
@@ -746,7 +747,8 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
 
   // Start 2: same terminal head, unchanged custody freshness despite unrelated noise in primaryRoot.
   // No close request is refiled, closeEnvironment is NOT called again (count stays 1), and the replayed
-  // kept row names itself: "unchanged since <recordedAt>: <why>".
+  // kept row names itself in the same one listing as a standing request (@cto 76a8ecde): what holds it, what
+  // lifts the hold, and the fingerprint that decides sameness.
   const start2 = await runRound(w, createEnvironmentCleanup(), "custody-start-2", [w.branch])
   expect(
     closeMock.mock.calls.length - baseCalls,
@@ -755,7 +757,9 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
   expect(start2.filter((row) => row.result === "filed" && row.path === w.env)).toEqual([])
   const kept2 = start2.filter((row) => row.result === "kept" && row.path === w.env)
   expect(kept2, JSON.stringify(start2)).toHaveLength(1)
-  expect(String(kept2[0]?.why)).toBe(`unchanged since ${recordedAt1}: ${state1.custodyRefusals?.[w.env]?.why}`)
+  expect(String(kept2[0]?.why)).toBe(
+    `custody: ${state1.custodyRefusals?.[w.env]?.why}, suppressed until packages/alpha or the witness/HEAD at ${w.head.slice(0, 12)} changes; fingerprint ${state1.custodyRefusals?.[w.env]?.fingerprint}`,
+  )
 
   // Start 2b: advancing W(C') ("vendor/beta" primary refs/heads/main, refs/remotes/origin/main, refs/yrd/pins/*,
   // simulating a vendor/* service reload merge on origin/main while w.env is blocked on "packages/alpha")
@@ -1060,9 +1064,13 @@ it("files a close request and consumes it through the full proof when startup co
       "unknown freshness files a close request and consumeCloseRequests runs the full proof",
     ).toBe(2)
     expect(start2.some((row) => row.result === "filed" && row.path === w.env)).toBe(true)
-    const retired = start2.find((row) => row.result === "retired" && row.path === w.env)
-    expect(retired, JSON.stringify(start2)).toBeDefined()
-    expect(String(retired?.why)).toContain("GitSuper custody proof budget or input could not be verified")
+    // The full proof ran and refused without a provable custody witness: an unproven result has no suppression of
+    // its own, so the request STANDS bounded and is retried (@cto 76a8ecde (b)).
+    const kept = start2.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(start2)).toBeDefined()
+    expect(String(kept?.why)).toContain("GitSuper custody proof budget or input could not be verified")
+    expect(String(kept?.why)).toContain("close refused 1 of 3")
+    expect(listCloseRequests(w.workdir)).toHaveLength(1)
   } finally {
     unlinkSync(alternatesPath)
     unlinkSync(alternatesTarget)

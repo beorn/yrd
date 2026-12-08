@@ -174,8 +174,8 @@ it.each(["held", "unheld", "late-held", "reader-failure", "reader-undefined"] as
       const rows = cleanupRows(w.workdir).filter((row) => row.run === `terminal-${evidence}`)
       const skipped = rows.filter((row) => row.path === w.env && row.result === "skipped-held")
       const filed = rows.filter((row) => row.path === w.env && row.result === "filed")
-      expect(listCloseRequests(w.workdir)).toEqual([])
       if (evidence === "held") {
+        expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toEqual([])
         expect(skipped).toHaveLength(1)
         expect(skipped[0]?.why).toContain(holder)
@@ -190,21 +190,26 @@ it.each(["held", "unheld", "late-held", "reader-failure", "reader-undefined"] as
         expect(released.filter((row) => row.result === "filed")).toHaveLength(1)
         expect(released).toContainEqual(expect.objectContaining({ result: "closed", path: w.env }))
       } else if (evidence === "reader-failure" || evidence === "reader-undefined") {
+        expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toEqual([])
         expect(skipped).toEqual([])
         expect(rows).toContainEqual(
           expect.objectContaining({ result: "file-failed", why: expect.stringContaining("reader unavailable") }),
         )
       } else {
+        // late-held: the request files, then the live-use refusal keeps it standing bounded (#41802).
+        if (evidence === "late-held") expect(listCloseRequests(w.workdir)).toHaveLength(1)
+        else expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toHaveLength(1)
         expect(skipped).toEqual([])
         expect(rows).toContainEqual(
-          expect.objectContaining({ result: evidence === "late-held" ? "retired" : "closed", path: w.env }),
+          expect.objectContaining({ result: evidence === "late-held" ? "kept" : "closed", path: w.env }),
         )
         if (evidence === "late-held") {
-          const retired = rows.find((row) => row.result === "retired")
-          expect(retired?.why).toContain(holder)
-          expect(retired?.why).toContain("no locked close attempted")
+          const kept = rows.find((row) => row.result === "kept")
+          expect(kept?.why).toContain(holder)
+          expect(kept?.why).toContain("no locked close attempted")
+          expect(kept?.why).toContain("close refused 1 of 3")
           expect(rows.filter((row) => row.result === "closed")).toEqual([])
         }
       }
@@ -579,25 +584,29 @@ it.each(["held", "reader-failure", "reader-undefined"] as const)(
       await runRound(w, "live-use-allowance", reader)
       const rows = cleanupRows(w.workdir).filter((row) => row.run === "live-use-allowance")
       const summary = rows.find((row) => row.consumer !== undefined)
-      const retired = rows.find((row) => row.path === held && row.request !== undefined)
-      expect(existsSync(files[0]!)).toBe(false)
+      // #41802 (@cto 76a8ecde (b)): a live-use refusal leaves the environment in place and has no suppression of
+      // its own, so the request STANDS bounded rather than retiring — the count never falls without a removal.
+      const kept = rows.find((row) => row.path === held && row.request !== undefined)
+      expect(existsSync(files[0]!)).toBe(true)
       if (evidence === "held") {
         expect(attempted).toEqual([w.env])
-        expect(stage.mock.calls.map(([file]) => file)).toEqual([files[1]])
-        expect(retired).toMatchObject({
-          result: "retired",
+        expect(stage.mock.calls.map(([file]) => file)).toEqual(files)
+        expect(kept).toMatchObject({
+          result: "kept",
           why: expect.stringContaining("live use: fixture slot lease"),
         })
-        expect(retired?.why).toContain("no locked close attempted")
-        expect(summary?.consumer).toEqual({ attempted: 1, closed: 1 })
-        expect(listCloseRequests(w.workdir)).toEqual([])
+        expect(kept?.why).toContain("no locked close attempted")
+        expect(kept?.why).toContain("close refused 1 of 3")
+        expect(summary?.consumer).toEqual({ attempted: 2, closed: 1 })
+        expect(listCloseRequests(w.workdir)).toEqual([files[0]])
       } else {
         // #41802: with no live-use reader neither close can be admitted; the budget lets the round try both.
         expect(attempted).toEqual([held, w.env])
         expect(stage.mock.calls.map(([file]) => file)).toEqual(files)
-        expect(retired).toMatchObject({ result: "retired", why: expect.stringContaining("reader unavailable") })
+        expect(kept).toMatchObject({ result: "kept", why: expect.stringContaining("reader unavailable") })
+        expect(kept?.why).toContain("close refused 1 of 3")
         expect(summary?.consumer).toEqual({ attempted: 2, closed: 0 })
-        expect(listCloseRequests(w.workdir)).toEqual([])
+        expect(listCloseRequests(w.workdir)).toEqual(files)
       }
     } finally {
       stage.mockRestore()

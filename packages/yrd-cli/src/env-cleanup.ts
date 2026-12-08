@@ -313,6 +313,13 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
 }
 
 /**
+ * A filed automatic close whose recorded ending the queue has moved past (the ending event, submitted head, or the
+ * worktree registration no longer matches). Retrying the same request can never validate it, so it retires at once
+ * with its reason — never a standing, retried refusal (#41802, @cto 76a8ecde).
+ */
+class StaleCloseEnding extends Error {}
+
+/**
  * Consume the durable close requests a caller filed because its own same-UID CWD
  * census could not certify the close (22894). This round uses its own census:
  * it runs the SAME `closeEnvironment` lifecycle the direct verb runs, under the
@@ -323,10 +330,13 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
  * gone is an `already-removed` row and never a close attempt (23162: freshness at
  * destruction). The registry row is re-read, and a gone registration, a hold or a
  * moved HEAD retires the request as `stale`; stale and gone rows do not count as
- * an attempt. Only an incomplete census is
- * retryable — at most MAX_COVERAGE_ATTEMPTS rounds — after which the file is
- * DELETED with the whole request and the last refusal in its final journal row
- * (no archive directory). Every other refusal retires at once with its reason.
+ * an attempt. A refusal that leaves the environment in place and has no freshness suppression of its own — a
+ * dirty tree, a borrowed checkout, a native exit, malformed output, an unproven result — is retryable at most
+ * MAX_COVERAGE_ATTEMPTS rounds: the request STANDS, bounded and named, and is retried the next round, then the
+ * file is DELETED with the whole request and the last refusal in its final journal row (no archive directory).
+ * Component custody keeps its own standing form (#31206, @cto 83464c62): the refusal is suppressed until the
+ * component or its witness/HEAD changes, and appears in the same kept listing as a standing request. A refusal
+ * whose environment is already gone retires at once with its reason.
  */
 async function consumeCloseRequests(
   input: Readonly<{
@@ -675,19 +685,15 @@ async function consumeCloseRequests(
       dropCloseRequest(file)
       continue
     }
+    let liveUseRefusal: string | undefined
     if (budgetSpent() === undefined) {
       try {
         await assertNoLiveEnvironmentUse(request.path, io)
       } catch (cause) {
         // The shared judgement wraps reader failures with an own `cause`, even when the reader throws undefined.
         // Its holder refusal has no cause; reuse that decision rather than a second matcher or message parser.
-        if (cause instanceof Error && !Object.hasOwn(cause, "cause")) {
-          input.custodyRefusals.delete(request.path)
-          journal(file, request, request.path, "retired", `${cause.message}; no locked close attempted`, fingerprint)
-          dropCloseRequest(file)
-          continue
-        }
-        liveUsePrecheckFailure = String(cause)
+        if (cause instanceof Error && !Object.hasOwn(cause, "cause")) liveUseRefusal = cause.message
+        else liveUsePrecheckFailure = String(cause)
       }
     }
     const spent = budgetSpent()
@@ -709,6 +715,50 @@ async function consumeCloseRequests(
     const timing: { started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> } = {
       started_at: new Date(closeStartedAt).toISOString(),
       elapsed_ms: 0,
+    }
+    // #41802 / 41966: a refusal that leaves the environment in place and has no suppression of its own keeps its
+    // request STANDING, bounded and named, exactly like the coverage and private-store paths above — instead of
+    // retiring it, which made the standing count fall without a single environment removed. A genuinely gone
+    // environment still retires. Component custody does not come here: #31206's freshness suppression is its
+    // standing form (@cto 76a8ecde (b)), and retrying a cure only a person can do is churn.
+    const keepRefusedClose = (why: string): void => {
+      if (!existsSync(request.path)) {
+        journal(file, request, request.path, "retired", `${why}; environment is gone`, fingerprint, timing)
+        dropCloseRequest(staged)
+        return
+      }
+      const attempts = (request.coverageAttempts ?? 0) + 1
+      const refused = { ...request, coverageAttempts: attempts }
+      if (attempts >= MAX_COVERAGE_ATTEMPTS) {
+        journal(
+          file,
+          refused,
+          request.path,
+          "retired",
+          `${why}; close refused in ${attempts} rounds (bound ${MAX_COVERAGE_ATTEMPTS}); pending request retired`,
+          fingerprint,
+          timing,
+        )
+        dropCloseRequest(staged)
+      } else {
+        journal(
+          file,
+          refused,
+          request.path,
+          "kept",
+          `${why}; close refused ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; the request stands and is retried next round`,
+          fingerprint,
+          timing,
+        )
+        restoreCloseRequest(staged, file, attempts)
+      }
+    }
+    // A live-use holder leaves the environment in place and has no suppression of its own: the request stands,
+    // bounded and named, so a person's in-flight use does not erase who asked for the close (#41802, @cto 76a8ecde).
+    if (liveUseRefusal !== undefined) {
+      input.custodyRefusals.delete(request.path)
+      keepRefusedClose(`${liveUseRefusal}; no locked close attempted`)
+      continue
     }
     try {
       exit = await closeEnvironment(
@@ -742,7 +792,7 @@ async function consumeCloseRequests(
                 current.commit !== request.head ||
                 (current.status !== "merged" && !(current.status === "cancelled" && current.reason === "withdrawn"))
               ) {
-                throw new Error(
+                throw new StaleCloseEnding(
                   `${request.path}: automatic close expected ${ending.remote}#${ending.queue} ${ending.branch}@${ending.event}/${request.head}; read ${current?.status ?? "no history"}@${current?.tip ?? "no event"}/${current?.commit ?? "no submitted head"}; environment kept`,
                 )
               }
@@ -750,7 +800,7 @@ async function consumeCloseRequests(
                 (row) => resolve(row.path) === request.path,
               )
               if (registration?.branch !== ending.branch || registration.head !== request.head) {
-                throw new Error(
+                throw new StaleCloseEnding(
                   `${request.path}: native worktree registry expected ${ending.branch}@${request.head}; read ${registration?.branch ?? "no registration"}@${registration?.head ?? "no HEAD"}; environment kept`,
                 )
               }
@@ -834,30 +884,26 @@ async function consumeCloseRequests(
         }
         continue
       }
-      journal(file, request, request.path, "retired", String(cause), fingerprint, timing)
-      dropCloseRequest(staged)
+      if (cause instanceof StaleCloseEnding) {
+        // The ending moved: the request can never validate as recorded, so it retires now with its reason.
+        input.custodyRefusals.delete(request.path)
+        journal(file, request, request.path, "retired", reasonText(cause), fingerprint, timing)
+        dropCloseRequest(staged)
+        continue
+      }
+      keepRefusedClose(reasonText(cause))
       continue
     }
     const failed = failedRetirements(output, request.path)
     if (exit !== 0 && failed === undefined) {
-      journal(
-        file,
-        request,
-        request.path,
-        "retired",
-        `native close exited ${exit}: ${output.trim()}`,
-        fingerprint,
-        timing,
-      )
-      dropCloseRequest(staged)
+      keepRefusedClose(`native close exited ${exit}: ${output.trim()}`)
       continue
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(output)
     } catch {
-      journal(file, request, request.path, "retired", `malformed close result ${output.trim()}`, fingerprint, timing)
-      dropCloseRequest(staged)
+      keepRefusedClose(`malformed close result ${output.trim()}`)
       continue
     }
     if (typeof parsed === "object" && parsed !== null && "closed" in parsed && parsed.closed === request.path) {
@@ -914,11 +960,14 @@ async function consumeCloseRequests(
     })
     if (blockedRefusal !== undefined) {
       input.custodyRefusals.set(request.path, blockedRefusal)
-    } else {
-      input.custodyRefusals.delete(request.path)
+      // #31206 (@cto 83464c62, and 76a8ecde (b)): custody's standing is the suppression record, not the request
+      // file. The file retires so the filer re-asks only when the component or its witness/HEAD moves.
+      journal(file, request, request.path, "retired", retiredWhy, fingerprint, timing)
+      dropCloseRequest(staged)
+      continue
     }
-    journal(file, request, request.path, "retired", retiredWhy, fingerprint, timing)
-    dropCloseRequest(staged)
+    input.custodyRefusals.delete(request.path)
+    keepRefusedClose(retiredWhy)
   }
   return { attempted, closed, handled, proofs }
 }
@@ -1144,7 +1193,13 @@ async function fileTerminalCloseRequests(
           const freshness = await input.inspectCustodyFreshness(row.path, ending.queue, prior.component)
           if (freshness.status === "ok" && freshness.fingerprint === prior.fingerprint) {
             input.suppressed.add(row.path)
-            input.preserve(row.path, `unchanged since ${prior.recordedAt}: ${prior.why}`)
+            // #41802 (@cto 76a8ecde): the kept listing is the ONE place a reader finds what will not close, so a
+            // custody-suppressed environment is named there beside every standing request: what holds it, what
+            // lifts the hold, and the fingerprint that decides sameness.
+            input.preserve(
+              row.path,
+              `custody: ${prior.why}, suppressed until ${prior.component} or the witness/HEAD at ${row.head.slice(0, 12)} changes; fingerprint ${prior.fingerprint}`,
+            )
             continue
           }
           if (freshness.status === "ok") {
