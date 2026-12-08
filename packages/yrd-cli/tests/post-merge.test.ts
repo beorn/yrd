@@ -22,6 +22,7 @@ import { tryAcquireFlock } from "@bearly/flock"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   chargedBranches,
+  heldBranches,
   createPostMerge,
   heldIssueEvents,
   issueIdOfReference,
@@ -2830,6 +2831,14 @@ it("retries a merge close that failed outright, when the next runner starts", as
 }, 60000)
 
 /**
+ * km's refusal while hab holds km-daemon desired-stopped, verbatim from Yrd's production record
+ * post-merge/2026-12-08T05-41-06.827Z-1c0d446f (the provider's stderr after "exit 1: "), so the held-close test is
+ * pinned to the text km really prints (@dev/4 45228ffc).
+ */
+const KM_WRITER_STOPPED =
+  'error: /hh/pm: state-writer-stopped: /hh/pm/.km/km.sock; desired stopped by "@dev/luna3", reason="<not stated>", verb="hab down", at=2026-12-08T05:41:… routed request: docs/runbooks/state-authority.md § Restart km-daemon.; state-writer-not-ready: /hh/pm/.km/km.sock; waited 782ms; nothing was written'
+
+/**
  * One merged closing trailer whose close the fixture provider answers by `close` (argv: key, reason, id, calls file,
  * mode file). The mode file says how each start's close ends: `fail` exits 1 with a provider error, `hang` waits for
  * the queue's stop to abort it, and no file closes. Each start runs one service until its close ended, then stops it.
@@ -2848,6 +2857,8 @@ const closeAcrossStarts = async (issue: string) => {
         'touch "$6"',
         'case "$(cat "$5" 2>/dev/null)" in',
         '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
+        // km's own refusal while hab holds km-daemon desired-stopped (tools/km-cli-host.ts, #37333 waste @chief 5d2aebbb).
+        `  stopped) printf '%s\\n' '${KM_WRITER_STOPPED}' >&2; exit 1 ;;`,
         "  hang) sleep 30; exit 1 ;;",
         "esac",
         'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
@@ -2886,7 +2897,7 @@ const closeAcrossStarts = async (issue: string) => {
       return attempt.status !== "running" && (attempt.merged ?? []).includes(branch)
     })
   const abandonedRecords = () => readdirSync(directory).filter((name) => name.endsWith(".abandoned"))
-  const start = async (how: "fail" | "hang" | "close", until?: () => void): Promise<void> => {
+  const start = async (how: "fail" | "hang" | "close" | "stopped", until?: () => void): Promise<void> => {
     if (how === "close") rmSync(mode, { force: true })
     else writeFileSync(mode, how)
     rmSync(started, { force: true })
@@ -2968,6 +2979,34 @@ it("line health states a carried close after a failure and after a restart, and 
     expect(openCloses()).toBeUndefined()
   })
 }, 120000)
+
+/**
+ * @failure While hab held km-daemon desired-stopped on purpose, every queue restart spent a close attempt against the
+ *   stopped writer, gave the close up after three, and paged @dev/fixer "gave up closing" again: the same three issues
+ *   four times in one night, 12 balls (@chief 5d2aebbb, 2026-12-07). A close km refuses as state-writer-stopped is held,
+ *   not failed: it spends no attempt, stays carried (line health names it once, by its own code), and closes when km
+ *   answers again.
+ * @level l2 @consumer Yrd post-merge-abandoned notice and line health @testonly none
+ */
+it("a close km refuses as state-writer-stopped spends no attempt across restarts and lands once km is back", async () => {
+  const fixture = await closeAcrossStarts("issue-writer-stopped")
+  for (let n = 0; n < 3; n += 1) await fixture.start("stopped")
+  // Three refusals were the limit before: a held close is still carried, so a fourth start retries it.
+  expect(fixture.abandonedRecords(), "a held close is never given up on").toEqual([])
+  await fixture.start("stopped")
+  expect(fixture.abandonedRecords()).toEqual([])
+  expect(fixture.diagnostics.join("")).not.toContain("no longer carried")
+  const openCloses = (
+    JSON.parse(readFileSync(join(fixture.workdir, "service-health.json"), "utf8")) as {
+      facts: { openCloses?: { count: number; closes: Array<{ branch: string; error: string }> } }
+    }
+  ).facts.openCloses
+  // Line health still names the held close (its error is capped at 300 characters, which this fixture's long shell
+  // command fills before km's message).
+  expect(openCloses?.closes).toEqual([expect.objectContaining({ branch: fixture.branch })])
+  await fixture.start("close", () => expect(readFileSync(fixture.calls, "utf8")).toContain("issue-writer-stopped"))
+  expect(fixture.abandonedRecords()).toEqual([])
+}, 240000)
 
 /**
  * @failure Counting a close the queue's own stop aborted would give up on a close that never failed, since Yrd restarts
@@ -4056,6 +4095,32 @@ it("charges a failed attempt to the branch its failure names, and to every branc
   // A failed attempt whose rows name no branch of its own still charges every branch it carried.
   expect(chargedBranches(merged, [{ branch: "task/elsewhere", status: "failed" }], false)).toEqual(merged)
   expect(chargedBranches(merged, [], false)).toEqual(merged)
+})
+
+/** @failure settle() took "held" from the round's FIRST failing diagnostic but charged every failed branch, so in a mixed
+ *   round a real failure was excused when a state-writer-stopped row came first, or a held close was charged
+ *   (@dev/4 45228ffc). @level l1 @consumer Yrd post-merge attempt charge @testonly none */
+it("holds only the branches whose own failing closes km refused as state-writer-stopped", () => {
+  const stopped = `yrd-issues-provider-failed: close km bd close <key>: provider ended with exit 1: ${KM_WRITER_STOPPED}`
+  const real =
+    "yrd-issues-provider-failed: close km bd close <key>: provider ended with exit 1: km daemon is not running"
+  const failed = ["task/held", "task/real", "task/both"]
+  const actions = [
+    { branch: "task/held", status: "failed", diagnostic: stopped },
+    { branch: "task/real", status: "failed", diagnostic: real },
+    { branch: "task/both", status: "failed", diagnostic: stopped },
+    { branch: "task/both", status: "failed", diagnostic: real },
+  ]
+  expect(heldBranches(failed, actions, false)).toEqual(["task/held"])
+  // Order never decides it: the real failure first holds the same branch only.
+  expect(heldBranches(failed, [...actions].reverse(), false)).toEqual(["task/held"])
+  // A whole-attempt failure names no branch, so it holds none.
+  expect(heldBranches(failed, actions, true)).toEqual([])
+  // The refusal quoted inside the provider command, not its reason, holds nothing.
+  const quoted = `yrd-issues-provider-failed: close sh -c "echo state-writer-stopped: x": provider ended with exit 1: oops`
+  expect(heldBranches(["task/held"], [{ branch: "task/held", status: "failed", diagnostic: quoted }], false)).toEqual(
+    [],
+  )
 })
 
 /** @failure A retired path is resolved as a whole and fails the round; or an id-form raw is re-resolved into something
