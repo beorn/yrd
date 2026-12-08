@@ -1670,8 +1670,9 @@ async function eventQueueRound(
   // #41727 (@cto 29227969): the previous round found nothing to take, and this listing says nothing it read has moved,
   // so readOps, the override clock and the chain fetch would read only what it read. Time and local files can still
   // owe a round with no ref moving (the census on #41727): an override coming due, a standing fixes-main mark (its
-  // 2 h expiry), a withdraw intent, filed or left staged. Each runs the round in full. An orphaned check group is
-  // local and is stopped here exactly as every round stops it.
+  // 2 h expiry), a withdraw intent, filed or left staged, or a standing env-close request (#41802: cleanup runs only
+  // from a round, so a skip would strand the request until an unrelated merge). Each runs the round in full. An
+  // orphaned check group is local and is stopped here exactly as every round stops it.
   const idle = options.idle
   if (idle !== undefined && options.only === undefined) {
     const clock = decideOverrideClock(idle.overrides, options.now?.() ?? Date.now())
@@ -1686,7 +1687,9 @@ async function eventQueueRound(
             ? "a fixes-main mark stands"
             : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
               ? "a withdraw intent is filed"
-              : undefined
+              : options.closeRequestsStanding?.() === true
+                ? "a standing env-close request"
+                : undefined
     if (owed === undefined) {
       await stopOrphanedCheckGroups()
       log.write({

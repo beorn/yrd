@@ -8249,5 +8249,25 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
       })
       expect(roundOpened(rows)).toBe(true)
     })
+
+    // #41802 (@dev/3): cleanup is reached only from a round, so an idle round that skipped before it stranded every
+    // standing close request until an unrelated merge (129 standing on hh-dev, oldest a day old, 2026-12-08). A
+    // request standing in the workdir is local work the skip must see, exactly like a withdraw intent.
+    it("a standing env-close request runs the idle round and names why", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const { options, idle } = await settledIdle(w, now)
+      const rows = rowsOf(
+        await queueRun({
+          ...options,
+          idle,
+          now: () => now + 60_000,
+          closeRequestsStanding: () => true,
+        }),
+      )
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a standing env-close request" })
+      expect(roundOpened(rows)).toBe(true)
+    })
   })
 })

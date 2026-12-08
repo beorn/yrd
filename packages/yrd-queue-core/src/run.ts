@@ -55,6 +55,12 @@ export type QueueRunOptions = Readonly<{
    * restarted service runs its first round in full.
    */
   idle?: IdleRound
+  /**
+   * #41802: a close request standing in the workdir is work a round owes even when the opening listing is idle.
+   * The skip below ends a round before its cleanup, and cleanup is the only path that consumes close requests on
+   * an idle queue, so without this a standing request waits for the next unrelated merge.
+   */
+  closeRequestsStanding?: () => boolean
   /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
   train?: number
   /** The target's `fixes-main-markers:`: who may mark a change to go first (fixes-main-mark.ts). Absent, nobody. */
