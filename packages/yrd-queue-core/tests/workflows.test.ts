@@ -278,7 +278,7 @@ describe("the hand route", () => {
     const { options, journal } = harness(root, [])
     const holder = tryAcquireFlock(workflowLockPath(root), { createParent: true })
     expect(holder).not.toBeNull()
-    const running = runWorkflowByHand(options, workflow(root, "exit 0"), merge(7))
+    const running = runWorkflowByHand(options, workflow(root, "exit 0"), merge(7), "@dev/7")
     await sleep(250)
     expect(ran(root)).toEqual([])
     holder?.release()
@@ -293,9 +293,53 @@ describe("the hand route", () => {
     const root = workdir()
     const { options } = harness(root, [])
     const failing = workflow(root, "exit 5")
-    expect(await runWorkflowByHand(options, failing, merge(1))).toBe("hold")
-    await expect(runWorkflowByHand(options, failing, merge(2))).rejects.toThrow(
+    expect(await runWorkflowByHand(options, failing, merge(1), "@dev/7")).toBe("hold")
+    await expect(runWorkflowByHand(options, failing, merge(2), "@dev/7")).rejects.toThrow(
       /held since .*; run yrd workflow clear-hold release first/u,
     )
+  })
+
+  // @cto 5678640d: a hand run names its authenticated starting seat to the run; a merge run names none.
+  const seatScript = (root: string) =>
+    `printf '%s\\n' "\${YRD_WORKFLOW_STARTED_BY-unset}" >> '${join(root, "started-by")}'`
+  const stdinLines = (root: string) =>
+    readFileSync(join(root, "ran"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+
+  it("passes the starting seat as YRD_WORKFLOW_STARTED_BY and startedBy on stdin; a merge run passes neither", async () => {
+    const root = workdir()
+    const release = workflow(root, seatScript(root))
+    const { options, runner } = harness(root, [release])
+    expect(await runWorkflowByHand(options, release, merge(1), "@dev/7")).toBe("done")
+    runner.nudge(merge(2))
+    await runner.drain()
+    expect(readFileSync(join(root, "started-by"), "utf8")).toBe("@dev/7\nunset\n")
+    expect(stdinLines(root).map((line) => [line.by, line.startedBy])).toEqual([
+      ["hand", "@dev/7"],
+      ["merge", undefined],
+    ])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("refuses a hand run with no authenticated actor, by name, before taking the lock or running", async () => {
+    const root = workdir()
+    const { options, journal } = harness(root, [])
+    await expect(runWorkflowByHand(options, workflow(root, "exit 0"), merge(1), " ")).rejects.toThrow(
+      "workflow release: a hand run needs an authenticated actor, and none was found",
+    )
+    expect(ran(root)).toEqual([])
+    expect(journal).toEqual([])
+  })
+
+  it("journals the starting seat with the lock wait on the hand run's started and exit rows", async () => {
+    const root = workdir()
+    const { options, journal } = harness(root, [])
+    expect(await runWorkflowByHand(options, workflow(root, "exit 0"), merge(3), "@dev/7")).toBe("done")
+    const started = journal.find((row) => row.kind === "workflow-started")
+    expect(started).toMatchObject({ by: "hand", startedBy: "@dev/7", mergeSha: merge(3).mergeSha })
+    expect(started?.kind === "workflow-started" && typeof started.lockWaitMs).toBe("number")
+    expect(journal.find((row) => row.kind === "workflow-exit")).toMatchObject({ by: "hand", startedBy: "@dev/7" })
   })
 })

@@ -40,7 +40,7 @@ export type WorkflowHold = Readonly<{
 /** A workflow's durable state: what waits, what runs, and whether it is held. One file per workflow. */
 export type WorkflowState = Readonly<{
   pending?: WorkflowMerge & Readonly<{ queuedAt: string }>
-  running?: WorkflowMerge & Readonly<{ startedAt: string; by: WorkflowStarter; pid?: number }>
+  running?: WorkflowMerge & Readonly<{ startedAt: string; by: WorkflowStarter; startedBy?: string; pid?: number }>
   hold?: WorkflowHold
 }>
 
@@ -55,6 +55,8 @@ export type WorkflowJournalRow =
         kind: "workflow-started"
         workflow: string
         by: WorkflowStarter
+        /** A hand run's authenticated starting seat; absent on merge runs (@cto 5678640d). */
+        startedBy?: string
         startedAt: string
         lockWaitMs: number
         pid?: number
@@ -65,6 +67,7 @@ export type WorkflowJournalRow =
         kind: "workflow-exit"
         workflow: string
         by: WorkflowStarter
+        startedBy?: string
         startedAt: string
         exit: number
         timedOut: boolean
@@ -204,7 +207,10 @@ async function runOnce(
   workflow: Workflow,
   merge: WorkflowMerge,
   by: WorkflowStarter,
+  /** The authenticated seat that started a hand run; a merge run has none. */
+  startedBy?: string,
 ): Promise<WorkflowOutcome | "stopped"> {
+  const starter = startedBy === undefined ? {} : { startedBy }
   const waiting = performance.now()
   const lock = await takeLock(context, workflow.name, by)
   if (lock === undefined) return "stopped"
@@ -212,7 +218,7 @@ async function runOnce(
     const lockWaitMs = Math.round(performance.now() - waiting)
     const startedAt = context.now().toISOString()
     const before = readWorkflowState(context.workdir, workflow.name)
-    writeWorkflowState(context.workdir, workflow.name, { ...before, running: { ...merge, startedAt, by } })
+    writeWorkflowState(context.workdir, workflow.name, { ...before, running: { ...merge, startedAt, by, ...starter } })
     let pid: number | undefined
     const started = performance.now()
     const result = await context.process.run({
@@ -224,8 +230,9 @@ async function runOnce(
         YRD_WORKFLOW_REPO: merge.repo,
         YRD_WORKFLOW_MERGE_SHA: merge.mergeSha,
         YRD_WORKFLOW_BY: by,
+        ...(startedBy === undefined ? {} : { YRD_WORKFLOW_STARTED_BY: startedBy }),
       },
-      stdin: `${JSON.stringify({ workflow: workflow.name, ...merge, by })}\n`,
+      stdin: `${JSON.stringify({ workflow: workflow.name, ...merge, by, ...starter })}\n`,
       timeoutMs: workflow.timeoutMs,
       // A service reload stops the child, which holds: a release cut off mid-run leaves production unknown.
       ...(context.stop === undefined ? {} : { signal: context.stop }),
@@ -240,6 +247,7 @@ async function runOnce(
           workflow: workflow.name,
           ...merge,
           by,
+          ...starter,
           startedAt,
           lockWaitMs,
           pid: started,
@@ -248,7 +256,7 @@ async function runOnce(
     })
     const ms = Math.round(performance.now() - started)
     if (pid === undefined) {
-      context.journal({ kind: "workflow-started", workflow: workflow.name, ...merge, by, startedAt, lockWaitMs })
+      context.journal({ kind: "workflow-started", workflow: workflow.name, ...merge, by, ...starter, startedAt, lockWaitMs })
     }
     const said = lastLine(result.stdout)
     const exit = result.exitCode
@@ -282,6 +290,7 @@ async function runOnce(
       workflow: workflow.name,
       ...merge,
       by,
+      ...starter,
       startedAt,
       exit,
       timedOut,
@@ -403,12 +412,13 @@ export function createWorkflows(options: WorkflowsOptions) {
       if (state.running !== undefined) {
         const { running, ...rest } = state
         writeWorkflowState(options.workdir, workflow.name, rest)
-        const { startedAt, by, pid: _pid, ...merge } = running
+        const { startedAt, by, startedBy, pid: _pid, ...merge } = running
         context.journal({
           kind: "workflow-exit",
           workflow: workflow.name,
           ...merge,
           by,
+          ...(startedBy === undefined ? {} : { startedBy }),
           startedAt,
           exit: -1,
           timedOut: false,
@@ -481,7 +491,13 @@ export async function runWorkflowByHand(
   options: Omit<WorkflowsOptions, "workflows">,
   workflow: Workflow,
   merge: WorkflowMerge,
+  /** The authenticated seat starting it, from the same source clear-hold journals; never an argument. */
+  startedBy: string,
 ): Promise<WorkflowOutcome | "stopped"> {
+  // @cto 5678640d: a hand run names the seat that started it; with no authenticated actor it refuses by name.
+  if (startedBy.trim() === "") {
+    throw new Error(`workflow ${workflow.name}: a hand run needs an authenticated actor, and none was found`)
+  }
   const held = readWorkflowState(options.workdir, workflow.name).hold
   if (held !== undefined) {
     throw new Error(
@@ -492,7 +508,7 @@ export async function runWorkflowByHand(
   await using resources = new AsyncDisposableStack()
   const runner = options.process ?? resources.use(createProcess({ cwd: options.cwd }))
   // Awaited here: the stack closes the process when this function returns, so the run must finish first.
-  return await runOnce(contextOf(options, runner), workflow, merge, "hand")
+  return await runOnce(contextOf(options, runner), workflow, merge, "hand", startedBy)
 }
 
 /** `yrd workflow clear-hold <name>`: the one way a hold ends. Journals who cleared it and how long it held. */
