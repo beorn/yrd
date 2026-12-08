@@ -2175,6 +2175,17 @@ export async function coreQueueCommand(
         `${String(revert.count)} path(s)); recorded as admission-warning ${revert.event}\n`,
     )
   }
+  // 41358: what a resubmit did to the place in line of the head it replaced.
+  const echoPlace = (submitted: Submitted): void => {
+    const place = submitted.place
+    if (place === undefined) return
+    const short = place.replaces.slice(0, 12)
+    io.stderr(
+      place.kept
+        ? `yrd: replaces ${short}, a merge of main onto it: kept place, opened at ${place.since.toISOString()}\n`
+        : `yrd: replaces ${short}: ${place.why}\n`,
+    )
+  }
   const echoComponentAuthors = (published: Awaited<ReturnType<typeof prepareSubmit>>["published"]): void => {
     for (const row of published) {
       if (row.authorUnavailable !== undefined) io.stderr(`yrd: ${row.authorUnavailable}\n`)
@@ -2358,6 +2369,7 @@ export async function coreQueueCommand(
         await echoStop(submitted.stop)
         echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
+        echoPlace(submitted)
         echoComponentAuthors(submitted.published)
       } catch (cause) {
         // A request is not queue authority. Preserve its named failure in the same archive;
@@ -3905,6 +3917,7 @@ export async function coreQueueCommand(
         await echoStop(acceptedUnder)
         echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
+        echoPlace(submitted)
         echoComponentAuthors(submitted.published)
         return 0
       }
@@ -4005,6 +4018,7 @@ export async function coreQueueCommand(
       await echoStop(acceptedUnder)
       echoAdmission(submitted.admission)
       echoRevertWarning(submitted)
+      echoPlace(submitted)
       echoComponentAuthors(submitted.published)
       return 0
     }

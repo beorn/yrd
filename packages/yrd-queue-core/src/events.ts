@@ -109,6 +109,7 @@ export const EVENT_TRAILERS = {
   tip: "Tip",
   uniqueCommits: "Unique-Commits",
   target: "Target",
+  replaces: "Replaces",
 } as const
 const COMMIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u
 /** Only the run path that atomically publishes the target may write merged with this producer. */
@@ -203,6 +204,11 @@ export type EventChange = Readonly<{
   submitter?: string
   /** Exact Tribe message ID offered by the author when opening this head. */
   ctoVerdict?: string
+  /**
+   * The queued head this opening replaced, from its Replaces trailer (41358, @cto 9c98d98e): kept when it was the
+   * head the opening ended, so `since` is still that head's place in line; otherwise why the place was not kept.
+   */
+  replaced?: ReplacedHead
   since?: Date
   at?: Date
   endedAt?: Date
@@ -344,8 +350,14 @@ type ChangeInputDetails = Readonly<{
   componentAuthors?: readonly ComponentAuthor[]
   submitterProvenance?: SubmitterProvenance
   ctoVerdict?: string
+  /** On opened only: the full sha of the queued head it replaces, written once the submit checked with Git that the
+   * new head merges main onto it (41358). */
+  replaces?: string
   advanced?: AdvancedDrop
 }>
+
+/** What an opening's Replaces trailer did to the place in line (41358). */
+export type ReplacedHead = Readonly<{ commit: string; kept: true } | { commit: string; kept: false; why: string }>
 
 /**
  * The owner's drop of a head that advanced past its recorded commit (30683): that head, how many of its commits
@@ -684,6 +696,13 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
       throw new TypeError("Submitter-Provenance belongs on opened and must name its By value")
     }
     props.push([EVENT_TRAILERS.submitterProvenance, JSON.stringify(details.submitterProvenance)])
+  }
+  if (details.replaces !== undefined) {
+    if (type !== "opened") throw new TypeError("Replaces: belongs on opened")
+    if (!COMMIT_OID.test(details.replaces)) {
+      throw new TypeError(`Replaces: must name the replaced head's full commit oid, got ${details.replaces}`)
+    }
+    props.push([EVENT_TRAILERS.replaces, details.replaces])
   }
   if (details.ctoVerdict !== undefined) {
     if (type !== "opened") throw new TypeError("Cto-Verdict: belongs on opened")
@@ -1145,6 +1164,19 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
       if (isOpen(state.status)) throw new Error(`event ${event.id} opens a second change before the first ends`)
       const submitter = prop(event, EVENT_TRAILERS.by)
       if (submitter === undefined || submitter.trim() === "") throw new Error(`event ${event.id} opened needs By:`)
+      // 41358 (@cto 9c98d98e): an opening that replaces the queued head keeps that head's place in line. Its submit
+      // wrote Replaces only after Git showed the new head is a merge of main onto that head; the fold checks the
+      // queue's half, that the head it names is the one this opening ended.
+      const replaces = prop(event, EVENT_TRAILERS.replaces)
+      const replaced: ReplacedHead | undefined =
+        replaces === undefined
+          ? undefined
+          : state.status === "cancelled" &&
+              state.reason === "resubmitted" &&
+              state.commit === replaces &&
+              state.since !== undefined
+            ? { commit: replaces, kept: true }
+            : { commit: replaces, kept: false, why: "not the queued head; queued as new" }
       const {
         ignored: _previousIgnore,
         deferred: _previousDeferred,
@@ -1156,6 +1188,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         landedGitlinks: _previousGitlinks,
         componentAuthors: _previousComponentAuthors,
         ctoVerdict: _previousCtoVerdict,
+        replaced: _previousReplaced,
         advancedDrop: _previousAdvancedDrop,
         ...fresh
       } = next
@@ -1167,13 +1200,14 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         issue: prop(event, EVENT_TRAILERS.issue),
         issues: stackedIssuesOf(event),
         submitter,
-        since: at,
+        since: replaced?.kept === true ? state.since : at,
         endedAt: undefined,
         ending: undefined,
         reason: undefined,
         run: undefined,
         ...(componentAuthors === undefined ? {} : { componentAuthors }),
         ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
+        ...(replaced === undefined ? {} : { replaced }),
       }
     }
     case "admission-warning": {
@@ -1411,6 +1445,11 @@ export function isOpen(status: ChangeStatus): boolean {
 
 function pending(input: EventInput): EventShape {
   return { id: "pending", type: input.type, props: input.props ?? [], links: input.keeps ?? [] }
+}
+
+/** The state `inputs` leave once appended to a chain whose state is `state`: what every reader will fold. */
+export function decidedState(state: EventChange, inputs: readonly EventInput[]): EventChange {
+  return inputs.reduce((folded, input) => evolve(folded, pending(input)), state)
 }
 
 /** Decide an append from the current chain; a second submit cancels then opens. */
