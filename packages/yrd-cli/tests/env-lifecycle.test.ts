@@ -1231,7 +1231,8 @@ it.each(["released", "unreleased", "rebound", "reused", "disposed", "unreadable"
   60_000,
 )
 
-async function addMaterializedDependency(w: World): Promise<void> {
+/** A clean component at vendor/<name> whose module store lives under the root's .git/modules (default: dependency). */
+async function addMaterializedDependency(w: World, name = "dependency"): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-env-submodule-"))
   roots.push(root)
   const seed = gitIn(root)
@@ -1247,8 +1248,8 @@ async function addMaterializedDependency(w: World): Promise<void> {
   await git(["add", "READY"])
   await git(["commit", "--quiet", "-m", "seed materialized dependency"])
   await git(["push", "--quiet", "origin", "main"])
-  await w.git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", remote, "vendor/dependency"])
-  await w.git(["commit", "--quiet", "-m", "add materialized dependency"])
+  await w.git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", remote, `vendor/${name}`])
+  await w.git(["commit", "--quiet", "-m", `add materialized ${name}`])
   await w.git(["push", "--quiet", "origin", "main"])
 }
 
@@ -5616,6 +5617,83 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     expect(existsSync(path)).toBe(false)
     expect(await refsUnder(w, lender, "refs/yrd/")).toEqual([held])
   }, 90_000)
+
+  // #39966 (@cto ec29710a follow-up): a close whose move succeeds in one lender store and is refused in another. The
+  // moved store's refs stay under the retained key, the refused store's old refs stay put, the environment stays, and
+  // the next close finishes the refused store without disturbing (or refusing over) the store it already moved.
+  it("a close that moves one lender store and is refused on another keeps both, and the next close finishes", async () => {
+    const w = await world(":")
+    await addMaterializedDependency(w)
+    await addMaterializedDependency(w, "second")
+    const { path } = await openUnpublishedEnvironment(w.work, "custody-partial")
+    await ageOpening(w, path)
+    const lenderA = join(w.work, ".git", "modules", "vendor", "dependency")
+    const lenderB = join(w.work, ".git", "modules", "vendor", "second")
+    const [openedA = ""] = await refsUnder(w, lenderA, "refs/yrd/env/")
+    const [openedB = ""] = await refsUnder(w, lenderB, "refs/yrd/env/")
+    expect(openedA, "the open minted a custody ref in lender A").not.toBe("")
+    expect(openedB, "and one in lender B").not.toBe("")
+    const [oldA = "", shaA = ""] = openedA.split(" ")
+    const [oldB = "", shaB = ""] = openedB.split(" ")
+    const prefix = `refs/yrd/retained-custody/${await keyOf(path)}/${await ownerOf(w)}`
+    const heldA = `${prefix}/${shaA} ${shaA}`
+    const heldB = `${prefix}/${shaB} ${shaB}`
+    // A concurrent writer holds B's old ref lock while the move runs: A's transaction succeeds, B's is refused.
+    const lock = join(lenderB, `${oldB}.lock`)
+    const run = capture(w.work)
+    const exit = await closeEnvironment(
+      path,
+      { json: true, retain: join(dirname(w.work), "retained-modules") },
+      run.io,
+      undefined,
+      "delegate",
+      async () => writeFileSync(lock, ""),
+    )
+    rmSync(lock, { force: true })
+    // (1) close exits 1, and the environment stays registered with its files.
+    expect(exit, run.stderr()).toBe(1)
+    expect(existsSync(join(path, "unpublished-work.txt")), run.stderr()).toBe(true)
+    expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${path}\n`)
+    // (2) A's refs are under the retained key, none left under refs/yrd/env/ in A.
+    expect(await refsUnder(w, lenderA, "refs/yrd/retained-custody/")).toEqual([heldA])
+    expect(await refsUnder(w, lenderA, "refs/yrd/env/")).toEqual([])
+    // (3) B's old refs are untouched, and B holds no retained ref.
+    expect(await refsUnder(w, lenderB, "refs/yrd/env/")).toEqual([`${oldB} ${shaB}`])
+    expect(await refsUnder(w, lenderB, "refs/yrd/retained-custody/")).toEqual([])
+    // (4) custodyNotMoved names only B.
+    const receipt = JSON.parse(run.stdout()) as { custodyNotMoved: { store: string; refs: string[] }[] }
+    expect(receipt).toMatchObject({ kept: path, reason: "custody-not-moved" })
+    expect(receipt.custodyNotMoved.map((entry) => ({ store: entry.store, refs: entry.refs }))).toEqual([
+      { store: lenderB, refs: [oldB] },
+    ])
+    // (5) a registry sweep (the opening is past the grace window) keeps B's old refs and A's retained refs.
+    const census = await readCustodyCensus({ gitAt, root: w.work })
+    const { stores } = await custodyStoreUniverse({ gitAt, root: w.work })
+    await sweepCustodyStores({ gitAt, stores, census, owner: await ownerOf(w) })
+    expect(await refsUnder(w, lenderA, "refs/yrd/")).toEqual([heldA])
+    expect(await refsUnder(w, lenderB, "refs/yrd/")).toEqual([`${oldB} ${shaB}`])
+    // With the lock released, the next close finishes.
+    const again = capture(w.work)
+    // (6) it exits 0 and removes the environment.
+    expect(
+      await closeEnvironment(path, { json: true, retain: join(dirname(w.work), "retained-modules") }, again.io),
+      again.stderr(),
+    ).toBe(0)
+    expect(existsSync(path)).toBe(false)
+    // (7) B's refs end under the key; A's retained ref is still there once, and nothing refused or failed over A.
+    expect(await refsUnder(w, lenderB, "refs/yrd/")).toEqual([heldB])
+    expect(await refsUnder(w, lenderA, "refs/yrd/")).toEqual([heldA])
+    expect(again.stderr()).not.toContain("LENDER CUSTODY NOT MOVED")
+    expect(again.stderr()).not.toContain("could not")
+    expect(again.stderr()).toContain(
+      `custody ref ${heldA.split(" ")[0]} in ${lenderA} stays: the retained copy borrows`,
+    )
+    expect(again.stderr()).toContain(
+      `custody ref ${heldB.split(" ")[0]} in ${lenderB} stays: the retained copy borrows`,
+    )
+    expect(oldA, "A's old ref name is gone for good").not.toBe("")
+    expect(await refsUnder(w, lenderA, oldA)).toEqual([])
+  }, 120_000)
 
   // @cto 1f329d70 required test 3: a close that retains nothing deletes the moved prefix right away and says so. The
   // removal is a fixture GitSuper that proves the copy unnecessary (#38198), as the not-retained row above does.
