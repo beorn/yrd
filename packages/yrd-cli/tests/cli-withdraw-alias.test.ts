@@ -251,6 +251,12 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     expect(said.stdout, said.report).toMatch(
       /^withdraw requested locally \(request [^)]+\); not withdrawn yet: .* See: yrd queue show task\/two\n$/u,
     )
+    const again = await yrdServedBy(service, work, "withdraw", "task/two", "--submitter", "@dev/10")
+    expect(again.exitCode, again.report).toBe(0)
+    // A re-file of the standing request writes nothing; it says what stands rather than "requested locally".
+    expect(again.stdout, again.report).toMatch(
+      /^withdraw request [^)]+ already stands for task\/two( \(filed [^)]+\))?; nothing new was written; the queue's next round ends it\. See: yrd queue show task\/two\n$/u,
+    )
   })
 
   it("shows the request and then its outcome to a seat that cannot fetch (@cto 10aa3c46)", async () => {
@@ -311,7 +317,17 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     expect(prefix.exitCode, prefix.report).not.toBe(0)
     expect(prefix.stderr, prefix.report).toContain("is not a full commit id")
 
-    const filed = await yrdServedBy(service, work, "withdraw", "task/one", "--head", head, "--submitter", "@dev/10", "--json")
+    const filed = await yrdServedBy(
+      service,
+      work,
+      "withdraw",
+      "task/one",
+      "--head",
+      head,
+      "--submitter",
+      "@dev/10",
+      "--json",
+    )
     expect(filed.exitCode, filed.report).toBe(0)
     const reply = JSON.parse(filed.stdout) as { head: string; file: string }
     expect(reply.head).toBe(head)
@@ -384,22 +400,72 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
       const filed0 = await yrdServedBy(service, work, "queue", "list", "--json", "--fresh")
       expect(filed0.exitCode, filed0.report).toBe(0)
       renameSync(join(dirname(work), "remote.git"), join(dirname(work), "remote.git.gone"))
-      const filed = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done", "--submitter", "@dev/10", "--json")
+      const filed = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/one",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "done",
+        "--submitter",
+        "@dev/10",
+        "--json",
+      )
       expect(filed.exitCode, filed.report).toBe(0)
-      const reply = JSON.parse(filed.stdout) as { state: string; id: string; file: string; head: string; requester: string }
+      const reply = JSON.parse(filed.stdout) as {
+        state: string
+        id: string
+        file: string
+        head: string
+        requester: string
+      }
       expect(reply).toMatchObject({ state: "requested", head, requester: "@dev/10" })
       expect(reply.file).toContain("/retire-requests/")
-      const said = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done", "--submitter", "@dev/10")
-      expect(said.stdout, said.report).toMatch(/^retire requested locally \(request retire-[^)]+\); not retired yet: /u)
+      const said = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/one",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "done",
+        "--submitter",
+        "@dev/10",
+      )
+      // The second filing asks for the same tip and reason: nothing is written again, and the line says so.
+      expect(said.stdout, said.report).toMatch(
+        /^retire request retire-[^)]+ already stands for task\/one( \(filed [^)]+\))?; nothing new was written; the queue's next round runs it\. See: yrd queue show task\/one\n$/u,
+      )
     })
 
     it("retires at the named tip under the round; queue show names requested, then retired, to a seat that cannot fetch", async () => {
       const { work, service } = await servedQueue("task/one")
       const head = await endedWithBranch(work, "task/one")
-      const filed = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done", "--submitter", "@dev/10", "--json")
+      const filed = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/one",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "done",
+        "--submitter",
+        "@dev/10",
+        "--json",
+      )
       expect(filed.exitCode, filed.report).toBe(0)
       // The host holds the service's store, read once (<queue root>/repo); while it reads it cannot fetch.
-      const store = join(dirname(dirname(dirname(dirname((JSON.parse(filed.stdout) as { file: string }).file)))), "repo")
+      const store = join(
+        dirname(dirname(dirname(dirname((JSON.parse(filed.stdout) as { file: string }).file)))),
+        "repo",
+      )
       const remote = join(dirname(work), "remote.git")
       const gone = `${remote}.gone`
       if (existsSync(store)) await gitIn(store)(["fetch", "--quiet", "--update-head-ok", remote, "+refs/*:refs/*"])
@@ -407,19 +473,35 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
       renameSync(remote, gone)
       const before = await yrdServedBy(service, work, "queue", "show", "task/one")
       renameSync(gone, remote)
-      expect(before.stdout, before.report).toMatch(new RegExp(`task/one: retire requested at \\S+ by @dev/10 for tip ${head} \\(request retire-`, "u"))
+      expect(before.stdout, before.report).toMatch(
+        new RegExp(`task/one: retire requested at \\S+ by @dev/10 for tip ${head} \\(request retire-`, "u"),
+      )
       await oneRound(work)
       expect(await originTip(work, "task/one")).toBe("")
       renameSync(remote, gone)
       const shown = await yrdServedBy(service, work, "queue", "show", "task/one")
       renameSync(gone, remote)
-      expect(shown.stdout, shown.report).toMatch(new RegExp(`task/one: retired at \\S+ by the queue service for @dev/10, tip ${head}`, "u"))
+      expect(shown.stdout, shown.report).toMatch(
+        new RegExp(`task/one: retired at \\S+ by the queue service for @dev/10, tip ${head}`, "u"),
+      )
     })
 
     it("settles a moved tip as moved, naming both, and removes nothing", async () => {
       const { work, service } = await servedQueue("task/one")
       const head = await endedWithBranch(work, "task/one")
-      const filed = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done", "--submitter", "@dev/10")
+      const filed = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/one",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "done",
+        "--submitter",
+        "@dev/10",
+      )
       expect(filed.exitCode, filed.report).toBe(0)
       const git = gitIn(work)
       await git(["checkout", "--quiet", "task/one"])
@@ -432,7 +514,9 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
       await oneRound(work)
       expect(await originTip(work, "task/one")).toBe(later)
       const shown = await yrdServedBy(service, work, "queue", "show", "task/one")
-      expect(shown.stdout, shown.report).toContain(`it named tip ${head}, and the branch is at ${later}; nothing was removed (asked by @dev/10)`)
+      expect(shown.stdout, shown.report).toContain(
+        `it named tip ${head}, and the branch is at ${later}; nothing was removed (asked by @dev/10)`,
+      )
     })
 
     it("refuses a tip no event keeps, word for word, and the branch stays (test 6)", async () => {
@@ -447,7 +531,19 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
       const head = (await git(["rev-parse", "HEAD"])).trim()
       await git(["checkout", "--quiet", "main"])
       await git(["push", "--quiet", "--force", "origin", `${head}:refs/heads/task/one`])
-      const filed = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done", "--submitter", "@dev/10")
+      const filed = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/one",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "done",
+        "--submitter",
+        "@dev/10",
+      )
       expect(filed.exitCode, filed.report).toBe(0)
       await oneRound(work)
       expect(await originTip(work, "task/one")).toBe(head)
@@ -461,12 +557,33 @@ describe("`yrd withdraw` on a queue the installed service runs", () => {
     it("refuses by name when the intake cannot be written, and retires nothing", async () => {
       const { work, service } = await servedQueue("task/one", "task/two")
       const head = await endedWithBranch(work, "task/one")
-      const first = await yrdServedBy(service, work, "drop", "task/two", "--retire", "--tip", head, "--reason", "slot", "--json")
+      const first = await yrdServedBy(
+        service,
+        work,
+        "drop",
+        "task/two",
+        "--retire",
+        "--tip",
+        head,
+        "--reason",
+        "slot",
+        "--json",
+      )
       expect(first.exitCode, first.report).toBe(0)
       const intake = dirname((JSON.parse(first.stdout) as { file: string }).file)
       chmodSync(intake, 0o500)
       try {
-        const refused = await yrdServedBy(service, work, "drop", "task/one", "--retire", "--tip", head, "--reason", "done")
+        const refused = await yrdServedBy(
+          service,
+          work,
+          "drop",
+          "task/one",
+          "--retire",
+          "--tip",
+          head,
+          "--reason",
+          "done",
+        )
         expect(refused.exitCode, refused.report).not.toBe(0)
         expect(refused.stderr, refused.report).toContain("nothing was retired and no direct retire was tried")
       } finally {

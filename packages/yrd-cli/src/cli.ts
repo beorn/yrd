@@ -658,10 +658,13 @@ function buildProgram(
           )
         }
         const show = `yrd queue show ${subject.branch}`
+        const standingAt = filed.alreadyStood ? readQueueIntent(filed.file)?.at : undefined
         io.stdout(
           options.json === true
             ? `${JSON.stringify({ ...intent, state: "requested", id, file: filed.file, alreadyStood: filed.alreadyStood, show })}\n`
-            : `${verb} requested locally (request ${id}); not ${done} yet: the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`,
+            : filed.alreadyStood
+              ? `${verb} request ${id} already stands for ${subject.branch}${standingAt === undefined ? "" : ` (filed ${standingAt})`}; nothing new was written; the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`
+              : `${verb} requested locally (request ${id}); not ${done} yet: the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`,
         )
         setExit(0)
         return
