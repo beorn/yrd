@@ -1807,7 +1807,7 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
       run.stderr(),
     ).toBe(0)
     expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
-    const skipped: string[] = JSON.parse(run.stdout()).skippedIssueKeys
+    const skipped: string[] = (JSON.parse(run.stdout()) as { skippedIssueKeys: string[] }).skippedIssueKeys
     expect(skipped).toHaveLength(2)
     expect(skipped.some((row) => row.startsWith("33632-timeout: "))).toBe(true)
     expect(skipped.some((row) => row.startsWith("@hh/tooling/41938: "))).toBe(true)
