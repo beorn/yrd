@@ -14,12 +14,14 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
+import { safeRemoveSync } from "removely"
 import * as gitomic from "gitomic"
 import { createProcess } from "@yrd/process"
 import { createScriptedProcess, exitedResult } from "@yrd/process/testing/scripted-process"
@@ -58,8 +60,18 @@ it("requires a Git runner's fixed selection before opening Gitomic", () => {
   expect(() => gitRunner.runnerFor(bare)).toThrow(/requires GitRunner.at and its backend/u)
 })
 
+// #42035: every root is removed after its test, failed or not. Left behind under TMPDIR (/hh/var/s on hab1), the
+// explicit-objects fixture's alternates file made host-store-cleanup's retained arm read it as a witness store and keep
+// every store unknown; 570 such roots had piled up.
+const roots: string[] = []
+afterEach(() => {
+  for (const root of roots.splice(0)) safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
+})
+
 function temporaryRoot(name: string): string {
-  return mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `yrd-git-runner-${name}-`))
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `yrd-git-runner-${name}-`))
+  roots.push(root)
+  return root
 }
 
 // @failure Native exit 1 with diagnostic output is mistaken for an ordinary content conflict and hidden as false.
