@@ -1,0 +1,301 @@
+// hh #42032 (@cto e31b58f6 / 76b51267 / 7e1b8acc): Yrd workflows, a command the queue runs on a merge as its own
+// supervised child. Real `sh` children throughout: the scripted Process resolves at once and cannot model a run that
+// is still going when the next merge arrives, which is the case latest-wins exists for.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
+import { afterAll, describe, expect, it } from "vitest"
+import { tryAcquireFlock } from "@bearly/flock"
+import { parseConfig, type Workflow } from "../src/config.ts"
+import {
+  clearWorkflowHold,
+  createWorkflows,
+  readWorkflowState,
+  runWorkflowByHand,
+  workflowLockPath,
+  type WorkflowJournalRow,
+  type WorkflowMerge,
+  type WorkflowPage,
+} from "../src/workflows.ts"
+
+const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: { branch: "main", remote: "origin" } } as const
+
+const roots: string[] = []
+afterAll(() => {
+  // raw-delete-allow: the temporary workdirs these tests made under the system temp root, and nothing else.
+  for (const root of roots) rmSync(root, { recursive: true, force: true })
+})
+
+function workdir(): string {
+  const root = mkdtempSync(join(tmpdir(), "yrd-workflows-"))
+  roots.push(root)
+  return root
+}
+
+const merge = (n: number): WorkflowMerge => ({
+  repo: "beorn/hightea",
+  mergeSha: String(n).repeat(40).slice(0, 40),
+  mergedAt: `2026-12-08T05:0${String(n)}:00.000Z`,
+})
+
+/** A workflow whose run appends the merge it got to `ran`, then follows `script`. */
+function workflow(root: string, script: string, timeoutMs = 10_000, name = "release"): Workflow {
+  const body = join(root, `${name}.sh`)
+  writeFileSync(body, `read -r line\nprintf '%s\\n' "$line" >> '${join(root, "ran")}'\n${script}\n`)
+  return { name, on: ["merged"], run: `sh '${body}'`, timeoutMs }
+}
+
+function harness(root: string, workflows: readonly Workflow[]) {
+  const journal: WorkflowJournalRow[] = []
+  const pages: WorkflowPage[] = []
+  const reports: string[] = []
+  const options = {
+    workdir: root,
+    cwd: root,
+    journal: (row: WorkflowJournalRow) => journal.push(row),
+    page: async (page: WorkflowPage) => {
+      pages.push(page)
+    },
+    report: (message: string) => reports.push(message),
+    lockPollMs: 20,
+  }
+  return { journal, pages, reports, options, runner: createWorkflows({ ...options, workflows }) }
+}
+
+function ran(root: string): string[] {
+  if (!existsSync(join(root, "ran"))) return []
+  return readFileSync(join(root, "ran"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => (JSON.parse(line) as WorkflowMerge).mergeSha)
+}
+
+describe("workflows: in .yrd.yml", () => {
+  it("reads a workflow with its trigger and timeout", () => {
+    const config = parseConfig(
+      "workflows:\n  - release:\n      on: [merged]\n      run: bash deploy/release.sh\n      timeout: 30m\n",
+      SOURCE,
+    )
+    expect(config.workflows).toEqual([
+      { name: "release", on: ["merged"], run: "bash deploy/release.sh", timeoutMs: 1_800_000 },
+    ])
+    expect(parseConfig("{}\n", SOURCE).workflows).toEqual([])
+  })
+
+  it.each([
+    ["no timeout", "      on: [merged]\n      run: x\n", "timeout: is required"],
+    [
+      "a malformed timeout",
+      "      on: [merged]\n      run: x\n      timeout: soon\n",
+      'timeout: "soon" is not a duration',
+    ],
+    ["no trigger", "      run: x\n      timeout: 1m\n", "needs on: merged"],
+    ["another trigger", "      on: [failed]\n      run: x\n      timeout: 1m\n", "on: must be merged"],
+    ["an unknown key", "      on: [merged]\n      run: x\n      timeout: 1m\n      page: me\n", "page"],
+  ])("refuses a workflow with %s", (_case, body, refusal) => {
+    expect(() => parseConfig(`workflows:\n  - release:\n${body}`, SOURCE)).toThrow(refusal)
+  })
+
+  it("refuses two workflows of one name", () => {
+    const entry = "  - release:\n      on: [merged]\n      run: x\n      timeout: 1m\n"
+    expect(() => parseConfig(`workflows:\n${entry}${entry}`, SOURCE)).toThrow("is declared twice")
+  })
+})
+
+describe("a workflow run", () => {
+  it("is latest-wins: a running run finishes, the newest pending merge runs next, a replaced one never runs", async () => {
+    const root = workdir()
+    const { runner, journal } = harness(root, [workflow(root, "sleep 0.4")])
+    runner.nudge(merge(1))
+    await sleep(100)
+    runner.nudge(merge(2))
+    runner.nudge(merge(3))
+    await runner.drain()
+    expect(ran(root)).toEqual([merge(1).mergeSha, merge(3).mergeSha])
+    expect(journal.filter((row) => row.kind === "workflow-superseded")).toEqual([
+      {
+        kind: "workflow-superseded",
+        workflow: "release",
+        repo: "beorn/hightea",
+        mergeSha: merge(2).mergeSha,
+        by: merge(3).mergeSha,
+      },
+    ])
+    const exits = journal.filter((row) => row.kind === "workflow-exit")
+    expect(exits.map((row) => row.kind === "workflow-exit" && [row.mergeSha, row.outcome, row.by])).toEqual([
+      [merge(1).mergeSha, "done", "merge"],
+      [merge(3).mergeSha, "done", "merge"],
+    ])
+    const started = journal.find((row) => row.kind === "workflow-started")
+    expect(started).toMatchObject({ repo: "beorn/hightea", mergeSha: merge(1).mergeSha, mergedAt: merge(1).mergedAt })
+    expect(started?.kind === "workflow-started" && typeof started.lockWaitMs).toBe("number")
+    expect(readWorkflowState(root, "release")).toEqual({})
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("exit 4 pages and carries on: the next merge still runs", async () => {
+    const root = workdir()
+    const { runner, pages } = harness(root, [workflow(root, "echo 'deployed, but the smoke page was slow'; exit 4")])
+    runner.nudge(merge(1))
+    await runner.drain()
+    runner.nudge(merge(2))
+    await runner.drain()
+    expect(ran(root)).toEqual([merge(1).mergeSha, merge(2).mergeSha])
+    expect(pages.map((page) => [page.outcome, page.reason, page.mergeSha])).toEqual([
+      ["page", "deployed, but the smoke page was slow", merge(1).mergeSha],
+      ["page", "deployed, but the smoke page was slow", merge(2).mergeSha],
+    ])
+    expect(readWorkflowState(root, "release").hold).toBeUndefined()
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("exit 5 holds with the product's reason, pages once, and a later merge waits behind the hold", async () => {
+    const root = workdir()
+    const { runner, pages, journal } = harness(root, [workflow(root, "echo 'migration half-applied'; exit 5")])
+    runner.nudge(merge(1))
+    await runner.drain()
+    runner.nudge(merge(2))
+    await runner.drain()
+    expect(ran(root)).toEqual([merge(1).mergeSha])
+    const state = readWorkflowState(root, "release")
+    expect(state.hold).toMatchObject({ reason: "migration half-applied", mergeSha: merge(1).mergeSha, exit: 5 })
+    expect(state.pending?.mergeSha).toBe(merge(2).mergeSha)
+    expect(pages).toEqual([
+      expect.objectContaining({
+        outcome: "hold",
+        reason: "migration half-applied",
+        mergeSha: merge(1).mergeSha,
+        workflow: "release",
+      }),
+    ])
+    expect(journal.filter((row) => row.kind === "workflow-held")).toHaveLength(1)
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("a crash (exit 1) pages and holds: fail closed, never carry on by accident", async () => {
+    const root = workdir()
+    const { runner, pages } = harness(root, [workflow(root, "echo 'half way'; echo 'boom' >&2; exit 1")])
+    runner.nudge(merge(1))
+    await runner.drain()
+    expect(readWorkflowState(root, "release").hold).toMatchObject({
+      exit: 1,
+      reason: "exited 1: half way (stderr: boom)",
+    })
+    expect(pages.map((page) => page.outcome)).toEqual(["hold"])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("a run past its timeout is killed, pages and holds", async () => {
+    const root = workdir()
+    const { runner, pages } = harness(root, [workflow(root, "sleep 10", 300)])
+    runner.nudge(merge(1))
+    await runner.drain()
+    expect(readWorkflowState(root, "release").hold).toMatchObject({
+      timedOut: true,
+      reason: "ran past its 300ms timeout and was killed",
+    })
+    expect(pages).toEqual([expect.objectContaining({ outcome: "hold", timedOut: true })])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("a killed run releases the repository lock and leaves a hold", async () => {
+    const root = workdir()
+    const { runner, journal } = harness(root, [workflow(root, "sleep 30")])
+    runner.nudge(merge(1))
+    let pid: number | undefined
+    for (let wait = 0; wait < 100 && pid === undefined; wait++) {
+      const started = journal.find((row) => row.kind === "workflow-started")
+      pid = started?.kind === "workflow-started" ? started.pid : undefined
+      await sleep(20)
+    }
+    expect(pid).toBeTypeOf("number")
+    process.kill(pid as number, "SIGKILL")
+    await runner.drain()
+    expect(readWorkflowState(root, "release").hold?.reason).toMatch(/^exited \d+/u)
+    const lock = tryAcquireFlock(workflowLockPath(root), { createParent: true })
+    expect(lock).not.toBeNull()
+    lock?.release()
+    await runner[Symbol.asyncDispose]()
+  })
+
+  it("a hold clears only by clear-hold, which journals who; the merge waiting behind it then runs", async () => {
+    const root = workdir()
+    const failing = workflow(root, "exit 5")
+    const first = harness(root, [failing])
+    first.runner.nudge(merge(1))
+    await first.runner.drain()
+    first.runner.nudge(merge(2))
+    await first.runner.drain()
+    await first.runner[Symbol.asyncDispose]()
+    expect(ran(root)).toEqual([merge(1).mergeSha])
+
+    // A new service (a restart) still finds the pending merge and the hold.
+    const second = harness(root, [workflow(root, "exit 0")])
+    await second.runner.recover()
+    await second.runner.drain()
+    expect(ran(root)).toEqual([merge(1).mergeSha])
+
+    const cleared = clearWorkflowHold(root, "release", "@cto/hightea", (row) => second.journal.push(row))
+    expect(cleared.mergeSha).toBe(merge(1).mergeSha)
+    expect(second.journal).toContainEqual(
+      expect.objectContaining({
+        kind: "workflow-hold-cleared",
+        workflow: "release",
+        by: "@cto/hightea",
+        mergeSha: merge(1).mergeSha,
+      }),
+    )
+    await second.runner.recover()
+    await second.runner.drain()
+    expect(ran(root)).toEqual([merge(1).mergeSha, merge(2).mergeSha])
+    expect(() => clearWorkflowHold(root, "release", "@cto/hightea", () => undefined)).toThrow("is not held")
+    await second.runner[Symbol.asyncDispose]()
+  })
+
+  it("a run the service ended during has no recorded exit, so recovery holds and pages", async () => {
+    const root = workdir()
+    const { runner, pages } = harness(root, [workflow(root, "exit 0")])
+    mkdirSync(join(root, "workflows"))
+    writeFileSync(
+      join(root, "workflows", "release.json"),
+      `${JSON.stringify({ running: { ...merge(1), startedAt: "2026-12-08T05:01:01.000Z", by: "merge" } })}\n`,
+    )
+    await runner.recover()
+    await runner.drain()
+    expect(readWorkflowState(root, "release").hold?.reason).toBe(
+      "the run started at 2026-12-08T05:01:01.000Z has no recorded exit: the service ended during it",
+    )
+    expect(pages.map((page) => page.outcome)).toEqual(["hold"])
+    expect(ran(root)).toEqual([])
+    await runner[Symbol.asyncDispose]()
+  })
+})
+
+describe("the hand route", () => {
+  it("waits on the repository lock, then runs and journals by: hand", async () => {
+    const root = workdir()
+    const { options, journal } = harness(root, [])
+    const holder = tryAcquireFlock(workflowLockPath(root), { createParent: true })
+    expect(holder).not.toBeNull()
+    const running = runWorkflowByHand(options, workflow(root, "exit 0"), merge(7))
+    await sleep(250)
+    expect(ran(root)).toEqual([])
+    holder?.release()
+    expect(await running).toBe("done")
+    expect(ran(root)).toEqual([merge(7).mergeSha])
+    const started = journal.find((row) => row.kind === "workflow-started")
+    expect(started).toMatchObject({ by: "hand", mergeSha: merge(7).mergeSha })
+    expect(started?.kind === "workflow-started" ? started.lockWaitMs : 0).toBeGreaterThanOrEqual(200)
+  })
+
+  it("is refused while the workflow is held, naming clear-hold", async () => {
+    const root = workdir()
+    const { options } = harness(root, [])
+    const failing = workflow(root, "exit 5")
+    expect(await runWorkflowByHand(options, failing, merge(1))).toBe("hold")
+    await expect(runWorkflowByHand(options, failing, merge(2))).rejects.toThrow(
+      /held since .*; run yrd workflow clear-hold release first/u,
+    )
+  })
+})

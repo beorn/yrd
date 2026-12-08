@@ -153,6 +153,24 @@ export type Notifier = Readonly<{
   tree?: boolean
 }>
 
+/** The triggers a workflow may name. Only `merged` exists until a second real one is needed (@cto 76b51267). */
+export const WORKFLOW_TRIGGERS = ["merged"] as const
+
+/**
+ * One entry of `workflows:` (hh #42032, @cto e31b58f6 / 76b51267 / 7e1b8acc): a command Yrd runs on a merge, as its
+ * own supervised child, outside every round. Our GitHub Actions, not a .github/workflows file. The run gets the
+ * merge on stdin, is journaled as a workflow run, and is latest-wins per workflow: a newer merge replaces a pending
+ * run and a running one finishes. Its exit decides what follows (fail closed): 0 done, 4 page and carry on, 5 hold
+ * with a reason, anything else or the timeout page and hold.
+ */
+export type Workflow = Readonly<{
+  name: string
+  on: readonly (typeof WORKFLOW_TRIGGERS)[number][]
+  run: string
+  /** How long one run may take before it is killed, which pages and holds. Declared, never defaulted. */
+  timeoutMs: number
+}>
+
 export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boolean }>
 
 export type QueueConfig = Readonly<{
@@ -240,6 +258,8 @@ export type QueueConfig = Readonly<{
   teardown?: string
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
+  /** hh #42032: the commands the queue runs on a merge, outside every round; empty when the declaration names none. */
+  workflows: readonly Workflow[]
   /**
    * The identity the queue's OWN work writes km events under (hh #39506). Absent, the queue writes as whatever git
    * author its launcher gave it — under ahpd's process-compose that is the supervising unit, so every merged event
@@ -381,6 +401,7 @@ export function parseConfig(
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
+    workflows: readWorkflows(declared.workflows),
     setup: setup === undefined ? undefined : inDevEnv(setup),
     ...(derive === undefined ? {} : { derive }),
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
@@ -624,6 +645,37 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
  * `checks:`, the same named list. `on:` names the phases, `submit`, `merge` or
  * both; absent means merge.
  */
+/**
+ * `workflows:` (hh #42032), the same named list as `notify:`. `on:` and `timeout:` are both required: a workflow
+ * that names no trigger never runs, and one with no bound is the 60 s kill this replaces in another form.
+ */
+function readWorkflows(value: unknown): readonly Workflow[] {
+  const seen = new Set<string>()
+  return namedCommands(value, "workflows", WORKFLOW_TRIGGERS, ["timeout"]).map((entry) => {
+    const where = `.yrd.yml workflows ${entry.name}`
+    // A workflow keeps its pending merge, hold and journal under its name, so two entries of one name would share them.
+    if (seen.has(entry.name)) throw new Error(`${where}: is declared twice; each workflow needs its own name`)
+    seen.add(entry.name)
+    if (entry.on === undefined || entry.on.length === 0) {
+      throw new Error(`${where}: needs on: ${WORKFLOW_TRIGGERS.join(" or ")}`)
+    }
+    const raw = entry.body.timeout
+    const timeoutMs = typeof raw === "string" ? parseDuration(raw) : undefined
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      throw new Error(
+        `${where}: timeout: ${raw === undefined ? "is required" : `${JSON.stringify(raw)} is not a duration`}; ` +
+          "write one such as 30m or 1h",
+      )
+    }
+    return {
+      name: entry.name,
+      on: entry.on as readonly (typeof WORKFLOW_TRIGGERS)[number][],
+      run: entry.run,
+      timeoutMs,
+    }
+  })
+}
+
 function readChecks(value: unknown): readonly CheckSpec[] {
   return namedCommands(
     value,
@@ -724,6 +776,7 @@ const TOP_KEYS = [
   "retention",
   "revert-guard",
   "train",
+  "workflows",
 ] as const
 
 function readGithubCredentialHelper(value: unknown): QueueConfig["githubCredentialHelper"] {
