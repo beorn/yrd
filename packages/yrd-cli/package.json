@@ -15,7 +15,7 @@
     "@yrd/issues": "workspace:*",
     "@yrd/process": "workspace:*",
     "@yrd/queue-core": "workspace:*",
-    "git-super": "0.9.0",
+    "git-super": "0.10.0",
     "gitomic": "0.9.0",
     "loggily": "0.13.0",
     "react": "19.3.1",
