@@ -1793,13 +1793,30 @@ console.log(JSON.stringify(args.includes("--component-custody")
         expect(closed.stdout()).toBe("")
       } else {
         expect(await closing, closed.stderr()).toBe(0)
-        expect(JSON.parse(closed.stdout())).toEqual(
-          automatic
-            ? { kept: path, reason: "component-custody", custody }
-            : mode === "no-rehome"
-              ? { kept: path, reason: "borrowed", borrowers: ["fixture borrower"] }
-              : { closed: path },
-        )
+        if (!automatic && mode !== "no-rehome") {
+          // One success receipt asserts its FULL key set (and every stage key), so an accidentally
+          // dropped field — the per-stage `stages` timings instrumenting #41802 — fails the gate
+          // instead of silently disappearing. `manual` closes a submodule-free environment with no
+          // remainder, so the receipt carries exactly `closed` and `stages`.
+          const receipt = JSON.parse(closed.stdout()) as { closed: string; stages: Record<string, number> }
+          expect(Object.keys(receipt).sort()).toEqual(["closed", "stages"])
+          expect(Object.keys(receipt.stages).sort()).toEqual([
+            "admit",
+            "elapsed",
+            "inspect",
+            "private-check",
+            "removal",
+            "resolve",
+            "retirement",
+            "teardown",
+          ])
+        } else {
+          expect(JSON.parse(closed.stdout())).toMatchObject(
+            automatic
+              ? { kept: path, reason: "component-custody", custody }
+              : { kept: path, reason: "borrowed", borrowers: ["fixture borrower"] },
+          )
+        }
       }
       expect(existsSync(path)).toBe(mode !== "manual")
       const removes = readFileSync(calls, "utf8")
@@ -2374,7 +2391,7 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     expect(run.stderr()).toContain("preserved dirty state")
     expect(run.stderr()).toContain(`; skipped: vendor/brain8@0123456789ab (${skipped.reason})`)
     expect(existsSync(path)).toBe(false)
-    expect(JSON.parse(run.stdout())).toEqual({ closed: path, skipped: [skipped] })
+    expect(JSON.parse(run.stdout())).toMatchObject({ closed: path, skipped: [skipped] })
   })
 
   /**
@@ -2556,7 +2573,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], proof: { 
       closed.stderr(),
     ).toBe(0)
 
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     expect(existsSync(path)).toBe(false)
     expect(closed.stderr()).toContain(phase)
   })
@@ -2608,7 +2625,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       ),
       closed.stderr(),
     ).toBe(0)
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     expect(existsSync(path)).toBe(false)
     expect(closed.stderr()).toContain("retained environment removal kept no copy")
     expect(closed.stderr()).toContain("refs/remotes/origin/main")
@@ -2888,7 +2905,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       const shellPid = closed.stderr.match(/^shell-pid=(\d+)$/mu)?.[1]
       expect(shellPid).toBeTypeOf("string")
       expect(closed.stderr).toMatch(new RegExp(`exempt PIDs: [^\\n]*\\b${shellPid}\\b`, "u"))
-      expect(JSON.parse(closed.stdout)).toEqual({ closed: path })
+      expect(JSON.parse(closed.stdout)).toMatchObject({ closed: path })
       expect(existsSync(path)).toBe(false)
       expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(path)
     },
@@ -3653,7 +3670,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(JSON.parse(listed.stdout())).toMatchObject({ environments: [{ path: physical, head: selected }] })
     const closed = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(0)
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: physical })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: physical })
     expect(existsSync(path)).toBe(false)
   })
 
@@ -3707,7 +3724,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       await runYrdProcess(["bun", "yrd", "env", "close", relative(nested, path), "--json"], closed.io),
       closed.stderr(),
     ).toBe(0)
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     expect(existsSync(path)).toBe(false)
   })
 
@@ -3768,7 +3785,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         closed.stderr(),
       ).toBe(0)
       expect(existsSync(path)).toBe(false)
-      expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+      expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
       expect(closed.stderr()).toContain(
         `the detached HEAD ${head}'s 1 commit(s) ahead of origin/main are all on refs/heads/keeper`,
       )
@@ -3945,7 +3962,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       // 34787: the moved component is retained at its own HEAD, never re-aligned to its gitlink.
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         discarded: [{ sha: bindSha, subject: "Bind work to 31822" }],
         retained: [{ path: "vendor/dependency", pin: remoteSubTip, store: join(proof.retained, "vendor/dependency") }],
@@ -4014,7 +4031,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
       const store = join(proof.retained, "vendor/dependency")
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         retained: [{ path: "vendor/dependency", pin: unpushed, store }],
       })
@@ -4166,7 +4183,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       // 34787: the component is retained, not judged by remote ancestry, even when its pin is on origin/main.
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         discarded: [
           {
@@ -4219,7 +4236,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
       const store = join(proof.retained, "vendor/dependency")
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         discarded: [
           {
@@ -4322,7 +4339,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
       const store = join(proof.retained, "vendor/dependency")
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         retained: [{ path: "vendor/dependency", pin: sync, store }],
       })
@@ -4347,7 +4364,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(0)
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
       const store = join(proof.retained, "vendor/dependency")
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         discarded: [
           {
@@ -4384,7 +4401,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(existsSync(path)).toBe(false)
       const proof = JSON.parse(readFileSync(proofPath(), "utf8")) as { retained: string }
       const store = join(proof.retained, "vendor/dependency")
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: path,
         retained: [{ path: "vendor/dependency", pin: tip, store }],
       })
@@ -4508,7 +4525,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         expect.arrayContaining([path, join(path, "vendor/dependency")]),
       )
       // The receipt promises no attribution of its own: the manifest is the record (its path is on stderr).
-      expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+      expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     } finally {
       if (previous === undefined) delete process.env["YRD_DEFAULT_SUBMITTER"]
       else process.env["YRD_DEFAULT_SUBMITTER"] = previous
@@ -4584,7 +4601,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         await runYrdProcess(["bun", "yrd", "env", "close", composed.path, "--json"], closed.io),
         closed.stderr(),
       ).toBe(0)
-      expect(JSON.parse(closed.stdout())).toEqual({
+      expect(JSON.parse(closed.stdout())).toMatchObject({
         closed: composed.path,
         discarded: [{ sha: composition, subject: "verify task with main" }],
       })
@@ -4747,7 +4764,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     writeFileSync(join(w.work, ".yrd.yml"), "teardown: exit 23\n")
     const closed = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(0)
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: path })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     expect(closed.stderr()).toContain("owner leases were not checked because no host reader is wired")
     expect(existsSync(path)).toBe(false)
     expect(await w.git(["worktree", "list", "--porcelain", "-z"])).not.toContain(path)
@@ -4902,14 +4919,14 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       if (noRehome) {
         const options = { json: true, noRehome }
         expect(await closeEnvironment(lender, options, closed.io), closed.stderr()).toBe(0)
-        expect(JSON.parse(closed.stdout())).toEqual({ kept: lender, reason: "borrowed", borrowers: [borrower] })
+        expect(JSON.parse(closed.stdout())).toMatchObject({ kept: lender, reason: "borrowed", borrowers: [borrower] })
         expect(existsSync(lender)).toBe(true)
         expect(readFileSync(altFile, "utf8")).toBe(loan)
         expect(await w.git(["worktree", "list", "--porcelain"])).toContain(lender)
         return
       }
       expect(await runYrdProcess(["bun", "yrd", "env", "close", lender, "--json"], closed.io), closed.stderr()).toBe(0)
-      expect(JSON.parse(closed.stdout())).toEqual({ closed: lender })
+      expect(JSON.parse(closed.stdout())).toMatchObject({ closed: lender })
       expect(existsSync(lender)).toBe(false)
 
       const fsckSub = await command(join(borrower, "vendor/dependency"), ["git", "fsck", "--full"])
@@ -4965,7 +4982,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
 
     const closed = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", lender, "--json"], closed.io), closed.stderr()).toBe(0)
-    expect(JSON.parse(closed.stdout())).toEqual({ closed: lender })
+    expect(JSON.parse(closed.stdout())).toMatchObject({ closed: lender })
     expect(existsSync(lender)).toBe(false)
 
     const fsckSub = await command(borrowerSub, ["git", "fsck", "--full"])

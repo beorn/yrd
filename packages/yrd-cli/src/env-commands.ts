@@ -2744,6 +2744,18 @@ export async function closeEnvironment(
   context?: CloseExecutionContext,
 ): Promise<YrdCliExitCode> {
   if (context !== undefined) closeWorkRemaining(context.budget)
+  // #41802 / 41966: a close's cost must be attributable to a STAGE, not only a total, so the drain's dominant
+  // stage is measured rather than inferred. Marks accumulate per name (inspection and admission run twice around
+  // teardown), and every JSON receipt carries them. Timings never decide anything: no branch reads `stages`.
+  const stageStartedAt = Date.now()
+  const stages: Record<string, number> = {}
+  let stageAt = stageStartedAt
+  const markStage = (name: string): void => {
+    const at = Date.now()
+    stages[name] = (stages[name] ?? 0) + (at - stageAt)
+    stageAt = at
+  }
+  const stageReceipt = (): Readonly<Record<string, number>> => ({ ...stages, elapsed: Date.now() - stageStartedAt })
   const root = requireRepository(io)
   const env: NodeJS.ProcessEnv = { ...(io.commandEnv ?? globalThis.process.env), GIT_NO_LAZY_FETCH: "1" }
   await using owner = createProcess({ cwd: root, env })
@@ -2799,6 +2811,7 @@ export async function closeEnvironment(
     )
   }
   const commit = (await treeGit(["rev-parse", "HEAD"])).trim()
+  markStage("resolve")
   // #27120 AC1/AC3 (ruling ii): R1 refuses while ANY private byte the close could destroy is still
   // there — the checkout is initialized, OR it was emptied and the private store still sits in this
   // environment's own admin dir. R1 is therefore the guard at EVERY stage, and the close never reaches
@@ -2867,6 +2880,7 @@ export async function closeEnvironment(
       { submodule: privatePath, checkout, store, command: verify },
     )
   }
+  markStage("private-check")
   // Admit the close before preserve can mutate any ref. The later admission still
   // checks again after teardown; this census does not exclude concurrent writers.
   if (io.liveEnvironmentUse === undefined) {
@@ -2874,6 +2888,7 @@ export async function closeEnvironment(
   }
   await assertNoLiveEnvironmentUse(path, io, context?.budget)
   const admission = await admitEnvironmentClose(path, io, censusSource, context?.budget)
+  markStage("admit")
   // 34777 (@cto 34777-preview-journal-go.md): a preview whose census is incomplete names that limit first, then keeps
   // running the read-only checks below, so an owner sees the next refusal without spending a queue round. It never
   // reads as admitted and still exits nonzero; it files no request and moves no ref. Any other refusal is unchanged.
@@ -2904,6 +2919,7 @@ export async function closeEnvironment(
     retainComponents,
     env,
   )
+  markStage("inspect")
   // 34787 (@cto 34787-component-retention-ruling correction 3): what this retention is for, recorded opaquely in
   // git-super's manifest before git deletes the opening record with the worktree, read here while the
   // environment certainly exists (before any concurrent-removal checkpoint). The actor is the caller as yrd
@@ -3203,7 +3219,7 @@ export async function closeEnvironment(
           )
           io.stdout(
             options.json === true
-              ? `${JSON.stringify({ closed: path, retirement: "incomplete" })}\n`
+              ? `${JSON.stringify({ closed: path, retirement: "incomplete", stages: stageReceipt() })}\n`
               : `closed environment ${path}; concurrent removal verified; branch retirement outcome was not observed\n`,
           )
           return 0
@@ -3232,7 +3248,7 @@ export async function closeEnvironment(
       }
       io.stdout(
         options.json === true
-          ? `${JSON.stringify({ closed: path, retention: "unverified", retirement: "incomplete" })}\n`
+          ? `${JSON.stringify({ closed: path, retention: "unverified", retirement: "incomplete", stages: stageReceipt() })}\n`
           : `closed environment ${path}; gone while another writer held the writer lock; retained copy UNVERIFIED (inspect ${retentionRoot})${keptBranch === undefined ? "" : `; branch ${branch} still resolves`}\n`,
       )
       return 1
@@ -3308,6 +3324,7 @@ export async function closeEnvironment(
       context === undefined ? undefined : { json: options.json === true, io },
     )
   }
+  markStage("teardown")
   await beforeRemove?.()
   // The root composition binds every selected owning destination to its
   // authorized `origin`. Re-read that remote after teardown and final
@@ -3497,7 +3514,7 @@ export async function closeEnvironment(
       const source = removed.custody.source
       const detail = removed.custody.detail
       const oid = "oid" in removed.custody && typeof removed.custody.oid === "string" ? removed.custody.oid : undefined
-      const kept = { kept: path, reason: "component-custody", custody }
+      const kept = { kept: path, reason: "component-custody", custody, stages: stageReceipt() }
       io.stdout(
         options.json === true
           ? `${JSON.stringify(kept)}\n`
@@ -3521,7 +3538,7 @@ export async function closeEnvironment(
       removed.borrowers.every((borrower): borrower is string => typeof borrower === "string" && borrower !== "")
     ) {
       await restoreAlignedGitlinks()
-      const kept = { kept: path, reason: "borrowed", borrowers: removed.borrowers }
+      const kept = { kept: path, reason: "borrowed", borrowers: removed.borrowers, stages: stageReceipt() }
       io.stdout(
         options.json === true
           ? `${JSON.stringify(kept)}\n`
@@ -3609,11 +3626,13 @@ export async function closeEnvironment(
     await assertNoLiveEnvironmentUse(path, io)
     await worktreeWithoutSubmodules(treeGit, git, commit, ["remove", path])
   }
+  markStage("removal")
   const retirementOutcome =
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
   await retireOpenedCustody()
   await sweepCustodyRegistry((cwd) => git.at(cwd), root, io, `environment ${path}`)
+  markStage("retirement")
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded
@@ -3635,6 +3654,7 @@ export async function closeEnvironment(
     options.json === true
       ? `${JSON.stringify({
           closed: path,
+          stages: stageReceipt(),
           ...(cleanupRemainder.length === 0 ? {} : { cleanup: "removed-with-remainder", remainder: cleanupRemainder }),
           ...(discarded.length === 0 ? {} : { discarded }),
           ...(retainedReceipt.length === 0 ? {} : { retained: retainedReceipt }),

@@ -357,7 +357,7 @@ async function consumeCloseRequests(
     result: string,
     why: string,
     fingerprint?: string,
-    timing?: Readonly<{ started_at: string; elapsed_ms: number }>,
+    timing?: Readonly<{ started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> }>,
   ): void => {
     if (liveUsePrecheckFailure !== undefined) {
       why += `; live-use precheck unavailable: ${liveUsePrecheckFailure}; direct-close recheck retained`
@@ -706,7 +706,10 @@ async function consumeCloseRequests(
     let output = ""
     let closedProof: WorktreeRemovalProof | undefined
     const closeStartedAt = Date.now()
-    const timing = { started_at: new Date(closeStartedAt).toISOString(), elapsed_ms: 0 }
+    const timing: { started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> } = {
+      started_at: new Date(closeStartedAt).toISOString(),
+      elapsed_ms: 0,
+    }
     try {
       exit = await closeEnvironment(
         request.path,
@@ -758,6 +761,9 @@ async function consumeCloseRequests(
         },
       ).finally(() => {
         timing.elapsed_ms = Date.now() - closeStartedAt
+        // 41966: the closer's own stage receipt rides its JSON output; a refusal that is not JSON leaves it absent.
+        const stages = closeStages(output)
+        if (stages !== undefined) timing.stages = stages
       })
     } catch (cause) {
       if (cause instanceof IncompleteCensusError) {
@@ -948,6 +954,20 @@ function failedRetirements(output: string, path: string): readonly string[] | un
   const row = closeResult(output)
   if (row?.closed !== path || !Array.isArray(row.failed) || row.failed.length === 0) return undefined
   return row.failed.map(String)
+}
+
+/**
+ * #41802 / 41966: the per-stage timings `env close --json` reported, or undefined when the output is not a JSON
+ * receipt carrying them (an older yrd, a plain-git refusal, a person's close). The receipt is passed through
+ * VERBATIM: instrumentation never decides a close, and a malformed stage name must reach the journal instead of
+ * turning a finished close into a thrown failure.
+ */
+function closeStages(output: string): Readonly<Record<string, unknown>> | undefined {
+  const row = closeResult(output)
+  if (row === undefined) return undefined
+  const stages = row.stages
+  if (typeof stages !== "object" || stages === null || Array.isArray(stages)) return undefined
+  return stages as Readonly<Record<string, unknown>>
 }
 
 function namedCloseRefusal(output: string): string | undefined {
@@ -1865,7 +1885,9 @@ async function cleanupEnvironments(
       stoppedAt = index
       break
     }
-    let closeTiming: Readonly<{ started_at: string; elapsed_ms: number }> | undefined
+    let closeTiming:
+      | Readonly<{ started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> }>
+      | undefined
     try {
       if (requests.handled.has(row.path) || startupSuppressed.has(row.path)) {
         // This round already ran the direct close lifecycle for this path under a
@@ -1961,7 +1983,10 @@ async function cleanupEnvironments(
       // Read before removal; a size that cannot be read is "unknown", never 0, and never fails the close.
       const bytes = await environmentBytes(row.path)
       const closeStartedAt = Date.now()
-      const timing = { started_at: new Date(closeStartedAt).toISOString(), elapsed_ms: 0 }
+      const timing: { started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> } = {
+        started_at: new Date(closeStartedAt).toISOString(),
+        elapsed_ms: 0,
+      }
       closeTiming = timing
       sweepAttempted++
       const exit = await closeEnvironment(
@@ -1990,6 +2015,9 @@ async function cleanupEnvironments(
         },
       ).finally(() => {
         timing.elapsed_ms = Date.now() - closeStartedAt
+        // 41966: the closer's own stage receipt rides its JSON output; a refusal that is not JSON leaves it absent.
+        const stages = closeStages(output)
+        if (stages !== undefined) timing.stages = stages
       })
       const failed = failedRetirements(output, row.path)
       if (exit !== 0 && failed === undefined) {
