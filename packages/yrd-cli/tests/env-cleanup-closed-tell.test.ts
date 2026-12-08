@@ -249,6 +249,40 @@ it.each([true, false])("reports a consumed close request only after its ending v
   expect(requestClose?.[1]).toMatchObject({ componentCustody: { primaryRoot: w.repo, targetBranch: "main" } })
 })
 
+// #41802 (b) (@cto 365592d1): the ending has two checks, and only the history one had a row. The native worktree
+// registry disagreeing with the recorded branch is a stale ending too — the request can never validate as recorded,
+// so it retires at once with its reason instead of standing, and the environment is kept.
+it("pins the registry-mismatch stale ending: retired at once, the environment kept", async () => {
+  const w = await world(new Date().toISOString())
+  const uid = process.getuid?.()
+  if (uid === undefined) throw new Error("this close-request arm needs a real unix uid")
+  const { file } = writeCloseRequest(w.workdir, {
+    name: "env-fresh",
+    path: w.env,
+    requester: "@dev/4",
+    uid,
+    at: "2026-10-16T21:25:42.050Z",
+    intent: "close",
+    predicate: "direct-admission",
+    options: { noRehome: true },
+    head: w.head,
+    ending: { remote: w.remote, queue: "main", branch: "task/elsewhere", event: "b".repeat(40) },
+  })
+  const closed: ClosedEnvironment[] = []
+  const rows = await runRound(w, "tell-request-registry-mismatch", [w.branch], async (entry) => {
+    closed.push(entry)
+  })
+  expect(closed, "a refused ending is never reported closed").toEqual([])
+  expect(existsSync(w.env), "the environment stays registered").toBe(true)
+  expect(existsSync(file), "the request can never validate as recorded: it retires now").toBe(false)
+  expect(rows).toContainEqual(
+    expect.objectContaining({
+      result: "retired",
+      why: expect.stringContaining(`native worktree registry expected task/elsewhere@${w.head}`),
+    }),
+  )
+})
+
 it("a throwing tell at a consumed close request is named tell-failed and never undoes the close", async () => {
   const w = await world(new Date().toISOString())
   const uid = process.getuid?.()
