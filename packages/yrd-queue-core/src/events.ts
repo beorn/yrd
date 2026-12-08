@@ -2766,13 +2766,10 @@ async function appendHeld(
   if (held === undefined) return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered)
   const chain = held.chains.get(branch)
   const queueTip = held.queueTip()
-  // The numbered append leases the run index beside the queue tip it read, and `stuck` leases the queue ref itself.
+  // `stuck` leases the queue ref itself, so it reads it. A numbered append keeps the held chain and still reads the
+  // queue with the run index (appendDecision); only the chain read goes (#41355, @cto 8de2c40b).
   const kept =
-    chain !== undefined &&
-    queueTip !== undefined &&
-    chain.events.at(-1)?.id === selectedTip &&
-    numbered === undefined &&
-    write.type !== "stuck"
+    chain !== undefined && queueTip !== undefined && chain.events.at(-1)?.id === selectedTip && write.type !== "stuck"
       ? { ...chain, queueTip }
       : undefined
   try {
@@ -3107,7 +3104,12 @@ async function appendDecision(
   kept?: HeldChain & Readonly<{ queueTip: Oid }>,
 ): Promise<Readonly<{ event: string; number?: number; chain: HeldChain }>> {
   const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  const queueTip = kept?.queueTip ?? (await readEventQueue(indexRead?.store ?? store, queue)).tip
+  // A numbered append keeps its own queue read even on a held chain: that read is what fetches the run index beside
+  // the queue tip (run-index.ts), and the index entry records the queue tip it read (#41355, @cto 8de2c40b).
+  const queueTip =
+    kept !== undefined && indexRead === undefined
+      ? kept.queueTip
+      : (await readEventQueue(indexRead?.store ?? store, queue)).tip
   const { ref, events: history } = kept ?? (await readSelectedHistory(store, queue, branch, selectedTip))
   const planned = decide(history, changeWriteInput(queueTip, write))
   if (planned.length !== 1) {

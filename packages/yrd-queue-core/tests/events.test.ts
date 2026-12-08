@@ -3309,7 +3309,7 @@ describe("the queue-format boundary", () => {
 
   /** The fixture one round's appends start from: a queue, an opened change, and counters of the store's remote calls. */
   async function heldRound(name: string) {
-    const { store, location } = remoteMemStore(name)
+    const { store, location, beforeNextPublish } = remoteMemStore(name)
     const target = await open({ ...store, ref: "refs/heads/lab" })
     const targetCommit = (await target.transact(async (map) => map.set(".yrd.yml", "target: lab"), "declare")).oid
     const queueTip = await seedEventQueue(location, "lab", targetCommit, new Date("2026-09-22T14:00:00.000Z"))
@@ -3337,6 +3337,10 @@ describe("the queue-format boundary", () => {
       opened: opened.head,
       pushes,
       remoteReads: () => reads.reduce((sum, spy) => sum + spy.mock.calls.length, 0),
+      /** Every ref or prefix the store was asked to list or fetch since the last clear. */
+      readRefs: () =>
+        reads.flatMap((spy) => spy.mock.calls.flatMap((call) => [call[1]].flat().map((ref) => String(ref)))),
+      beforeNextPublish,
       clear: () => [...reads, pushes].forEach((spy) => spy.mockClear()),
       restore: () => [...reads, pushes].forEach((spy) => spy.mockRestore()),
     }
@@ -3477,6 +3481,220 @@ describe("the queue-format boundary", () => {
         ref,
         events: await readChangeEvents(location, "lab", "task/42", merging),
       })
+    } finally {
+      round.restore()
+    }
+  })
+
+  const RUN = { startedAt: "2026-09-22T14:02:00.000Z", host: "fixture", actor: "yrd" } as const
+
+  /** The round's prePick reading, as event-run seeds it: the live chain ending at the given tip. */
+  async function seed(round: Awaited<ReturnType<typeof heldRound>>, tip: string): Promise<void> {
+    round.held.chains.set("task/42", {
+      ref: round.ref,
+      events: await readChangeEvents(round.location, "lab", "task/42", tip),
+    })
+  }
+
+  /**
+   * @failure 41355 (@cto 8de2c40b): the round's first append is numbered, and appendHeld dropped the held chain for
+   * it, so verifying re-read the change chain before its push: 14.2 s median on the live hh-dev queue against
+   * checking's 4.1 s on the same chain. Its queue and run-index read must stay, because a held queue ref proves
+   * nothing about the index (run-index.ts).
+   * @level l1 @consumer event-run.ts verifyingWrite, the round's numbered first append
+   * The 2B rows above append unnumbered; none shows which reads a numbered append on a held chain makes.
+   */
+  it("a numbered append on a seeded chain reads only the queue and run index, then pushes once", async () => {
+    const fresh = await heldRound("yrd-numbered-fresh")
+    const round = await heldRound("yrd-numbered-held")
+    try {
+      for (const one of [fresh, round]) await activateRunIndex(one.location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const verify = (one: typeof round, held?: RoundChains) =>
+        appendNumberedChangeEvent(
+          one.location,
+          "lab",
+          "task/42",
+          one.opened,
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: one.composed },
+          { id: "run-1", ...RUN },
+          undefined,
+          held,
+        )
+      fresh.clear()
+      expect((await verify(fresh)).number).toBe(1)
+      // Before: the change chain is read as well as the queue and the index.
+      expect(fresh.readRefs()).toContain(fresh.ref)
+
+      await seed(round, round.opened)
+      round.clear()
+      const written = await verify(round, round.held)
+      expect(written.number).toBe(1)
+      // After: the queue read with the index rides along; the change chain is never listed or fetched.
+      expect(round.readRefs()).not.toContain(round.ref)
+      expect(round.readRefs()).toEqual(expect.arrayContaining([queueRef("lab"), runIndexRef("lab")]))
+      expect(round.remoteReads()).toBeLessThan(fresh.remoteReads())
+      expect(round.pushes).toHaveBeenCalledTimes(1)
+      expect(await lookupRunIndex(round.location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-1" } })
+      expect(round.held.chains.get("task/42")).toEqual({
+        ref: round.ref,
+        events: await readChangeEvents(round.location, "lab", "task/42", written.event),
+      })
+    } finally {
+      fresh.restore()
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355: with the chain seeded, the dropped chain read is what used to catch a foreign event between the
+   * round's prePick reading and its numbered verifying. The lease on the selected tip must refuse it, allocate no
+   * run number, and drop the seed so the round re-reads and goes on: none lost, none doubled.
+   * @level l1 @consumer event-run.ts verifyingWrite on a chain another writer moved after prePick
+   */
+  it("a numbered append on a seeded chain refuses a foreign event, allocates nothing, and re-reads", async () => {
+    const round = await heldRound("yrd-numbered-foreign")
+    const { location, held, chain, ref } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seed(round, round.opened)
+      const foreign = await appendChangeEvent(location, "lab", "task/42", round.opened, {
+        type: "verifying",
+        at: new Date("2026-09-22T14:01:45.000Z"),
+        commit: round.composed,
+      })
+      const write = { type: "verifying" as const, at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed }
+      const refused = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        write,
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      ).catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(Conflict)
+      expect((refused as Conflict).message).toContain(
+        `moved after the selected reading: expected ${round.opened}, read ${foreign}`,
+      )
+      expect(held.chains.has("task/42")).toBe(false)
+      expect(await lookupRunIndex(location, "lab", 1)).toEqual({ kind: "unknown", number: 1, knownThrough: 0 })
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying"])
+
+      const again = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        (await readStatus(location, "lab", "task/42")).tip ?? "missing",
+        { type: "checking", at: new Date("2026-09-22T14:03:00.000Z") },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(again.number).toBe(1)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect(held.chains.get("task/42")?.events.at(-1)?.id).toBe(again.event)
+      expect(held.chains.get("task/42")?.ref).toBe(ref)
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355 (@cto 8fa253f0): a seed is prePick's reading, so it can be older than the caller's selected tip.
+   * Used anyway, the append would decide on the old history and stand in for a read it never made. It must read
+   * afresh and land on the tip it was given.
+   * @level l1 @consumer event-run.ts appendOwnedChange after a write outside the held path
+   */
+  it("a seeded chain that does not end at the selected tip is never used: it reads afresh and lands", async () => {
+    const round = await heldRound("yrd-numbered-stale-seed")
+    const { location, held, chain, ref } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seed(round, round.opened)
+      const outside = await appendChangeEvent(location, "lab", "task/42", round.opened, {
+        type: "verifying",
+        at: new Date("2026-09-22T14:01:45.000Z"),
+        commit: round.composed,
+      })
+      round.clear()
+      const written = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        outside,
+        { type: "checking", at: new Date("2026-09-22T14:02:00.000Z") },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(round.readRefs()).toContain(ref)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect((await chain.events()).at(-1)?.id).toBe(written.event)
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", written.event),
+      })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355: the seeded numbered append still allocates from the index it read. A rival allocation that lands
+   * between that read and the push must still Conflict on the index lease, and the retry takes the next number;
+   * two runs never share one.
+   * @level l1 @consumer every yrd run-number allocation on a held chain
+   */
+  it("a rival allocation between the index read and the push still conflicts, and the retry takes the next number", async () => {
+    const round = await heldRound("yrd-numbered-rival")
+    const { location, held } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const local = { repo: location.repo, backend: location.backend }
+      const rival = await open({ ...local, ref: "refs/heads/task/43" })
+      const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
+      const rivalChain = await openEvents({ ...local, ref: changesRef("lab", "task/43") })
+      const rivalOpened = await rivalChain.append(
+        [
+          changeInput("opened", {
+            queueTip: round.queueTip,
+            at: new Date("2026-09-22T14:01:00Z"),
+            commit: rivalHead,
+            by: "@dev/3",
+          }),
+        ],
+        { expect: null },
+      )
+      if (rivalOpened.head === null) throw new Error("fixture rival has no tip")
+      await seed(round, round.opened)
+      let rivalNumber: number | undefined
+      round.beforeNextPublish(async () => {
+        rivalNumber = (
+          await appendNumberedChangeEvent(
+            location,
+            "lab",
+            "task/43",
+            rivalOpened.head ?? "missing",
+            { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+            { id: "run-rival", ...RUN },
+          )
+        ).number
+      })
+      const written = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(rivalNumber).toBe(1)
+      expect(written.number).toBe(2)
+      expect(await lookupRunIndex(location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-rival" } })
+      expect(await lookupRunIndex(location, "lab", 2)).toMatchObject({ kind: "known", record: { id: "run-1" } })
     } finally {
       round.restore()
     }

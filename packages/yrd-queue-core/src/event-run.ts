@@ -1787,6 +1787,17 @@ async function eventQueueRound(
       ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
     }),
   )
+  // #41355 (@cto 8de2c40b, 8fa253f0): the round holds what prePick just read, so a branch's first append (the
+  // numbered verifying among them, 14 s against checking's 4 s) leases that chain instead of reading it again. Only a
+  // live changes/ chain whose tip is the opening listing's is seeded, never an archived one; appendHeld still uses a
+  // chain only while it ends at the caller's selected tip, and a refused lease drops it and re-reads.
+  for (const [branch, history] of histories) {
+    const ref = changesRef(queue, branch)
+    const tip = history.events.at(-1)?.id
+    if (tip !== undefined && listedAtOpen.get(ref) === tip && !roundChains.chains.has(branch)) {
+      roundChains.chains.set(branch, { ref, events: history.events })
+    }
+  }
   // 27198: ONE queue-level `notify-floors` snapshot per run, before any ending
   // delivery. The first snapshot is a migration: it mints every declared name at
   // the queue's created instant, and refuses loudly unless the declared name set
