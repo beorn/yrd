@@ -16,10 +16,7 @@ const NOBODY = "none"
 
 /** Show one re-cut with short commit names. */
 function shortRecut(row: string): string {
-  | ConflictNotice
-  | WorkflowPageNotice
-  | Readonly<{
-      record: Exclude<const parsed = /^(\S+) (\S+) \+ (\S+) -> (\S+)$/u.exec(row)
+  const parsed = /^(\S+) (\S+) \+ (\S+) -> (\S+)$/u.exec(row)
   if (parsed === null) return row
   const [, path, pin, main, composed] = parsed as unknown as [string, string, string, string, string]
   return `${path} ${pin.slice(0, 12)} + main ${main.slice(0, 12)} -> ${composed.slice(0, 12)}`
@@ -56,9 +53,7 @@ export function messageFor(
       const projMin = about.projectedMs !== undefined ? Math.round(about.projectedMs / 60_000) : undefined
       const boundMin = about.boundMs !== undefined ? Math.round(about.boundMs / 60_000) : undefined
       const rel =
-        | "conflict"
-        | "workflow-page"
-      >about.projectedMs !== undefined && about.boundMs !== undefined
+        about.projectedMs !== undefined && about.boundMs !== undefined
           ? about.projectedMs > about.boundMs
             ? ">"
             : about.projectedMs < about.boundMs
@@ -81,6 +76,7 @@ export type NotifyRecord =
   | PostMergeAbandonedNotice
   | OutboxNotice
   | ConflictNotice
+  | WorkflowPageNotice
   | Readonly<{
       record: Exclude<
         Ending,
@@ -91,6 +87,7 @@ export type NotifyRecord =
         | "post-merge-abandoned"
         | "outbox"
         | "conflict"
+        | "workflow-page"
       >
       change: string
       endingId: string

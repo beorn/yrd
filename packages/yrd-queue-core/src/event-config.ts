@@ -42,6 +42,9 @@ const QUEUE_KEYS = {
   environments: "supported",
   // hh#39506: names the identity the queue's own event children carry; no executor needed, the launch reads it.
   eventActor: "supported",
+  // hh #42032: a workflow run is owned by the `yrd queue up` service; the event runner has no executor for it, so an
+  // event queue that declares workflows is refused by name rather than never running them.
+  workflows: "refused",
   teardown: "refused",
 } as const satisfies Record<keyof QueueConfig, "supported" | "refused">
 const CHECK_KEYS = new Set([

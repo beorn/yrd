@@ -327,7 +327,7 @@ export type WorkflowsOptions = Readonly<{
   lockPollMs?: number
 }>
 
-function contextOf(options: WorkflowsOptions, runner: Process): RunContext {
+function contextOf(options: Omit<WorkflowsOptions, "workflows">, runner: Process): RunContext {
   return {
     workdir: options.workdir,
     cwd: options.cwd,

@@ -215,6 +215,9 @@ import {
   notifyRetiredRoot,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
+  notifyWorkflowPage,
+  type WorkflowPage,
+  type WorkflowPageNotice,
   notifyOutbox,
   drainPendingNotifies,
   requeueFailedNotifies,
@@ -275,6 +278,10 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
+  type Workflow,
+  type WorkflowJournalRow,
+  createWorkflows,
+  queueWorkflowMerge,
   type HeldIssueEvents,
   type OpenCloses,
   type MissingIssueVerbs,
@@ -1920,6 +1927,46 @@ export async function coreQueueCommand(
         })
       : undefined
   /**
+   * hh #42032 (@cto 76b51267, 7e1b8acc): `workflows:` runs are the long-lived service's own children, never a one-shot
+   * command's. A round that merged hands its merge to the runner (`up`) or only queues it (`run`, `merge`), and the
+   * service's next pass starts it. The declaration a round read is the one each later run uses.
+   */
+  let workflowConfig: QueueConfig = config
+  let workflowRepo: string | undefined
+  const workflowRepoOf = async (): Promise<string> =>
+    (workflowRepo ??= normalizedRemote(await remoteUrl(git, config.target.remote)))
+  let workflowLog: ReturnType<typeof openLog> | undefined
+  const workflowJournal = (row: WorkflowJournalRow): void => {
+    workflowLog ??= openLog(join(workdir, "logs", "workflows"))
+    workflowLog.write(row)
+  }
+  await using workflows =
+    request.command === "up"
+      ? createWorkflows({
+          workdir,
+          cwd: repo,
+          workflows: () => workflowConfig.workflows ?? [],
+          ...(env === undefined ? {} : { env }),
+          stop: postMergeSignal,
+          journal: workflowJournal,
+          page: (page) =>
+            tellWorkflowPage(
+              { config: workflowConfig, git, repo, targetSha: page.mergeSha, workdir, tempRoot, env },
+              page,
+              io,
+            ),
+          report: (message) => io.stderr("yrd: " + message + "\n"),
+        })
+      : undefined
+  const handMergeToWorkflows = async (declared: QueueConfig, mergeSha: string): Promise<void> => {
+    workflowConfig = declared
+    const declaredWorkflows = declared.workflows ?? []
+    if (declaredWorkflows.length === 0) return
+    const merge = { repo: await workflowRepoOf(), mergeSha, mergedAt: new Date().toISOString() }
+    if (workflows !== undefined) workflows.nudge(merge)
+    else queueWorkflowMerge(workdir, declaredWorkflows, merge, workflowJournal)
+  }
+  /**
    * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict checks a round that moved main started
    * after it released the round lock, one at a time (@dev/5 9efad136). The next round never waits for one; the command
    * waits for them only as it ends.
@@ -2566,6 +2613,17 @@ export async function coreQueueCommand(
             remote: config.target.remote,
             cleanup,
           })
+        }
+        // hh #42032: a round that moved main hands its new main to every `workflows:` entry on merged. The run is
+        // never awaited here; a refusal to queue it is said and leaves the merge standing.
+        if ((outcome.roundMerged?.length ?? 0) > 0 && outcome.target !== outcome.base) {
+          try {
+            await handMergeToWorkflows(declared.config, outcome.target)
+          } catch (error) {
+            io.stderr(
+              `yrd: could not hand ${outcome.target.slice(0, 12)} to its workflows: ${error instanceof Error ? error.message : String(error)}\n`,
+            )
+          }
         }
       }
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
@@ -5606,6 +5664,15 @@ export async function coreQueueCommand(
             io,
           )
           if (stopped()) return 0
+          // hh #42032: every pass, a run the service ended during holds (fail closed), and every unheld pending merge
+          // starts; this is how a merge a one-shot round queued, or one behind a cleared hold, runs.
+          workflowConfig = roundConfig ?? config
+          try {
+            await workflows?.recover()
+          } catch (error) {
+            io.stderr(`yrd: workflows: ${error instanceof Error ? error.message : String(error)}\n`)
+          }
+          if (stopped()) return 0
 
           await request.afterRound?.(outcome)
           // The retired-root sweep, once per tick (28481 layer 3, @cto 6eb10b57):
@@ -7177,7 +7244,7 @@ function gitlinks(listing: string): readonly Readonly<{ path: string; sha: strin
 }
 
 /** The outside-round facts every tell outside a round is built from. */
-type OutsideRoundTellContext = Readonly<{
+export type OutsideRoundTellContext = Readonly<{
   config: QueueConfig
   git: Git
   repo: string
@@ -7506,6 +7573,38 @@ async function tellPostMergeAbandoned(
     },
     io,
   )
+}
+
+/**
+ * hh #42032 (@cto 7e1b8acc): a workflow run's page (exit 4) or its hold (exit 5, any other exit, a timeout, a run cut
+ * off) reaches the `notify:` entries that name `workflow-page`. Never gates: the merge stands. A page nobody hears is
+ * said on stderr, and a delivery that fails throws, so the runner journals workflow-page-failed.
+ */
+export async function tellWorkflowPage(
+  context: OutsideRoundTellContext,
+  page: WorkflowPage,
+  io: YrdCliIO,
+): Promise<void> {
+  const notice: WorkflowPageNotice = {
+    record: "workflow-page",
+    ...page,
+    endingId: `workflow-page:${page.workflow}:${page.mergeSha}:${page.outcome}`,
+    endedAt: new Date().toISOString(),
+  }
+  const what = `workflow ${page.workflow} ${page.outcome === "hold" ? "is held" : "paged"} on ${page.mergeSha.slice(0, 12)} (${page.reason})`
+  const handed = await handToEntries(
+    context,
+    (outside) => notifyWorkflowPage(outside, [notice]),
+    {
+      none: () => `yrd: no notify entry in .yrd.yml wants workflow-page, so nobody was told: ${what}\n`,
+      failed: (each) => `yrd: could not tell ${each.name} that ${what}: ${each.failure ?? "no reason given"}\n`,
+    },
+    io,
+  )
+  const failed = handed.filter((each) => each.delivery === "failed")
+  if (failed.length > 0) {
+    throw new Error(`${what}: ${failed.map((each) => `${each.name}: ${each.failure ?? "failed"}`).join("; ")}`)
+  }
 }
 
 /** The one line a retirement nobody wants env-retired for gets, whoever notices first. */

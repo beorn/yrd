@@ -261,8 +261,8 @@ export type QueueConfig = Readonly<{
   teardown?: string
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
-  /** hh #42032: the commands the queue runs on a merge, outside every round; empty when the declaration names none. */
-  workflows: readonly Workflow[]
+  /** hh #42032: the commands the queue runs on a merge, outside every round; absent when the declaration names none. */
+  workflows?: readonly Workflow[]
   /**
    * The identity the queue's OWN work writes km events under (hh #39506). Absent, the queue writes as whatever git
    * author its launcher gave it — under ahpd's process-compose that is the supervising unit, so every merged event
@@ -404,7 +404,7 @@ export function parseConfig(
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
-    workflows: readWorkflows(declared.workflows),
+    ...(declared.workflows === undefined ? {} : { workflows: readWorkflows(declared.workflows) }),
     setup: setup === undefined ? undefined : inDevEnv(setup),
     ...(derive === undefined ? {} : { derive }),
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
