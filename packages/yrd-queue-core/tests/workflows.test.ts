@@ -60,7 +60,7 @@ function harness(root: string, workflows: readonly Workflow[]) {
     report: (message: string) => reports.push(message),
     lockPollMs: 20,
   }
-  return { journal, pages, reports, options, runner: createWorkflows({ ...options, workflows }) }
+  return { journal, pages, reports, options, runner: createWorkflows({ ...options, workflows: () => workflows }) }
 }
 
 function ran(root: string): string[] {

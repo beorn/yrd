@@ -304,7 +304,8 @@ export type WorkflowsOptions = Readonly<{
   workdir: string
   /** Where each run starts; the product's command cd's where it needs. */
   cwd: string
-  workflows: readonly Workflow[]
+  /** The current declaration's workflows: the service re-reads `.yrd.yml` each round, so this is read at each use. */
+  workflows: () => readonly Workflow[]
   env?: NodeJS.ProcessEnv
   /** The service's reload signal: no new run starts after it, and a running child is stopped (which holds). */
   stop?: AbortSignal
@@ -376,26 +377,16 @@ export function createWorkflows(options: WorkflowsOptions) {
     active.set(workflow.name, running)
   }
 
-  /** A merge landed: every workflow on `merged` takes it as its newest pending merge. */
+  /** A merge landed: every workflow on `merged` takes it as its newest pending merge, and its pump starts. */
   const nudge = (merge: WorkflowMerge): void => {
     if (closing) return
-    for (const workflow of options.workflows) {
-      if (!workflow.on.includes("merged")) continue
-      const state = readWorkflowState(options.workdir, workflow.name)
-      if (state.pending !== undefined && state.pending.mergeSha !== merge.mergeSha) {
-        options.journal({
-          kind: "workflow-superseded",
-          workflow: workflow.name,
-          repo: state.pending.repo,
-          mergeSha: state.pending.mergeSha,
-          by: merge.mergeSha,
-        })
-      }
-      writeWorkflowState(options.workdir, workflow.name, {
-        ...state,
-        pending: { ...merge, queuedAt: context.now().toISOString() },
-      })
-      options.journal({ kind: "workflow-queued", workflow: workflow.name, ...merge })
+    for (const workflow of queueWorkflowMerge(
+      options.workdir,
+      options.workflows(),
+      merge,
+      options.journal,
+      context.now,
+    )) {
       start(workflow)
     }
   }
@@ -406,7 +397,7 @@ export function createWorkflows(options: WorkflowsOptions) {
    * merge starts. The per-pass call is how a cleared hold resumes.
    */
   const recover = async (): Promise<void> => {
-    for (const workflow of options.workflows) {
+    for (const workflow of options.workflows()) {
       if (active.has(workflow.name)) continue
       const state = readWorkflowState(options.workdir, workflow.name)
       if (state.running !== undefined) {
@@ -448,6 +439,38 @@ export function createWorkflows(options: WorkflowsOptions) {
   }
 
   return { nudge, recover, drain, [Symbol.asyncDispose]: close }
+}
+
+/**
+ * Make a merge the newest pending merge of every workflow on `merged`, journaling the one it replaces. The service's
+ * runner starts them; a one-shot round (`yrd merge`, `yrd queue run`) only queues, and the service's next pass runs
+ * them, so a run is always the service's own child. Returns the workflows that took the merge.
+ */
+export function queueWorkflowMerge(
+  workdir: string,
+  workflows: readonly Workflow[],
+  merge: WorkflowMerge,
+  journal: (row: WorkflowJournalRow) => void,
+  now: () => Date = () => new Date(),
+): readonly Workflow[] {
+  const taken: Workflow[] = []
+  for (const workflow of workflows) {
+    if (!workflow.on.includes("merged")) continue
+    const state = readWorkflowState(workdir, workflow.name)
+    if (state.pending !== undefined && state.pending.mergeSha !== merge.mergeSha) {
+      journal({
+        kind: "workflow-superseded",
+        workflow: workflow.name,
+        repo: state.pending.repo,
+        mergeSha: state.pending.mergeSha,
+        by: merge.mergeSha,
+      })
+    }
+    writeWorkflowState(workdir, workflow.name, { ...state, pending: { ...merge, queuedAt: now().toISOString() } })
+    journal({ kind: "workflow-queued", workflow: workflow.name, ...merge })
+    taken.push(workflow)
+  }
+  return taken
 }
 
 /**
