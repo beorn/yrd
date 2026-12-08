@@ -286,6 +286,11 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
     | { status: "pending"; reason?: string }
     /** The queue's stop ended the pass before this branch's closes ran (hh 41228). */
     | { status: "not-attempted"; reason?: string }
+    /**
+     * The provider settled the event without it landing (hh 41283, issue-event-edge's ended receipt, e.g. `withdrawn`):
+     * recorded as information, never held, so it is a settled ending here.
+     */
+    | { status: "ended"; outcome: string; note: string; receiptDeclaredAt?: string }
     | { status: "failed" | "unavailable" | "record-failed"; diagnostic: string }
   )
 
@@ -395,6 +400,14 @@ function readPostMergeAttempt(
       }
       continue
     }
+    // The issue-event edge's ended receipt (hh 41283) is written by the same pass that writes these rows; reading it as
+    // unknown made the whole attempt unavailable to `yrd ls` and to the next pass's recovery (2026-12-08).
+    if (item.status === "ended") {
+      if (typeof item.outcome !== "string" || typeof item.note !== "string") {
+        throw new Error(`post-merge attempt evidence malformed at ${path}: ended issue action lacks outcome or note`)
+      }
+      continue
+    }
     if (item.status !== "failed" && item.status !== "unavailable" && item.status !== "record-failed") {
       throw new Error(`post-merge attempt evidence malformed at ${path}: unknown issue action status ${item.status}`)
     }
@@ -474,7 +487,8 @@ export function readPostMergeIssueDiagnostics(
         item.status === "fulfilled" ||
         item.status === "launched" ||
         item.status === "pending" ||
-        item.status === "not-attempted"
+        item.status === "not-attempted" ||
+        item.status === "ended"
       ) {
         found.delete(identity)
         continue
