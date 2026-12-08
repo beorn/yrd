@@ -200,6 +200,41 @@ describe("resolveQueueLocation behind a transport rewrite", () => {
       "second queue",
     )
   }, 60_000)
+
+  /** @failure A declaration that names its own repository still needs the caller's repository, so a
+   *          bare watch launched from a container-shaped cwd refuses every queue it was given.
+   *          Measured on hab1, whose TMPDIR sits under the /hh container repository: the two-queue
+   *          watch row went red there and stayed green on CI.
+   * @level l2 @consumer bare watch reading the Yrd runner declaration
+   */
+  it("does not consult the caller's repository when every declaration carries its own path", async () => {
+    const { env, root } = await fixture()
+    const inside = join(root, "inside")
+    await gitIn(root, undefined, undefined, { env })(["clone", "--quiet", transport, inside])
+
+    // A container repository: no .yrd.yml of its own, holding a nested checkout that has one.
+    const container = join(root, "container")
+    mkdirSync(container, { recursive: true })
+    await gitIn(container, undefined, undefined, { env })(["init", "--quiet", "--initial-branch=main"])
+    const nested = join(container, "nested")
+    mkdirSync(nested, { recursive: true })
+    await gitIn(nested, undefined, undefined, { env })(["init", "--quiet", "--initial-branch=main"])
+    writeFileSync(join(nested, ".yrd.yml"), "target:\n  branch: main\n")
+    const watcher = join(container, "watcher")
+    mkdirSync(watcher)
+
+    const declared = (path: string) => [
+      { serviceName: "yrd-code", repository: { name: "code", path }, queue: { base: "main" } },
+    ]
+    const absolute = await resolveDeclaredQueueLocations(watcher, declared(inside), env)
+    expect(absolute[0]?.kind).toBe("resolved")
+
+    // A relative path still needs an anchor, and the container refusal is the loud answer: never a
+    // silent read of the container repository itself.
+    await expect(resolveDeclaredQueueLocations(watcher, declared("."), env)).rejects.toThrow(
+      /inside container repository/u,
+    )
+  }, 60_000)
 })
 
 describe("the 27065 cutover refusal", () => {

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { shellQuote } from "git-super/shell-command"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import {
   configValue,
   gitIn,
@@ -84,7 +84,15 @@ export async function resolveDeclaredQueueLocations(
   env: NodeJS.ProcessEnv,
   reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<readonly DeclaredQueueLocation[]> {
-  const base = unaddressedRepository(cwd) ?? resolve(cwd)
+  // A declared queue names its own repository, so the caller's repository is only the
+  // anchor for a RELATIVE declaration path; every path is validated by name below. A
+  // watch whose declarations all carry absolute paths must therefore not refuse because
+  // cwd happens to sit inside a container repository (hab1's TMPDIR is under /hh, which
+  // made the two-queue watch row red on the host alone). A relative declaration keeps
+  // the container refusal, and never falls back to the container as a base: `path: "."`
+  // must not silently watch the container repo.
+  const anchored = declarations.some((declaration) => !isAbsolute(declaration.repository.path))
+  const base = anchored ? (unaddressedRepository(cwd) ?? resolve(cwd)) : resolve(cwd)
   const locations: DeclaredQueueLocation[] = []
   for (const declaration of declarations) {
     try {
