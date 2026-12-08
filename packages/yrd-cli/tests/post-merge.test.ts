@@ -2493,7 +2493,13 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
                   const current = readdirSync(directory).filter(
                     (name) => name.endsWith(".json") && !retiredAttempts.has(name),
                   )
-                  expect(current.some((name) => attemptAt(join(directory, name)).status !== "running")).toBe(true)
+                  // hh 41244: the round no longer delivers merged notices inline, so it ends while another retry's
+                  // provider calls can still be running. A stop then aborts them, and an aborted call is recorded as a
+                  // failure to retry by design (hh 41096). Stop only once every attempt has settled.
+                  expect(
+                    current.length > 0 &&
+                      current.every((name) => attemptAt(join(directory, name)).status !== "running"),
+                  ).toBe(true)
                 },
                 { timeout: 10000 },
               )
