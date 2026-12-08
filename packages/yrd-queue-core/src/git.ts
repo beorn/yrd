@@ -1192,19 +1192,54 @@ export function seamProcess(
     // reach the wrong repository. A root owning everything beneath it is true of checkouts, not git dirs.
     return asked === commonDir
   }
+  // #42261: a named root's OWN git dir. For a linked worktree - every yrd environment and every check tree -
+  // it is `<common>/worktrees/<name>`, outside every root, and its `modules/` holds that tree's own submodule
+  // stores, which git-super's removal reads to prove custody and then destroys with the tree. Those stores
+  // belong to the root, so they are answered - but in the STORE (the cwd the request names, through `at`),
+  // never in the reference checkout, so the common-dir rule above still holds for every other repository.
+  // Read once per root, and only after a request has fallen outside every root and the common dir.
+  const rootGitDirs = new Map<string, Promise<string | undefined>>()
+  const gitDirCauses: string[] = []
+  const ownStoreOf = async (asked: string): Promise<string | undefined> => {
+    for (const root of roots) {
+      let read = rootGitDirs.get(root)
+      if (read === undefined) {
+        read = (async () => {
+          try {
+            const runner = root === resolve(repo) ? git : await options.at?.(root)
+            if (runner === undefined) return undefined
+            return resolve((await runner(["rev-parse", "--absolute-git-dir"])).trim())
+          } catch (error) {
+            // Kept, never swallowed: a refusal that could not read a root's git dir says why.
+            gitDirCauses.push(`${root}: ${error instanceof Error ? error.message : String(error)}`)
+            // silent-fallback-allow: an unread git dir owns no store, so the request is refused, and that refusal names this cause under "unread:".
+            return undefined
+          }
+        })()
+        rootGitDirs.set(root, read)
+      }
+      const gitDir = await read
+      if (gitDir !== undefined && asked.startsWith(join(gitDir, "modules") + sep)) return root
+    }
+    return undefined
+  }
   return {
     async run(request) {
       const asked = resolve(request.repo)
       const named = owns(asked)
-      if (!named && !(await ownedByTheRepository(asked))) {
+      const byRepository = !named && (await ownedByTheRepository(asked))
+      const ownStore = named || byRepository ? undefined : await ownStoreOf(asked)
+      if (!named && !byRepository && ownStore === undefined) {
+        const unread = [...(commonDirCause === undefined ? [] : [commonDirCause]), ...gitDirCauses]
         throw new Error(
-          `git-super's worktree store asked Git about ${request.repo}; its seam answers for ${roots.join(", ")} only, or the reference repository's own git dir${commonDirCause === undefined ? "" : ` (unread: ${commonDirCause})`}`,
+          `git-super's worktree store asked Git about ${request.repo}; its seam answers for ${roots.join(", ")} only, the module stores under their own git dirs, or the reference repository's own git dir${unread.length === 0 ? "" : ` (unread: ${unread.join("; ")})`}`,
         )
       }
       // `at` may answer asynchronously: a caller that has to resolve a Git selection for the other
       // root first (removal asks about the TREE, 28665) resolves it only when the store asks, so a
-      // stubbed store still makes no Git calls.
-      const bound = asked === resolve(repo) || !named ? git : await options.at?.(request.repo)
+      // stubbed store still makes no Git calls. A root's own module store runs in that store (#42261).
+      const bound =
+        asked === resolve(repo) || (!named && ownStore === undefined) ? git : await options.at?.(request.repo)
       if (bound === undefined) {
         throw new Error(
           `git-super's worktree store asked Git about ${request.repo}, which this seam was given no Git runner for`,

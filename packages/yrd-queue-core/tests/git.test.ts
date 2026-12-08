@@ -2165,8 +2165,24 @@ it("seamProcess answers for the reference repository's own git dir, and never a 
   // git dirs live under `.git/modules/<name>` - so it must be refused rather than answered from the
   // reference checkout, which would reach the wrong repository wherever a request leans on cwd.
   const common = "/fixture/super/.git"
-  const git: gitRunner.Git = async (args) => (args[0] === "rev-parse" ? `${common}\n` : "")
-  const process = gitRunner.seamProcess(git, "/fixture/linked", { also: ["/fixture/tree"], at: () => git })
+  // A linked worktree's own git dir is `<common>/worktrees/<name>`; its common dir is the shared `.git`.
+  const gitFor =
+    (name: string): gitRunner.Git =>
+    async (args) =>
+      args.includes("--git-common-dir")
+        ? `${common}\n`
+        : args.includes("--absolute-git-dir")
+          ? `${common}/worktrees/${name}\n`
+          : ""
+  const git = gitFor("linked")
+  const ran: string[] = []
+  const process = gitRunner.seamProcess(git, "/fixture/linked", {
+    also: ["/fixture/tree"],
+    at: (cwd) => {
+      ran.push(cwd)
+      return gitFor("tree")
+    },
+  })
 
   await expect(process.run({ args: ["worktree", "list"], repo: common })).resolves.toMatchObject({ code: 0 })
   await expect(process.run({ args: ["worktree", "list"], repo: "/fixture/tree" })).resolves.toMatchObject({ code: 0 })
@@ -2174,6 +2190,16 @@ it("seamProcess answers for the reference repository's own git dir, and never a 
     /modules\/other/u,
   )
   await expect(process.run({ args: ["worktree", "list"], repo: "/fixture/elsewhere" })).rejects.toThrow(/elsewhere/u)
+
+  // #42261: a named tree's OWN module store is answered, and run in that store - never in the reference.
+  const ownStore = `${common}/worktrees/tree/modules/vendor/dep`
+  ran.length = 0
+  await expect(process.run({ args: ["rev-parse", "HEAD"], repo: ownStore })).resolves.toMatchObject({ code: 0 })
+  expect(ran).toContain(ownStore)
+  // Another tree's store is not this run's ground, and stays refused.
+  await expect(
+    process.run({ args: ["rev-parse", "HEAD"], repo: `${common}/worktrees/someone-else/modules/vendor/dep` }),
+  ).rejects.toThrow(/someone-else/u)
 })
 
 describe("a captured git invocation keeps its raw output only when something went wrong (hh 38654)", () => {
