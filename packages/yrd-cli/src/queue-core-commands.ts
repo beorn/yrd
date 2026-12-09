@@ -227,6 +227,7 @@ import {
   type WorkflowPageNotice,
   notifyOutbox,
   drainPendingNotifies,
+  drainSweptAt,
   requeueFailedNotifies,
   notifyDrainLogPath,
   notifyDrainDue,
@@ -4226,8 +4227,12 @@ export async function coreQueueCommand(
           }),
           reportGitAuthCure: io.reportGitAuthCure,
         },
-        // The receipt the round used to write inline is caught up here, from the journal row the drain settled.
-        { record: (row) => recordNotifyReceipt(eventStore, config.target.branch, row) },
+        // The receipt the round used to write inline is caught up here, from the journal row the drain settled. The
+        // sweep that started this drain names its time, so the drain's sweep row times the launch (42724).
+        {
+          record: (row) => recordNotifyReceipt(eventStore, config.target.branch, row),
+          ...drainSweptAt(options.env ?? process.env),
+        },
       )
       if (summary === undefined) {
         io.stderr("yrd: another notify drain holds the lock; this sweep leaves the queued rows to it\n")
@@ -7920,6 +7925,7 @@ function runOptions(
   const { config, oid } = declared
   return {
     checks: config.checks,
+    ...(config.environments === undefined ? {} : { environments: config.environments }),
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
     ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),

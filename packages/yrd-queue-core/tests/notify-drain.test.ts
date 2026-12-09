@@ -30,6 +30,7 @@ import {
 import {
   detachDrain,
   drainPendingNotifies,
+  drainSweptAt,
   notifyDrainDue,
   notifyDrainLock,
   notifyDrainLogPath,
@@ -361,6 +362,87 @@ describe("the notify drain", () => {
     expect(argv[argv.indexOf("--project-root") + 1]).toBe("/hh/high")
     // The child's output goes to its own file under the queue's log tree, never the caller's stderr.
     expect(started[0]?.log).toBe(join(f.workdir, "logs", "notify-drain", basename(started[0]?.log ?? "")))
+  })
+
+  // @failure a slow sweep (Hightea p50 95.8 s against deliveries of ~2 s) could not be attributed: the drain wrote
+  // no time for its launch, lock, read or receipt phases (42724, @cto 00f81c8a).
+  it("writes one sweep row per drain it ran, timing launch, lock, read, deliveries and receipts (42724)", async () => {
+    const f = await fixture(["recorder", "release"])
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendPendingNotify(f.workdir, f.row("e1:release", "queued"))
+    const sweptAt = Date.now() - 1500
+    const summary = await drainPendingNotifies(f.context, {
+      sweptAt,
+      record: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 40))
+        return "recorded"
+      },
+    })
+    expect(summary).toMatchObject({ delivered: 2, failed: 0 })
+    const sweeps = readFileSync(notifyDrainLogPath(f.workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row.kind === "sweep")
+    expect(sweeps).toHaveLength(1)
+    const sweep = sweeps[0] ?? {}
+    expect(Object.keys(sweep).sort()).toEqual(
+      [
+        "at",
+        "deliveries",
+        "deliveryMs",
+        "kind",
+        "launchMs",
+        "lockMs",
+        "readMs",
+        "receiptMs",
+        "receipts",
+        "totalMs",
+      ].sort(),
+    )
+    expect(sweep).toMatchObject({ deliveries: 2, receipts: 2 })
+    expect(sweep.launchMs as number).toBeGreaterThanOrEqual(1500)
+    expect(sweep.receiptMs as number).toBeGreaterThanOrEqual(80)
+    const phases = ["launchMs", "lockMs", "readMs", "deliveryMs", "receiptMs"].map((key) => sweep[key] as number)
+    for (const ms of phases) expect(Number.isInteger(ms) && ms >= 0).toBe(true)
+    expect(sweep.totalMs as number).toBeGreaterThanOrEqual(phases.reduce((sum, ms) => sum + ms, 0) - phases.length)
+    // A drain started without the sweep's time names no launch phase, and a drain that finds the lock held runs no
+    // sweep, so it writes no row.
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "queued"))
+    await drainPendingNotifies(f.context)
+    const held = tryAcquireFlock(notifyDrainLock(f.workdir), { createParent: true, body: "" })
+    appendPendingNotify(f.workdir, f.row("e3:recorder", "queued"))
+    expect(await drainPendingNotifies(f.context)).toBeUndefined()
+    held?.release()
+    const after = readFileSync(notifyDrainLogPath(f.workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row.kind === "sweep")
+    expect(after).toHaveLength(2)
+    expect(after[1]).not.toHaveProperty("launchMs")
+    expect(after[1]).toMatchObject({ deliveries: 1, receipts: 0 })
+  })
+
+  it("hands the drain the sweep's start time, the same ms its log is named for (42724)", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const started: { env: NodeJS.ProcessEnv; log: string }[] = []
+    sweepNotifyDrain({
+      workdir: f.workdir,
+      repo: f.context.repo,
+      env: { PATH: "/usr/bin" },
+      spawn: (input) => {
+        started.push({ env: input.env, log: input.log })
+      },
+    })
+    const named = /sweep-(\d+)-\d+\.log$/u.exec(started[0]?.log ?? "")?.[1]
+    expect(named).toBeDefined()
+    expect(started[0]?.env).toMatchObject({ PATH: "/usr/bin", YRD_DRAIN_SWEPT_AT: named })
+    // The drain reads it back as its sweptAt; absent is a hand-run drain, and a value no sweep wrote is refused.
+    expect(drainSweptAt(started[0]?.env ?? {})).toEqual({ sweptAt: Number(named) })
+    expect(drainSweptAt({})).toEqual({})
+    expect(() => drainSweptAt({ YRD_DRAIN_SWEPT_AT: "soon" })).toThrow('YRD_DRAIN_SWEPT_AT is "soon"')
   })
 
   it("reads the rows under the lock, so a row written just before the lock is taken is delivered", async () => {
