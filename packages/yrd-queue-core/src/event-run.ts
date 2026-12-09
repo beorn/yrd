@@ -60,6 +60,7 @@ import {
   withdrawIntentFile,
   type WithdrawIntent,
   withdrawIntentFor,
+  unreadableWithdrawFor,
   type WithdrawOutcome,
 } from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
@@ -2074,6 +2075,19 @@ async function eventQueueRound(
     head: string,
     subject: string,
   ): Promise<QueueRunOutcome | undefined> => {
+    const unreadable = unreadableWithdrawFor(options.workdir, queue, branch)
+    if (unreadable !== undefined) {
+      // A change already in flight when its withdraw was set aside: it stops here, as a standing withdraw would.
+      log.write({
+        kind: "warning",
+        subject,
+        branch,
+        head,
+        file: unreadable.file,
+        reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
+      })
+      return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+    }
     if (withdrawIntentFor(options.workdir, queue, branch) === undefined) return undefined
     await settleWithdrawIntents(branch)
     const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
@@ -2619,6 +2633,20 @@ async function eventQueueRound(
       }
     }
   }
+  // hh 42589 (@cto a44f5c7d): a withdraw request set aside unread may have withdrawn this branch, so its merge waits
+  // until someone removes or repairs it; the rest of the line goes on. Said every round it holds.
+  markedFirst = markedFirst.filter((change) => {
+    const unreadable = unreadableWithdrawFor(options.workdir, queue, change.branch)
+    if (unreadable === undefined) return true
+    log.write({
+      kind: "warning",
+      subject: "merge-held-unreadable-withdraw",
+      branch: change.branch,
+      file: unreadable.file,
+      reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
+    })
+    return false
+  })
   const line =
     standing === undefined
       ? markedFirst
