@@ -1302,6 +1302,40 @@ it("author release reads the queue's own clone when the remote cannot be fetched
   }
 }, 60_000)
 
+/** @failure A release that finds no merged history in the queue's own clone names the GitHub URL, not the clone it
+ * read, and says nothing of how stale that clone is, so a merge the clone has not fetched yet reads as "never
+ * submitted" (@cto 836daa1b F5, on #42832).
+ * @level l3 @consumer tools/worktree.ts remove and reset composing prepareAuthorRelease
+ */
+it("a release with no history in the queue's own clone names that clone and its fetch age (#42832 F5)", async () => {
+  const w = await world(":")
+  await birthEventQueue(w.work, "main", { localStore: false })
+  const opened = capture(w.work)
+  expect(
+    await runYrdProcess(
+      ["bun", "yrd", "env", "open", "--bay", "unsubmitted", "--keep", "--json", "--expires", "1d"],
+      opened.io,
+    ),
+    opened.stderr(),
+  ).toBe(0)
+  const author = (JSON.parse(opened.stdout()) as { path: string }).path
+  await gitIn(author)(["commit", "--quiet", "--allow-empty", "-m", "author work, never submitted"])
+  await w.git(["remote", "set-head", "origin", "main"])
+  const remote = (await w.git(["remote", "get-url", "origin"])).trim()
+  const workdir = await workdirOf(gitIn(w.work), { cwd: w.work })
+  const clone = join(workdir, "repo")
+  if (!existsSync(clone)) await w.git(["clone", "--quiet", remote, clone])
+  await gitIn(clone)(["fetch", "--quiet", "origin", "+refs/yrd/*:refs/yrd/*"])
+
+  const output = capture(w.work)
+  const prepared = await publicCli.prepareAuthorRelease(author, output.io)
+  expect(prepared, JSON.stringify(prepared)).toMatchObject({ kind: "none" })
+  if (prepared.kind !== "none") throw new Error(JSON.stringify(prepared))
+  expect(prepared.reason).toContain(`${clone} (the queue's own clone of ${remote}, last fetched `)
+  expect(prepared.reason).toMatch(/last fetched \d+ s ago, at \d{4}-\d\d-\d\dT/)
+  expect(prepared.reason).not.toMatch(new RegExp(`^${remote.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}#`))
+}, 60_000)
+
 /** A clean component at vendor/<name> whose module store lives under the root's .git/modules (default: dependency). */
 async function addMaterializedDependency(w: World, name = "dependency"): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-env-submodule-"))

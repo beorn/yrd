@@ -1,4 +1,14 @@
-import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+} from "node:fs"
 import { createHash } from "node:crypto"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
@@ -2504,6 +2514,20 @@ async function queueCloneServing(
   return (await refAt(git, queueRef(queue))) === undefined ? undefined : clone
 }
 
+/**
+ * How old the queue clone's last fetch is, for a message that read it (@cto 836daa1b F5): a clone the service has not
+ * fetched lately may simply not hold a merge yet, so the reader is told which clone it was and how stale.
+ */
+async function cloneFetchAge(clone: string, selection: Parameters<typeof gitIn>[2]): Promise<string> {
+  const fetchHead = resolve(
+    clone,
+    (await gitIn(clone, undefined, selection)(["rev-parse", "--git-path", "FETCH_HEAD"])).trim(),
+  )
+  if (!existsSync(fetchHead)) return `never fetched (no ${fetchHead})`
+  const at = statSync(fetchHead).mtime
+  return `last fetched ${Math.max(0, Math.round((Date.now() - at.getTime()) / 1000))} s ago, at ${at.toISOString()}`
+}
+
 async function captureAuthorRelease(
   input: Readonly<{
     repo: string
@@ -2530,9 +2554,11 @@ async function captureAuthorRelease(
   // routes the remote to a refusal (hh) would otherwise report every successful release as a fetch failure. With no
   // such clone on this host, the remote is read as before and fails loud there.
   const queueClone = await queueCloneServing(input.workdir, remote, url, queue, input.selection)
-  input.reads.push(
-    `merged event history: ${queueClone === undefined ? url : `${queueClone}, the queue's own clone of ${url}`}#${queue} branch ${branch}`,
-  )
+  const historySource =
+    queueClone === undefined
+      ? url
+      : `${queueClone} (the queue's own clone of ${url}, ${await cloneFetchAge(queueClone, input.selection)})`
+  input.reads.push(`merged event history: ${historySource}#${queue} branch ${branch}`)
   const store = createEventStore(input.repo, queueClone ?? url, input.selection)
   const { history } = await readBranchHistory(store, queue, branch)
   if (
@@ -2542,7 +2568,7 @@ async function captureAuthorRelease(
   ) {
     return {
       kind: "none",
-      reason: `${url}#${queue}: ${branch} has ${history?.state.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
+      reason: `${historySource}#${queue}: ${branch} has ${history?.state.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
     }
   }
   const change = history.state
