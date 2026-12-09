@@ -151,7 +151,7 @@ const holdingGit = (git: GitRunner, held: string, ready: string, released: Promi
       return ""
     },
   })
-/** @failure Stop silently drops coalesced merged branch names, so branch triage cannot recover pending cleanup. @level l2 @consumer Yrd service handoff @testonly none */
+/** @failure Stop silently drops coalesced merged branch names, so branch triage cannot recover pending cleanup; a stop mid-attempt drops a round merged during it with no post-merge record, so its Closes never runs (hh 42685). @level l2 @consumer Yrd service handoff @testonly none */
 it.each(["drain", "stop", "close", "abort"] as const)(
   "coalesces catch-up behind a held attempt and names the coalesced branches on handoff (ending=%s)",
   async (ending) => {
@@ -189,14 +189,15 @@ it.each(["drain", "stop", "close", "abort"] as const)(
     if (ending === "close") closing = runner[Symbol.asyncDispose]()
     if (ending === "abort") stop.abort()
     release.resolve()
+    const records = () =>
+      readdirSync(join(root, "post-merge"))
+        .filter((n) => n.endsWith(".json"))
+        .map((n) => JSON.parse(readFileSync(join(root, "post-merge", n), "utf8")) as Attempt & { merged: string[] })
     if (ending === "stop") {
       await vi.waitFor(() => expect(completed).toEqual(["merge-oid"]), { timeout: 10000 })
-      // Observe pump's stop reporting before invoking close, which has its own
-      // pending-context drop path. Both must report one coalesced set of names.
-      await vi.waitFor(
-        () => expect(errors.filter((line) => line.includes("task/two") || line.includes("task/three"))).toHaveLength(1),
-        { timeout: 1500 },
-      )
+      // hh 42685: a round merged during the attempt a stop ends still gets its one evidence-only attempt (hh 41228),
+      // so its record names its branches before close runs.
+      await vi.waitFor(() => expect(records().some((r) => r.target === "third")).toBe(true), { timeout: 1500 })
     }
     await (closing ?? runner[Symbol.asyncDispose]())
     if (ending !== "drain") {
@@ -205,9 +206,17 @@ it.each(["drain", "stop", "close", "abort"] as const)(
         ending === "abort" ? [] : ["merge-oid"],
       )
       const dropped = errors.filter((line) => line.includes("task/two") || line.includes("task/three"))
-      expect(dropped, "one report identifies the coalesced pending branches").toHaveLength(1)
-      expect(dropped[0]).toContain("task/two")
-      expect(dropped[0]).toContain("task/three")
+      if (ending === "close") {
+        // A close with no stop hands the unstarted round to the next start, named in one report.
+        expect(dropped, "one report identifies the coalesced pending branches").toHaveLength(1)
+        expect(dropped[0]).toContain("task/two")
+        expect(dropped[0]).toContain("task/three")
+      } else {
+        // hh 42685: under a stop the merged round is never dropped without a trace; its record carries both branches.
+        // Its checkout cleanup still hands off to the next start by name; its issue updates are never dropped.
+        expect(dropped.filter((line) => line.includes("attempt dropped")), "no merged round is dropped by a log line alone").toEqual([])
+        expect(records().find((r) => r.target === "third")?.merged).toEqual(["task/two", "task/three"])
+      }
       if (ending === "abort") {
         expect(errors.some((line) => line.includes("task/one") && line.includes("cleanup dropped"))).toBe(true)
       }
