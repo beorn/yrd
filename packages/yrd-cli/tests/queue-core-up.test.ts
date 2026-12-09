@@ -1521,7 +1521,10 @@ describe("yrd queue up, the service", () => {
     expect(handedAfterMs, "the sleeping service hands the outbox over before the 30 s give-up").toBeDefined()
     expect(handedAfterMs ?? Number.POSITIVE_INFINITY).toBeLessThan(10_000)
     expect(rounds, "handed over from the sleep, not by a second round").toBe(1)
-    expect(JSON.parse(readFileSync(told, "utf8").trim().split("\n")[0] ?? "")).toMatchObject({ record: "outbox", outbox })
+    expect(JSON.parse(readFileSync(told, "utf8").trim().split("\n")[0] ?? "")).toMatchObject({
+      record: "outbox",
+      outbox,
+    })
   }, 60_000)
 
   /**
@@ -5375,18 +5378,17 @@ describe("yrd queue up, the service", () => {
    * @consumer every merged-notice recipient of a queue whose runner relaunches
    */
   it("waits for a running notify drain to deliver before it exits for a gitlink move, never for its receipts (42545)", async () => {
-    const owedRow = (state: "queued" | "delivered") =>
-      ({
-        key: "e".repeat(40) + ":recorder",
-        state,
-        branch: "task/owed",
-        targetSha: "d".repeat(40),
-        eventId: "e".repeat(40),
-        entry: "recorder",
-        notice: { record: "merged" },
-        queuedAt: new Date().toISOString(),
-        ...(state === "delivered" ? { result: "delivered", receipt: "pending" } : {}),
-      }) as unknown as Parameters<typeof queueCore.appendPendingNotify>[1]
+    const owedRow = (state: "queued" | "delivered"): Parameters<typeof queueCore.appendPendingNotify>[1] => ({
+      key: "e".repeat(40) + ":recorder",
+      state,
+      branch: "task/owed",
+      targetSha: "d".repeat(40),
+      eventId: "e".repeat(40),
+      entry: "recorder",
+      notice: { record: "merged", change: "task/owed", endingId: "e".repeat(40), endedAt: new Date().toISOString() },
+      queuedAt: new Date().toISOString(),
+      ...(state === "delivered" ? { result: "delivered" as const, receipt: "pending" as const } : {}),
+    })
     const relaunchUnder = async (owed: boolean, deliverAfterMs: number | undefined, capMs: number) => {
       const w = await gitlinkWorld()
       await submitGitlink(w, "task/gitlink", w.b)
@@ -10012,6 +10014,33 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     const merged = await yrd(w, "merge", "task/26050")
     expect(merged.exitCode, merged.report).toBe(0)
     expect(await onMain(w, head)).toBe(true)
+  })
+
+  // hh 43062: `yrd submit` prints "submit requested locally (request <id>)", and a seat handed that id to merge.
+  // Merge refused with "run yrd submit '<id>'", a command that reads the id as a branch and fails. A request id the
+  // queue's intake records resolves to the branch it names, and merge proceeds on that branch.
+  it("merges by a local submit request id, resolving it to the branch the request names (#43062)", async () => {
+    const w = await verbWorld()
+    const head = await submitted(w, "task/43062", "request-id.txt")
+    const { file } = writeQueueIntent(await workdirOf(w.git, { cwd: w.work }), {
+      intent: "submit",
+      queue: "main",
+      branch: "task/43062",
+      head,
+      authorPath: w.work,
+      submitter: "@dev/4",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+    })
+    const id = basename(file, ".json")
+    expect(id).toMatch(/^submit-43062-[0-9a-f]{8}$/)
+
+    const merged = await yrd(w, "merge", id)
+
+    expect(merged.stderr, merged.report).not.toContain(`run yrd submit ${shellQuote(id)}`)
+    expect(merged.stderr, merged.report).toContain(`request ${id} names task/43062`)
+    expect(merged.exitCode, merged.report).toBe(0)
+    expect(await onMain(w, head), merged.report).toBe(true)
   })
 
   /** The same branch, submitted. */

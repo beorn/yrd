@@ -175,6 +175,20 @@ export function submitIntentFile(workdir: string, queue: string, branch: string)
   return join(dirname(withdrawal), `submit-${basename(withdrawal)}`)
 }
 
+/**
+ * The submit request a `yrd submit` printed as `request <id>`, wherever it now stands: waiting, staged, or settled.
+ * `undefined` when `id` names no submit request (hh 43062: merge was handed an id and suggested a command that failed).
+ */
+export function submitIntentById(workdir: string, id: string): StoredQueueIntent | undefined {
+  if (!/^submit-[A-Za-z0-9._-]+$/u.test(id)) return undefined
+  const file = join(withdrawIntentDirectory(workdir), `${id}.json`)
+  for (const place of [file, join(dirname(file), ".processing", basename(file)), settledQueueIntentFile(file)]) {
+    const intent = readQueueIntent(place)
+    if (intent?.intent === "submit") return intent
+  }
+  return undefined
+}
+
 export function queueIntentFile(workdir: string, intent: QueueIntent): string {
   if (intent.intent === "retire") return retireIntentFile(workdir, intent.queue, intent.branch)
   if (intent.intent === "submit") return submitIntentFile(workdir, intent.queue, intent.branch)
