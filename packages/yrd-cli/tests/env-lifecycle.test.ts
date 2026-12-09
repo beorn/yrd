@@ -17,6 +17,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -140,6 +141,7 @@ vi.mock("@yrd/queue-core", async (importOriginal) => {
 vi.mock("../src/queue-location.ts", async (original) => ({
   ...(await original<typeof import("../src/queue-location.ts")>()),
 }))
+// oxlint-disable-next-line react-hooks/rules-of-hooks -- a vitest fixture, not a React hook
 useFixtureService()
 
 const roots: string[] = []
@@ -1230,6 +1232,68 @@ it.each(["released", "unreleased", "rebound", "reused", "disposed", "unreadable"
   },
   60_000,
 )
+
+/** @failure Every successful worktree remove on a host whose seats cannot fetch the remote (hh routes GitHub to a
+ * refusing helper) prints "author release capture kept refs: git fetch failed" and keeps a merged author ref, though
+ * the queue's own clone holds that merged history and the queue tip (#42832).
+ * @level l3 @consumer tools/worktree.ts remove and reset composing prepareAuthorRelease
+ */
+it("author release reads the queue's own clone when the remote cannot be fetched (#42832)", async () => {
+  const w = await world(":")
+  await birthEventQueue(w.work, "main", { localStore: false })
+  const opened = capture(w.work)
+  expect(
+    await runYrdProcess(
+      ["bun", "yrd", "env", "open", "--bay", "local-release", "--keep", "--json", "--expires", "1d"],
+      opened.io,
+    ),
+    opened.stderr(),
+  ).toBe(0)
+  const author = (JSON.parse(opened.stdout()) as { path: string }).path
+  const authorGit = gitIn(author)
+  const branch = "task/local-release"
+  await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/42832-local-release"])
+  const submitted = capture(author)
+  expect(
+    await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+    submitted.stderr(),
+  ).toBe(0)
+  const landed = capture(w.work)
+  expect(
+    await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], landed.io),
+    landed.stderr(),
+  ).toBe(0)
+  expect(JSON.parse(landed.stdout())).toMatchObject({ merged: [branch] })
+  // As on hh, the clone records origin's HEAD, so the queue name needs no network read.
+  await w.git(["remote", "set-head", "origin", "main"])
+  const remote = (await w.git(["remote", "get-url", "origin"])).trim()
+  // The queue service's own clone carries the queue's records at refs/yrd/<queue>/ (on hh: hh-dev~main/repo, its
+  // newest change minutes old, while the primary's copy dates from weeks ago). That clone is what the release reads.
+  const workdir = await workdirOf(gitIn(w.work), { cwd: w.work })
+  await gitIn(join(workdir, "repo"))([
+    "fetch",
+    "--quiet",
+    "--update-head-ok",
+    "origin",
+    "+refs/yrd/*:refs/yrd/*",
+    "+refs/heads/main:refs/heads/main",
+  ])
+  // The remote keeps its URL and stops answering: what a seat sees when its git config routes the host to a refusal.
+  renameSync(remote, `${remote}.unreachable`)
+  try {
+    const output = capture(w.work)
+    const prepared = await publicCli.prepareAuthorRelease(author, output.io)
+    expect(prepared, JSON.stringify(prepared)).toMatchObject({ kind: "eligible" })
+    if (prepared.kind !== "eligible") throw new Error(JSON.stringify(prepared))
+    using handle = prepared.handle
+    await w.git(["worktree", "remove", author])
+    await handle.retireAfterRelease()
+    expect((await w.git(["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`])).trim()).toBe("")
+    expect(output.stderr()).not.toContain("fetch failed")
+  } finally {
+    renameSync(`${remote}.unreachable`, remote)
+  }
+}, 60_000)
 
 /** A clean component at vendor/<name> whose module store lives under the root's .git/modules (default: dependency). */
 async function addMaterializedDependency(w: World, name = "dependency"): Promise<void> {
