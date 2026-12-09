@@ -8864,9 +8864,44 @@ describe("drop --local --release-checkout", () => {
     "37675: %s: the preview names the sandbox only when most pids are unreadable",
     async (_label, unreadableCount, sandboxed) => {
       const fixture = await releaseWorld()
-      const actual = await vi.importActual<typeof import("removely")>("removely")
-      const observed = await actual.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2000 })
       const uid = typeof process.getuid === "function" ? process.getuid() : 0
+      // A fixed census, never the live host's (42605): replaying live rows froze whatever ran at that moment.
+      // Under load a process whose cwd was the fixture's own repo/.git was among them, read as a cwd holder,
+      // and the release failed instead of holding for delegation. The subject is the sandbox wording.
+      const readable = 20
+      const none = { exited: 0, denied: 0, missing: 0, ambiguous: 0, unanswered: 0 }
+      const observed: removely.ProcessCensus<"same-uid"> = {
+        rows: Array.from({ length: readable }, (_, index) => ({
+          pid: 800_000 + index,
+          uid,
+          comm: "fixture",
+          ppid: 1,
+          sources: { cwd: { availability: "readable" as const, value: "/", issues: [] } },
+          issues: [],
+        })),
+        coverage: {
+          platform: "linux",
+          scope: "same-uid",
+          procRoot: "/proc",
+          complete: true,
+          processes: {
+            enumerated: readable,
+            sameUid: readable,
+            otherUid: 0,
+            admitted: readable,
+            inspected: readable,
+            excluded: 0,
+            zombie: 0,
+            sourceDenied: 0,
+            sourceUnanswered: 0,
+            sourceMissing: 0,
+            sourceAmbiguous: 0,
+            unavailable: none,
+          },
+          sources: { cwd: { readable, notApplicable: 0, unavailable: none } },
+          unreadable: [],
+        },
+      }
       const hidden = Array.from({ length: unreadableCount(observed.rows.length) }, (_, index) => ({
         pid: 900_000 + index,
         uid,
