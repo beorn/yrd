@@ -2121,6 +2121,71 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
   60000,
 )
 
+// hh 42459: on the Hightea queue every receipt read timed out, so each pass asked 2 events, held ~816 as "recovery
+// budget spent" and queued the next pass at once: a pass every 2.5-3.5 min, 13,607 records. A pass that settled nothing
+// waits for the next live round instead of starting another; recovery stays open, so that round still carries it.
+it("a recovery pass that settles nothing waits for the next round instead of starting another", async () => {
+  const fixture = await eventQueue((calls) => ({ ...eventDeclared(calls), receipt: ["sh", "-c", "exit 9"] }))
+  const { repo, workdir, store, git } = fixture
+  const diagnostics: string[] = []
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: null,
+  }
+  const options = {
+    workdir,
+    json: true as const,
+    projectRoot: repo,
+    launchEvent: testLauncher,
+    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
+  }
+  const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
+  for (const label of ["one", "two"]) {
+    const branch = `task/${label}`
+    await submitChange(fixture, branch, `issue-${label}`, label, submitter)
+    const head = (await git(["rev-parse", branch])).trim()
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+    recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
+    recordStoppedEventWriter(workdir, await mergedIdOf(store, branch))
+  }
+  const records = (): number => readdirSync(join(workdir, "post-merge")).filter((name) => name.endsWith(".json")).length
+  const before = records()
+  let settled = 0
+  let quiet = 0
+  const stop = new AbortController()
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async () => {
+          try {
+            // Startup asks once or twice; a looping service then writes pass after pass, ~5 a second here.
+            await new Promise((resolve) => setTimeout(resolve, 1000))
+            settled = records() - before
+            await new Promise((resolve) => setTimeout(resolve, 2000))
+            quiet = records() - before - settled
+          } finally {
+            stop.abort()
+          }
+        },
+      },
+      options,
+    ),
+    diagnostics.join("\n"),
+  ).toBe(0)
+  expect(settled).toBeGreaterThan(0)
+  expect(quiet).toBe(0)
+  const recovery = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+  expect(recovery.filter(({ status }) => status === "fulfilled")).toEqual([])
+  expect(recovery.some(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))).toBe(true)
+}, 60000)
+
 /**
  * @failure `yrd drop` of a branch that was never submitted writes its own opening, naming the issue but with no
  *   provider `Base:`; startup recovery held it as "opening did not retain the provider's target pin", a cause the
