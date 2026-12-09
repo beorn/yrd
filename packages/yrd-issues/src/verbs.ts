@@ -38,6 +38,11 @@ export const ISSUES_VERBS = {
   // not prove yet (transient: asked again), or {key, status: "ended", outcome, reason} for a write that ended without
   // landing (terminal: never replayed, never asked again; @cto a375be70).
   receipt: ["key", "since", "through"],
+  // hh #42881 (@cto 071ffd35): optional batch form of `receipt`. <asks> is one `<key> <since> <through>` per line; the
+  // provider answers {entries: [...]}, one receipt (the `receipt` envelope above) per line in order, and a key it
+  // cannot answer is a refused receipt by name, never a missing entry. Recovery reads a pass's held events through one
+  // child instead of one child per event. A project that declares only `receipt` keeps the per-event reads.
+  "receipt-each": ["asks"],
   "list-page": ["page"],
   // 38182 (@cto 17:49Z): the long-lived form of `list-page`. It takes no operand — the frames carry their own
   // page requests — and a project opts in by declaring its argv. Yrd runs it once and hands its stdio unchanged.

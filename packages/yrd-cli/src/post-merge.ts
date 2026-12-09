@@ -32,7 +32,12 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import { readIssueEventSubmitter, runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
+import {
+  readIssueEventSubmitter,
+  readIssuesDeclaration,
+  runIssuesVerb,
+  type IssuesCommandOutcome,
+} from "./issues/run.ts"
 import {
   issueEventOperationId,
   issueEventSource,
@@ -45,7 +50,13 @@ import {
   type IssueEventLaunch,
   type IssueEventLaunchInput,
   type IssueEventLauncher,
+  type IssueEventReceipt,
+  type IssueEventReceiptAsk,
+  type IssueEventReceiptReader,
   type IssueEventRecoveryClock,
+  issueEventReceiptAskKey,
+  readIssueEventReceipt,
+  readIssueEventReceipts,
 } from "./issue-event-edge.ts"
 
 // Real public Km CLI trial (2026-10-16, km-cli-trial.json): 1.246s for one
@@ -479,6 +490,12 @@ export function readPostMergeIssueDiagnostics(
           providerId: item.providerId,
           diagnostic: `${item.branch}@${item.mergeSha}: closing trailer commit ${String(item.commit ?? "?")} did not survive the landing — ${tookBack === "" ? "the landing changed nothing" : `${tookBack} took its change back`}; the issue was left open`,
         })
+        continue
+      }
+      // hh #42881 (@cto 071ffd35): a pass whose budget did not reach an event asked its provider nothing. It is the
+      // event's newest pass result, so an older pass's failure for it is no longer shown; it adds no failure of its own.
+      if (item.status === "unavailable" && item.diagnostic.startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT)) {
+        found.delete(identity)
         continue
       }
       // A planned close is a placeholder, not a judgement about the issue (hh 41228): it settles before it is read.
@@ -1479,10 +1496,7 @@ const ASKED_AGAIN_NEXT_PASS =
   /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at |yrd-issues-provider-failed: receipt /u
 
 /** Group the recovery actions that were held, by cause. Count 0 when recovery held nothing, never undefined (hh 42551). */
-export function heldIssueEvents(
-  actions: readonly Record<string, unknown>[],
-  now: Date = new Date(),
-): HeldIssueEvents {
+export function heldIssueEvents(actions: readonly Record<string, unknown>[], now: Date = new Date()): HeldIssueEvents {
   const rows = new Map<string, { cause: string; count: number; cure?: string }>()
   let count = 0
   for (const action of actions) {
@@ -1683,7 +1697,11 @@ async function recordMergedEvents(
       at: number
       branch: string
       merged: boolean
-      run: () => Promise<(Record<string, unknown> & { status: string; diagnostic?: unknown }) | undefined>
+      /** The event's own row identity, so a pass that does not ask it still supersedes its older rows (hh #42881). */
+      identity?: Omit<IssueDiagnostic, "diagnostic">
+      run: (
+        clock: IssueEventRecoveryClock | undefined,
+      ) => Promise<(Record<string, unknown> & { status: string; diagnostic?: unknown }) | undefined>
     }>
   > = []
   for (const branch of new Set([...retained.keys(), ...liveBranches])) {
@@ -1708,12 +1726,24 @@ async function recordMergedEvents(
       if (input.stop?.aborted) break
       if (startup !== undefined && retainedOpenings.has(segment.opened)) {
         const opening = segment.events.find((event) => event.id === segment.opened)
+        const head = (opening === undefined ? undefined : trailer(opening, "Commit")) ?? segment.head
         recoveries.push({
           key: `submitted:${branch}:${segment.opened}`,
           at: Date.parse((opening === undefined ? undefined : trailer(opening, "Time")) ?? "") || 0,
           branch,
           merged: false,
-          run: () => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts),
+          ...(opening?.type !== "opened"
+            ? {}
+            : {
+                identity: {
+                  branch,
+                  mergedEvent: "",
+                  mergeSha: "",
+                  providerId: issueEventOperationId("submitted", head),
+                  submitted: { event: opening.id, head },
+                },
+              }),
+          run: (clock) => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts, clock),
         })
       }
       if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
@@ -1804,11 +1834,12 @@ async function recordMergedEvents(
           at: observedAt.getTime(),
           branch,
           merged: true,
-          run: async () => ({
+          identity,
+          run: async (clock) => ({
             ...identity,
             issue,
             recovery: true,
-            ...(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, input.issueEventClock)),
+            ...(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock)),
           }),
         })
         continue
@@ -1831,17 +1862,33 @@ async function recordMergedEvents(
   const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
   const tick = input.issueEventClock?.now ?? Date.now
   let spentMs = 0
-  for (const item of recoveries
+  const pending = recoveries
     .filter(({ key }) => !progress.settled.has(key))
-    .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)) {
+    .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)
+  // The batched read has its own bound (batchIssueEventReceipts); this pass's budget bounds the per-event reads it left.
+  const batched = await batchIssueEventReceipts(pending, input, passBudgetMs, async () => {
+    if (startup === undefined) return false
+    const read = await readIssuesDeclaration({
+      cwd: input.cwd,
+      projectRoot: input.projectRoot ?? input.cwd,
+      ...(input.env === undefined ? {} : { env: input.env }),
+      declarationRepository: input.store.repo,
+      declarationCommit: startup.target,
+      targetCommit: startup.target,
+    })
+    return read.ok && read.declaration["receipt-each"] !== undefined
+  })
+  for (const item of pending) {
     if (input.stop?.aborted) break
-    if (spentMs >= passBudgetMs) {
+    // An event the batched read answered costs this pass nothing more, so the budget never holds it back.
+    if (spentMs >= passBudgetMs && !batched.answered.has(item.key)) {
       const diagnostic = `${ISSUE_EVENT_RECOVERY_BUDGET_SPENT}${Math.round(passBudgetMs / 1000)} s of receipt reads in this pass; the next pass continues`
-      record({ ...branchLevel, branch: item.branch, providerId: item.key, recovery: true, diagnostic }, diagnostic)
+      const row = item.identity ?? { ...branchLevel, branch: item.branch, providerId: item.key }
+      record({ ...row, status: "unavailable", recovery: true, diagnostic }, diagnostic)
       continue
     }
     const started = tick()
-    const answered = await item.run()
+    const answered = await item.run(batched.clock)
     spentMs += tick() - started
     const action =
       answered === undefined ? undefined : stampProviderOutage(progress.unreachableSince, item.key, answered, tick())
@@ -1865,6 +1912,61 @@ async function recordMergedEvents(
   const held = heldIssueEvents(outcomes)
   if (held.count > 0) input.report(heldIssueEventsLine(held))
   return outcomes
+}
+
+/**
+ * hh #42881 (@cto 071ffd35): read a pass's receipts through one `receipt-each` child instead of one child per event.
+ * First every pending recovery runs with a reader that only collects its ask (event key and window) and holds it,
+ * which writes nothing: a held receipt launches no write. Then one batched read answers them all, and the pass runs
+ * each recovery for real with a reader that answers from the batch, and reads one by one only what the batch did not
+ * answer. A project that declares no `receipt-each` keeps the per-event reads; a batch that fails says so.
+ */
+async function batchIssueEventReceipts(
+  pending: ReadonlyArray<
+    Readonly<{ key: string; run: (clock: IssueEventRecoveryClock | undefined) => Promise<unknown> }>
+  >,
+  input: Pick<Parameters<typeof recordMergedEvents>[0], "issueEventClock" | "stop" | "report">,
+  passBudgetMs: number,
+  declaresBatch: () => Promise<boolean>,
+): Promise<Readonly<{ clock: IssueEventRecoveryClock | undefined; answered: ReadonlySet<string> }>> {
+  const unbatched = { clock: input.issueEventClock, answered: new Set<string>() }
+  if (pending.length < 2 || input.issueEventClock?.readReceipt !== undefined || !(await declaresBatch())) {
+    return unbatched
+  }
+  const asks: Array<IssueEventReceiptAsk & { item: string }> = []
+  let collecting = ""
+  const collect: IssueEventReceiptReader = async (asked, window) => {
+    asks.push({ input: asked, window, item: collecting })
+    return { status: "held", reason: `${asked.opId}: collected for the pass's batched receipt read` }
+  }
+  for (const item of pending) {
+    if (input.stop?.aborted) return unbatched
+    collecting = item.key
+    try {
+      await item.run({ ...input.issueEventClock, readReceipt: collect })
+    } catch {
+      // The real run below meets the same failure and records it.
+    }
+  }
+  if (asks.length < 2) return unbatched
+  // One child, so at least the bound one receipt read has; at most the pass budget when that is larger.
+  const read = await readIssueEventReceipts(asks, input.stop, Math.max(passBudgetMs, ISSUE_EVENT_EDGE_TIMEOUT_MS))
+  if (read.unsupported === true) return unbatched
+  if (read.failure !== undefined) {
+    input.report(
+      `issue-event recovery: one batched receipt read of ${asks.length} events failed (${read.failure}); ` +
+        `${read.receipts.size} answered, the rest are asked one by one`,
+    )
+  }
+  const answers: ReadonlyMap<string, IssueEventReceipt> = read.receipts
+  const answered = new Set(
+    asks.filter((ask) => answers.has(issueEventReceiptAskKey(ask.input.opId, ask.window))).map((ask) => ask.item),
+  )
+  const readReceipt: IssueEventReceiptReader = (asked, window, signal) =>
+    Promise.resolve(answers.get(issueEventReceiptAskKey(asked.opId, window))).then(
+      (answer) => answer ?? readIssueEventReceipt(asked, window, signal),
+    )
+  return { clock: { ...input.issueEventClock, readReceipt }, answered }
 }
 
 /** One service's recovery progress across its post-merge passes (hh 41249). A restart starts it again. */
@@ -1939,6 +2041,7 @@ async function recoverSubmittedEvent(
   segment: ReturnType<typeof enumerateChangeSegments>[number],
   url: string,
   conflicts: ReadonlySet<string>,
+  clock: IssueEventRecoveryClock | undefined = input.issueEventClock,
 ): Promise<
   (Omit<IssueDiagnostic, "diagnostic"> & { recovery: true } & Awaited<ReturnType<typeof recoverIssueEvent>>) | undefined
 > {
@@ -1999,7 +2102,7 @@ async function recoverSubmittedEvent(
     observedAt,
     input.launchEvent,
     input.stop,
-    input.issueEventClock,
+    clock,
   )
   return { ...identity, ...outcome }
 }

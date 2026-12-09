@@ -214,7 +214,10 @@ it.each(["drain", "stop", "close", "abort"] as const)(
       } else {
         // hh 42685: under a stop the merged round is never dropped without a trace; its record carries both branches.
         // Its checkout cleanup still hands off to the next start by name; its issue updates are never dropped.
-        expect(dropped.filter((line) => line.includes("attempt dropped")), "no merged round is dropped by a log line alone").toEqual([])
+        expect(
+          dropped.filter((line) => line.includes("attempt dropped")),
+          "no merged round is dropped by a log line alone",
+        ).toEqual([])
         expect(records().find((r) => r.target === "third")?.merged).toEqual(["task/two", "task/three"])
       }
       if (ending === "abort") {
@@ -1822,6 +1825,28 @@ const recoverableEvents = (calls: string, status: "absent" | "applied" = "absent
   ],
 })
 
+/**
+ * hh #42881: `receipt-each` answers every line of <asks> applied and `receipt` answers one key applied; each call
+ * appends a line to `<calls>.receipts` ("each <n>" or "receipt <key>"), so a test counts the provider children.
+ */
+const batchedReceipts = (calls: string) => ({
+  ...recoverableEvents(calls, "applied"),
+  receipt: [
+    process.execPath,
+    "-e",
+    'const [file,key]=process.argv.slice(-2); require("fs").appendFileSync(file,"receipt "+key+"\\n"); console.log(JSON.stringify({status:"applied",key,at:new Date().toISOString()}))',
+    `${calls}.receipts`,
+    "<key>",
+  ],
+  "receipt-each": [
+    process.execPath,
+    "-e",
+    'const [file,asks]=process.argv.slice(-2); const keys=asks.split("\\n").filter(l=>l.trim()!=="").map(l=>l.trim().split(/\\s+/)[0]); require("fs").appendFileSync(file,"each "+keys.length+"\\n"); const at=new Date().toISOString(); console.log(JSON.stringify({entries:keys.map(key=>({status:"applied",key,at}))}))',
+    `${calls}.receipts`,
+    "<asks>",
+  ],
+})
+
 function recordStoppedEventWriter(workdir: string, opId: string): void {
   const writer = tryAcquireFlock(join(workdir, "logs", "issue-events", `${opId}.lock`))
   if (writer === null) throw new Error(`fixture writer ${opId} is already held`)
@@ -1964,16 +1989,22 @@ it("writes each branch's merged issue event under its own id when two settle at 
 
 // hh 41249: the last mode gives one pass a 1 ms budget for receipt reads, so each pass asks one event and holds the
 // rest as "recovery budget spent"; later passes, none of them the startup pass, continue until every event is settled.
-it.each(["absent", "applied", "refused", "active writer", "applied, one read a pass"] as const)(
+// hh #42881: the batched mode declares `receipt-each` under the same 1 ms budget; one child answers every event in the
+// first pass, and none is held behind the budget. The modes without it keep the per-event reads.
+it.each(["absent", "applied", "refused", "active writer", "applied, one read a pass", "applied, batched"] as const)(
   "recovers original submitted and merged issue events from retired and reopened branches (%s)",
   async (mode) => {
+    const batched = mode === "applied, batched"
     const onePerPass = mode === "applied, one read a pass"
+    const tight = onePerPass || batched
     const fixture = await eventQueue((calls) =>
-      recoverableEvents(
-        calls,
-        mode === "applied" || onePerPass ? "applied" : "absent",
-        mode === "refused" ? 'printf "fixture event provider refused\\n" >&2; exit 17' : undefined,
-      ),
+      batched
+        ? batchedReceipts(calls)
+        : recoverableEvents(
+            calls,
+            mode === "applied" || onePerPass ? "applied" : "absent",
+            mode === "refused" ? 'printf "fixture event provider refused\\n" >&2; exit 17' : undefined,
+          ),
     )
     const { repo, workdir, store, git } = fixture
     const diagnostics: string[] = []
@@ -1988,7 +2019,7 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
       json: true as const,
       projectRoot: repo,
       launchEvent: testLauncher,
-      issueEventClock: onePerPass ? { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 } : NO_ATTEMPT_WINDOW,
+      issueEventClock: tight ? { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 } : NO_ATTEMPT_WINDOW,
     }
     const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
     const expected: Array<Pick<IssueEventLaunchInput, "kind" | "opId" | "issue"> & Partial<IssueEventLaunchInput>> = []
@@ -2039,7 +2070,7 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
       mode === "active writer" ? tryAcquireFlock(join(workdir, "logs", "issue-events", `${first.opId}.lock`)) : null
     if (mode === "active writer" && active === null) throw new Error(`fixture could not hold ${first.opId}`)
     const launches =
-      mode === "applied" || onePerPass ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
+      mode === "applied" || tight ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
     const replay: IssueEventLaunchInput[] = []
     const stop = new AbortController()
     expect(
@@ -2056,7 +2087,7 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
               await vi.waitFor(
                 () => {
                   const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-                  const settled = onePerPass ? actions.filter(({ status }) => status === "fulfilled") : actions
+                  const settled = tight ? actions.filter(({ status }) => status === "fulfilled") : actions
                   expect(settled).toHaveLength(expected.length)
                 },
                 { timeout: onePerPass ? 45000 : 15000 },
@@ -2080,7 +2111,19 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
     expect(replay).toHaveLength(launches.length)
     expect(replay).toEqual(expect.arrayContaining(launches.map((event) => expect.objectContaining(event))))
     const held = readPostMergeIssueDiagnostics(workdir)
-    if (onePerPass) {
+    if (batched) {
+      const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+      expect(
+        actions
+          .filter(({ status }) => status === "fulfilled")
+          .map(({ providerId }) => providerId)
+          .sort(),
+      ).toEqual(expected.map(({ opId }) => opId).sort())
+      expect(actions.filter(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))).toEqual([])
+      // One child for all six events, and no per-event read.
+      expect(readFileSync(`${fixture.calls}.receipts`, "utf8").trim().split("\n")).toEqual([`each ${expected.length}`])
+      expect(held).toEqual([])
+    } else if (onePerPass) {
       const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
       // Every event was confirmed exactly once across the passes: a settled event is never asked again.
       expect(
