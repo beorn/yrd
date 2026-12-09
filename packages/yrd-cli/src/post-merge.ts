@@ -2414,9 +2414,15 @@ export function createPostMerge<C extends Context>(
             recovery === true && status === "unavailable" && ASKED_AGAIN_NEXT_PASS.test(String(diagnostic)),
         )
         recoveryOpen = heldRows.length > 0 ? context.startupEvents : undefined
-        recoveryContinues = heldRows.some(({ diagnostic }) =>
-          String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT),
+        // hh 42459: only a pass that settled something starts the next one at once. A pass whose every read was held
+        // (a provider timing out every read) would otherwise loop back to back; it waits for the next round instead.
+        const settledAny = events.actions.some(
+          ({ recovery, status }) =>
+            recovery === true && (status === "fulfilled" || status === "ended" || status === "launched"),
         )
+        recoveryContinues =
+          settledAny &&
+          heldRows.some(({ diagnostic }) => String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT))
       }
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
