@@ -12,6 +12,7 @@ import {
   drop,
   changesRef,
   enumerateChangeSegments,
+  queueRef,
   seamProcess,
   createEventStore,
   runnerFor,
@@ -2485,6 +2486,24 @@ export async function prepareAuthorRelease(
 /** The ONE release sequence used by native close and public host handles:
  * capture exact native identity, recheck its release, then fresh event/ref/store/protection/CAS and custody-first retire.
  */
+/**
+ * The queue workdir's own clone when it serves the same URL the author's repository names and holds this queue's
+ * records (the service's refresh writes them), else undefined: a clone the service never refreshed knows nothing yet.
+ */
+async function queueCloneServing(
+  workdir: string,
+  remote: string,
+  url: string,
+  queue: string,
+  selection: Parameters<typeof gitIn>[2],
+): Promise<string | undefined> {
+  const clone = join(workdir, "repo")
+  if (!existsSync(clone)) return undefined
+  const git = gitIn(clone, undefined, selection)
+  if ((await remoteUrl(git, remote)) !== url) return undefined
+  return (await refAt(git, queueRef(queue))) === undefined ? undefined : clone
+}
+
 async function captureAuthorRelease(
   input: Readonly<{
     repo: string
@@ -2506,8 +2525,15 @@ async function captureAuthorRelease(
   const queue =
     configuredQueue === undefined || configuredQueue === "HEAD" ? await originHead(input.git, remote) : configuredQueue
   const url = await remoteUrl(input.git, remote)
-  input.reads.push(`merged event history: ${url}#${queue} branch ${branch}`)
-  const store = createEventStore(input.repo, url, input.selection)
+  // #42832: a read never fetches what the queue's own clone already holds (@cto b9269c70). Merged history and the
+  // queue tip are the queue's records, so when its clone serves this remote they are read there; a seat whose git
+  // routes the remote to a refusal (hh) would otherwise report every successful release as a fetch failure. With no
+  // such clone on this host, the remote is read as before and fails loud there.
+  const queueClone = await queueCloneServing(input.workdir, remote, url, queue, input.selection)
+  input.reads.push(
+    `merged event history: ${queueClone === undefined ? url : `${queueClone}, the queue's own clone of ${url}`}#${queue} branch ${branch}`,
+  )
+  const store = createEventStore(input.repo, queueClone ?? url, input.selection)
   const { history } = await readBranchHistory(store, queue, branch)
   if (
     history === undefined ||
