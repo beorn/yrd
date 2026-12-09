@@ -32,6 +32,7 @@ import {
   appendChangeEvent,
   appendChangeEvents,
   appendNumberedChangeEvent,
+  appendNumberedChangeEvents,
   changeInput,
   changesRef,
   decide,
@@ -3820,6 +3821,60 @@ describe("the queue-format boundary", () => {
       expect(written.number).toBe(2)
       expect(await lookupRunIndex(location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-rival" } })
       expect(await lookupRunIndex(location, "lab", 2)).toMatchObject({ kind: "known", record: { id: "run-1" } })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 42228 (@dev/5 REVISE c128bc61): the numbered append's Conflict retry passed only the first write, so a
+   * rival run-number allocation before the round's first push made the retry publish verifying alone and never write
+   * checking. The retry must carry every write of the push.
+   * @level l1 @consumer event-run.ts verifyingWrite, the round's numbered verifying + checking push
+   */
+  it("a rival allocation before the round's numbered pair is retried as the whole pair on the next number", async () => {
+    const round = await heldRound("yrd-numbered-rival-pair")
+    const { location, held, chain } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const local = { repo: location.repo, backend: location.backend }
+      const rival = await open({ ...local, ref: "refs/heads/task/43" })
+      const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
+      const rivalChain = await openEvents({ ...local, ref: changesRef("lab", "task/43") })
+      const rivalOpened = await rivalChain.append(
+        [changeInput("opened", { queueTip: round.queueTip, at: new Date("2026-09-22T14:01:00Z"), commit: rivalHead, by: "@dev/3" })],
+        { expect: null },
+      )
+      if (rivalOpened.head === null) throw new Error("fixture rival has no tip")
+      await seed(round, round.opened)
+      round.beforeNextPublish(async () => {
+        await appendNumberedChangeEvent(
+          location,
+          "lab",
+          "task/43",
+          rivalOpened.head ?? "missing",
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+          { id: "run-rival", ...RUN },
+        )
+      })
+      const written = await appendNumberedChangeEvents(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        [
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+          { type: "checking", at: new Date("2026-09-22T14:02:00.000Z"), run: "run-1" },
+        ],
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(written.number).toBe(2)
+      expect(written.events).toHaveLength(2)
+      const events = await chain.events()
+      expect(events.map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect(events.slice(1).map((event) => event.id)).toEqual(written.events)
     } finally {
       round.restore()
     }

@@ -3262,11 +3262,20 @@ async function appendDecision(
         const budgetMs = retry?.budgetMs ?? store.retryBudgetMs ?? 30_000
         const deadline = retry?.deadline ?? Date.now() + budgetMs
         if (Date.now() >= deadline) throw new RetriesExhausted((retry?.attempts ?? 0) + 1, budgetMs, { cause: error })
-        return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered, {
-          deadline,
-          attempts: (retry?.attempts ?? 0) + 1,
-          budgetMs,
-        })
+        // The retry is the whole push: every write in `then` rides it too (#42228, @dev/5 c128bc61). The chain is
+        // read afresh, as before: `kept` stays off the retry.
+        return appendDecision(
+          store,
+          queue,
+          branch,
+          selectedTip,
+          write,
+          onPrepared,
+          numbered,
+          { deadline, attempts: (retry?.attempts ?? 0) + 1, budgetMs },
+          undefined,
+          then,
+        )
       }
       throw error
     }
