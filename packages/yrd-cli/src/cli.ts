@@ -37,6 +37,7 @@ import {
   activateRunIndex,
   conflictingFiles,
   createEventStore,
+  createLegacyBackend,
   gitIn,
   isQueueEventShapeUnreadable,
   lookupRunIndex,
@@ -987,7 +988,13 @@ function buildProgram(
       const address = parseRunAddress(operand)
       const location = await resolveQueueLocation(cwd(), formatQueueAddress(address.queue), env)
       const lookup = await lookupRunIndex(
-        createEventStore(location.repo, "origin", location.selection),
+        // #40878 (@cto post-merge review c49c746c): this command's env, never process.env.
+        createEventStore(
+          location.repo,
+          "origin",
+          location.selection,
+          createLegacyBackend(location.selection.executable, env),
+        ),
         address.queue.queue,
         address.number,
       )
@@ -1037,7 +1044,13 @@ function buildProgram(
       const canonical = formatQueueAddress(address)
       const location = await resolveQueueLocation(cwd(), canonical, env)
       const oid = await activateRunIndex(
-        createEventStore(location.repo, "origin", location.selection),
+        // #40878 (@cto post-merge review c49c746c): this command's env, never process.env.
+        createEventStore(
+          location.repo,
+          "origin",
+          location.selection,
+          createLegacyBackend(location.selection.executable, env),
+        ),
         address.queue,
         new Date(),
       )

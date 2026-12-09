@@ -1333,7 +1333,8 @@ export async function retireComponentBranch(input: ComponentRetirementInput) {
         } catch (cause) {
           return keepOrigin("held", `discard decision could not be synced in ${log().path}: ${String(cause)}`)
         }
-        const eventStore = createEventStore(repo, remote, selection)
+        // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+        const eventStore = createEventStore(repo, remote, selection, runnerFor(git).backend)
         try {
           await retireOriginBranch(eventStore, {
             branch: request.branch,
@@ -1781,7 +1782,13 @@ export async function releaseRetainedCheckouts(
     for (const reader of ["liveEnvironmentUse", "localBranchProtections"] as const) {
       if (typeof io[reader] !== "function") throw new Error(RELEASE_CHECKOUT_NEEDS_LAUNCHER)
     }
-    const rootStore = createEventStore(input.repo, await remoteUrl(input.git, input.remote), input.selection)
+    // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+    const rootStore = createEventStore(
+      input.repo,
+      await remoteUrl(input.git, input.remote),
+      input.selection,
+      runnerFor(input.git).backend,
+    )
     rootRow.remote = publicText(rootStore.remote)
     const actual = await refAt(input.git, `refs/heads/${request.branch}`)
     if (actual !== undefined && actual !== request.tip) {
@@ -2533,7 +2540,8 @@ async function captureAuthorRelease(
   input.reads.push(
     `merged event history: ${queueClone === undefined ? url : `${queueClone}, the queue's own clone of ${url}`}#${queue} branch ${branch}`,
   )
-  const store = createEventStore(input.repo, queueClone ?? url, input.selection)
+  // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+  const store = createEventStore(input.repo, queueClone ?? url, input.selection, runnerFor(input.git).backend)
   const { history } = await readBranchHistory(store, queue, branch)
   if (
     history === undefined ||
