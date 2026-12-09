@@ -5433,27 +5433,66 @@ describe("yrd queue up, the service", () => {
    * @level    l2 (a declared component, a real remote, the real CLI)
    * @consumer hab, whose supervised yrd stops relaunching on test-only landings
    */
-  it("does not exit when a DECLARED component moved only its tests", async () => {
-    const w = await gitlinkVectorWorld()
-    // Mint a commit on the component that sits on the loaded pin and adds only a test file.
+  /** Mint a component commit on the loaded pin with `change`, record it at the target, and return its sha. */
+  const recordComponentCommit = async (
+    w: GitlinkVectorWorld,
+    name: string,
+    change: (scratch: string, side: ReturnType<typeof gitIn>) => Promise<void>,
+  ): Promise<string> => {
     const checkout = join(w.work, w.componentPath)
     const bare = (await gitIn(checkout)(["remote", "get-url", "origin"])).trim()
-    const scratch = join(w.workdir, "..", "bearly-tests-only")
+    const scratch = join(w.workdir, "..", `bearly-${name}`)
     await w.git(["clone", "--quiet", bare, scratch])
     const side = gitIn(scratch)
     await identity(side)
-    await side(["checkout", "--quiet", "-b", "tests-only", w.c])
-    mkdirSync(join(scratch, "tests"), { recursive: true })
-    writeFileSync(join(scratch, "tests", "lib.test.ts"), "// a test only\n")
-    await side(["add", "tests/lib.test.ts"])
-    await side(["commit", "--quiet", "-m", "tests only"])
-    const testsOnly = (await side(["rev-parse", "HEAD"])).trim()
-    await side(["push", "--quiet", "origin", "tests-only"])
-    await gitIn(checkout)(["fetch", "--quiet", "origin", "tests-only"])
-    // The target records that commit; the runtime's own path is untouched.
-    await w.git(["update-index", "--cacheinfo", "160000", testsOnly, w.componentPath])
-    await w.git(["commit", "--quiet", "-m", "target records vendor/bearly at a tests-only commit"])
+    await side(["checkout", "--quiet", "-b", name, w.c])
+    await change(scratch, side)
+    await side(["commit", "--quiet", "-m", name])
+    const sha = (await side(["rev-parse", "HEAD"])).trim()
+    await side(["push", "--quiet", "origin", name])
+    await gitIn(checkout)(["fetch", "--quiet", "origin", name])
+    await w.git(["update-index", "--cacheinfo", "160000", sha, w.componentPath])
+    await w.git(["commit", "--quiet", "-m", `target records vendor/bearly at ${name}`])
     await w.git(["push", "--quiet", "origin", "main"])
+    return sha
+  }
+
+  /**
+   * @failure  A move that RENAMES a runtime file into tests/ printed only the new, inert name, so the relaunch the
+   *           runtime needed was skipped (@cto a231f150). The diff runs with --no-renames: the old path shows too.
+   * @level    l2 (a declared component, a real remote, the real CLI)
+   * @consumer hab, whose supervised yrd must still relaunch when a loaded file leaves
+   */
+  it("still waits to relaunch when a DECLARED component renamed a runtime file into tests", async () => {
+    const w = await gitlinkVectorWorld()
+    await recordComponentCommit(w, "rename-into-tests", async (scratch, side) => {
+      mkdirSync(join(scratch, "tests"), { recursive: true })
+      await side(["mv", "lib.txt", "tests/lib.txt"])
+    })
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const service = w.command(
+      w.work,
+      run.io,
+      { command: "up", intervalSeconds: 0, stop: stop.signal, relaunchWaitCapMs: 50 },
+      { json: true, workdir: w.workdir },
+    )
+    try {
+      await vi.waitFor(() => expect(run.stdout(), run.stderr()).toContain("waiting-for-checkout"), { timeout: 8000 })
+      expect(run.stderr()).not.toContain("touching only tests or docs")
+    } finally {
+      stop.abort()
+      await service.catch(() => undefined)
+    }
+  }, 30_000)
+
+  it("does not exit when a DECLARED component moved only its tests", async () => {
+    const w = await gitlinkVectorWorld()
+    const testsOnly = await recordComponentCommit(w, "tests-only", async (scratch, side) => {
+      mkdirSync(join(scratch, "tests"), { recursive: true })
+      writeFileSync(join(scratch, "tests", "lib.test.ts"), "// a test only\n")
+      await side(["add", "tests/lib.test.ts"])
+    })
     const run = capture(w.work)
     const stop = new AbortController()
     let rounds = 0

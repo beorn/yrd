@@ -4812,12 +4812,19 @@ export async function coreQueueCommand(
             const diff = await gitIn(join(root, component.path), undefined, selection, { env: options.env })([
               "diff",
               "--name-only",
+              // A rename prints only its new name; a runtime file moved under tests/ must still show its old path.
+              "--no-renames",
               component.sha,
               target,
             ])
             names = diff.split("\n").filter((name) => name !== "")
-          } catch {
-            // silent-fallback-allow: an unreadable diff keeps the move, so the runtime relaunches exactly as before.
+          } catch (error) {
+            // silent-fallback-allow: an unreadable diff keeps the move, so the runtime relaunches exactly as before,
+            // and says why once.
+            const line = `could not read ${component.path} ${component.sha.slice(0, 12)}..${target.slice(0, 12)}: ${error instanceof Error ? error.message : String(error)}; relaunching for it`
+            inertMoves.set(key, false)
+            log?.warn?.(line)
+            io.stderr(`yrd: ${line}\n`)
             return false
           }
           const inert = names.length > 0 && names.every(isInertRuntimePath)
