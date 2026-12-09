@@ -59,6 +59,8 @@ import {
   requesterOf,
   restoreCloseRequest,
   stageCloseRequest,
+  standCloseRequest,
+  UNKNOWN_CUSTODY_STANDING_MS,
   unstageCloseRequest,
   writeCloseRequest,
   type EnvCloseRequest,
@@ -953,6 +955,28 @@ async function consumeCloseRequests(
       typeof parsed === "object" && parsed !== null && "kept" in parsed
         ? (custodyReason ?? keptReason)
         : `unproven close result ${output.trim()}`
+    // #42304 (@cto 79874972): a custody proof that could not be MADE is neither a held component nor a refusal round.
+    // Retiring it at the bound with no suppression record made the next census re-file it at attempt 0, so its walk and
+    // teardown repeated every startup. It stands with no attempt spent, and past UNKNOWN_CUSTODY_STANDING_MS one row
+    // names it, so a credential that never recovers is loud instead of silent.
+    if (custody?.status === "unknown" && existsSync(request.path)) {
+      input.custodyRefusals.delete(request.path)
+      const now = Date.now()
+      const since = request.custodyUnknown?.since ?? new Date(now).toISOString()
+      const age = now - Date.parse(since)
+      const page = age >= UNKNOWN_CUSTODY_STANDING_MS && request.custodyUnknown?.paged !== true
+      const cause = typeof custody.detail === "string" ? custody.detail : "no cause reported"
+      const why = page
+        ? `custody of ${request.path} unprovable for ${Math.floor(age / 60_000)} min: ${String(custody.component)}, ${cause}; ` +
+          `the request stands; ${retiredWhy}`
+        : `${retiredWhy}; custody unknown since ${since}, no attempt spent; the request stands and is retried next round`
+      journal(file, request, request.path, "kept", why, fingerprint, timing)
+      standCloseRequest(staged, file, {
+        since,
+        ...(page || request.custodyUnknown?.paged === true ? { paged: true } : {}),
+      })
+      continue
+    }
     const blockedRefusal = blockedCustodyRefusalRecord(custody, {
       head: request.head,
       branch: ending?.branch ?? current.branch,
