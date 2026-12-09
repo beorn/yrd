@@ -2603,11 +2603,14 @@ export function createPostMerge<C extends Context>(
     }
   }
   const waiting = (): typeof pending => pending
+  // The pump loop's own admission: under a stop only a round that merged branches gets its evidence-only attempt.
+  const admits = (round: typeof pending): round is NonNullable<typeof pending> =>
+    round !== undefined && (!options.stop?.aborted || round.context.merged.length > 0)
   const pump = async (): Promise<void> => {
     // A stop that arrives before an attempt starts still leaves the evidence recovery reads (hh 41228): one attempt
     // records a planned close row per merged branch and settles each not-attempted, so a merged branch is never
     // dropped without a trace. That attempt writes evidence only; the event and close phases return on the stop.
-    while (pending !== undefined && (!options.stop?.aborted || pending.context.merged.length > 0)) {
+    while (admits(pending)) {
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
@@ -2635,7 +2638,9 @@ export function createPostMerge<C extends Context>(
       .catch((error) => options.report("post-merge attempt failed: " + String(error)))
       .finally(() => {
         active = undefined
-        if (pending !== undefined && !options.stop?.aborted) start()
+        // hh 42865 (@cto 77e475e8): a round nudged after the pump resolved but before this ran saw it still active, so
+        // it started none; restart on the loop's own admission, or a merged round under a stop gets neither attempt nor line.
+        if (admits(pending)) start()
       })
   }
   const nudge = (context: C): void => {
@@ -2685,6 +2690,8 @@ export function createPostMerge<C extends Context>(
       dropCleanupPending()
     }
     await drain()
+    // hh 42865: whatever is still pending once every attempt has drained is named, never left unsaid.
+    if (options.stop !== undefined) dropPending()
     while (cleanupActive !== undefined) await cleanupActive
   }
   return { nudge, recover, [Symbol.asyncDispose]: close }
