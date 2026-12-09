@@ -1448,6 +1448,83 @@ describe("yrd queue up, the service", () => {
   }, 120_000)
 
   /**
+   * @failure An outbox filled while the service sleeps waits out the whole interval and the next round: on yrd-hightea
+   *          (--interval 120) a test-first ask waited 5m45s, against the declared "at most once a minute" (hh #42637).
+   * @level l2
+   * @consumer a `notify:` entry declaring `outbox:` (Hightea's release-on-merge, its asks and GO reads)
+   * @testonly none
+   */
+  it("hands an outbox filled during a long sleep over within seconds, with no round run (42637)", async () => {
+    const w = await world(false)
+    await w.git(["config", "yrd.workdir", w.workdir])
+    const workdir = await workdirOf(w.git, { cwd: w.work })
+    const box = mkdtempSync(join(tmpdir(), "yrd-cli-up-outbox-sleep-"))
+    roots.push(box)
+    const outbox = join(box, "outbox")
+    const told = join(box, "told.jsonl")
+    fs.mkdirSync(outbox)
+    await redeclare(
+      w,
+      `setup: ':'\nnotify:\n  - pager:\n      on: [outbox]\n      outbox: ${outbox}\n      run: cat >> ${told}\n`,
+    )
+    const target = (await w.git(["rev-parse", "HEAD"])).trim()
+    const declared = await readConfig(w.git, target, { branch: "main", remote: "origin" })
+    if (declared === undefined) throw new Error("the fixture target lost its declaration")
+    await createEventQueue(
+      createEventStore(w.work, "origin", gitIn(w.work).selection),
+      "main",
+      target,
+      declared,
+      new Date(),
+    )
+    const stop = new AbortController()
+    const io = capture(w.work)
+    io.io.localBranchProtections = async () => ({ protections: [], evidence: [] })
+    io.io.liveEnvironmentUse = async () => []
+    let rounds = 0
+    let filledAt = 0
+    let handedAfterMs: number | undefined
+    const watcher = setInterval(() => {
+      if (filledAt > 0 && handedAfterMs === undefined && existsSync(told)) {
+        handedAfterMs = Date.now() - filledAt
+        stop.abort()
+      }
+    }, 50)
+    const giveUp = setTimeout(() => stop.abort(), 30_000)
+    try {
+      expect(
+        await queueCommand(
+          w.work,
+          io.io,
+          {
+            command: "up",
+            // Ten minutes: only the outbox can end this sleep inside the test.
+            intervalSeconds: 600,
+            stop: stop.signal,
+            afterRound: async () => {
+              rounds += 1
+              // The release worker queues its ask after the round, while the service sleeps.
+              if (rounds === 1) {
+                writeFileSync(join(outbox, "ask.json"), JSON.stringify({ to: "@pusher", reason: "test-first ask" }))
+                filledAt = Date.now()
+              }
+            },
+          },
+          { json: true, workdir },
+        ),
+        `${io.stderr()}\n${io.stdout()}`,
+      ).toBe(0)
+    } finally {
+      clearInterval(watcher)
+      clearTimeout(giveUp)
+    }
+    expect(handedAfterMs, "the sleeping service hands the outbox over before the 30 s give-up").toBeDefined()
+    expect(handedAfterMs ?? Number.POSITIVE_INFINITY).toBeLessThan(10_000)
+    expect(rounds, "handed over from the sleep, not by a second round").toBe(1)
+    expect(JSON.parse(readFileSync(told, "utf8").trim().split("\n")[0] ?? "")).toMatchObject({ record: "outbox", outbox })
+  }, 60_000)
+
+  /**
    * @failure An external declared use has no process cwd holder between
    *          commands, so automatic cleanup destroys its environment.
    * @level l2
