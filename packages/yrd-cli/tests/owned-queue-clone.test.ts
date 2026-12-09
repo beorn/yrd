@@ -113,6 +113,40 @@ describe("local submit request (hh 40878)", () => {
     return { ...w, workdir, run, queue: "main", head: git(w.clone, "rev-parse", "HEAD") }
   }
 
+  // hh 42525 (@cto f3060f89): the author's main predates a parent that landed minutes ago, so the gate pre-check
+  // charged the head with that parent's protected file. This host's queue clone saw the merge; it is asked, read-only.
+  it("asks no GO for a protected file only an already-landed parent changed, per this host's queue clone", async () => {
+    const w = await fixture()
+    markQueueServed(w.workdir)
+    const commit = (path: string, body: string): string => {
+      writeFileSync(join(w.clone, path), body)
+      git(w.clone, "add", path)
+      git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", path)
+      return git(w.clone, "rev-parse", "HEAD")
+    }
+    // The declared target, as the author last saw it: the gate list, and nothing since.
+    const declared = commit(".yrd.yml", "publication-review-paths: ['gated.ts']\n")
+    git(w.clone, "update-ref", "refs/heads/main", declared)
+    git(w.clone, "update-ref", "refs/remotes/origin/main", declared)
+    const parent = commit("gated.ts", "landed parent\n")
+    const head = commit("own.ts", "the head's own change\n")
+
+    const refused = await w.run("submit", "task/local-submit")
+    expect(refused.exitCode, refused.stderr).not.toBe(0)
+    expect(refused.stderr).toContain("gated.ts requires an exact-head CTO GO")
+    expect(refused.stderr).toContain(`this host has no queue clone at ${join(w.workdir, "repo")}`)
+
+    // The queue's own clone, whose origin/main already carries the parent (its store, not the author's).
+    git(w.root, "clone", "-q", "--no-local", w.clone, join(w.workdir, "repo"))
+    git(join(w.workdir, "repo"), "update-ref", "refs/remotes/origin/main", parent)
+    const requested = await w.run("submit", "task/local-submit", "--json")
+    expect(requested.exitCode, requested.stderr).toBe(0)
+    expect(requested.stderr).toContain(
+      `publication paths from ${parent.slice(0, 12)} (already landed per the queue clone), not the local target ${declared.slice(0, 12)}`,
+    )
+    expect(JSON.parse(requested.stdout)).toMatchObject({ requested: true, head })
+  })
+
   it("previews without writes, then records the local head and truthful request receipt without contacting origin", async () => {
     const w = await fixture()
     markQueueServed(w.workdir)
