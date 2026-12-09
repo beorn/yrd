@@ -68,11 +68,13 @@ export type DrainLogRow =
       /**
        * One row per drain that held the lock (42724, @cto 00f81c8a): where its time went, in ms. `launchMs` runs from
        * the sweep that started this drain (YRD_DRAIN_SWEPT_AT) to the drain's entry, and is absent when the drain was
-       * started without it; `totalMs` runs from the same start (or the entry) to the row.
+       * started without it; a sweep time after the entry (a clock step) writes `launchMs: null` and says why in
+       * `launchWhy`. `totalMs` runs from the sweep (or, without a usable one, the entry) to the row.
        */
       kind: "sweep"
       at: string
-      launchMs?: number
+      launchMs?: number | null
+      launchWhy?: string
       lockMs: number
       readMs: number
       deliveries: number
@@ -187,6 +189,18 @@ export async function drainPendingNotifies(
     options.sweptAt !== undefined && Number.isFinite(options.sweptAt) && options.sweptAt <= entered
       ? options.sweptAt
       : undefined
+  // A sweep time the entry precedes is named, never dropped: a hand-run drain (no time) and a stepped clock must differ.
+  const launch =
+    options.sweptAt === undefined
+      ? {}
+      : sweptAt !== undefined
+        ? { launchMs: entered - sweptAt }
+        : {
+            launchMs: null,
+            launchWhy:
+              `the sweep time ${String(options.sweptAt)} is ${String(options.sweptAt - entered)} ms after this drain's ` +
+              `entry ${String(entered)} (a clock step), so the launch phase cannot be timed`,
+          }
   let readMs = 0
   let deliveries = 0
   let deliveryMs = 0
@@ -257,7 +271,7 @@ export async function drainPendingNotifies(
     appendDrainLog(context.workdir, {
       kind: "sweep",
       at: new Date().toISOString(),
-      ...(sweptAt === undefined ? {} : { launchMs: entered - sweptAt }),
+      ...launch,
       lockMs: locked - entered,
       readMs: Math.round(readMs),
       deliveries,

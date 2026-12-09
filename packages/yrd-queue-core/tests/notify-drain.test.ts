@@ -424,6 +424,22 @@ describe("the notify drain", () => {
     expect(after[1]).toMatchObject({ deliveries: 1, receipts: 0 })
   })
 
+  // @failure a sweep time after the drain's entry (a clock step) dropped launchMs with no word, so a reader could not
+  // tell a hand-run drain from a broken clock (42724 follow-up, @cto b868dd83).
+  it("names a sweep time after the drain's entry instead of dropping the launch phase (42724)", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    await drainPendingNotifies(f.context, { sweptAt: Date.now() + 60_000 })
+    const sweep = readFileSync(notifyDrainLogPath(f.workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((row) => row.kind === "sweep")
+    expect(sweep).toMatchObject({ launchMs: null, deliveries: 1 })
+    expect(sweep?.launchWhy).toMatch(/^the sweep time \d+ is \d+ ms after this drain's entry \d+/u)
+    expect(sweep?.totalMs as number).toBeGreaterThanOrEqual(0)
+  })
+
   it("hands the drain the sweep's start time, the same ms its log is named for (42724)", async () => {
     const f = await fixture()
     appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
