@@ -8,7 +8,17 @@
  * @testonly none
  */
 
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import { shellQuote } from "git-super/shell-command"
@@ -210,6 +220,13 @@ const remoteHead = async (remote: string, branch: string): Promise<string> =>
   (await gitIn(remote)(["rev-parse", `refs/heads/${branch}`])).trim()
 
 type LocalReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
+
+/** Move a request path out of withdraw-requests (beside it, in state/yrd), so no reader lists it; nothing is deleted. */
+function moveOutOfRequests(path: string): void {
+  if (!existsSync(path)) return
+  const requests = basename(dirname(path)) === "withdraw-requests" ? dirname(path) : dirname(dirname(path))
+  renameSync(path, join(dirname(requests), `test-moved-${basename(path)}-${String(Date.now())}`))
+}
 
 const settlement = (receipt: LocalReceipt) =>
   readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))
@@ -766,6 +783,77 @@ describe("local gitlink submission and queue publication", () => {
     const after = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
     expect(after.stdout, after.report).toContain(`${branch}: submitted at `)
     expect(after.stdout, after.report).toContain(`(request ${requested.id})`)
+  }, 90_000)
+
+  // hh 42589 follow-up (@cto 8f87813f): one request file nothing can parse must not stop every round on the host or
+  // hide from ls. The round sets it aside (nothing deleted) and goes on; ls names it before and after.
+  it("sets an unreadable local request aside, imports the readable one, and ls names it", async () => {
+    const w = await world()
+    const branch = "task/requested-beside-corrupt"
+    const head = await authorPins(w, branch)
+    const requested = await requestLocal(w, branch)
+    const corrupt = join(dirname(requested.file), "submit-task-corrupt-00000000.json")
+    writeFileSync(corrupt, "{ not json")
+    const aside = join(dirname(requested.file), ".unreadable", basename(corrupt))
+    try {
+      // Before a round: a local read that cannot tell whether the file was a withdraw refuses, naming it (@cto ad1865f6).
+      const before = await yrd(w.work, "ls", "--queue", "main", "--fresh")
+      expect(before.exitCode, before.report).toBe(2)
+      expect(before.stderr, before.report).toContain(`${corrupt} is not JSON`)
+
+      const round = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+      expect(round.exitCode, round.report).toBe(0)
+      expect(round.stderr, round.report).toContain(`set aside unreadable submit request ${corrupt} as ${aside}`)
+      expect(round.stderr, round.report).toContain("no hold: that branch's submit was dropped")
+      expect(readdirSync(dirname(requested.file))).not.toContain(basename(corrupt))
+      expect(JSON.parse(readFileSync(`${aside}.reason`, "utf8"))).toMatchObject({
+        from: corrupt,
+        size: 10,
+        reason: expect.stringContaining("is not JSON"),
+      })
+      const shown = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+      expect(shown.stdout, shown.report).toContain(`${branch}: submitted at `)
+
+      const after = await yrd(w.work, "ls", "--queue", "main", "--fresh")
+      expect(after.exitCode, after.report).toBe(0)
+      expect(after.stdout, after.report).toContain(`unreadable request ${aside}: set aside `)
+      const json = await yrd(w.work, "ls", "--queue", "main", "--fresh", "--json")
+      expect(JSON.parse(json.stdout), json.report).toMatchObject({
+        unreadableRequests: [{ value: { file: aside, reason: expect.stringContaining("is not JSON") } }],
+      })
+    } finally {
+      // The yrd state root is outside the removal allow-list, so the test renames its files out of the reader's way.
+      moveOutOfRequests(join(dirname(requested.file), ".unreadable"))
+      moveOutOfRequests(corrupt)
+    }
+  }, 90_000)
+
+  // @cto a44f5c7d (keeping ad1865f6): a withdraw nobody can read may have withdrawn its branch, so that branch's merge
+  // waits until the file is removed; intake goes on. Control: the same round merges it once the file is gone.
+  it("holds only the merge of the branch an unreadable withdraw names, until it is removed", async () => {
+    const w = await world()
+    const branch = "task/withdrawn-unreadably"
+    await authorPins(w, branch)
+    const requested = await requestLocal(w, branch)
+    // The withdraw for this branch has the submit file's name without its "submit-" prefix (withdrawIntentFile).
+    const corrupt = join(dirname(requested.file), basename(requested.file).slice("submit-".length))
+    writeFileSync(corrupt, "{ not json")
+    const aside = join(dirname(requested.file), ".unreadable", basename(corrupt))
+
+    const held = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(held.exitCode, held.report).toBe(0)
+    expect(held.stderr, held.report).toContain(`set aside unreadable withdraw request ${corrupt} as ${aside}`)
+    expect(settlement(requested), held.report).toMatchObject({ outcome: { kind: "submitted" } })
+    expect((JSON.parse(held.stdout) as { merged: string[] }).merged, held.report).toEqual([])
+    const listed = await yrd(w.work, "ls", "--queue", "main", "--fresh")
+    expect(listed.stdout, listed.report).toContain(`unreadable request ${aside}: set aside `)
+    expect(listed.stdout, listed.report).toContain("merges held: unreadable withdraw request")
+
+    // "Removed from .unreadable" is what lifts the hold; a rename out of the requests directory is that, deleting nothing.
+    moveOutOfRequests(join(dirname(requested.file), ".unreadable"))
+    const landed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(landed.exitCode, landed.report).toBe(0)
+    expect((JSON.parse(landed.stdout) as { merged: string[] }).merged, landed.report).toEqual([branch])
   }, 90_000)
 
   it("refuses a remote-held child when the requested author's checkout does not hold that head", async () => {

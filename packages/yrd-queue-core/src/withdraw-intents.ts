@@ -16,7 +16,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto"
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"
+import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { basename, dirname, isAbsolute, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 
@@ -495,19 +495,183 @@ function submitRequestReading(file: string): SubmitRequestReading | undefined {
   }
 }
 
-/** Every submit request standing or being imported for `queue`, in request order: `yrd ls` names them (hh 42589). */
-export function standingSubmitRequests(
-  workdir: string,
-  queue: string,
-): readonly (SubmitRequestReading & { branch: string })[] {
-  const rows: (SubmitRequestReading & { branch: string })[] = []
-  for (const file of [...listQueueIntentsInRequestOrder(workdir), ...listStagedQueueIntents(workdir)]) {
+/**
+ * Where a round sets aside a request file it cannot parse (hh 42589 follow-up, @cto 8f87813f): one corrupt file must
+ * not stop every round on the host. Every writer publishes by atomic rename (`atomicWriteFileSync`, whose temp names
+ * start with a dot and never end in .json, so no listing sees them), so an unparseable file at a final name is corrupt,
+ * never half-written. Nothing is deleted: the file moves here beside `<name>.reason`, and `yrd ls` and the health
+ * document name it until someone removes it.
+ */
+export const UNREADABLE_INTENT_DIRNAME = ".unreadable"
+
+/**
+ * What a set-aside request could have been, from its directory and file name only, never its unparseable contents
+ * (@cto a44f5c7d): the retire directory holds retires; in the shared directory a `submit-` prefix names a submit.
+ * Anything else there is a withdraw, the kind that holds a merge: the merge gate matches it to a branch by the
+ * queue-and-branch digest its name carries, so a withdraw of a branch whose own name starts "submit-" is still caught.
+ */
+export type QuarantinedRequestKind = "submit" | "retire" | "withdraw"
+
+/** One set-aside request: where it is now, where it stood, why it could not be read, and what identifies its writer. */
+export interface QuarantinedRequest {
+  readonly file: string
+  readonly from: string
+  readonly kind: QuarantinedRequestKind
+  readonly reason: string
+  readonly at: string
+  readonly mtime: string
+  readonly size: number
+}
+
+/** The reason a request file cannot be consumed, or undefined when it reads (or vanished). */
+function unreadableReason(file: string): string | undefined {
+  try {
     const intent = readQueueIntent(file)
-    const reading = submitRequestReading(file)
-    if (intent === undefined || reading === undefined || intent.queue !== queue) continue
-    rows.push({ ...reading, branch: intent.branch })
+    if (intent !== undefined && Number.isNaN(Date.parse(intent.at))) {
+      return `queue intent ${file} records no readable request time (at: ${intent.at})`
+    }
+    return undefined
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+/**
+ * Set aside every unparseable request in the submit/withdraw and retire directories and their `.processing`
+ * staging, before any consumer reads them. Runs under the round lock, at the start of each round. Returns what it
+ * moved; a move that fails throws, as any round write does.
+ */
+export function quarantineUnreadableIntents(workdir: string, now: Date = new Date()): readonly QuarantinedRequest[] {
+  const moved: QuarantinedRequest[] = []
+  for (const root of [withdrawIntentDirectory(workdir), retireIntentDirectory(workdir)]) {
+    for (const file of [...listJson(root), ...listJson(join(root, ".processing"))]) {
+      const reason = unreadableReason(file)
+      if (reason === undefined) continue
+      const stat = statSync(file)
+      const directory = join(root, UNREADABLE_INTENT_DIRNAME)
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      let target = join(directory, basename(file))
+      if (existsSync(target)) target = join(directory, `${basename(file, ".json")}-${String(now.getTime())}.json`)
+      const row: QuarantinedRequest = {
+        file: target,
+        from: file,
+        kind: quarantinedKind(workdir, file),
+        reason,
+        at: now.toISOString(),
+        mtime: stat.mtime.toISOString(),
+        size: stat.size,
+      }
+      atomicWriteFileSync(`${target}.reason`, `${JSON.stringify(row, null, 2)}\n`)
+      renameSync(file, target)
+      moved.push(row)
+    }
+  }
+  return moved
+}
+
+/** Every request a round has set aside and nobody has removed yet, read from the `.reason` files. */
+export function listQuarantinedRequests(workdir: string): readonly QuarantinedRequest[] {
+  const rows: QuarantinedRequest[] = []
+  for (const root of [withdrawIntentDirectory(workdir), retireIntentDirectory(workdir)]) {
+    const directory = join(root, UNREADABLE_INTENT_DIRNAME)
+    let names: string[]
+    try {
+      names = readdirSync(directory)
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw new Error(`set-aside request directory ${directory} could not be read: ${String(cause)}`, { cause })
+    }
+    for (const name of names.filter((entry) => entry.endsWith(".json.reason")).sort()) {
+      const reasonFile = join(directory, name)
+      const file = reasonFile.slice(0, -".reason".length)
+      // A removed request is resolved even if its .reason stays behind.
+      if (!existsSync(file)) continue
+      try {
+        rows.push(JSON.parse(readFileSync(reasonFile, "utf8")) as QuarantinedRequest)
+      } catch (error) {
+        rows.push({
+          file,
+          from: file,
+          kind: quarantinedKind(workdir, join(root, basename(file))),
+          reason: `its reason file ${reasonFile} is unreadable: ${String(error)}`,
+          at: "",
+          mtime: "",
+          size: 0,
+        })
+      }
+    }
   }
   return rows
+}
+
+function quarantinedKind(workdir: string, from: string): QuarantinedRequestKind {
+  const root = basename(dirname(from)) === ".processing" ? dirname(dirname(from)) : dirname(from)
+  if (root === retireIntentDirectory(workdir)) return "retire"
+  return basename(from).startsWith("submit-") ? "submit" : "withdraw"
+}
+
+/** What a set-aside request means for its branch, for the ls row and the health document. */
+export function quarantinedRequestEffect(row: QuarantinedRequest): string {
+  return row.kind === "withdraw"
+    ? "merges held: unreadable withdraw request; the branch it names does not merge until it is removed or repaired"
+    : `no hold: that branch's ${row.kind} was dropped; its submitter files it again`
+}
+
+/**
+ * The set-aside withdraw that holds `branch`'s merge on `queue`, if any (@cto a44f5c7d, keeping ad1865f6): its
+ * name is the name this branch's withdraw would have, by the queue-and-branch digest. It holds until removed from
+ * `.unreadable`; nothing expires it. A submit or retire set aside never holds.
+ */
+export function unreadableWithdrawFor(workdir: string, queue: string, branch: string): QuarantinedRequest | undefined {
+  const name = basename(withdrawIntentFile(workdir, queue, branch))
+  return listQuarantinedRequests(workdir).find((row) => row.kind !== "retire" && basename(row.from) === name)
+}
+
+/** A local request file `yrd ls` could not read: listed as its own row, never skipped (hh 42589 follow-up, @cto). */
+export interface UnreadableQueueRequest {
+  readonly file: string
+  readonly reason: string
+}
+
+export interface StandingSubmitRequests {
+  readonly requested: readonly (SubmitRequestReading & { branch: string })[]
+  /** Any request file, of any kind, that does not parse: it may be this queue's, so it is never dropped. */
+  readonly unreadable: readonly UnreadableQueueRequest[]
+}
+
+/**
+ * Every submit request standing or being imported for `queue`, in request order: `yrd ls` names them (hh 42589).
+ * One corrupt or half-written file must not hide the rest or fail the listing, so it becomes an `unreadable` row
+ * naming the file and the parse error. A file consumed between listing and reading (ENOENT) is simply gone.
+ */
+export function standingSubmitRequests(workdir: string, queue: string): StandingSubmitRequests {
+  const timed: { row: SubmitRequestReading & { branch: string }; ms: number; staged: boolean }[] = []
+  const unreadable: UnreadableQueueRequest[] = []
+  const files = [
+    ...listQueueIntents(workdir).map((file) => ({ file, staged: false })),
+    ...listStagedQueueIntents(workdir).map((file) => ({ file, staged: true })),
+  ]
+  for (const { file, staged } of files) {
+    let intent: StoredQueueIntent | undefined
+    try {
+      intent = readQueueIntent(file)
+    } catch (error) {
+      unreadable.push({ file, reason: error instanceof Error ? error.message : String(error) })
+      continue
+    }
+    if (intent === undefined || intent.intent !== "submit" || intent.queue !== queue) continue
+    const ms = Date.parse(intent.at)
+    if (Number.isNaN(ms)) {
+      unreadable.push({ file, reason: `queue intent ${file} records no readable request time (at: ${intent.at})` })
+      continue
+    }
+    const reading = submitRequestReading(file)
+    if (reading === undefined) continue
+    timed.push({ row: { ...reading, branch: intent.branch }, ms, staged })
+  }
+  // Standing requests in request order first, then the ones a round has staged, as before.
+  timed.sort((left, right) => Number(left.staged) - Number(right.staged) || left.ms - right.ms)
+  return { requested: timed.map((entry) => entry.row), unreadable }
 }
 
 /** The one line `yrd queue show` prints for a local submit request. */

@@ -98,6 +98,9 @@ import {
   retireRequestFor,
   retireRequestLine,
   standingSubmitRequests,
+  quarantineUnreadableIntents,
+  listQuarantinedRequests,
+  quarantinedRequestEffect,
   submitRequestFor,
   submitRequestLine,
   withdrawRequestLine,
@@ -2591,6 +2594,15 @@ export async function coreQueueCommand(
       if (before !== undefined) return before
       // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
       await sweepDueDrain()
+      // hh 42589 (@cto 8f87813f): a request no consumer can parse is set aside before any consumer reads one, so one
+      // corrupt file never stops every round on this host. ls and the health document name it until it is removed.
+      for (const row of quarantineUnreadableIntents(workdir)) {
+        io.stderr(
+          `yrd: set aside unreadable ${row.kind} request ${row.from} as ${row.file} (${String(row.size)} bytes, ` +
+            `written ${row.mtime}): ${row.reason}; ${quarantinedRequestEffect(row)}; find its writer in the submit ` +
+            `log by that time\n`,
+        )
+      }
       if (round.only === undefined) await consumeSubmitIntents(declared)
       if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
@@ -4703,6 +4715,7 @@ export async function coreQueueCommand(
             ...(launcherRevisionError === undefined ? {} : { launcherRevisionError }),
             serviceStarted,
             ...(chainPressure === undefined ? {} : { eventChainPressure: chainPressure }),
+            ...quarantinedRequestsFact(workdir),
           },
         }
       }
@@ -6815,11 +6828,29 @@ export async function coreQueueCommand(
       // hh 42589 (@chief 5b8feaf4): a local submit request is the only record until a round imports it, so ls names
       // it in its own section instead of leaving the branch in none (it read as a silent drop for 4m45s).
       const terms = request.terms ?? []
-      const requested = standingSubmitRequests(workdir, config.target.branch).filter(
+      const standing = standingSubmitRequests(workdir, config.target.branch)
+      const requested = standing.requested.filter(
         (row) => terms.length === 0 || terms.some((term) => row.branch.includes(term)),
       )
+      // An unreadable file has no branch to filter by, so it is always listed.
+      const unreadable = [
+        ...standing.unreadable,
+        ...listQuarantinedRequests(workdir).map((row) => ({
+          file: row.file,
+          reason: `set aside ${row.at} as a ${row.kind} (${quarantinedRequestEffect(row)}): ${row.reason}`,
+        })),
+      ]
       if (options.json === true) {
-        emit(io, true, { ...lsResult, requested: requested.map((row) => localValue(row)) }, "")
+        emit(
+          io,
+          true,
+          {
+            ...lsResult,
+            requested: requested.map((row) => localValue(row)),
+            unreadableRequests: unreadable.map((row) => localValue(row)),
+          },
+          "",
+        )
       } else {
         io.stdout(`${formatQueueLs(lsResult)}\n`)
         if (requested.length > 0) {
@@ -6830,6 +6861,12 @@ export async function coreQueueCommand(
           io.stdout(
             `requested: ${String(requested.length)} local submit request(s) no round has imported yet (this host's ` +
               `intake, not the published queue)\n${lines.join("\n")}\n`,
+          )
+        }
+        if (unreadable.length > 0) {
+          io.stdout(
+            `requested, unreadable: ${String(unreadable.length)} local request file(s) this host cannot read; ` +
+              `inspect or remove each\n${unreadable.map((row) => `  unreadable request ${row.file}: ${row.reason}`).join("\n")}\n`,
           )
         }
       }
@@ -9997,4 +10034,23 @@ function jsonFence(content: string): string {
   const longest = Math.max(0, ...[...content.matchAll(/`+/gu)].map((run) => run[0].length))
   const fence = "`".repeat(Math.max(3, longest + 1))
   return `${fence}json\n${content}\n${fence}`
+}
+
+/**
+ * hh 42589 (@cto 8f87813f): set-aside requests, stated where the queue's health is already read. A fact, never a page:
+ * the line keeps landing. The submitter cannot be named from an unparseable file; mtime and size identify it.
+ */
+function quarantinedRequestsFact(workdir: string): Readonly<Record<string, unknown>> {
+  const rows = listQuarantinedRequests(workdir)
+  if (rows.length === 0) return {}
+  return {
+    quarantinedRequests: {
+      count: rows.length,
+      files: rows.map((row) => ({ file: row.file, from: row.from, kind: row.kind, mtime: row.mtime, size: row.size })),
+      // @cto a44f5c7d: a withdraw set aside holds its branch's merge; say so on the line @chief reads.
+      held: rows
+        .filter((row) => row.kind === "withdraw")
+        .map((row) => `merges held: unreadable withdraw request ${row.file}; remove or repair it`),
+    },
+  }
 }
