@@ -289,7 +289,7 @@ import {
   type WorkflowJournalRow,
   createWorkflows,
   queueWorkflowMerge,
-  type HeldIssueEvents,
+  type HeldIssueEventsFact,
   type OpenCloses,
   type MissingIssueVerbs,
   type QueueHealthDocument,
@@ -1899,8 +1899,11 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void housekeepingJournal
-  /** What this process's startup recovery holds; every line health document it writes states it (hh 41164). */
-  let heldIssueEvents: HeldIssueEvents | undefined
+  /**
+   * What this process's startup recovery holds; every line health document it writes states it (hh 41164): pending
+   * from this start until recovery reports, then its count, 0 included, never left out (hh 42551).
+   */
+  let heldIssueEvents: HeldIssueEventsFact = { state: "pending", since: new Date().toISOString() }
   /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
   let missingIssueVerbs: MissingIssueVerbs | undefined
   /** Closes the post-merge runner still carries after a failure; every line document states them (hh 41733). */

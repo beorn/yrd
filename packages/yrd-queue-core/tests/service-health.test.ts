@@ -11,6 +11,7 @@ import {
   queueHealthExitCode,
   DEFAULT_STALL_AFTER_MS,
   HELD_ISSUE_EVENTS_CODE,
+  HELD_ISSUE_EVENTS_PENDING_MAX_MS,
   MISSING_ISSUE_VERBS_CODE,
   lineStall,
   roundHealthDocument,
@@ -126,18 +127,28 @@ describe("the health document", () => {
     expect(doc.state).toBe("healthy")
     expect(doc.error).toBeUndefined()
     expect(doc.facts?.heldIssueEvents).toEqual(held)
-    const none = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined)
-    expect(none.facts?.heldIssueEvents).toBeUndefined()
   })
 
   // hh 42551 (@dev/6 16:20 PST 12-08): both queues' documents had no heldIssueEvents while their startup recoveries
   // held 490 and 858 events, and a reader of an absent field reads zero. The fact is stated in every state.
   test("before recovery reports, the document says pending, never leaves the fact out", () => {
     const since = new Date(NOW.getTime() - 30_000).toISOString()
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since })
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since }, NOW)
     expect(doc.facts?.heldIssueEvents, "a just-restarted queue's first document").toEqual({ state: "pending", since })
     expect(doc.state, "not yet reported is no fault").toBe("healthy")
     expect(doc.error).toBeUndefined()
+  })
+
+  // @cto a7539bb6: a start that skipped its recovery, or a recovery that hung, would say pending forever and read healthy.
+  test("pending past its bound pages: recovery has not reported since then", () => {
+    const since = new Date(NOW.getTime() - HELD_ISSUE_EVENTS_PENDING_MAX_MS - 1_000).toISOString()
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since }, NOW)
+    expect(doc.state).toBe("unhealthy")
+    expect(doc.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
+    expect(doc.error?.cause).toBe(`startup recovery has not reported held issue events since ${since}`)
+    expect(doc.facts?.heldIssueEvents).toEqual({ state: "pending", since })
+    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), { state: "pending", since }, NOW)
+    expect(stuck.error?.code, "a line fault's page stays the line fault's").toBe("queue-round-stuck")
   })
 
   test("a recovery that holds nothing states count 0, never leaves the fact out", () => {
@@ -228,8 +239,9 @@ describe("the health document", () => {
     }
     const stated = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), unowned)
     expect(stated.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
-    const cleared = withHeldIssueEvents(stated, undefined)
-    expect(cleared.facts?.heldIssueEvents).toBeUndefined()
+    const none = { count: 0, at: NOW.toISOString(), causes: [] }
+    const cleared = withHeldIssueEvents(stated, none)
+    expect(cleared.facts?.heldIssueEvents, "hh 42551: holding none is stated as count 0").toEqual(none)
     expect(cleared.error).toBeUndefined()
     expect(cleared.state).toBe("healthy")
     const owned = {
@@ -242,10 +254,10 @@ describe("the health document", () => {
     expect(restated.error, "every cause now names its cure, so the page clears").toBeUndefined()
     expect(restated.state).toBe("healthy")
     const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), unowned)
-    const stuckCleared = withHeldIssueEvents(stuck, undefined)
+    const stuckCleared = withHeldIssueEvents(stuck, none)
     expect(stuckCleared.error?.code, "a line fault's page is never this decorator's to clear").toBe("queue-round-stuck")
     expect(stuckCleared.state).toBe("unhealthy")
-    expect(stuckCleared.facts?.heldIssueEvents).toBeUndefined()
+    expect(stuckCleared.facts?.heldIssueEvents).toEqual(none)
   })
 
   test("restating a document that already carries missing verbs clears them once the verb is declared, page included", () => {

@@ -297,7 +297,7 @@ describe("yrd issues", () => {
     const held = heldIssueEvents([{ recovery: true, providerId: key, ...outcome }])
     if (answer === "refused") {
       // Transient: the cause names a cure (the next recovery asks again), so the queue stays healthy.
-      expect(held?.causes).toEqual([expect.objectContaining({ count: 1, cure: expect.stringContaining("asks again") })])
+      expect(held.causes).toEqual([expect.objectContaining({ count: 1, cure: expect.stringContaining("asks again") })])
     }
     if (answer === "ended") {
       // hh 41283: settled, not a fault. It names the event, the issue and the outcome, and is never counted as held,
@@ -308,7 +308,7 @@ describe("yrd issues", () => {
           `the merged event ${key} for issue issue-held ended as conflict at the provider; nothing to close`,
         ),
       })
-      expect(held).toBeUndefined()
+      expect(held.count, "hh 42551: never counted as held is count 0").toBe(0)
       const again = await recoverIssueEvent(
         recovering(root, workdir, key),
         new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
@@ -321,8 +321,8 @@ describe("yrd issues", () => {
         heldIssueEvents([
           { recovery: true, providerId: key, ...outcome },
           { recovery: true, providerId: key, ...again },
-        ]),
-      ).toBeUndefined()
+        ]).count,
+      ).toBe(0)
     }
     expect(launches).toHaveLength(redispatches)
     expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(answer === "ended" ? 2 : 1)
@@ -404,7 +404,7 @@ describe("yrd issues", () => {
     const held = heldIssueEvents([
       { recovery: true, status: "unavailable", providerId: key, diagnostic: (got as { reason: string }).reason },
     ])
-    expect(held?.causes).toEqual([
+    expect(held.causes).toEqual([
       {
         cause: "receipt read timed out after 60 s (km slow)",
         count: 1,

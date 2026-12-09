@@ -164,15 +164,11 @@ describe("held issue events, by cause (hh 41164)", () => {
     const back = stampProviderOutage(since, key, { status: "fulfilled" }, later.getTime())
     expect(back).toEqual({ status: "fulfilled" })
     expect(since.has(key)).toBe(false)
-    expect(heldIssueEvents([{ recovery: true, providerId: key, ...back }], later)).toBeUndefined()
+    expect(heldIssueEvents([{ recovery: true, providerId: key, ...back }], later)?.count).toBe(0)
     // A different hold (the verb is missing) is never stamped.
     expect(
       stampProviderOutage(since, key, held(key, "yrd-issues-verb-unsupported: receipt: x"), 1).heldSince,
     ).toBeUndefined()
-  })
-
-  it("answers undefined when recovery held nothing", () => {
-    expect(heldIssueEvents([{ verb: "event", recovery: true, status: "recorded" }], NOW)).toBeUndefined()
   })
 })
 
