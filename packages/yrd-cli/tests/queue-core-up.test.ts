@@ -5292,18 +5292,31 @@ describe("yrd queue up, the service", () => {
   /**
    * @failure  hh 42545 (2026-12-08 15:10 and 18:29 PST): the Hightea runner exited for a gitlink move 22 s into a
    *           notify drain it had started. The drain shares the runner's process group (41937), so it died
-   *           mid-journal, and its notices waited for the next runner's first round, about 70 s later.
-   * @level    l2 (a real remote, the real CLI; the drain is its real lock, held here)
+   *           mid-journal, and its notices waited for the next runner's first round, about 70 s later. A drain
+   *           delivers in about ten seconds and then writes receipts for minutes, so the wait covers delivery only.
+   * @level    l2 (a real remote, the real CLI; the drain is its real lock and journal row, held here)
    * @consumer every merged-notice recipient of a queue whose runner relaunches
    */
-  it("waits for a running notify drain before it exits for a gitlink move, and relaunches anyway past the cap (42545)", async () => {
-    const holdDrainThenRun = async (releaseAfterMs: number | undefined, capMs: number) => {
+  it("waits for a running notify drain to deliver before it exits for a gitlink move, never for its receipts (42545)", async () => {
+    const owedRow = (state: "queued" | "delivered") =>
+      ({
+        key: "e".repeat(40) + ":recorder",
+        state,
+        branch: "task/owed",
+        targetSha: "d".repeat(40),
+        eventId: "e".repeat(40),
+        entry: "recorder",
+        notice: { record: "merged" },
+        queuedAt: new Date().toISOString(),
+        ...(state === "delivered" ? { result: "delivered", receipt: "pending" } : {}),
+      }) as unknown as Parameters<typeof queueCore.appendPendingNotify>[1]
+    const relaunchUnder = async (owed: boolean, deliverAfterMs: number | undefined, capMs: number) => {
       const w = await gitlinkWorld()
       await submitGitlink(w, "task/gitlink", w.b)
       await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
       const run = capture(w.work)
       const lock: { held: ReturnType<typeof tryAcquireFlock> } = { held: null }
-      let releasedAt: number | undefined
+      let deliveredAt: number | undefined
       const exit = await w.command(
         w.work,
         run.io,
@@ -5314,39 +5327,45 @@ describe("yrd queue up, the service", () => {
           afterRound: async () => {
             await w.git(["merge", "--ff-only", "origin/main"])
             await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
-            // A drain the round's sweep started, still delivering when the gitlink moves.
+            // A drain the round's sweep started, still running when the gitlink moves.
             lock.held = tryAcquireFlock(queueCore.notifyDrainLock(w.workdir), { createParent: true, body: "" })
             expect(lock.held).not.toBeNull()
-            if (releaseAfterMs !== undefined) {
+            queueCore.appendPendingNotify(w.workdir, owedRow(owed ? "queued" : "delivered"))
+            if (owed && deliverAfterMs !== undefined) {
+              // The drain delivers, then keeps running (and holding its lock) to write receipts.
               setTimeout(() => {
-                releasedAt = Date.now()
-                lock.held?.release()
-              }, releaseAfterMs)
+                deliveredAt = Date.now()
+                queueCore.appendPendingNotify(w.workdir, owedRow("delivered"))
+              }, deliverAfterMs)
             }
           },
         },
         { json: true, workdir: w.workdir },
       )
       const exitedAt = Date.now()
-      const stillHeld = queueCore.notifyDrainRunning(w.workdir)
+      const drainStillRuns = queueCore.notifyDrainRunning(w.workdir)
       lock.held?.release()
-      return { exit, exitedAt, releasedAt, stillHeld, run }
+      expect(exit, run.stderr()).toBe(0)
+      expect(records(run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
+      return { exitedAt, deliveredAt, drainStillRuns, stderr: run.stderr() }
     }
 
-    // The drain finishes inside the cap: the exit comes after it, never under it.
-    const finished = await holdDrainThenRun(6_000, 30_000)
-    expect(finished.exit, finished.run.stderr()).toBe(0)
-    expect(records(finished.run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
-    expect(finished.releasedAt).toBeDefined()
-    expect(finished.exitedAt).toBeGreaterThanOrEqual(finished.releasedAt ?? Number.POSITIVE_INFINITY)
-    expect(finished.stillHeld).toBe(false)
+    // Still delivering: the exit comes after the delivery, while the drain still runs for its receipts.
+    const delivering = await relaunchUnder(true, 6_000, 30_000)
+    expect(delivering.deliveredAt).toBeDefined()
+    expect(delivering.exitedAt).toBeGreaterThanOrEqual(delivering.deliveredAt ?? Number.POSITIVE_INFINITY)
+    expect(delivering.drainStillRuns).toBe(true)
+    expect(delivering.stderr).not.toContain("still owes deliveries")
 
-    // A drain that outlives the cap: the runner still relaunches, and says that it ended the drain.
-    const stuck = await holdDrainThenRun(undefined, 600)
-    expect(stuck.exit, stuck.run.stderr()).toBe(0)
-    expect(records(stuck.run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
-    expect(stuck.stillHeld).toBe(true)
-    expect(stuck.run.stderr()).toContain("the notify drain still runs after 1 s; relaunching ends it")
+    // Only receipts left: nothing is waited for.
+    const receiptsOnly = await relaunchUnder(false, undefined, 30_000)
+    expect(receiptsOnly.drainStillRuns).toBe(true)
+    expect(receiptsOnly.stderr).not.toContain("still owes deliveries")
+
+    // A delivery that outlives the cap: the runner still relaunches, and says that it ended the drain.
+    const stuck = await relaunchUnder(true, undefined, 1_000)
+    expect(stuck.drainStillRuns).toBe(true)
+    expect(stuck.stderr).toContain("the notify drain still owes deliveries after 1 s; relaunching ends it")
   }, 180_000)
 
   /**

@@ -226,6 +226,7 @@ import {
   requeueFailedNotifies,
   notifyDrainLogPath,
   notifyDrainDue,
+  notifiesAwaitingDrain,
   notifyDrainRunning,
   recordNotifyReceipt,
   sweepNotifyDrain,
@@ -475,12 +476,13 @@ async function launchSubmitEvent(input: {
 const RELAUNCH_WAIT_CAP_MS = ROUND_BUDGET_MS
 
 /**
- * How long a relaunch exit waits for a running notify drain to finish (hh 42545). The drain stays in the runner's
- * process group (41937), so exiting under it kills it mid-journal, and its notices wait for the next runner's first
- * round. A drain delivers each row in about a second and then writes receipts, so two minutes covers a normal drain;
- * past it the runner relaunches anyway, says so, and the next runner's first round restarts the drain (hh 42517).
+ * How long a relaunch exit waits for a running notify drain to deliver its notices (hh 42545). The drain stays in the
+ * runner's process group (41937), so exiting under it kills it, and its notices wait for the next runner's first
+ * round. The wait covers delivery only: on Hightea a drain delivers its rows in about ten seconds and then spends one to
+ * four minutes writing receipts (2026-12-08), which the next runner's first round finishes (hh 42517). Past the cap
+ * the runner relaunches anyway and says so.
  */
-const RELAUNCH_DRAIN_WAIT_CAP_MS = 120_000
+const RELAUNCH_DRAIN_WAIT_CAP_MS = 60_000
 
 // Observe this module's checkout when it loads, before declaration fetching or
 // any later queue call. A later disk HEAD is projection state, not loaded code.
@@ -5136,29 +5138,35 @@ export async function coreQueueCommand(
           if (recaptured !== undefined) return recaptured
           if (moved.length === 0) return undefined
         }
-        // The drain this runner started dies with it (41937): let it finish first, bounded (hh 42545).
-        if (notifyDrainRunning(workdir)) {
+        // The drain this runner started dies with it (41937): let it deliver first, bounded (hh 42545). Receipts are
+        // not waited for: the next runner's first round writes the ones this drain leaves (hh 42517).
+        const deliveryOwed = (): boolean =>
+          notifyDrainRunning(workdir) &&
+          notifiesAwaitingDrain(workdir).some((row) => row.state === "queued" || row.state === "delivering")
+        if (deliveryOwed()) {
           const drainCapMs = request.relaunchDrainWaitCapMs ?? RELAUNCH_DRAIN_WAIT_CAP_MS
           const drainWaitStartedAt = Date.now()
           log?.info?.(
-            `a notify drain is running: the relaunch waits up to ${String(Math.round(drainCapMs / 1000))} s for it to finish`,
+            `a notify drain is delivering: the relaunch waits up to ${String(Math.round(drainCapMs / 1000))} s for its deliveries`,
           )
-          while (notifyDrainRunning(workdir) && Date.now() - drainWaitStartedAt < drainCapMs) {
+          let owed = true
+          while (owed && Date.now() - drainWaitStartedAt < drainCapMs) {
             try {
-              await delay(250, undefined, { signal: request.stop })
+              await delay(1000, undefined, { signal: request.stop })
             } catch (error) {
               if (stopped()) return 0
               throw error
             }
+            owed = deliveryOwed()
           }
-          if (notifyDrainRunning(workdir)) {
+          if (owed) {
             const message =
-              `yrd: the notify drain still runs after ${String(Math.round(drainCapMs / 1000))} s; relaunching ends it, ` +
-              "and the next runner's first round starts it again"
+              `yrd: the notify drain still owes deliveries after ${String(Math.round(drainCapMs / 1000))} s; relaunching ` +
+              "ends it, and the next runner's first round starts it again"
             log?.warn?.(message)
             io.stderr(`${message}\n`)
           } else {
-            log?.info?.(`the notify drain finished after ${String(Date.now() - drainWaitStartedAt)} ms; relaunching`)
+            log?.info?.(`the notify drain delivered after ${String(Date.now() - drainWaitStartedAt)} ms; relaunching`)
           }
         }
         const exitFrom = primaryComponent().sha
