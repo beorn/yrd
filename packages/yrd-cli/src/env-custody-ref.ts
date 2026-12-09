@@ -1054,7 +1054,17 @@ export async function moveToRetainedCustody(
   return held
 }
 
-/** Every refs/yrd/retained-custody ref in the given stores; a store whose listing fails is named, never empty. */
+/**
+ * #42533 (@cto a62754b1): how many stores the retained-custody census lists at once. Serially, 6,229 stores cost about
+ * 490 s of a live report run before any entry was proved.
+ */
+export const RETAINED_CUSTODY_LIST_CONCURRENCY = 8
+
+/**
+ * Every refs/yrd/retained-custody ref in the given stores; a store whose listing fails is named, never empty. The
+ * stores are listed RETAINED_CUSTODY_LIST_CONCURRENCY at a time and the answer is assembled in store order, so it is
+ * the answer the one-at-a-time loop gave.
+ */
 export async function listRetainedCustody(options: Readonly<{ gitAt: GitAt; stores: readonly string[] }>): Promise<
   Readonly<{
     refs: readonly RetainedCustodyRef[]
@@ -1065,11 +1075,23 @@ export async function listRetainedCustody(options: Readonly<{ gitAt: GitAt; stor
   const refs: RetainedCustodyRef[] = []
   const unparsed: string[] = []
   const skipped: Array<Readonly<{ store: string; why: string }>> = []
-  for (const store of new Set(options.stores)) {
-    const listed = await runIn(
-      options.gitAt,
-      store,
-    )(["--git-dir", store, "for-each-ref", "--format=%(refname) %(objectname)", `${RETAINED_CUSTODY_ROOT}/`])
+  const stores = [...new Set(options.stores)]
+  const listings: Array<Readonly<{ code: number; stdout: string; stderr: string }>> = []
+  for (let index = 0; index < stores.length; index += RETAINED_CUSTODY_LIST_CONCURRENCY) {
+    const batch = stores.slice(index, index + RETAINED_CUSTODY_LIST_CONCURRENCY)
+    listings.push(
+      ...(await Promise.all(
+        batch.map((store) =>
+          runIn(
+            options.gitAt,
+            store,
+          )(["--git-dir", store, "for-each-ref", "--format=%(refname) %(objectname)", `${RETAINED_CUSTODY_ROOT}/`]),
+        ),
+      )),
+    )
+  }
+  for (const [index, store] of stores.entries()) {
+    const listed = listings[index] as Readonly<{ code: number; stdout: string; stderr: string }>
     if (listed.code !== 0) {
       skipped.push({ store, why: listed.stderr.trim() || `for-each-ref exited ${listed.code}` })
       continue
