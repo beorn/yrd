@@ -65,6 +65,23 @@ export type DrainLogRow =
       reason: string
     }>
   | Readonly<{
+      /**
+       * One row per drain that held the lock (42724, @cto 00f81c8a): where its time went, in ms. `launchMs` runs from
+       * the sweep that started this drain (YRD_DRAIN_SWEPT_AT) to the drain's entry, and is absent when the drain was
+       * started without it; `totalMs` runs from the same start (or the entry) to the row.
+       */
+      kind: "sweep"
+      at: string
+      launchMs?: number
+      lockMs: number
+      readMs: number
+      deliveries: number
+      deliveryMs: number
+      receipts: number
+      receiptMs: number
+      totalMs: number
+    }>
+  | Readonly<{
       kind: "drain-failed"
       at: string
       failed: number
@@ -127,14 +144,32 @@ function entryOf(context: OutsideRound, name: string) {
  * a caller sweeps later instead of waiting; a row whose entry vanished fails by name and never blocks the rows
  * behind it, and a receipt that throws leaves one row `pending` for a later drain instead of skipping the rest.
  */
+/**
+ * The sweep time a started drain inherits (YRD_DRAIN_SWEPT_AT, epoch ms), as drainPendingNotifies' `sweptAt` option.
+ * Absent is a drain started by hand: its sweep row names no launch phase. Only sweepNotifyDrain writes the variable,
+ * so a value that is not a whole number of ms is a bug, refused by name rather than read as no launch (42724).
+ */
+export function drainSweptAt(env: NodeJS.ProcessEnv): Readonly<{ sweptAt?: number }> {
+  const raw = env.YRD_DRAIN_SWEPT_AT
+  if (raw === undefined || raw === "") return {}
+  const sweptAt = Number(raw)
+  if (!Number.isSafeInteger(sweptAt) || sweptAt <= 0) {
+    throw new Error(`YRD_DRAIN_SWEPT_AT is ${JSON.stringify(raw)}, not the epoch ms sweepNotifyDrain writes`)
+  }
+  return { sweptAt }
+}
+
 export async function drainPendingNotifies(
   context: OutsideRound,
   options: Readonly<{
     record?: (row: PendingNotifyRow) => Promise<ReceiptOutcome>
     /** A test seam between the entry and the lock, to prove the rows are read only once the lock is held. */
     beforeLock?: () => void
+    /** When the sweep that started this drain ran (epoch ms, YRD_DRAIN_SWEPT_AT), so the sweep row times the launch. */
+    sweptAt?: number
   }> = {},
 ): Promise<DrainSummary | undefined> {
+  const entered = Date.now()
   const lock = notifyDrainLock(context.workdir)
   options.beforeLock?.()
   // No journal file at all is nothing to drain: leave the lock uncreated (a quiet queue writes no lock file).
@@ -147,6 +182,16 @@ export async function drainPendingNotifies(
     body: `${JSON.stringify({ pid: process.pid, since: new Date().toISOString() })}\n`,
   })
   if (held === null) return undefined
+  const locked = Date.now()
+  const sweptAt =
+    options.sweptAt !== undefined && Number.isFinite(options.sweptAt) && options.sweptAt <= entered
+      ? options.sweptAt
+      : undefined
+  let readMs = 0
+  let deliveries = 0
+  let deliveryMs = 0
+  let receipts = 0
+  let receiptMs = 0
   // Read the rows UNDER the lock (#41244 review): a drain that took the lock just after another released it must see
   // that drain's settled rows, not a snapshot taken before it did.
   let delivered = 0
@@ -155,7 +200,9 @@ export async function drainPendingNotifies(
   let firstFailure: DrainSummary["firstFailure"]
   let hardError: Error | undefined
   try {
+    const reading = performance.now()
     const rows = readPendingNotifies(context.workdir)
+    readMs = performance.now() - reading
     // Every delivery goes out before any receipt is written (hh 42517): a receipt is a git write on the change's
     // event chain (~10 s on Hightea), and recording each one before the next delivery put 8 rows of one train ~90 s
     // behind their merges, with a row whose receipt always fails costing every sweep its retry up front. A drain
@@ -166,6 +213,8 @@ export async function drainPendingNotifies(
       let current = row
       if (owedDelivery) {
         const settled = await deliverWithRetry(context, row)
+        deliveries++
+        deliveryMs += settled.ms
         current = settled.row
         appendPendingNotify(context.workdir, current)
         appendDrainLog(context.workdir, {
@@ -193,7 +242,10 @@ export async function drainPendingNotifies(
     }
     for (const current of settledRows) {
       if (options.record !== undefined && current.receipt !== "recorded" && current.receipt !== "unrecorded") {
+        const recording = performance.now()
         const receipt = await recordOneReceipt(context.workdir, current, options.record)
+        receipts++
+        receiptMs += performance.now() - recording
         if (receipt.row.receipt === "unrecorded") unrecorded++
         // Keep going so later rows still get their receipt, but keep the first thrown failure to surface it: a chain
         // that moved under us is loud, never papered over by the row behind it succeeding.
@@ -202,6 +254,18 @@ export async function drainPendingNotifies(
     }
   } finally {
     held.release()
+    appendDrainLog(context.workdir, {
+      kind: "sweep",
+      at: new Date().toISOString(),
+      ...(sweptAt === undefined ? {} : { launchMs: entered - sweptAt }),
+      lockMs: locked - entered,
+      readMs: Math.round(readMs),
+      deliveries,
+      deliveryMs: Math.round(deliveryMs),
+      receipts,
+      receiptMs: Math.round(receiptMs),
+      totalMs: Date.now() - (sweptAt ?? entered),
+    })
   }
   if (hardError !== undefined) throw hardError
   const left = notifiesAwaitingDrain(context.workdir).length
@@ -504,8 +568,10 @@ export function sweepNotifyDrain(
     ...(input.queue === undefined ? [] : ["--queue", input.queue]),
     ...(input.projectRoot === undefined ? [] : ["--project-root", input.projectRoot]),
   ]
-  const env = input.env ?? process.env
-  const log = join(input.workdir, "logs", "notify-drain", `sweep-${String(Date.now())}-${String(process.pid)}.log`)
+  // The sweep's own time names its log and reaches the drain, whose sweep row then times the launch (42724).
+  const sweptAt = Date.now()
+  const env = { ...(input.env ?? process.env), YRD_DRAIN_SWEPT_AT: String(sweptAt) }
+  const log = join(input.workdir, "logs", "notify-drain", `sweep-${String(sweptAt)}-${String(process.pid)}.log`)
   try {
     ;(input.spawn ?? detachDrain)({ argv, cwd: input.repo, env, log })
     return true

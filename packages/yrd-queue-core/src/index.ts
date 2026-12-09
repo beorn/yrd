@@ -598,6 +598,7 @@ export {
   notifyDrainLogPath,
   notifyDrainRunning,
   drainPendingNotifies,
+  drainSweptAt,
   requeueFailedNotifies,
   recordNotifyReceipt,
   sweepNotifyDrain,
