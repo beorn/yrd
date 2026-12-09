@@ -268,18 +268,28 @@ export async function drainPendingNotifies(
     }
   } finally {
     held.release()
-    appendDrainLog(context.workdir, {
-      kind: "sweep",
-      at: new Date().toISOString(),
-      ...launch,
-      lockMs: locked - entered,
-      readMs: Math.round(readMs),
-      deliveries,
-      deliveryMs: Math.round(deliveryMs),
-      receipts,
-      receiptMs: Math.round(receiptMs),
-      totalMs: Date.now() - (sweptAt ?? entered),
-    })
+    // The timing row is a measurement, not the drain's outcome (@cto ed51a561): a row that cannot be written (disk
+    // full, unwritable log) is named on stderr and never replaces the drain's own error or turns a finished drain
+    // into a failure.
+    try {
+      appendDrainLog(context.workdir, {
+        kind: "sweep",
+        at: new Date().toISOString(),
+        ...launch,
+        lockMs: locked - entered,
+        readMs: Math.round(readMs),
+        deliveries,
+        deliveryMs: Math.round(deliveryMs),
+        receipts,
+        receiptMs: Math.round(receiptMs),
+        totalMs: Date.now() - (sweptAt ?? entered),
+      })
+    } catch (error) {
+      process.stderr.write(
+        `yrd notify drain: the sweep timing row was not written to ${notifyDrainLogPath(context.workdir)} ` +
+          `(${error instanceof Error ? error.message : String(error)}); the drain's own result stands\n`,
+      )
+    }
   }
   if (hardError !== undefined) throw hardError
   const left = notifiesAwaitingDrain(context.workdir).length
