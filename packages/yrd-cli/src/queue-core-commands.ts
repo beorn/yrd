@@ -5015,6 +5015,34 @@ export async function coreQueueCommand(
         // follow-up, bfc715c5).
         const primaryComponent = (): RuntimeComponentPin =>
           moved.find((component) => component.path === ownPath) ?? (moved[0] as RuntimeComponentPin)
+        // A promoted tree's component checkout, or why it is not materialized yet (hh #27886). An unmaterialized
+        // submodule is an empty directory, where Git answers for the superproject instead: its toplevel must be the
+        // checkout itself, or the head read is the landing's, not the component's.
+        const readCheckoutHead = async (checkoutPath: string): Promise<{ checkout?: string; missing?: string }> => {
+          let answer: string
+          try {
+            answer = await gitIn(checkoutPath, undefined, selection, { env: options.env })([
+              "rev-parse",
+              "--show-toplevel",
+              "HEAD^{commit}",
+            ])
+          } catch (error) {
+            return { missing: `${checkoutPath}: ${error instanceof Error ? error.message : String(error)}` }
+          }
+          const [toplevel, head] = answer.trim().split("\n")
+          if (toplevel === undefined || head === undefined || head === "") {
+            return { missing: `${checkoutPath}: git rev-parse gave no head` }
+          }
+          let own: boolean
+          try {
+            own = realpathSync(toplevel) === realpathSync(checkoutPath)
+          } catch {
+            own = false
+          }
+          return own
+            ? { checkout: head }
+            : { missing: `${checkoutPath} is no checkout of its own: Git answers for ${toplevel}` }
+        }
         let announced: string | undefined
         // THE WAIT IS BOUNDED NOW (@cto 2026-09-11, on @i/10-yrd/24515). Before
         // the relaunch exit was repaired this loop never ran in production; it
@@ -5039,7 +5067,13 @@ export async function coreQueueCommand(
           const source = readRelaunchSource()
           const projectedRoot = relaunchSource === undefined ? superproject : source.resolved
           let sourceError = relaunchSource === undefined ? undefined : source.error
-          const readings: { path: string; projected?: string; checkout?: string; checkoutPath: string }[] = []
+          const readings: {
+            path: string
+            projected?: string
+            checkout?: string
+            missing?: string
+            checkoutPath: string
+          }[] = []
           if (projectedRoot !== undefined && sourceError === undefined) {
             try {
               for (const component of awaited) {
@@ -5059,14 +5093,11 @@ export async function coreQueueCommand(
                   "HEAD",
                   component.path,
                 )
-                const checkout = (
-                  await gitIn(checkoutPath, undefined, selection, { env: options.env })([
-                    "rev-parse",
-                    "--verify",
-                    "HEAD^{commit}",
-                  ])
-                ).trim()
-                readings.push({ path: component.path, projected, checkout, checkoutPath })
+                const checkout = await readCheckoutHead(checkoutPath)
+                // An undeclared source is the mutable checkout, whose paths are always materialized: unreadable
+                // there is the error it always was.
+                if (checkout.missing !== undefined && relaunchSource === undefined) throw new Error(checkout.missing)
+                readings.push({ path: component.path, projected, checkoutPath, ...checkout })
               }
             } catch (error) {
               if (relaunchSource === undefined) throw error
@@ -5075,7 +5106,7 @@ export async function coreQueueCommand(
           }
           const readingOf = (
             path: string,
-          ): { projected?: string; checkout?: string; checkoutPath: string } | undefined =>
+          ): { projected?: string; checkout?: string; missing?: string; checkoutPath: string } | undefined =>
             readings.find((reading) => reading.path === path)
           // EVEN ONE PATH NOT YET THERE HOLDS THE WAIT. The projected source and
           // the physical checkout must carry the target pin for EVERY moved path
@@ -5104,16 +5135,59 @@ export async function coreQueueCommand(
                 `${component.path} at ${reading?.checkoutPath ?? join(superproject, component.path)}: ` +
                 `loaded ${component.sha.slice(0, 12)}, target ${targetPin(component.path).slice(0, 12)}, ` +
                 `source gitlink ${reading?.projected?.slice(0, 12) ?? "absent"}, ` +
-                `checkout ${reading?.checkout?.slice(0, 12) ?? "unreadable"}`
+                (reading?.missing === undefined
+                  ? `checkout ${reading?.checkout?.slice(0, 12) ?? "unreadable"}`
+                  : `checkout not materialized yet (${reading.missing})`)
               )
             })
             .join("; ")
-          const state = `${detail}:${sourceError}`
+          // hh #27886: a promoted tree whose checkout is not materialized yet holds the wait; the line names each one
+          // and the head it must hold, first, so nobody reads it as the old landing.
+          const unmaterialized = readings
+            .filter((reading) => reading.missing !== undefined)
+            .map((reading) => `${reading.checkoutPath} (head ${reading.projected?.slice(0, 12) ?? "absent"})`)
+          const notYet = unmaterialized.length === 0 ? "" : `not materialized yet: ${unmaterialized.join(", ")}; `
+          const state = `${projectedRoot}:${detail}:${sourceError}`
+          // The facts this check read, written to health on EVERY check (hh #27886): a wait whose text did not change
+          // must still never leave health describing an older check, such as the landing before a promotion.
+          // `believableHealthDocument` preserves `facts` when it turns a stale document unhealthy, so these are what
+          // an overdue answer explains itself with. The legacy single-path keys (waitingForCheckout and friends) name
+          // the HEAD path; `waitingComponents` carries every moved path.
+          const componentFacts = awaited.map((component) => {
+            const reading = readingOf(component.path)
+            return {
+              path: component.path,
+              loaded: component.sha,
+              target: targetPin(component.path),
+              sourceGitlink: reading?.projected ?? "absent",
+              checkout: reading?.checkoutPath ?? join(superproject, component.path),
+              checkoutHead: reading?.checkout ?? "unreadable",
+              ...(reading?.missing === undefined ? {} : { notMaterialized: reading.missing }),
+            }
+          })
+          const primaryReading = readingOf(primaryComponent().path)
+          waitingFacts = {
+            ...relaunchOff(),
+            waitingForCheckout: primaryComponent().path,
+            waitingTarget: targetPin(primaryComponent().path),
+            waitingLocalGitlink: primaryReading?.projected ?? "absent",
+            waitingCheckout: primaryReading?.checkoutPath ?? join(superproject, primaryComponent().path),
+            waitingCheckoutHead: primaryReading?.checkout ?? "unreadable",
+            waitingComponents: componentFacts,
+            ...(unmaterialized.length === 0 ? {} : { waitingNotMaterialized: unmaterialized }),
+            ...(relaunchSource === undefined
+              ? {}
+              : {
+                  waitingSourceDeclared: relaunchSource,
+                  waitingSourceResolved: projectedRoot ?? "unavailable",
+                  ...(sourceError === undefined ? {} : { waitingSourceError: sourceError }),
+                }),
+          }
           if (state !== announced) {
             const waiting =
               relaunchSource === undefined
-                ? `waiting for checkout: ${detail}; no queue round will run until the checkout updater materializes the target`
-                : `waiting for relaunch source ${JSON.stringify(relaunchSource)} (running from ${superproject}, resolved source ${projectedRoot ?? "unavailable"}${sourceError === undefined ? "" : `, read failed: ${sourceError}`}): ${detail}; no queue round will run until the declared source holds the target`
+                ? `waiting for checkout: ${notYet}${detail}; no queue round will run until the checkout updater materializes the target`
+                : `waiting for relaunch source ${JSON.stringify(relaunchSource)} (running from ${superproject}, resolved source ${projectedRoot ?? "unavailable"}${sourceError === undefined ? "" : `, read failed: ${sourceError}`}): ${notYet}${detail}; no queue round will run until the declared source holds the target`
             // WARN, not info: while this is announced the delivery service is
             // doing nothing, and an INFO line is where the last capability that
             // switched itself off hid for a month.
@@ -5123,53 +5197,6 @@ export async function coreQueueCommand(
               projected: readingOf(primaryComponent().path)?.projected,
               target: targetPin(primaryComponent().path),
             })
-            // THE FACT THE OVERDUE PAGE WILL CARRY. `believableHealthDocument`
-            // preserves `facts` when it turns a stale document unhealthy, so
-            // writing this at the start of the wait is what makes the eventual
-            // overdue answer explain itself instead of saying only "overdue".
-            // Held, not just written: the STALL page below re-uses this
-            // observation, refreshed to the latest ANNOUNCED one. Refreshing is
-            // the point rather than a compromise — production proved it on the
-            // first live relaunch (2026-09-11 16:24Z), where the superproject's
-            // recorded gitlink advanced a full second before its working tree,
-            // so the two announcements differ and only the later one describes
-            // the state a reader would find. The overdue answer merges whatever
-            // `facts` it finds, so a stale pair here would explain the wrong
-            // instant.
-            //
-            // The legacy single-path keys (waitingForCheckout and friends) name
-            // the HEAD path; `waitingComponents` carries every moved path, so a
-            // vector wait is readable as a vector without splitting a page.
-            const componentFacts = awaited.map((component) => {
-              const reading = readingOf(component.path)
-              return {
-                path: component.path,
-                loaded: component.sha,
-                target: targetPin(component.path),
-                sourceGitlink: reading?.projected ?? "absent",
-                checkout: reading?.checkoutPath ?? join(superproject, component.path),
-                checkoutHead: reading?.checkout ?? "unreadable",
-              }
-            })
-            const primaryReading = readingOf(primaryComponent().path)
-            waitingFacts = {
-              ...relaunchOff(),
-              waitingForCheckout: primaryComponent().path,
-              waitingTarget: targetPin(primaryComponent().path),
-              waitingLocalGitlink: primaryReading?.projected ?? "absent",
-              waitingCheckout: primaryReading?.checkoutPath ?? join(superproject, primaryComponent().path),
-              waitingCheckoutHead: primaryReading?.checkout ?? "unreadable",
-              waitingComponents: componentFacts,
-              ...(relaunchSource === undefined
-                ? {}
-                : {
-                    waitingSourceDeclared: relaunchSource,
-                    waitingSourceResolved: projectedRoot ?? "unavailable",
-                    ...(sourceError === undefined ? {} : { waitingSourceError: sourceError }),
-                  }),
-            }
-            const alive = roundHealthDocument(SERVICE, lastStop, waitCapMs, new Date(), undefined, undefined, lastStuck)
-            writeHealth({ ...alive, facts: { ...alive.facts, ...waitingFacts } })
             emit(
               io,
               options.json,
@@ -5216,16 +5243,18 @@ export async function coreQueueCommand(
           // waiting and runs no stale round, and when the checkout lands the
           // exit-0 path below relaunches it. habd respawns that directly and
           // never runs the admission probe, so the gate above is never met.
+          // The stall page's cause, as this check reads it (hh #27886: rewritten on every check, so its seconds and
+          // its source are this check's, never the alarm's).
+          const why = (): string =>
+            `waited ${String(Math.round((Date.now() - waitStartedAt) / 1000))}s for the target to land and it has not: ${notYet}${detail}. ` +
+            `This process runs from ${superproject}${relaunchSource === undefined ? "" : ` and the declared source resolves to ${projectedRoot ?? "unavailable"}`}. ` +
+            `${sourceError === undefined ? "" : `Source read failed: ${sourceError}. `}` +
+            `No queue round is running and none will until every moved path holds its target. ` +
+            `The next landing tick carries ${awaited.map((component) => component.path).join(", ")}; landing-batch is only the 30-minute unconditional pass. ` +
+            `Once it does the service relaunches on its own — no restart, and nothing to delete.`
           if (Date.now() >= alarmDueAt) {
-            const primaryReading = readingOf(primaryComponent().path)
-            const why =
-              `waited ${String(Math.round((Date.now() - waitStartedAt) / 1000))}s for the target to land and it has not: ${detail}. ` +
-              `This process runs from ${superproject}${relaunchSource === undefined ? "" : ` and the declared source resolves to ${projectedRoot ?? "unavailable"}`}. ` +
-              `${sourceError === undefined ? "" : `Source read failed: ${sourceError}. `}` +
-              `No queue round is running and none will until every moved path holds its target. ` +
-              `The next landing tick carries ${awaited.map((component) => component.path).join(", ")}; landing-batch is only the 30-minute unconditional pass. ` +
-              `Once it does the service relaunches on its own — no restart, and nothing to delete.`
-            log?.warn?.(why, {
+            const stalled = why()
+            log?.warn?.(stalled, {
               checkout: primaryReading?.checkoutPath,
               gitlink: primaryComponent().path,
               projected: primaryReading?.projected,
@@ -5235,12 +5264,33 @@ export async function coreQueueCommand(
             // alive and still waiting, which is what makes the page a page rather
             // than a tombstone.
             stalls += 1
-            // ITS OWN DOCUMENT, not `roundHealthDocument`'s stuck branch. That
-            // branch's prose is about ROUNDS — read the round's record, the next
-            // round runs in N ms, the loop will run it by itself — and all three
-            // are false while waiting on a checkout. A page whose resolution
-            // lines contradict its own cause is what operators followed on the
-            // evening of 2026-09-11 (@cto).
+            emit(
+              io,
+              options.json,
+              {
+                checkout: primaryReading?.checkout ?? "unreadable",
+                from: gitlink.sha,
+                gitlink: primaryComponent().path,
+                message: stalled,
+                projected: primaryReading?.projected,
+                reason: "relaunch-wait-stalled",
+                to: targetPin(primaryComponent().path),
+              },
+              stalled,
+            )
+            // Re-armed rather than one-shot, so a long stall stays a FRESH
+            // measurement instead of ageing into a generic overdue answer.
+            alarmDueAt = Date.now() + waitCapMs
+          }
+          // Health on EVERY check (hh #27886). Before the first alarm the line is alive and waiting; after it, the
+          // stall page is ITS OWN DOCUMENT, not `roundHealthDocument`'s stuck branch. That branch's prose is about
+          // ROUNDS — read the round's record, the next round runs in N ms, the loop will run it by itself — and all
+          // three are false while waiting on a checkout. A page whose resolution lines contradict its own cause is
+          // what operators followed on the evening of 2026-09-11 (@cto).
+          if (stalls === 0) {
+            const alive = roundHealthDocument(SERVICE, lastStop, waitCapMs, new Date(), undefined, undefined, lastStuck)
+            writeHealth({ ...alive, facts: { ...alive.facts, ...waitingFacts } })
+          } else {
             writeHealth(
               relaunchStalledHealthDocument(
                 SERVICE,
@@ -5249,35 +5299,14 @@ export async function coreQueueCommand(
                   path: primaryComponent().path,
                   sha: targetPin(primaryComponent().path),
                 },
-                why,
-                {
-                  ...waitingFacts,
-                  waitingLocalGitlink: primaryReading?.projected ?? "absent",
-                  waitingCheckoutHead: primaryReading?.checkout ?? "unreadable",
-                },
+                why(),
+                waitingFacts,
                 stalls,
                 waitCapMs,
                 new Date(),
                 lastStop,
               ),
             )
-            emit(
-              io,
-              options.json,
-              {
-                checkout: primaryReading?.checkout ?? "unreadable",
-                from: gitlink.sha,
-                gitlink: primaryComponent().path,
-                message: why,
-                projected: primaryReading?.projected,
-                reason: "relaunch-wait-stalled",
-                to: targetPin(primaryComponent().path),
-              },
-              why,
-            )
-            // Re-armed rather than one-shot, so a long stall stays a FRESH
-            // measurement instead of ageing into a generic overdue answer.
-            alarmDueAt = Date.now() + waitCapMs
           }
           try {
             await delay(1000, undefined, { signal: request.stop })
@@ -5307,6 +5336,18 @@ export async function coreQueueCommand(
         const deliveryOwed = (): boolean =>
           notifyDrainRunning(workdir) &&
           notifiesAwaitingDrain(workdir).some((row) => row.state === "queued" || row.state === "delivering")
+        // hh #27886: the steps between the target landing and the exit run no round and can be long (a post-merge pass
+        // ends first), so health names the step, never the wait that has already ended.
+        const landedAt = new Date().toISOString()
+        const handoff = (step: string): void => {
+          const alive = roundHealthDocument(SERVICE, lastStop, waitCapMs, new Date(), undefined, undefined, lastStuck)
+          writeHealth({ ...alive, facts: { ...alive.facts, relaunchHandoff: { landedAt, step } } })
+        }
+        handoff(
+          deliveryOwed()
+            ? "the target landed; the notify drain delivers first, then post-merge stops, then this process exits for relaunch"
+            : "the target landed; post-merge stops, then this process exits for relaunch",
+        )
         if (deliveryOwed()) {
           const drainCapMs = request.relaunchDrainWaitCapMs ?? RELAUNCH_DRAIN_WAIT_CAP_MS
           const drainWaitStartedAt = Date.now()
@@ -5364,6 +5405,7 @@ export async function coreQueueCommand(
           },
           movedMessage,
         )
+        handoff("stopping post-merge: waits for its running pass to end, then this process exits for relaunch")
         await stopPostMerge()
         await publisher.publish(stoppedRunnerClaim())
         return 0
