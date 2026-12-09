@@ -320,6 +320,7 @@ export {
   readQueueIntent,
   settleQueueIntent,
   settledQueueIntentFile,
+  submitIntentById,
   stageQueueIntent,
   unstageQueueIntent,
   writeQueueIntent,

@@ -88,6 +88,7 @@ import {
   listStagedQueueIntents,
   queueIntentFile,
   readQueueIntent,
+  submitIntentById,
   settleQueueIntent,
   stageQueueIntent,
   unstageQueueIntent,
@@ -4197,17 +4198,25 @@ export async function coreQueueCommand(
       // verdict. A merged change is an answer: exit 0, nothing written and no
       // round run. A local draft must enter through the local submit request;
       // merge never publishes from the author's checkout.
-      const { branch } = request
-      const author =
-        request.author === undefined
-          ? undefined
-          : gitIn(request.author.repo, undefined, request.author.selection, { env: options.env })
-      const local = author === undefined ? undefined : await refAt(author, `refs/heads/${branch}`)
+      let { branch } = request
       let standing: { change: Change; reading: { state: Row["state"] }; landing?: string } | undefined
       const reading = await readEventListing(git, config, repo, workdir, captured.oid, eventStore, {
         all: true,
         onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
       })
+      // `yrd submit` answers "request <id>"; handed that id, merge reads the branch the request names (hh 43062).
+      if (!reading.changes.has(branch) && !reading.all.some((candidate) => candidate.branch === branch)) {
+        const named = submitIntentById(workdir, branch)?.branch
+        if (named !== undefined) {
+          io.stderr(`yrd: request ${branch} names ${named}; merging ${named}\n`)
+          branch = named
+        }
+      }
+      const author =
+        request.author === undefined
+          ? undefined
+          : gitIn(request.author.repo, undefined, request.author.selection, { env: options.env })
+      const local = author === undefined ? undefined : await refAt(author, `refs/heads/${branch}`)
       const selected = reading.changes.get(branch)
       const row = reading.all.find((candidate) => candidate.branch === branch)
       const head = selected?.commit ?? row?.head
