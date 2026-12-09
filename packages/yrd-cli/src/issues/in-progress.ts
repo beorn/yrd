@@ -212,67 +212,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Read an `activity` answer: one journal record per line (`km tail --json`), each naming who wrote to which issue
- * and when. A line that is not JSON is the provider breaking its contract, never something to skip.
- */
-export function readActivity(stdout: string): readonly IssuesActivityEvent[] {
-  const events: IssuesActivityEvent[] = []
-  for (const [index, line] of stdout.split("\n").entries()) {
-    if (line.trim() === "") continue
-    let record: unknown
-    try {
-      record = JSON.parse(line)
-    } catch (error) {
-      // Thread the parser's own message: the line number says WHICH record broke, and the cause says what the bytes
-      // really were. A thrown Error with neither is the class the catch-cause guard counts.
-      throw new Error(
-        `activity line ${String(index + 1)} is not JSON: ${error instanceof Error ? error.message : String(error)}`,
-        { cause: error },
-      )
-    }
-    const event = activityEventOf(record, `activity line ${String(index + 1)}`)
-    if (event !== undefined) events.push(event)
-  }
-  return events
-}
-
-/**
- * One journal record as the activity leg reads it: the issue it names, the actor and when. A record that is not a
- * journal record at all, or one that names an issue with no numeric time, is the provider breaking its contract and
- * throws; a record that names no issue (a vault-level write) is simply not this leg's. `where` names the record's
- * position, so the message says which one broke. The resident reader (#38182 row 1) answers the same records in a
- * `journal` frame, so both paths read them through here.
+ * One activity journal line as both routes read it: `km bd page-serve` answers a journal frame asked with
+ * `fields: "activity"` as {seq, ts, actor, path}, `path` placed by km's own journal path rule (#42764, @cto
+ * 0db231ee), so Yrd keeps no copy of that rule. A line with a null path names no issue and is not this leg's. A line
+ * that is not one, or that still carries the event body (a provider that predates the projection answered full
+ * records), is the provider breaking its contract and throws: reading a body without the path rule would drop most
+ * writes silently. `where` names the line's position, so the message says which one broke.
  */
 export function activityEventOf(record: unknown, where: string): IssuesActivityEvent | undefined {
-  if (!isRecord(record)) throw new Error(`${where} is not a journal record`)
-  const path = recordPath(record)
+  if (!isRecord(record)) throw new Error(`${where} is not a journal line`)
+  if ("data" in record) {
+    throw new Error(
+      `${where} carries the event body: the provider answered full journal records to an activity request, so it predates fields:"activity" (km #42764); update the provider`,
+    )
+  }
+  const path = record.path
   const actor = record.actor
   const ts = record.ts
-  if (path === undefined || typeof actor !== "string" || actor === "") return undefined
+  if (path === null) return undefined
+  if (typeof path !== "string" || path === "") throw new Error(`${where} names no path and no null: ${JSON.stringify(path)}`)
+  if (typeof actor !== "string" || actor === "") return undefined
   if (typeof ts !== "number" || !Number.isFinite(ts)) {
     throw new Error(`${where} names ${path} with no numeric ts`)
   }
   return { path, actor, ts }
-}
-
-/**
- * The issue path a journal record names. km keeps it on the record's payload: a bare `path` for an item-history
- * record, `set.fs_path` for an update and `subtree[0].fs_path` for a delete — the same three spots km's own
- * changed-since reader looks in (#37793). The payload is nested inside `data.data` on the journal.
- */
-function recordPath(record: Record<string, unknown>): string | undefined {
-  if (typeof record.path === "string" && record.path !== "") return record.path
-  const data = record.data
-  if (!isRecord(data)) return undefined
-  const payload = isRecord(data.data) ? data.data : data
-  if (typeof payload.path === "string" && payload.path !== "") return payload.path
-  const set = isRecord(payload.set) ? payload.set : undefined
-  if (set !== undefined && typeof set.fs_path === "string" && set.fs_path !== "") return set.fs_path
-  const subtree = payload.subtree
-  if (Array.isArray(subtree) && isRecord(subtree[0]) && typeof subtree[0].fs_path === "string") {
-    return subtree[0].fs_path === "" ? undefined : subtree[0].fs_path
-  }
-  return undefined
 }
 
 function issueId(row: Record<string, unknown>): string | undefined {

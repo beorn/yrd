@@ -37,12 +37,11 @@ import {
   OWNER_ACTIVITY_WINDOW_MS,
   annotateInProgress,
   progressOf,
-  readActivity,
   type IssuesActivityEvent,
   type IssuesEnvironmentHold,
   type IssuesProgress,
 } from "./in-progress.ts"
-import { ProgressServeProviderMissing, ProgressServeRefusal, serveProgressReader } from "./progress-serve.ts"
+import { ProgressServeProviderMissing, ProgressServeRefusal, readServedActivity, serveProgressReader } from "./progress-serve.ts"
 import { SCP_LIKE } from "../address.ts"
 
 export type { IssuesActivityEvent, IssuesEnvironmentHold } from "./in-progress.ts"
@@ -571,7 +570,7 @@ const LIST_PAGE_TRAVERSE_BOUND = 256
 
 type Settled<T> = Readonly<{ ok: true; value: T }> | Readonly<{ ok: false; error: unknown }>
 
-/** The in-progress inputs of one read: the environment holds, and the owner-activity journal when one is declared. */
+/** The in-progress inputs of one read: the environment holds, and the owner-activity journal when the vault serves one. */
 type InProgressRead = Readonly<{
   now: number
   holds: Settled<readonly IssuesEnvironmentHold[]>
@@ -583,12 +582,18 @@ type InProgressRead = Readonly<{
  * a caller that returns early on a failed native read leaves no unhandled rejection behind, and the caller decides
  * what a failed leg means exactly where it did when the legs ran one after the other. `now` is taken at the start,
  * so the activity window and the annotation read the same instant.
+ *
+ * #42764 (@cto 71274005): the activity leg reads the declared `list-page-serve` provider's journal frames, the one
+ * input the resident reader folds too, so a frame from either route over the same vault at the same instant is equal.
+ * The separate `activity:` command is gone: every real declaration also declares `list-page-serve` (counted
+ * 2026-12-09: /hh/dev/issues.yml is the only one). A vault that declares no serve provider has no activity leg, and
+ * its frame says `source: undeclared`.
  */
 function startInProgressRead(
   readEnvironments: NonNullable<RunIssuesVerbOptions["environments"]>,
-  activityArgv: readonly string[] | undefined,
+  serveArgv: readonly string[] | undefined,
   where: Readonly<{ root: string; cwd: string }>,
-  runDeclared: ListPageRead["runDeclared"],
+  env: NodeJS.ProcessEnv,
 ): Promise<InProgressRead> {
   const now = Date.now()
   const settle = <T>(work: () => Promise<T>): Promise<Settled<T>> =>
@@ -598,16 +603,9 @@ function startInProgressRead(
     )
   const holds = settle(() => readEnvironments(where))
   const activity =
-    activityArgv === undefined
+    serveArgv === undefined
       ? undefined
-      : settle(async () => {
-          const answered = await runDeclared(
-            substituteArgv(activityArgv, { cutoff: String(now - OWNER_ACTIVITY_WINDOW_MS) }),
-            commandText(activityArgv),
-          )
-          if (!answered.ok) throw new Error(answered.message)
-          return readActivity(answered.stdout)
-        })
+      : settle(() => readServedActivity({ argv: serveArgv, cwd: where.cwd, env, now, windowMs: OWNER_ACTIVITY_WINDOW_MS }))
   return Promise.all([holds, activity]).then(([h, a]) => ({
     now,
     holds: h,
@@ -1145,7 +1143,7 @@ export async function runIssuesVerb(
   // every answer. Each leg settles into a value or its error; the block below reports both exactly as before.
   const inProgressRead =
     IN_PROGRESS_VERBS.has(verb) && options.environments !== undefined
-      ? startInProgressRead(options.environments, declaration.activity, { root, cwd: options.cwd }, runDeclared)
+      ? startInProgressRead(options.environments, declaration["list-page-serve"], { root, cwd: options.cwd }, env)
       : undefined
   let parsed: unknown
   let streamedPages: Record<string, unknown>[] | undefined
@@ -1264,7 +1262,7 @@ export async function runIssuesVerb(
     }
     // Started before the native read (see `inProgressRead`); `readEnvironments` is defined here, so it is too.
     const read = await (inProgressRead ??
-      startInProgressRead(readEnvironments, declaration.activity, { root, cwd: options.cwd }, runDeclared))
+      startInProgressRead(readEnvironments, declaration["list-page-serve"], { root, cwd: options.cwd }, env))
     let holds: readonly IssuesEnvironmentHold[] | undefined
     if (read.holds.ok) holds = read.holds.value
     else {
@@ -1286,7 +1284,7 @@ export async function runIssuesVerb(
     if (holds !== undefined) {
       const now = read.now
       let activity: readonly IssuesActivityEvent[] | undefined
-      const activityArgv = declaration.activity
+      const activityArgv = declaration["list-page-serve"]
       if (read.activity !== undefined) {
         if (read.activity.ok) activity = read.activity.value
         else {

@@ -42,9 +42,6 @@ export const ISSUES_VERBS = {
   // 38182 (@cto 17:49Z): the long-lived form of `list-page`. It takes no operand — the frames carry their own
   // page requests — and a project opts in by declaring its argv. Yrd runs it once and hands its stdio unchanged.
   "list-page-serve": [],
-  // #37838 slice 2: the journal a row's owner was last seen writing, from a cutoff in epoch milliseconds. It is a
-  // declared argv beside the reads (@cto 0a53b47f), so the provider stays the only thing that knows the store.
-  activity: ["cutoff"],
   // #37445 (@cto 37a8972c): move one issue between the board's states. A WRITE, so it carries <id> and a replay is a
   // no-op at the provider; the provider refuses, by name, a state its tracker does not declare and an unknown key.
   state: ["key", "state"],
