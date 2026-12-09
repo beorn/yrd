@@ -97,6 +97,9 @@ import {
   retireIntentFile,
   retireRequestFor,
   retireRequestLine,
+  standingSubmitRequests,
+  submitRequestFor,
+  submitRequestLine,
   withdrawRequestLine,
   checksOf,
   claimWorktrees,
@@ -6809,10 +6812,26 @@ export async function coreQueueCommand(
         ...(reading.journals.unread === undefined ? {} : { unreadRounds: reading.journals.unread }),
       })
 
+      // hh 42589 (@chief 5b8feaf4): a local submit request is the only record until a round imports it, so ls names
+      // it in its own section instead of leaving the branch in none (it read as a silent drop for 4m45s).
+      const terms = request.terms ?? []
+      const requested = standingSubmitRequests(workdir, config.target.branch).filter(
+        (row) => terms.length === 0 || terms.some((term) => row.branch.includes(term)),
+      )
       if (options.json === true) {
-        emit(io, true, lsResult, "")
+        emit(io, true, { ...lsResult, requested: requested.map((row) => localValue(row)) }, "")
       } else {
         io.stdout(`${formatQueueLs(lsResult)}\n`)
+        if (requested.length > 0) {
+          const lines = requested.map(
+            (row) =>
+              `  ${row.branch}  ${row.head.slice(0, 12)}  ${row.submitter}  filed ${row.requestedAt} (request ${row.id})`,
+          )
+          io.stdout(
+            `requested: ${String(requested.length)} local submit request(s) no round has imported yet (this host's ` +
+              `intake, not the published queue)\n${lines.join("\n")}\n`,
+          )
+        }
       }
 
       if (request.requireMatch === true && selectedNothing(request.terms, filtered)) return 1
@@ -6981,7 +7000,11 @@ export async function coreQueueCommand(
           request.branch === undefined ? undefined : withdrawRequestFor(workdir, config.target.branch, request.branch)
         const retireRequest =
           request.branch === undefined ? undefined : retireRequestFor(workdir, config.target.branch, request.branch)
+        // hh 42589 (@chief 5b8feaf4): a submit request that no round has imported yet is the only record of it.
+        const submitRequest =
+          request.branch === undefined ? undefined : submitRequestFor(workdir, config.target.branch, request.branch)
         const requestLines = [
+          ...(submitRequest === undefined ? [] : [`${request.branch}: ${submitRequestLine(submitRequest)}`]),
           ...(withdrawRequest === undefined ? [] : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
           ...(retireRequest === undefined ? [] : [`${request.branch}: ${retireRequestLine(retireRequest)}`]),
         ]
@@ -7013,6 +7036,7 @@ export async function coreQueueCommand(
             },
             execution,
             localRunner: localValue(await readRunnerFacts(workdir)),
+            ...(submitRequest === undefined ? {} : { submitRequest: localValue(submitRequest) }),
             ...(withdrawRequest === undefined ? {} : { withdrawRequest: localValue(withdrawRequest) }),
             ...(retireRequest === undefined ? {} : { retireRequest: localValue(retireRequest) }),
             observation: reading.observation,
