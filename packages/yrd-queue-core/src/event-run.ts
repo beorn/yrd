@@ -2154,6 +2154,10 @@ async function eventQueueRound(
       lastJudgedMs = Math.max(lastJudgedMs ?? 0, change.endedAt.getTime())
     }
   }
+  // #42940: a merged notice is queued on the local journal and receipted later by the drain, so until then the chain
+  // still owes it. tellNow would read the chain (noticeStatus), find every owed key queued, and write nothing; the
+  // status re-read after it (observedStatus) then cost 6-15 s per change, all before the pick. Read the journal once.
+  const queuedNotices = pendingStates(options.workdir)
   for (const [branch, change] of changes) {
     const latest = change.lastNotifiable
     if (latest !== undefined && (latest.kind !== "cancelled" || change.reason === "deleted")) {
@@ -2162,12 +2166,13 @@ async function eventQueueRound(
       if (ending === undefined) {
         throw new Error(`event queue ${url}#${queue}: ${branch} has no event ${latest.id} for its latest notice`)
       }
-      if (
-        (options.notify ?? []).some(
-          (entry) =>
-            entry.on.includes(latest.kind) && eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name)),
-        )
-      ) {
+      const owedEntries = (options.notify ?? []).filter(
+        (entry) =>
+          entry.on.includes(latest.kind) && eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name)),
+      )
+      const allQueued =
+        latest.kind === "merged" && owedEntries.every((entry) => queuedNotices.has(`${latest.id}:${entry.name}`))
+      if (owedEntries.length > 0 && !allQueued) {
         await tell(branch, latest.kind, latest.id, ending)
         changes.set(branch, await readChange(branch, "observedStatus"))
       }

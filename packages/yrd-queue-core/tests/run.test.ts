@@ -3137,6 +3137,33 @@ it("a change chain moved any other way during the notice still stops the run wit
   await expect(draining).rejects.toThrow(/moved while the merged notice receipt .* was being recorded/u)
 })
 
+/** @failure #42940: every round re-told each merged change whose queued notice the drain had not yet receipted, one
+ * chain listing (noticeStatus, ~2 s) and one full status read (observedStatus, 6-15 s) per change, all before the pick:
+ * hightea round q-20261209T143040432Z-321ed730 spent 2 min 13 s on 11 of them while a stop-line fix waited.
+ * @level l3 @consumer queue operator waiting on intake; the notify drain that receipts the queued row
+ */
+it("a later round does not re-tell a merged change whose notice is already queued (#42940)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/queued-notice", "one.txt")
+  const first = await queueRun(await w.options({ exit: 0 }))
+  expect(first).toMatchObject({ exitCode: 0, merged: ["task/queued-notice"] })
+  expect(readPendingNotifies(w.workdir)).toMatchObject([{ branch: "task/queued-notice", state: "queued" }])
+
+  // The drain has not run, so the chain still owes its notice; the next round must not pay remote reads for it.
+  const second = await queueRun(await w.options({ exit: 0 }))
+  const rows = logRecords(second)
+  const statusSites = rows.filter(
+    (row) => row.kind === "remote" && (row.site === "noticeStatus" || row.site === "observedStatus"),
+  )
+  expect(statusSites).toEqual([])
+  const calls = rows.find((row) => row.kind === "remote-calls") ?? {}
+  expect(Object.keys(calls).filter((key) => /^seam\.(noticeStatus|observedStatus)\./u.test(key))).toEqual([])
+  // Nothing was queued twice, and the queued row still waits for the drain.
+  expect(rows.filter((row) => row.kind === "notice-queued")).toEqual([])
+  expect(readPendingNotifies(w.workdir)).toHaveLength(1)
+})
+
 /** @failure #41244: the merge step waited for every notify entry (~50 s of a ~57 s merge), and an ending whose
  * delivery left the round came back with no message or repeatable receipt.
  * @level l3 @consumer queue operator and notified recipient
