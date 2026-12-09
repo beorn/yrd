@@ -167,6 +167,7 @@ export {
   createLegacyBackend,
   openReader,
   executableFor,
+  runnerFor,
   selectionFor,
   gitIn,
   listRefs,

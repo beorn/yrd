@@ -124,6 +124,7 @@ import {
   type ChangeStatus,
   createEventStore,
   createLocalEventStore,
+  runnerFor,
   selectionFor,
   listRefs,
   queueFormat,
@@ -431,7 +432,7 @@ async function launchSubmitEvent(input: {
   try {
     url = await remoteUrl(input.git, input.targetRemote)
     if (submitted.retry) {
-      const store = createEventStore(input.repo, input.targetRemote, input.git.selection)
+      const store = createEventStore(input.repo, input.targetRemote, input.git.selection, input.git.backend)
       const retained = await readBranchHistory(store, input.targetBranch, submitted.branch)
       const opening = retained.history?.events.find((event) => event.id === submitted.opened && event.type === "opened")
       const base = opening === undefined ? undefined : trailer(opening, "Base")
@@ -1055,7 +1056,7 @@ export async function coreQueueCommand(
   // drafts, issue display or the whole-queue listing. Only Markdown reaches stdout.
   if (request.command === "show" && request.markdown === true && request.branch !== undefined) {
     const branch = request.branch
-    const store = createEventStore(repo, remote, selection)
+    const store = createEventStore(repo, remote, selection, git.backend)
     const selected = await readBranchHistory(store, queue, branch, { maxEvents: 50 })
     const history = selected.history
     if (history === undefined) throw new Error(`${selected.ref} in ${repo}: no event history for ${branch}`)
@@ -1100,7 +1101,7 @@ export async function coreQueueCommand(
     // and never a fetch a read is not allowed to make (@cto b9269c70). Any ref under the queue's own prefix is a
     // record — the event marker, a change chain, or a legacy per-change ref the refusal below still names — so a
     // store this machine HAS read is never called cold.
-    const knownRefs = await listRefs(`${queueRefPrefix(queue)}/`, createLocalEventStore(repo, selection))
+    const knownRefs = await listRefs(`${queueRefPrefix(queue)}/`, createLocalEventStore(repo, selection, git.backend))
     if (knownRefs.size === 0) {
       throw new Error(
         `this machine has never read ${remote}#${queue}: ${repo} holds no ${queueRef(queue)} and no change refs, ` +
@@ -1126,7 +1127,7 @@ export async function coreQueueCommand(
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
-    localStatus === undefined ? createEventStore(repo, eventRemote, selection) : createLocalEventStore(repo, selection)
+    localStatus === undefined ? createEventStore(repo, eventRemote, selection, git.backend) : createLocalEventStore(repo, selection, git.backend)
   const refuseMissingEventMarker = async (eventRemote: string, name: string): Promise<never> => {
     const prefix = queueRefPrefix(name)
     const refs = await listRefs(`${prefix}/`, statusEventStore(eventRemote))
@@ -2808,7 +2809,7 @@ export async function coreQueueCommand(
       if (request.command === "unignore" && "reason" in request) {
         throw new TypeError(`yrd-ignore-reason-conflict: ${request.branch}: unignore does not accept --reason`)
       }
-      const eventStore = createEventStore(repo, config.target.remote, selection)
+      const eventStore = createEventStore(repo, config.target.remote, selection, git.backend)
       if ((await queueFormat(eventStore, config.target.branch)) !== "event") {
         io.stderr(`yrd: ${request.command} needs an event queue at ${config.target.remote}#${config.target.branch}\n`)
         return 1
@@ -2990,7 +2991,7 @@ export async function coreQueueCommand(
       if (request.branch === config.target.branch || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.tip)) {
         throw new Error("drop --local requires a non-target branch and a full expected commit oid")
       }
-      const eventStore = createEventStore(authorRepo, await remoteUrl(git, config.target.remote), selection)
+      const eventStore = createEventStore(authorRepo, await remoteUrl(git, config.target.remote), selection, git.backend)
       const reading = await Promise.all([
         readEventQueue(eventStore, config.target.branch),
         readBranchHistory(eventStore, config.target.branch, request.branch, { invalid: "return" }),
@@ -2999,7 +3000,7 @@ export async function coreQueueCommand(
         histories: new Map(selected.history === undefined ? [] : [[request.branch, selected.history]]),
         invalid: new Map(selected.invalid === undefined ? [] : [[request.branch, selected.invalid]]),
       }))
-      const heads = await listRefs("refs/heads/", createLocalEventStore(authorRepo, selection))
+      const heads = await listRefs("refs/heads/", createLocalEventStore(authorRepo, selection, git.backend))
       if (!heads.has(`refs/heads/${request.branch}`)) {
         // 30277 (@cto 594bb887): absent here but live in a component is a drop aimed at the wrong repository, not
         // a no-op, so it names every component holding the branch and fails.
@@ -3318,7 +3319,7 @@ export async function coreQueueCommand(
       return failed.length === 0 && (kept.length === 0 || deleted) ? 0 : 1
     }
     case "drop": {
-      const eventStore = createEventStore(repo, config.target.remote, selection)
+      const eventStore = createEventStore(repo, config.target.remote, selection, git.backend)
       const countTarget = await readRemoteCommit(git, eventStore.remote, `refs/heads/${config.target.branch}`)
       if (countTarget === undefined) {
         throw new Error(`drop: target ${eventStore.remote}#${config.target.branch} is absent`)
@@ -3512,7 +3513,7 @@ export async function coreQueueCommand(
         emit(io, options.json, { ...pause, service }, `${pauseLine(pause)}; ${line}`)
       }
       try {
-        const eventStore = createEventStore(repo, config.target.remote, selection)
+        const eventStore = createEventStore(repo, config.target.remote, selection, git.backend)
         const current = await readEventOps(eventStore, git, config.target.branch, captured.oid)
         const standing = current.stop
         if (request.command === "pause" && standing !== undefined) {
@@ -3767,7 +3768,7 @@ export async function coreQueueCommand(
       }
     }
     case "archive": {
-      const result = await archiveQueue(createEventStore(repo, config.target.remote, selection), config.target.branch, {
+      const result = await archiveQueue(createEventStore(repo, config.target.remote, selection, git.backend), config.target.branch, {
         dryRun: request.dryRun,
         by: request.by,
         at: new Date(),
@@ -3792,7 +3793,7 @@ export async function coreQueueCommand(
       let activeShas: Set<string>
       try {
         activeShas = new Set<string>()
-        const events = await readEventQueueWithChanges(createEventStore(repo, remote, selection), config.target.branch)
+        const events = await readEventQueueWithChanges(createEventStore(repo, remote, selection, git.backend), config.target.branch)
         for (const [_, history] of events.histories) {
           if (
             history.state.status !== "merged" &&
@@ -6342,7 +6343,7 @@ export async function coreQueueCommand(
               throw new Error(`${address.canonical}: selected queue is ${formatQueueAddress(selected)}`)
             }
             const lookup = await lookupRunIndex(
-              createEventStore(repo, config.target.remote, selectionFor(git)),
+              createEventStore(repo, config.target.remote, selectionFor(git), runnerFor(git).backend),
               address.queue.queue,
               address.number,
             )

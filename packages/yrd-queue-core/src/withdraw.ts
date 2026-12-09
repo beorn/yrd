@@ -3,7 +3,7 @@ import { shellQuote } from "git-super/shell-command"
 import { deleteCandidateRefsForShas } from "./candidate-refs.ts"
 import { changeInput, changesRef, decide, isOpen, project, queueFormat, queueRef, readEventQueue } from "./events.ts"
 import { readEventChain } from "./event-read.ts"
-import { createEventStore, gitIn, isAncestor, openEvents, readRemoteCommit, selectionFor, type Git } from "./git.ts"
+import { createEventStore, gitIn, isAncestor, openEvents, readRemoteCommit, runnerFor, selectionFor, type Git } from "./git.ts"
 import { retireOriginBranch } from "./origin-branch-retirement.ts"
 
 export type WithdrawRequest = Readonly<{
@@ -38,7 +38,8 @@ export class NothingToWithdraw extends Error {
 export async function withdraw(git: Git, remote: string, request: WithdrawRequest): Promise<Withdrawn> {
   const root = (await git(["rev-parse", "--show-toplevel"])).trim()
   const queue = request.target.branch
-  const store = createEventStore(root, remote, selectionFor(git))
+  // #40878 B3: the runner's backend, so the withdraw's event writes use the runner's env, never process.env.
+  const store = createEventStore(root, remote, selectionFor(git), runnerFor(git).backend)
   if ((await queueFormat(store, queue)) !== "event") {
     throw new Error(`${remote}#${queue} uses a legacy Record ref; expected ${queueRef(queue)}`)
   }

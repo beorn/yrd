@@ -4689,6 +4689,28 @@ it("does not land any batch member when a submitter withdraws another member bef
   expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
 }, 60_000)
 
+// #40878 B3 (@cto 5c2f8c30): the queue hands its runner an env the process does not have (its credential policy), so
+// an event store must use the runner's backend. A store built with the process-env default reached the remote as the
+// process, outside that policy.
+it("a withdraw's event store reaches the remote through its runner's env, never the process env", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branch = "task/b3-withdraw"
+  await submitCommit(w, branch, "b3.txt")
+  // This remote's URL resolves only through a rewrite that exists in the runner's env, not in the process env.
+  await w.git(["remote", "add", "elsewhere", "yrd-b3-only-in-runner-env:queue"])
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${w.remote}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "yrd-b3-only-in-runner-env:queue",
+  }
+  const runner = gitIn(w.work, undefined, gitIn(w.work).selection, { env })
+  await withdraw(runner, "elsewhere", { branch, by: "@dev/21", target: { branch: "main", remote: "elsewhere" } })
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  expect((await readStatus(store, "main", branch)).status).toBe("cancelled")
+}, 60_000)
+
 it("recovers every batch receipt when the atomic push loses its acknowledgement", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
