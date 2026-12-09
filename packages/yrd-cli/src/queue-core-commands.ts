@@ -2132,14 +2132,18 @@ export async function coreQueueCommand(
         return { kind: "legacy-override-present", error }
       }
       if (error instanceof QueueRunEventRetryExhausted && request.command === "up") {
-        io.stderr(`yrd: ${error.message}; the service retries at its next interval\n`)
+        io.stderr(
+          `yrd: ${error.message}; the service retries within ${String(RACE_RETRY_MS / 1000)} s, a race and not an idle line (hh #42951)\n`,
+        )
         return { kind: "retry-exhausted", error }
       }
       // A refused inventory has blamed no change (29381, ADR-0015). Reuse
       // the service's read-failure lifecycle; a stable queue key counts races
       // even when a different subset of change refs moves on the next attempt.
       if (error instanceof EventRefsAcquireExhausted && request.command === "up") {
-        io.stderr(`yrd: ${error.message}; the service retries at its next interval\n`)
+        io.stderr(
+          `yrd: ${error.message}; the service retries within ${String(RACE_RETRY_MS / 1000)} s, a race and not an idle line (hh #42951)\n`,
+        )
         return { kind: "read-failed", ref: queueRef(config.target.branch), error }
       }
       if (error instanceof QueueAuthorityUnreadable && error.publicationError !== undefined) {
@@ -5860,10 +5864,10 @@ export async function coreQueueCommand(
               setRunnerState("idle")
               openedAt = undefined
               flow = flowAfterRetryExhaustion(flow, ran.error, new Date())
-              const document = writeHealth(lineDocument(lastStop, interval))
+              const document = writeHealth(lineDocument(lastStop, sleepAfterRace(interval)))
               await request.afterHealth?.(document)
               if (stopped()) return 0
-              await delay(interval, undefined, { signal: request.stop }).catch((error) => {
+              await delay(sleepAfterRace(interval), undefined, { signal: request.stop }).catch((error) => {
                 if (!stopped()) throw error
               })
               if (stopped()) return 0
@@ -5882,10 +5886,12 @@ export async function coreQueueCommand(
             }
             setRunnerState("idle")
             openedAt = undefined
-            const document = writeHealth(lineDocument(lastStop, interval))
+            // hh #42951: a refused inventory is a lost ref race, retried soon; an unreadable authority waits the interval.
+            const readWait = ran.error instanceof EventRefsAcquireExhausted ? sleepAfterRace(interval) : interval
+            const document = writeHealth(lineDocument(lastStop, readWait))
             await request.afterHealth?.(document)
             if (stopped()) return 0
-            await delay(interval, undefined, { signal: request.stop }).catch((error) => {
+            await delay(readWait, undefined, { signal: request.stop }).catch((error) => {
               if (!stopped()) throw error
             })
             if (stopped()) return 0
@@ -8512,9 +8518,25 @@ export async function sleepUntilWoken(
   }
 }
 
-export function sleepAfter(outcome: QueueRunOutcome, intervalMs: number): number {
-  const ready = outcome.merged.length > 0
+export function sleepAfter(
+  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting">,
+  intervalMs: number,
+): number {
+  // hh #42951: a round that only failed changes moved the line too; with changes still waiting it goes again at once.
+  const moved = outcome.failed.length > 0 && (outcome.waiting?.length ?? 0) > 0
+  const ready = outcome.merged.length > 0 || moved
   return ready ? Math.min(intervalMs, READY_SLEEP_MS) : intervalMs
+}
+
+/** hh #42951: the wait after a read that lost a ref race (retry-exhausted, refused inventory). */
+export const RACE_RETRY_MS = 15_000
+
+/**
+ * A lost ref race is contention, not an idle line: other writers moved the queue while this round read it, which is
+ * likeliest exactly when the line is busy. It retries within {@link RACE_RETRY_MS}, never longer than the interval.
+ */
+export function sleepAfterRace(intervalMs: number): number {
+  return Math.min(intervalMs, RACE_RETRY_MS)
 }
 
 /** One printed round of the text watch, with `updated HH:MM:SS` under the queue's name (item 30). */

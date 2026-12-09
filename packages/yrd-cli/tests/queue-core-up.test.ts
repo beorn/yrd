@@ -1521,7 +1521,10 @@ describe("yrd queue up, the service", () => {
     expect(handedAfterMs, "the sleeping service hands the outbox over before the 30 s give-up").toBeDefined()
     expect(handedAfterMs ?? Number.POSITIVE_INFINITY).toBeLessThan(10_000)
     expect(rounds, "handed over from the sleep, not by a second round").toBe(1)
-    expect(JSON.parse(readFileSync(told, "utf8").trim().split("\n")[0] ?? "")).toMatchObject({ record: "outbox", outbox })
+    expect(JSON.parse(readFileSync(told, "utf8").trim().split("\n")[0] ?? "")).toMatchObject({
+      record: "outbox",
+      outbox,
+    })
   }, 60_000)
 
   /**
@@ -5383,10 +5386,15 @@ describe("yrd queue up, the service", () => {
         targetSha: "d".repeat(40),
         eventId: "e".repeat(40),
         entry: "recorder",
-        notice: { record: "merged" },
+        notice: {
+          record: "merged",
+          change: "task/owed@" + "d".repeat(40),
+          endingId: "e".repeat(40),
+          endedAt: new Date().toISOString(),
+        },
         queuedAt: new Date().toISOString(),
         ...(state === "delivered" ? { result: "delivered", receipt: "pending" } : {}),
-      }) as unknown as Parameters<typeof queueCore.appendPendingNotify>[1]
+      }) satisfies Parameters<typeof queueCore.appendPendingNotify>[1]
     const relaunchUnder = async (owed: boolean, deliverAfterMs: number | undefined, capMs: number) => {
       const w = await gitlinkWorld()
       await submitGitlink(w, "task/gitlink", w.b)
@@ -8869,7 +8877,7 @@ esac
     expect((seen[2]?.facts?.flow as { casRefused?: object } | undefined)?.casRefused).not.toHaveProperty("branch")
     expect(seen[3]?.facts?.flow).toHaveProperty("waiting")
     expect(seen[3]?.facts?.flow).not.toHaveProperty("casRefused")
-    expect(run.stderr()).toContain("the service retries at its next interval")
+    expect(run.stderr()).toContain("the service retries within 15 s")
   }, 60_000)
 
   /** @failure 25708: the read-failed retry must not turn unrelated runner faults into an endless healthy loop.

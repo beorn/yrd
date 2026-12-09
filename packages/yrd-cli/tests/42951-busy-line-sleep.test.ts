@@ -1,0 +1,35 @@
+/**
+ * @failure hh 42951: a busy line still slept the idle interval between rounds. On 2026-12-09 the hightea service
+ *          (`--interval 120`) ended round q-20261209T143723173Z-685bbe65 at 06:42:42 PST with changes waiting, and the
+ *          next round opened at 06:44:52, while a production fix waited. A round that merged already went again at
+ *          once; a round whose read lost a ref race ("the service retries at its next interval"), or one that only
+ *          failed changes, waited the whole interval.
+ * @level   l1 (the service's wait policy after a round)
+ * @consumer the hightea and dev queue services and every submitter waiting behind a busy line
+ * @testonly none
+ */
+import { expect, it } from "vitest"
+import { READY_SLEEP_MS, RACE_RETRY_MS, sleepAfter, sleepAfterRace } from "../src/queue-core-commands.ts"
+
+const INTERVAL = 120_000
+const waiting = [{ branch: "task/next", head: "a".repeat(40) }]
+type Round = Parameters<typeof sleepAfter>[0]
+const outcome = (over: Partial<Round> & { stuck?: readonly string[] }): Round => ({ merged: [], failed: [], ...over })
+
+it("a round that failed changes and left others waiting goes again at once", () => {
+  expect(sleepAfter(outcome({ failed: ["task/bad"], waiting }), INTERVAL)).toBe(READY_SLEEP_MS)
+})
+
+it("a round that merged still goes again at once, and an idle or unmoved line waits the interval", () => {
+  expect(sleepAfter(outcome({ merged: ["task/good"] }), INTERVAL)).toBe(READY_SLEEP_MS)
+  expect(sleepAfter(outcome({ waiting: [] }), INTERVAL)).toBe(INTERVAL)
+  // Nothing moved: waiting changes that a stuck or deferred round could not pick wait the interval, never a hot loop.
+  expect(sleepAfter(outcome({ stuck: ["task/stuck"], waiting }), INTERVAL)).toBe(INTERVAL)
+  expect(sleepAfter(outcome({ failed: ["task/bad"], waiting: [] }), INTERVAL)).toBe(INTERVAL)
+})
+
+it("a read that lost a ref race retries within the race bound, never longer than the interval", () => {
+  expect(sleepAfterRace(INTERVAL)).toBe(RACE_RETRY_MS)
+  expect(RACE_RETRY_MS).toBeLessThanOrEqual(15_000)
+  expect(sleepAfterRace(5_000)).toBe(5_000)
+})
