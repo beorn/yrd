@@ -97,7 +97,7 @@ export type DrainSummary = Readonly<{
 }>
 
 /** Where a settled row's receipt stands after the drain tried to record it on the branch chain. */
-export type ReceiptOutcome = "recorded" | "opened" | "gone" | "conflict"
+export type ReceiptOutcome = "recorded" | "opened" | "gone" | "conflict" | "superseded"
 
 /** Why a receipt that did not land is unrecorded, in the words the drain log carries. */
 function unrecordedWhy(outcome: Exclude<ReceiptOutcome, "recorded">): string {
@@ -108,6 +108,8 @@ function unrecordedWhy(outcome: Exclude<ReceiptOutcome, "recorded">): string {
       return "the branch was retired; its change chain no longer stands"
     case "conflict":
       return "the change chain moved under the receipt on every attempt"
+    case "superseded":
+      return "a later event on the change superseded the ending this notice is for, so its notice cannot be recorded"
   }
 }
 
@@ -299,6 +301,12 @@ async function recordOneReceipt(
   return thrown === undefined ? { row: settled } : { row: settled, error: thrown }
 }
 
+/** A notice's reason as the chain's Reason: trailer takes it: one line, trimmed, never empty. */
+function oneLineReason(text: string | undefined): string {
+  const line = (text ?? "").replace(/\s+/gu, " ").trim()
+  return line === "" ? "the drain recorded no reason" : line
+}
+
 /**
  * Write the `notified` receipt the round used to write inline, from the journal row the drain settled (#41244).
  * The delivery already stands; this only catches the change chain up, so a refused CAS is retried from a fresh read
@@ -312,6 +320,10 @@ export async function recordNotifyReceipt(
 ): Promise<ReceiptOutcome> {
   const attempts = options.attempts ?? 3
   const result = row.result ?? (row.state === "delivered" ? "delivered" : "failed")
+  // The chain takes Reason: only on a notice that did not deliver, and only as one trimmed line (hh 42523): a row whose
+  // first attempt failed keeps that attempt's reason after its retry delivers, and a failure's text can span lines.
+  // Either refused the receipt on every sweep, forever.
+  const reason = result === "delivered" ? undefined : oneLineReason(row.reason ?? row.failure)
   for (let attempt = 0; attempt < attempts; attempt++) {
     const { history, invalid } = await readBranchHistory(store, queue, row.branch, { invalid: "return" })
     // A retired branch has no chain left to record onto; an unreadable one is loud, never a quiet "gone".
@@ -340,17 +352,20 @@ export async function recordNotifyReceipt(
     }
     // Another drain (or the round before this change) already recorded this receipt: never write it twice.
     if (status.notices?.[row.key] !== undefined) return "recorded"
+    // A receipt is written only for the change's last notifiable event (events.ts settleNotice). Once a later event
+    // took that place, this receipt can never land: say so once, instead of retrying it every sweep (hh 42523).
+    if (status.lastNotifiable?.id !== row.eventId) return "superseded"
     try {
       await appendChangeEvent(store, queue, row.branch, status.tip, {
         type: "notified",
         at: new Date(),
-        ...(row.reason === undefined ? {} : { reason: row.reason }),
+        ...(reason === undefined ? {} : { reason }),
         notice: {
           for: row.eventId,
           to: row.entry,
           key: row.key,
           result,
-          ...(row.reason === undefined ? {} : { reason: row.reason }),
+          ...(reason === undefined ? {} : { reason }),
         },
       })
       return "recorded"
