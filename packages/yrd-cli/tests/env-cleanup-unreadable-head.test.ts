@@ -88,6 +88,7 @@ async function runRound(
   liveEnvironmentUse?: YrdCliIO["liveEnvironmentUse"],
   merged: string[] = [],
   stop?: AbortSignal,
+  yieldTo?: AbortSignal,
 ): Promise<number> {
   const census = vi
     .spyOn(removely, "inspectProcessCwds")
@@ -118,6 +119,7 @@ async function runRound(
       selection: w.git.selection,
       outcome: { run, log: join(w.workdir, "journal.jsonl"), merged, target: w.head } as never,
       ...(stop === undefined ? {} : { stop }),
+      ...(yieldTo === undefined ? {} : { yieldTo }),
     })
     return census.mock.calls.length
   } finally {
@@ -374,6 +376,120 @@ it("starts no close once the round's close budget is spent, and leaves those req
   expect(deferred.map((row) => row.path)).toEqual(paths.slice(2))
   expect(deferred.every((row) => String(row.why).startsWith("budget:"))).toBe(true)
   expect(listCloseRequests(w.workdir)).toEqual(paths.slice(2).map((path) => closeRequestFile(w.workdir, path)))
+})
+
+// #42288 (@cto 5a0b784d): a pass cut short must resume after what it already tried, never from the top. A request
+// refused and kept stood at the front by its original time, so every pass spent its budget on the same rows and the
+// untried ones behind them were never reached: the standing count never fell.
+it("tries untried requests before re-trying ones a pass refused and kept, so the backlog falls across passes", async () => {
+  const w = await world()
+  const paths = await backlog(w, 4)
+  const refusing = new Set(paths.slice(0, 2))
+  const realNow = Date.now.bind(Date)
+  let offset = 0
+  const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset)
+  const attempted: string[][] = [[], []]
+  let pass = 0
+  // Each close costs six minutes, so a ten-minute budget starts two closes a pass. The first two always refuse.
+  vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+    offset += 6 * 60_000
+    attempted[pass]?.push(path)
+    if (refusing.has(path)) {
+      throw new envCommands.IncompleteCensusError(
+        "fixture census unreadable",
+        { reader: { pid: 1, uid: 1, euid: 1 }, complete: false, unreadable: [], mechanism: "proc", rows: [] } as never,
+        "fixture census unreadable",
+      )
+    }
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+  try {
+    await runRound(w, "rotate-first")
+    expect(listCloseRequests(w.workdir)).toHaveLength(4)
+    pass = 1
+    offset += 60_000
+    await runRound(w, "rotate-second")
+  } finally {
+    now.mockRestore()
+    vi.mocked(closeEnvironment).mockReset()
+    vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+      callIo.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+  }
+  // The first pass spends its consumer budget on the two refusing rows at the front.
+  expect(attempted[0]?.slice(0, 2)).toEqual(paths.slice(0, 2))
+  // The second pass reaches the two it never tried, and closes them.
+  expect(attempted[1]?.slice(0, 2)).toEqual(paths.slice(2))
+  expect(listCloseRequests(w.workdir)).toEqual(paths.slice(0, 2).map((path) => closeRequestFile(w.workdir, path)))
+})
+
+// #42288 (@cto 5a0b784d): the catch-up cut short by the service's stop, then relaunched, resumes after the row it tried
+// and closes the rest; the remaining count falls across lifetimes instead of starting from the top.
+it("a pass stopped mid-way and relaunched resumes after the row it tried, and the remaining count falls", async () => {
+  const w = await world()
+  const paths = await backlog(w, 3)
+  const stop = new AbortController()
+  const attempted: string[] = []
+  vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+    attempted.push(path)
+    if (path === paths[0]) {
+      // The first lifetime's only close refuses, and the service is told to stop while it runs.
+      stop.abort()
+      throw new envCommands.IncompleteCensusError(
+        "fixture census unreadable",
+        { reader: { pid: 1, uid: 1, euid: 1 }, complete: false, unreadable: [], mechanism: "proc", rows: [] } as never,
+        "fixture census unreadable",
+      )
+    }
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+  try {
+    await runRound(w, "lifetime-one", undefined, [], stop.signal)
+    expect(listCloseRequests(w.workdir)).toHaveLength(3)
+    const firstLifetime = attempted.length
+    await runRound(w, "lifetime-two")
+    // The relaunch starts with the rows the first lifetime never reached, not with the one it already tried.
+    expect(attempted.slice(firstLifetime, firstLifetime + 2)).toEqual(paths.slice(1))
+  } finally {
+    vi.mocked(closeEnvironment).mockReset()
+    vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+      callIo.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+  }
+  expect(listCloseRequests(w.workdir).length).toBeLessThan(3)
+  expect(listCloseRequests(w.workdir)).not.toContain(closeRequestFile(w.workdir, paths[1]!))
+  expect(listCloseRequests(w.workdir)).not.toContain(closeRequestFile(w.workdir, paths[2]!))
+})
+
+// #42288: the startup catch-up yields to a round's cleanup between closes, exactly as it stops for the service's stop;
+// the requests it did not reach stay filed for the pass that resumes it.
+it("a catch-up told to yield mid-close starts no further close, and leaves the rest filed", async () => {
+  const w = await world()
+  const paths = await backlog(w, 3)
+  const yieldTo = new AbortController()
+  const attempted: string[] = []
+  vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+    attempted.push(path)
+    yieldTo.abort()
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+  try {
+    await runRound(w, "catchup-yields", undefined, [], undefined, yieldTo.signal)
+  } finally {
+    vi.mocked(closeEnvironment).mockReset()
+    vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+      callIo.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+  }
+  // The close-request pass ran one close and yielded; the bounded cursor batch after it runs as it always does.
+  expect(attempted[0]).toBe(paths[0])
+  expect(listCloseRequests(w.workdir)).toEqual([paths[1]!, paths[2]!].map((path) => closeRequestFile(w.workdir, path)))
 })
 
 it("starts no close after the round is told to stop mid-close, and leaves the rest standing", async () => {

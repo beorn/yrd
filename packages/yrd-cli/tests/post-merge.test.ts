@@ -138,6 +138,47 @@ it.each(["drain", "stop"] as const)(
     expect(dropped, "handoff reports exactly the unstarted cleanup context").toHaveLength(ending === "stop" ? 1 : 0)
   },
 )
+/** @failure A round's cleanup starves behind an unbounded startup catch-up until a relaunch drops it (#42288). @level l2 @consumer Yrd post-merge cleanup pump @testonly none */
+it("runs a round's cleanup ahead of a running startup catch-up, which yields and then resumes", async () => {
+  const root = world()
+  const release = Promise.withResolvers<void>()
+  const calls: { target: string; yielded: boolean }[] = []
+  const errors: string[] = []
+  const runner = createPostMerge({
+    workdir: root,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    cwd: root,
+    cleanup: async (c, yieldTo) => {
+      const call = { target: c.target, yielded: false }
+      calls.push(call)
+      // The first catch-up pass is long: it holds until it is told to yield (or the test releases it).
+      if (c.target === "catchup" && calls.filter((entry) => entry.target === "catchup").length === 1) {
+        await Promise.race([
+          release.promise,
+          new Promise<void>((resolve) => yieldTo?.addEventListener("abort", () => resolve(), { once: true })),
+        ])
+        call.yielded = yieldTo?.aborted === true
+      }
+    },
+    report: (message) => errors.push(message),
+  })
+  try {
+    runner.nudge({ ...context, target: "catchup", merged: ["task/old-env"], catchup: true })
+    await vi.waitFor(() => expect(calls.map((call) => call.target)).toEqual(["catchup"]), { timeout: 10000 })
+    runner.nudge({ ...context, target: "round", merged: ["task/just-merged"] })
+    // The round's cleanup runs while the catch-up is unfinished, and the catch-up runs again after it.
+    await vi.waitFor(() => expect(calls.map((call) => call.target)).toEqual(["catchup", "round", "catchup"]), {
+      timeout: 10000,
+    })
+  } finally {
+    release.resolve()
+    await runner[Symbol.asyncDispose]()
+  }
+  expect(calls[0]?.yielded, "the running catch-up was told to yield").toBe(true)
+  expect(errors.filter((message) => message.includes("dropped"))).toEqual([])
+  expect(errors).toContainEqual(expect.stringContaining("startup catch-up yielded to a round's cleanup"))
+})
 /**
  * `git` whose calls naming `held` mark `ready`, wait for `released`, then answer empty (no issues.yml there, so
  * the merged-event write skips); every other call runs. It holds one post-merge attempt open with no provider update.

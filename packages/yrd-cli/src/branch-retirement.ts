@@ -474,6 +474,7 @@ export async function retireIssueBranches(
         // key the candidate names, never by whichever key happens to be first.
         const readTipIssue = async () => {
           const keys =
+            // oxlint-disable-next-line typescript/no-deprecated -- #41245: the index keeps this alias for branch-retirement until it moves to issuesOf
             (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))
               ?.issues ?? []
           for (const key of keys) if ((await compareIssue(key)).same) return key
@@ -2685,12 +2686,18 @@ export async function captureMergedComponentAuthors(
     base: string
     target: string
     log: LocalBranchRetirement["log"]
+    /**
+     * #42288: the pass's one read of git's worktree registry. A startup pass captures for every merged environment
+     * branch (232 in one lifetime), and a full `git worktree list` per branch spent most of its 7.5 minutes. The
+     * snapshot can be stale by the time a branch is reached; the HEAD re-read below refuses a checkout that moved.
+     */
+    readRegistry?: () => ReturnType<typeof registeredWorktrees>
   }>,
 ): Promise<readonly AuthorStore[]> {
   const { change, branch, log } = input
   if (change.componentAuthors === undefined || change.componentAuthors.length === 0) return []
   const kept = (reason: string) => log.write({ kind: "warning", branch, scope: "local-branch-retirement", reason })
-  const roots = (await registeredWorktrees(input.git)).filter(
+  const roots = (await (input.readRegistry?.() ?? registeredWorktrees(input.git))).filter(
     (row) => row.branch === branch && row.head === change.commit,
   )
   const root = roots[0]
