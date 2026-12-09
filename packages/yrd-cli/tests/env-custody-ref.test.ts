@@ -14,6 +14,8 @@ import {
   custodyOwner,
   custodyStoreUniverse,
   findEnvCustodyGroup,
+  listRetainedCustody,
+  RETAINED_CUSTODY_LIST_CONCURRENCY,
   encodeEnvBay,
   envCustodyLease,
   envCustodyRef,
@@ -851,4 +853,41 @@ describe("env custody refs (#39966)", () => {
     expect(report.retired).toEqual([])
     expect(report.skipped).toEqual([{ store: lender, why: expect.stringMatching(/busy/u) }])
   }, 5_000)
+})
+
+/**
+ * #42533 (@cto a62754b1): the retained-custody census listed 6,229 stores one `for-each-ref` at a time, about 490 s of
+ * a live report run before any entry was proved. The same reads now run RETAINED_CUSTODY_LIST_CONCURRENCY at a time,
+ * and the answer is the one the serial loop gave: every store's refs in store order, a failed store named, never empty.
+ */
+describe("retained custody census across many stores (#42533)", () => {
+  it(`lists stores ${String(RETAINED_CUSTODY_LIST_CONCURRENCY)} at a time and answers in store order, naming a failed store`, async () => {
+    expect(RETAINED_CUSTODY_LIST_CONCURRENCY).toBe(8)
+    const stores = Array.from({ length: 19 }, (_, index) => `/stores/s${String(index).padStart(2, "0")}.git`)
+    const shaOf = (store: string): string => store.slice(-6, -4).padStart(40, "a")
+    const state = { inFlight: 0, maxInFlight: 0, calls: 0 }
+    const fake: GitAt = (cwd) => async (args) => {
+      state.calls += 1
+      state.inFlight += 1
+      state.maxInFlight = Math.max(state.maxInFlight, state.inFlight)
+      // Later stores answer sooner, so an answer assembled by arrival would come back out of order.
+      await new Promise((resolve) => setTimeout(resolve, 5 + (stores.length - stores.indexOf(cwd)) * 3))
+      state.inFlight -= 1
+      expect(args).toEqual([
+        "--git-dir",
+        cwd,
+        "for-each-ref",
+        "--format=%(refname) %(objectname)",
+        "refs/yrd/retained-custody/",
+      ])
+      if (cwd === stores[7]) throw new Error("fatal: not a git repository")
+      return `${retainedCustodyRef(RKEY, OWNER, shaOf(cwd))} ${shaOf(cwd)}\n`
+    }
+    const listed = await listRetainedCustody({ gitAt: fake, stores: [...stores, stores[0] as string] })
+    expect(state.calls).toBe(stores.length)
+    expect(state.maxInFlight).toBe(RETAINED_CUSTODY_LIST_CONCURRENCY)
+    expect(listed.refs.map((one) => one.gitDir)).toEqual(stores.filter((store) => store !== stores[7]))
+    expect(listed.skipped).toEqual([{ store: stores[7], why: expect.stringContaining("not a git repository") }])
+    expect(listed.unparsed).toEqual([])
+  })
 })
