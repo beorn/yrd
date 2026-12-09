@@ -3073,6 +3073,7 @@ export async function runYrdExecutable(
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
     | "reportGitAuthCure"
+    | "callerCwd"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)

@@ -3035,11 +3035,43 @@ export async function coreQueueCommand(
           // Like a kept branch (30266): nothing was removed, so the receipt does not report success.
           return 1
         }
+        // #42849: a host wrapper ran Yrd in authorRepo while the caller stood in another checkout that holds the
+        // branch (@in main from /hh/hightea). That is a drop aimed at the wrong repository, not a retry: name the
+        // checkout read and the one holding the branch, and fail.
+        const callerRepo = named === undefined && io.callerCwd !== undefined ? repositoryHere(io.callerCwd) : undefined
+        if (callerRepo !== undefined && callerRepo !== authorRepo) {
+          const callerHeads = await listRefs("refs/heads/", createLocalEventStore(callerRepo, selection))
+          if (callerHeads.has(`refs/heads/${request.branch}`)) {
+            const detail =
+              `not found in ${authorRepo}: refs/heads/${request.branch} is absent in the checkout this drop read, but ` +
+              `${callerRepo}, where you ran it, holds it; nothing was removed; drop it there with ` +
+              `yrd drop ${request.branch} --local --repo ${callerRepo} --tip ${request.tip}`
+            emit(
+              io,
+              options.json,
+              {
+                branch: request.branch,
+                repo: authorRepo,
+                apply: true,
+                mode,
+                examined: heads.size,
+                excluded: 0,
+                eligible: [],
+                removed: [],
+                kept: [],
+                failed: [],
+                detail,
+              },
+              `branch ${request.branch}: ${detail}`,
+            )
+            return 1
+          }
+        }
         // Ruled 2026-10-19 (28385 area 11): when the branch is already absent the requested
         // post-condition holds, so an idempotent retry reports a no-op instead of failing. The
         // exact-tip guard above still runs whenever the ref exists, so a live branch is never
-        // dropped on a stale or mistyped expectation.
-        const detail = `already gone: refs/heads/${request.branch} is absent in ${authorRepo}; nothing was removed`
+        // dropped on a stale or mistyped expectation. #42849: the line leads with the checkout it read.
+        const detail = `not found in ${authorRepo}: refs/heads/${request.branch} is absent there, already gone from that checkout; nothing was removed`
         const report = {
           branch: request.branch,
           repo: authorRepo,
@@ -8411,11 +8443,9 @@ export async function sleepUntilWoken(
     const left = until - Date.now()
     if (left <= 0) return "interval"
     const step = seen === WAKE_UNREAD && outboxDue === undefined ? left : Math.min(WAKE_POLL_MS, left)
-    await delay(step, undefined, { signal: stop }).catch(
-      (error: unknown) => {
-        if (stop?.aborted !== true) throw error
-      },
-    )
+    await delay(step, undefined, { signal: stop }).catch((error: unknown) => {
+      if (stop?.aborted !== true) throw error
+    })
   }
 }
 
