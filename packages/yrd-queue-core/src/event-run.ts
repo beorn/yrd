@@ -1938,8 +1938,10 @@ async function eventQueueRound(
   // #42230 (@cto 29b0cf3a, 239efcf4): the round reads only live chains, and archives the ended ones it just read once
   // their ending is ARCHIVE_MIN_AGE_DAYS old, at most ROUND_ARCHIVE_CAP a round in one publish. It runs LAST, after
   // the round's merge and judge writes (eventQueueRun), so a merge never waits on it. The round's writes move the
-  // queue tip, so the lease reads it once then. A refusal is said once in this round's record and the next round
-  // tries again; it never fails the round.
+  // queue tip, so the lease reads it once then. A refusal (nothing moved) is said once in this round's record and the
+  // next round tries again; it never fails the round. A read-back failure is different (#42230 review F3): the publish
+  // already moved refs it could not confirm, and the hot-only rounds after it never look at them again, so it is
+  // recorded with what moved and then fails the run, after the round's own writes are done.
   // The selection and its clock read wait for the after-work too: the round's own clock reads come first.
   afterWork.archive = async () => {
     const archiveAt = new Date(options.now?.() ?? Date.now())
@@ -1954,12 +1956,15 @@ async function eventQueueRound(
       for (const { branch } of moved) roundChains.chains.delete(branch)
       log.write({ kind: "observation", subject: "round-archived", moved: moved.length, eligible: toArchive.eligible })
     } catch (error) {
-      log.write({
-        kind: "warning",
-        subject: "round-archive-failed",
-        eligible: toArchive.eligible,
-        reason: error instanceof Error ? error.message : String(error),
-      })
+      const reason = error instanceof Error ? error.message : String(error)
+      if (reason.includes("archive-custody-readback:")) {
+        log.write({ kind: "warning", subject: "round-archive-unverified", eligible: toArchive.eligible, reason })
+        throw new Error(
+          `round archive published but its read-back failed; the round's merges are recorded; what moved: ${reason}`,
+          { cause: error },
+        )
+      }
+      log.write({ kind: "warning", subject: "round-archive-failed", eligible: toArchive.eligible, reason })
     }
   }
   // 27198: ONE queue-level `notify-floors` snapshot per run, before any ending
@@ -2406,7 +2411,15 @@ async function eventQueueRound(
   )
   ordered.sort((left, right) => right.distance - left.distance)
   const deliveredCommits = new Set<string>()
-  for (const [branch, history] of ordered.length === 0 ? [] : histories) {
+  // #42230 review F4 (@cto 5262b5a3): the round reads only live chains, but an observed change's recorded base can rest
+  // on a delivery older than the archive's age: branch B opened below A's merge, A ended and was archived, then B's
+  // commit lands on target. So a round that observes one reads the archived chains too, as every round did before
+  // #42230. A round with nothing observed on target, nearly all of them, still reads nothing archived.
+  const deliveredFrom =
+    ordered.length === 0
+      ? []
+      : (await withRemoteSeam("observedRead", () => listChangeHistories(store, queue, { branches: "all" }))).histories
+  for (const [branch, history] of deliveredFrom) {
     for (const segment of enumerateChangeSegments(history.events, changesRef(queue, branch), store.repo)) {
       for (const event of segment.events) {
         if (event.type !== "merged") continue

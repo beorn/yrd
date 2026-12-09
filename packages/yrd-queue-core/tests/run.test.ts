@@ -79,7 +79,13 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import type { CheckedTree, CheckSpec, Git, PauseRecord, QueueRunOptions, QueueRunOutcome } from "../src/index.ts"
 import { resolveGitSelection } from "../src/git.ts"
 import * as verifying from "../src/verifying.ts"
-import { appendChangeEvent, appendPublishedMerge, QUEUE_RUN_WRITER, readChangeEvents } from "../src/events.ts"
+import {
+  appendChangeEvent,
+  appendPublishedMerge,
+  archiveQueue,
+  QUEUE_RUN_WRITER,
+  readChangeEvents,
+} from "../src/events.ts"
 import { eventNoticeOwed } from "../src/event-run.ts"
 import { settledBaseCommit } from "../src/settled-base.ts"
 import { prepareWorktree, SetupFailed } from "../src/worktree.ts"
@@ -4059,6 +4065,51 @@ it("goes on with its merge when its archive move is refused, and says so once (4
   expect(await refAt(origin, "refs/yrd-archive/main/task/old-refused")).toBeUndefined()
 })
 
+/** @failure 42230 review F3 (@cto 5262b5a3): a read-back failure AFTER the archive publish landed was logged as a
+ * warning and the round went on, while the error itself said "stop and page the queue owner": the refs had already
+ * moved, and the hot-only rounds after it never look at them again.
+ * @level l3 @consumer the queue operator; a moved but unconfirmed archive must not pass as housekeeping noise
+ */
+it("fails the run, naming what moved, when the archive lands but its read-back fails (42230 F3)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const origin = gitIn(w.remote)
+  await submitCommit(w, "task/old-unread", "old-unread.txt")
+  await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  await submitCommit(w, "task/merges-first", "merges-first.txt")
+  let archived = false
+  let readbackFailed = false
+  using _backend = beforeGitomicPublish(
+    async (_repo, updates) => {
+      if (updates.some(({ ref }) => ref.startsWith("refs/yrd-archive/"))) archived = true
+    },
+    undefined,
+    undefined,
+    async (_repo, prefix) => {
+      // Only the archive's read-back: the first full listing after its publish landed.
+      if (archived && prefix === "refs/" && !readbackFailed) {
+        readbackFailed = true
+        throw new Error("fixture origin readback unavailable")
+      }
+      return undefined
+    },
+  )
+  const later = Date.now() + 8 * 86_400_000
+  let failure: unknown
+  try {
+    await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later })
+  } catch (error) {
+    failure = error
+  }
+  expect(String(failure)).toContain("round archive published but its read-back failed")
+  expect(String(failure)).toContain("archive-custody-readback")
+  expect(String(failure)).toContain("refs/yrd-archive/main/task/old-unread")
+  // The round's own work came first and is on origin; the archive move it could not confirm is there too.
+  expect(await refAt(origin, "refs/heads/main")).toEqual(expect.any(String))
+  expect(await refAt(origin, "refs/yrd-archive/main/task/old-unread")).toEqual(expect.any(String))
+  expect(await refAt(origin, changesRef("main", "task/old-unread"))).toBeUndefined()
+})
+
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
  * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
  * three times at its start and once more per train member.
@@ -6960,6 +7011,59 @@ it("bounds an observed upper stack after a rival records its lower merge", async
       "Base",
     ),
   ).toBe(lower)
+})
+
+/** @failure 42230 review F4 (@cto 5262b5a3): the round reads only live chains since #42230, but an observed change's
+ * recorded base rests on every earlier delivery. Once the lower change's chain was archived, an upper change stacked on
+ * it and then seen on target recorded its opened base instead, so its introduced range wrongly took in the lower's
+ * commits.
+ * @level l3 @consumer issue completion and landing attribution, which read an observed merge's Base
+ */
+it("bounds an observed upper stack by a lower merge whose chain is archived (42230 F4)", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const lowerBranch = "task/z-archived-lower"
+  const upperBranch = "task/a-later-upper"
+  const lower = await submitCommit(w, lowerBranch, "lower.txt")
+  await w.git(["checkout", "--quiet", "-b", upperBranch, lowerBranch])
+  writeFileSync(join(w.work, "upper.txt"), "upper")
+  await w.git(["add", "upper.txt"])
+  await w.git(["commit", "--quiet", "-m", "upper"])
+  await submit(w.git, "origin", {
+    branch: upperBranch,
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+  })
+  // The lower change is delivered, then its ended chain is archived a week on.
+  await w.git(["checkout", "--quiet", "main"])
+  await w.git(["merge", "--quiet", "--ff-only", lowerBranch])
+  await w.git(["push", "--quiet", "origin", "main"])
+  const lowerTip = (await (await openEvents({ ...store, ref: changesRef("main", lowerBranch) })).events()).at(-1)?.id
+  if (lowerTip === undefined) throw new Error("fixture: the lower change has no chain")
+  const endedAt = new Date()
+  await appendChangeEvent(store, "main", lowerBranch, lowerTip, {
+    type: "merged",
+    at: endedAt,
+    commit: lower,
+    base: w.target,
+    reason: `observed on target at ${lower}`,
+  })
+  await archiveQueue(store, "main", {
+    dryRun: false,
+    at: new Date(endedAt.getTime() + 8 * 86_400_000),
+    by: QUEUE_RUN_WRITER,
+  })
+  const origin = gitIn(w.remote)
+  expect(await refAt(origin, changesRef("main", lowerBranch))).toBeUndefined()
+  // Then the upper change lands on target outside the queue, and a round observes it.
+  await w.git(["merge", "--quiet", "--ff-only", upperBranch])
+  await w.git(["push", "--quiet", "origin", "main"])
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined })
+  expect(outcome.exitCode).toBe(0)
+  expect(outcome.merged).toEqual([upperBranch])
+  const events = await (await openEvents({ ...store, ref: changesRef("main", upperBranch) })).events()
+  expect(trailer(events.findLast((event) => event.type === "merged")!, "Base")).toBe(lower)
 })
 
 /** @failure A prior observed merged event did not account for the direct commit it kept.
