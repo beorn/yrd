@@ -5290,6 +5290,66 @@ describe("yrd queue up, the service", () => {
   })
 
   /**
+   * @failure  hh 42545 (2026-12-08 15:10 and 18:29 PST): the Hightea runner exited for a gitlink move 22 s into a
+   *           notify drain it had started. The drain shares the runner's process group (41937), so it died
+   *           mid-journal, and its notices waited for the next runner's first round, about 70 s later.
+   * @level    l2 (a real remote, the real CLI; the drain is its real lock, held here)
+   * @consumer every merged-notice recipient of a queue whose runner relaunches
+   */
+  it("waits for a running notify drain before it exits for a gitlink move, and relaunches anyway past the cap (42545)", async () => {
+    const holdDrainThenRun = async (releaseAfterMs: number | undefined, capMs: number) => {
+      const w = await gitlinkWorld()
+      await submitGitlink(w, "task/gitlink", w.b)
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+      const run = capture(w.work)
+      const lock: { held: ReturnType<typeof tryAcquireFlock> } = { held: null }
+      let releasedAt: number | undefined
+      const exit = await w.command(
+        w.work,
+        run.io,
+        {
+          command: "up",
+          intervalSeconds: 0,
+          relaunchDrainWaitCapMs: capMs,
+          afterRound: async () => {
+            await w.git(["merge", "--ff-only", "origin/main"])
+            await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
+            // A drain the round's sweep started, still delivering when the gitlink moves.
+            lock.held = tryAcquireFlock(queueCore.notifyDrainLock(w.workdir), { createParent: true, body: "" })
+            expect(lock.held).not.toBeNull()
+            if (releaseAfterMs !== undefined) {
+              setTimeout(() => {
+                releasedAt = Date.now()
+                lock.held?.release()
+              }, releaseAfterMs)
+            }
+          },
+        },
+        { json: true, workdir: w.workdir },
+      )
+      const exitedAt = Date.now()
+      const stillHeld = queueCore.notifyDrainRunning(w.workdir)
+      lock.held?.release()
+      return { exit, exitedAt, releasedAt, stillHeld, run }
+    }
+
+    // The drain finishes inside the cap: the exit comes after it, never under it.
+    const finished = await holdDrainThenRun(6_000, 30_000)
+    expect(finished.exit, finished.run.stderr()).toBe(0)
+    expect(records(finished.run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
+    expect(finished.releasedAt).toBeDefined()
+    expect(finished.exitedAt).toBeGreaterThanOrEqual(finished.releasedAt ?? Number.POSITIVE_INFINITY)
+    expect(finished.stillHeld).toBe(false)
+
+    // A drain that outlives the cap: the runner still relaunches, and says that it ended the drain.
+    const stuck = await holdDrainThenRun(undefined, 600)
+    expect(stuck.exit, stuck.run.stderr()).toBe(0)
+    expect(records(stuck.run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
+    expect(stuck.stillHeld).toBe(true)
+    expect(stuck.run.stderr()).toContain("the notify drain still runs after 1 s; relaunching ends it")
+  }, 180_000)
+
+  /**
    * @failure  A DEPENDENCY-ONLY promotion was invisible to the relaunch exit.
    *           The exit armed on the runtime's own gitlink alone, so a landing
    *           that moved only `vendor/bearly` never tripped it: the loop kept

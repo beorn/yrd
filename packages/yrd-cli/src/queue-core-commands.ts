@@ -226,6 +226,7 @@ import {
   requeueFailedNotifies,
   notifyDrainLogPath,
   notifyDrainDue,
+  notifyDrainRunning,
   recordNotifyReceipt,
   sweepNotifyDrain,
   outboxesDue,
@@ -473,6 +474,14 @@ async function launchSubmitEvent(input: {
  */
 const RELAUNCH_WAIT_CAP_MS = ROUND_BUDGET_MS
 
+/**
+ * How long a relaunch exit waits for a running notify drain to finish (hh 42545). The drain stays in the runner's
+ * process group (41937), so exiting under it kills it mid-journal, and its notices wait for the next runner's first
+ * round. A drain delivers each row in about a second and then writes receipts, so two minutes covers a normal drain;
+ * past it the runner relaunches anyway, says so, and the next runner's first round restarts the drain (hh 42517).
+ */
+const RELAUNCH_DRAIN_WAIT_CAP_MS = 120_000
+
 // Observe this module's checkout when it loads, before declaration fetching or
 // any later queue call. A later disk HEAD is projection state, not loaded code.
 const sourceDirectory = dirname(fileURLToPath(import.meta.url))
@@ -707,6 +716,11 @@ export type CoreQueueCommand =
        * at 50ms and at ten minutes.
        */
       relaunchWaitCapMs?: number
+      /**
+       * How long the relaunch exit waits for a running notify drain. Defaults to {@link RELAUNCH_DRAIN_WAIT_CAP_MS};
+       * a test names it for the reason it names `relaunchWaitCapMs`.
+       */
+      relaunchDrainWaitCapMs?: number
       /**
        * How long the loop waits on another round's lock before it logs the wait
        * as long. Defaults to `ROUND_BUDGET_MS`. A test names it for the reason
@@ -5121,6 +5135,31 @@ export async function coreQueueCommand(
           const recaptured = await classify(latestTarget)
           if (recaptured !== undefined) return recaptured
           if (moved.length === 0) return undefined
+        }
+        // The drain this runner started dies with it (41937): let it finish first, bounded (hh 42545).
+        if (notifyDrainRunning(workdir)) {
+          const drainCapMs = request.relaunchDrainWaitCapMs ?? RELAUNCH_DRAIN_WAIT_CAP_MS
+          const drainWaitStartedAt = Date.now()
+          log?.info?.(
+            `a notify drain is running: the relaunch waits up to ${String(Math.round(drainCapMs / 1000))} s for it to finish`,
+          )
+          while (notifyDrainRunning(workdir) && Date.now() - drainWaitStartedAt < drainCapMs) {
+            try {
+              await delay(250, undefined, { signal: request.stop })
+            } catch (error) {
+              if (stopped()) return 0
+              throw error
+            }
+          }
+          if (notifyDrainRunning(workdir)) {
+            const message =
+              `yrd: the notify drain still runs after ${String(Math.round(drainCapMs / 1000))} s; relaunching ends it, ` +
+              "and the next runner's first round starts it again"
+            log?.warn?.(message)
+            io.stderr(`${message}\n`)
+          } else {
+            log?.info?.(`the notify drain finished after ${String(Date.now() - drainWaitStartedAt)} ms; relaunching`)
+          }
         }
         const exitFrom = primaryComponent().sha
         const exitTo = targetPin(primaryComponent().path)
