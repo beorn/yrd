@@ -38,7 +38,9 @@ export type IssueComparerInput = Readonly<{
  * issue in for it and record the rebinding. Only that exact answer counts. A provider that never answered, or one
  * whose raw had a `/` leaf that did resolve, is silence or a stale path and contributes nothing to `absent`.
  */
-export function issueComparer(input: IssueComparerInput): SameIssue & { forBranchOpen: SameIssue } {
+export function issueComparer(
+  input: IssueComparerInput,
+): SameIssue & { forBranchOpen: SameIssue; prime: (raws: readonly string[]) => Promise<void> } {
   const resolutions = new Map<string, Promise<Resolution>>()
   function resolveOnce(raw: string): Promise<Resolution> {
     const existing = resolutions.get(raw)
@@ -71,8 +73,101 @@ export function issueComparer(input: IssueComparerInput): SameIssue & { forBranc
       ...(names.length === 0 ? {} : { names }),
     }
   }
+  /**
+   * #42729 (@cto e72713ca): read many raws through ONE `resolve-each` child and keep each answer in this invocation's
+   * memo, so the comparisons that follow ask no provider at all. Each answer means exactly what a single `resolve` of
+   * that raw means, the not-found leaf read included (one more batch for the leaves). A project that does not declare
+   * `resolve-each` keeps the per-raw reads; a batch that fails says so on stderr and leaves the per-raw reads to run.
+   */
+  async function prime(raws: readonly string[]): Promise<void> {
+    const todo = [...new Set(raws)].filter((raw) => raw.trim() !== "" && !/[\r\n]/u.test(raw) && !resolutions.has(raw))
+    if (todo.length === 0) return
+    const outcome = await runIssuesVerb({
+      verb: "resolve-each",
+      args: [todo.join("\n")],
+      projectRoot: input.projectRoot,
+      cwd: input.cwd,
+      ...(input.env === undefined ? {} : { env: input.env }),
+      timeoutMs: input.timeoutMs ?? ISSUE_DISPLAY_TIMEOUT_MS,
+      stderr: (text) => input.stderr?.(text),
+    })
+    if (!outcome.ok) {
+      if (outcome.code === ISSUES_CODES.declarationMissing || outcome.code === ISSUES_CODES.unsupported) return
+      input.stderr?.(
+        `yrd: one batched read of ${todo.length} issue keys failed (${outcome.message}); comparing them one by one\n`,
+      )
+      return
+    }
+    const entries = (
+      outcome.envelope.result as {
+        entries: readonly ({ raw: string; keys: readonly string[] } | { raw: string; error: string })[]
+      }
+    ).entries
+    const leaves = entries.flatMap((entry) => {
+      if (!("error" in entry) || !entry.error.includes(ISSUE_NOT_FOUND)) return []
+      const leaf = leafOf(entry.raw)
+      return leaf === undefined || leaf === entry.raw ? [] : [leaf]
+    })
+    await prime(leaves.filter((leaf) => !todo.includes(leaf)))
+    for (const entry of entries) {
+      if (resolutions.has(entry.raw)) continue
+      if ("keys" in entry) {
+        resolutions.set(entry.raw, Promise.resolve(keysResolution(entry.raw, entry.keys)))
+        continue
+      }
+      const line = entry.error
+        .split(/\r?\n/u)
+        .map((text) => text.trim())
+        .filter((text) => text !== "")
+        .at(-1)
+      resolutions.set(
+        entry.raw,
+        line?.includes(ISSUE_NOT_FOUND)
+          ? notFoundResolution(entry.raw, line, resolveOnce)
+          : Promise.resolve({ why: `resolve ${entry.raw}: the provider said: ${line ?? entry.error}` }),
+      )
+    }
+  }
   const sameIssue: SameIssue = (a, b) => compare(a, b, false)
-  return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true) })
+  return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true), prime })
+}
+
+/** The last non-empty `/` segment of a raw: the one more key a stale path is asked as (31060). */
+function leafOf(raw: string): string | undefined {
+  return raw
+    .split("/")
+    .filter((part) => part !== "")
+    .at(-1)
+}
+
+/** A provider's keys for one raw: one issue only when it answered exactly one key. */
+function keysResolution(raw: string, keys: readonly string[]): Resolution {
+  const [key] = keys
+  if (keys.length !== 1 || key === undefined) {
+    return { why: `resolve ${raw} returned ${keys.length} keys (${keys.join(", ")}), not one issue`, relatedKeys: keys }
+  }
+  return { key }
+}
+
+/** The provider said this raw is missing: ask once for its leaf, and name what that leaf is (31060, 38941, #42029). */
+async function notFoundResolution(
+  raw: string,
+  line: string,
+  resolveOnce: (raw: string) => Promise<Resolution>,
+): Promise<Resolution> {
+  const leaf = leafOf(raw)
+  const found = leaf !== undefined && leaf !== raw ? await resolveOnce(leaf) : undefined
+  const hint = found === undefined ? "" : "key" in found ? `; the current issue is ${found.key}` : `; ${found.why}`
+  // The raw itself names no issue: it is not a stale path whose leaf still resolves.
+  const absent = found === undefined || "absent" in found
+  // Whatever the leaf's own answer named stays named here: an answer of several concrete keys is the
+  // difference between "this record may be the requested issue" and silence (#42029).
+  const relatedKeys = found === undefined ? undefined : "key" in found ? [found.key] : found.relatedKeys
+  return {
+    why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
+    ...(absent ? { absent: true as const } : {}),
+    ...(relatedKeys === undefined ? {} : { relatedKeys }),
+  }
 }
 
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
@@ -158,32 +253,9 @@ async function resolveRaw(
         ? preceding
         : last
     if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
-      const leaf = raw
-        .split("/")
-        .filter((part) => part !== "")
-        .at(-1)
-      const found = leaf !== undefined && leaf !== raw ? await resolveOnce(leaf) : undefined
-      const hint = found === undefined ? "" : "key" in found ? `; the current issue is ${found.key}` : `; ${found.why}`
-      // The raw itself names no issue: it is not a stale path whose leaf still resolves.
-      const absent = found === undefined || "absent" in found
-      // Whatever the leaf's own answer named stays named here: an answer of several concrete keys is the
-      // difference between "this record may be the requested issue" and silence (#42029).
-      const relatedKeys = found === undefined ? undefined : "key" in found ? [found.key] : found.relatedKeys
-      return {
-        why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
-        ...(absent ? { absent: true as const } : {}),
-        ...(relatedKeys === undefined ? {} : { relatedKeys }),
-      }
+      return notFoundResolution(raw, line, resolveOnce)
     }
     return { why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}` }
   }
-  const keys = (outcome.envelope.result as { keys: readonly string[] }).keys
-  const [key] = keys
-  if (keys.length !== 1 || key === undefined) {
-    return {
-      why: `resolve ${raw} returned ${keys.length} keys (${keys.join(", ")}), not one issue`,
-      relatedKeys: keys,
-    }
-  }
-  return { key }
+  return keysResolution(raw, (outcome.envelope.result as { keys: readonly string[] }).keys)
 }

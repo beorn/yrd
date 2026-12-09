@@ -15,6 +15,11 @@
 /** Each verb's positional operands, in order. `<id>` is the write verbs' replay key and comes from `--id`. */
 export const ISSUES_VERBS = {
   resolve: ["raw"],
+  // #42729 (@cto e72713ca): optional batch form of `resolve`. <raws> is one raw per line; the provider answers
+  // {entries: [{raw, keys} | {raw, error}]}, one per line in order, and one raw it cannot resolve never fails the call.
+  // A comparer reads many keys through one child instead of one child per key. A project that declares only
+  // `resolve` keeps the per-key reads.
+  "resolve-each": ["raws"],
   view: ["key"],
   list: [],
   create: ["title", "body"],

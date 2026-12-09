@@ -21,7 +21,9 @@ describe("@yrd/issues contract", () => {
   it("carries the declared operations and no watch without a caller", () => {
     expect(ISSUES_VERB_NAMES).toContain("state")
     expect(ISSUES_VERB_NAMES).not.toContain("watch")
-    expect(ISSUES_VERB_NAMES).toHaveLength(15)
+    // #42729 (@cto e72713ca): the optional batch form of resolve.
+    expect(ISSUES_VERB_NAMES).toContain("resolve-each")
+    expect(ISSUES_VERB_NAMES).toHaveLength(16)
     expect(isIssuesVerb("state")).toBe(true)
     expect(isIssuesVerb("watch")).toBe(false)
     expect(isIssuesVerb("states")).toBe(false)
