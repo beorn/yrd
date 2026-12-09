@@ -19,7 +19,22 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it, vi } from "vitest"
+
+// One switch for the sweep timing row's write (@cto ed51a561): off, every append goes to the real file system.
+const sweepRowWrite = vi.hoisted(() => ({ fails: false }))
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>()
+  return {
+    ...real,
+    appendFileSync: ((...args: Parameters<typeof real.appendFileSync>) => {
+      if (sweepRowWrite.fails && String(args[1]).includes('"kind":"sweep"')) {
+        throw new Error("ENOSPC: no space left on device, write")
+      }
+      return real.appendFileSync(...args)
+    }) as typeof real.appendFileSync,
+  }
+})
 import { tryAcquireFlock } from "@bearly/flock"
 import {
   appendPendingNotify,
@@ -509,5 +524,26 @@ describe("the notify drain", () => {
     // A directory where the lock file belongs makes the open fail (EISDIR); that is an error, not "held".
     mkdirSync(notifyDrainLock(f.workdir))
     await expect(drainPendingNotifies(f.context)).rejects.toThrow()
+  })
+
+  // @failure the sweep timing row was written in the drain's finally, so an append that threw (disk full, unwritable
+  // log) replaced the drain's own error or failed a drain that had done all its work (@cto ed51a561).
+  it("a timing row that cannot be written leaves the drain's result and names itself on stderr (42724)", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true)
+    sweepRowWrite.fails = true
+    let warned = ""
+    try {
+      const summary = await drainPendingNotifies(f.context)
+      expect(summary).toMatchObject({ delivered: 1, failed: 0, left: 0 })
+    } finally {
+      sweepRowWrite.fails = false
+      warned = stderr.mock.calls.map(([text]) => String(text)).join("")
+      stderr.mockRestore()
+    }
+    expect(warned).toContain("yrd notify drain: the sweep timing row was not written to")
+    expect(warned).toContain("ENOSPC")
+    expect(readFileSync(notifyDrainLogPath(f.workdir), "utf8")).not.toContain('"kind":"sweep"')
   })
 })
