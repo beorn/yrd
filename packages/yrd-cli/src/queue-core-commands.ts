@@ -4795,6 +4795,40 @@ export async function coreQueueCommand(
         let targetPins = new Map<string, string | undefined>()
         let moved: RuntimeComponentPin[] = []
         let awaited: RuntimeComponentPin[] = []
+        // #42737: a move whose diff touches only tests or docs changes nothing this runtime loads, so it relaunches
+        // nothing. About one shared-main landing in four moved a watched pin, and many of those moved only tests;
+        // each relaunch cost a round and its cleanups. The diff is read in the checkout the next launch loads; when it
+        // cannot be read there (the target is not fetched yet, say), the move counts, exactly as before. Each
+        // decision is cached per loaded..target pair and its skip is said once.
+        const inertMoves = new Map<string, boolean>()
+        const changesNothingLoaded = async (component: RuntimeComponentPin, target: string): Promise<boolean> => {
+          const key = `${component.path}\0${component.sha}\0${target}`
+          const known = inertMoves.get(key)
+          if (known !== undefined) return known
+          const root = relaunchSource === undefined ? gitlink.superproject : readRelaunchSource().resolved
+          if (root === undefined) return false
+          let names: string[]
+          try {
+            const diff = await gitIn(join(root, component.path), undefined, selection, { env: options.env })([
+              "diff",
+              "--name-only",
+              component.sha,
+              target,
+            ])
+            names = diff.split("\n").filter((name) => name !== "")
+          } catch {
+            // silent-fallback-allow: an unreadable diff keeps the move, so the runtime relaunches exactly as before.
+            return false
+          }
+          const inert = names.length > 0 && names.every(isInertRuntimePath)
+          inertMoves.set(key, inert)
+          if (inert) {
+            const line = `${component.path} moved ${component.sha.slice(0, 12)}..${target.slice(0, 12)} touching only tests or docs (${String(names.length)} files); not relaunching for it`
+            log?.info?.(line)
+            io.stderr(`yrd: ${line}\n`)
+          }
+          return inert
+        }
         const classify = async ({ git: pinGit, oid, label }: RuntimePinTarget): Promise<YrdCliExitCode | undefined> => {
           targetPins = await gitlinkPinsAt(
             pinGit,
@@ -4818,6 +4852,12 @@ export async function coreQueueCommand(
             )
           }
           moved = gitlink.components.filter((component) => targetPins.get(component.path) !== component.sha)
+          const live: RuntimeComponentPin[] = []
+          for (const component of moved) {
+            const target = targetPins.get(component.path)
+            if (target === undefined || !(await changesNothingLoaded(component, target))) live.push(component)
+          }
+          moved = live
           awaited = moved.filter((component) => targetPins.get(component.path) !== undefined)
           // The same switch and explicit-injection break govern launcher and pins.
           // A failed baseline retries at its frozen root until success, then stays frozen.
@@ -10136,5 +10176,15 @@ export function withdrawnSubmitRefusal(
     `${branch}: ${withdrawal} already stands; this local submit will not reopen it. ${which}; ` +
     `the withdrawal holds the branch name, so submit it under a new one: ` +
     `git branch ${branch}-2 ${submitted} && yrd submit ${branch}-2 --submitter ${submitter === undefined || submitter === "" ? "<your seat>" : submitter}`
+  )
+}
+
+/** #42737: a path no runtime loads: a test, a spec, a test runner config, or documentation. */
+export function isInertRuntimePath(name: string): boolean {
+  return (
+    /(^|\/)(tests?|__tests__|docs?)\//u.test(name) ||
+    /\.(test|spec)\.[cm]?[jt]sx?$/u.test(name) ||
+    /\.md$/u.test(name) ||
+    /(^|\/)vitest\.config\.[cm]?[jt]s$/u.test(name)
   )
 }
