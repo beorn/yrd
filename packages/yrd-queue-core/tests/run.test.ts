@@ -34,7 +34,7 @@ import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
 import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from "../src/notify-drain.ts"
-import { readPendingNotifies } from "../src/notify-pending.ts"
+import { type PendingNotifyRow, readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
 import { writeFixesMainMark } from "../src/fixes-main-mark.ts"
@@ -3280,6 +3280,57 @@ it("a receipt write that throws leaves the receipt owed, never skips the row beh
   expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-a")?.receipt).toBe("recorded")
   // Each ending ran the entry once: the receipt retry made no second delivery.
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(2)
+})
+
+/** @failure hh 42523 (2026-12-08): three Hightea receipts were refused by the chain on every sweep and retried forever,
+ *   ~22 s a sweep: a delivered row that kept its failed first attempt's Reason:, a Reason: spanning lines, and a row
+ *   whose ending a later event had superseded. Each case below is one of those refusals.
+ * @level l3 @consumer queue operator and notified recipient
+ */
+describe("a receipt the chain refused every sweep (42523)", () => {
+  const mergedRow = async (branch: string) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    await submitCommit(w, branch, `${branch.replace(/\W/gu, "-")}.txt`)
+    expect(await queueRun(await w.options({ exit: 0 }))).toMatchObject({ exitCode: 0, merged: [branch] })
+    const row = readPendingNotifies(w.workdir)[0]
+    if (row === undefined) throw new Error("the merge round queued no notify row")
+    const as = (entry: string, extra: Partial<PendingNotifyRow>): PendingNotifyRow => ({
+      ...row,
+      entry,
+      key: `${row.eventId}:${entry}`,
+      ...extra,
+    })
+    return { store, row, as }
+  }
+
+  it("records a row delivered on its retry without the failed attempt's Reason:", async () => {
+    const { store, as } = await mergedRow("task/receipt-retried")
+    const retried = as("retried", { state: "delivered", result: "delivered", reason: "exit 1\nfirst attempt" })
+    expect(await recordNotifyReceipt(store, "main", retried)).toBe("recorded")
+    const notice = (await readStatus(store, "main", "task/receipt-retried")).notices?.[retried.key]
+    expect(notice).toMatchObject({ result: "delivered" })
+    expect(notice).not.toHaveProperty("reason")
+  })
+
+  it("records a failed row's Reason: spanning lines as one trimmed line", async () => {
+    const { store, as } = await mergedRow("task/receipt-lines")
+    const failed = as("failed", { state: "failed", result: "failed", reason: "  exit 42\n  stderr: refused \n" })
+    expect(await recordNotifyReceipt(store, "main", failed)).toBe("recorded")
+    expect((await readStatus(store, "main", "task/receipt-lines")).notices?.[failed.key]).toMatchObject({
+      result: "failed",
+      reason: "exit 42 stderr: refused",
+    })
+  })
+
+  it("settles a row whose ending is no longer the change's last notifiable event as superseded", async () => {
+    const { store, row } = await mergedRow("task/receipt-stale")
+    const stale = "f".repeat(40)
+    const superseded = { ...row, eventId: stale, key: `${stale}:${row.entry}` }
+    expect(await recordNotifyReceipt(store, "main", superseded)).toBe("superseded")
+    expect((await readStatus(store, "main", "task/receipt-stale")).notices?.[superseded.key]).toBeUndefined()
+  })
 })
 
 /** @failure 27198: a run compared only receipts, so a newly declared entry was owed every past ending.
