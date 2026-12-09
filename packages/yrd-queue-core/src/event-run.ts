@@ -77,6 +77,7 @@ import {
   type CheckResult,
 } from "./check.ts"
 import { InvalidQueueConfig, UnknownConfigKey, queueName, readConfig } from "./config.ts"
+import { composeCheckout } from "./compose-checkout.ts"
 import {
   gitlinkRows,
   isAncestor,
@@ -3412,6 +3413,9 @@ async function eventQueueRound(
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
     try {
+      const checkout = await composeCheckout(git, options, base, head, (reason) =>
+        log.write({ kind: "observation", subject: "compose-checkout", branch, head, reason }),
+      )
       verified = await seamStep({ branch, head, name: "compose", phase: "submit" }, () =>
         verifyCandidate({
           git,
@@ -3453,8 +3457,10 @@ async function eventQueueRound(
           process: options.process,
           env: options.env,
           hooksPath,
+          ...(checkout === undefined ? {} : { afterMerge: checkout.afterMerge }),
           timed: (name, work) => timedStep(log, { branch, head, phase: "submit", name }, work),
           worktree: {
+            ...(checkout === undefined ? {} : { omitCheckoutDirectories: checkout.directories }),
             reportGitAuthCure: options.reportGitAuthCure,
             plumbing,
             env: options.env,
