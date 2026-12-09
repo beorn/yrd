@@ -160,6 +160,7 @@ it("runs a round's cleanup ahead of a running startup catch-up, which yields and
         ])
         call.yielded = yieldTo?.aborted === true
       }
+      return { yielded: call.yielded }
     },
     report: (message) => errors.push(message),
   })
@@ -178,6 +179,39 @@ it("runs a round's cleanup ahead of a running startup catch-up, which yields and
   expect(calls[0]?.yielded, "the running catch-up was told to yield").toBe(true)
   expect(errors.filter((message) => message.includes("dropped"))).toEqual([])
   expect(errors).toContainEqual(expect.stringContaining("startup catch-up yielded to a round's cleanup"))
+})
+/** @failure A startup catch-up that ran to its end is queued and run again in full, with a false "yielded" line, whenever a merging round was queued during it (#42288 post-merge review 10f9038c). @level l2 @consumer Yrd post-merge cleanup pump @testonly none */
+it("runs a startup catch-up that finished despite a queued round only once, and says nothing about yielding", async () => {
+  const root = world()
+  const roundQueued = Promise.withResolvers<void>()
+  const calls: string[] = []
+  const errors: string[] = []
+  const runner = createPostMerge({
+    workdir: root,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    cwd: root,
+    cleanup: async (c, yieldTo) => {
+      calls.push(c.target)
+      if (c.target !== "catchup" || calls.filter((target) => target === "catchup").length > 1) return
+      // The catch-up is told to yield, but its close pass had nothing standing: it finishes every pass it has.
+      await new Promise<void>((resolve) => yieldTo?.addEventListener("abort", () => resolve(), { once: true }))
+      roundQueued.resolve()
+      return { yielded: false }
+    },
+    report: (message) => errors.push(message),
+  })
+  try {
+    runner.nudge({ ...context, target: "catchup", merged: ["task/old-env"], catchup: true })
+    await vi.waitFor(() => expect(calls).toEqual(["catchup"]), { timeout: 10000 })
+    runner.nudge({ ...context, target: "round", merged: ["task/just-merged"] })
+    await roundQueued.promise
+    await vi.waitFor(() => expect(calls).toEqual(["catchup", "round"]), { timeout: 10000 })
+  } finally {
+    await runner[Symbol.asyncDispose]()
+  }
+  expect(calls, "the finished catch-up is not run again").toEqual(["catchup", "round"])
+  expect(errors.filter((message) => message.includes("yielded"))).toEqual([])
 })
 /**
  * `git` whose calls naming `held` mark `ready`, wait for `released`, then answer empty (no issues.yml there, so
@@ -255,7 +289,10 @@ it.each(["drain", "stop", "close", "abort"] as const)(
       } else {
         // hh 42685: under a stop the merged round is never dropped without a trace; its record carries both branches.
         // Its checkout cleanup still hands off to the next start by name; its issue updates are never dropped.
-        expect(dropped.filter((line) => line.includes("attempt dropped")), "no merged round is dropped by a log line alone").toEqual([])
+        expect(
+          dropped.filter((line) => line.includes("attempt dropped")),
+          "no merged round is dropped by a log line alone",
+        ).toEqual([])
         expect(records().find((r) => r.target === "third")?.merged).toEqual(["task/two", "task/three"])
       }
       if (ending === "abort") {

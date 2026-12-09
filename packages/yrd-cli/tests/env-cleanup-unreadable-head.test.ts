@@ -89,6 +89,7 @@ async function runRound(
   merged: string[] = [],
   stop?: AbortSignal,
   yieldTo?: AbortSignal,
+  onYielded?: () => void,
 ): Promise<number> {
   const census = vi
     .spyOn(removely, "inspectProcessCwds")
@@ -120,6 +121,7 @@ async function runRound(
       outcome: { run, log: join(w.workdir, "journal.jsonl"), merged, target: w.head } as never,
       ...(stop === undefined ? {} : { stop }),
       ...(yieldTo === undefined ? {} : { yieldTo }),
+      ...(onYielded === undefined ? {} : { onYielded }),
     })
     return census.mock.calls.length
   } finally {
@@ -472,6 +474,7 @@ it("a catch-up told to yield mid-close starts no further close, and leaves the r
   const paths = await backlog(w, 3)
   const yieldTo = new AbortController()
   const attempted: string[] = []
+  let yielded = 0
   vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
     attempted.push(path)
     yieldTo.abort()
@@ -479,7 +482,7 @@ it("a catch-up told to yield mid-close starts no further close, and leaves the r
     return 0
   })
   try {
-    await runRound(w, "catchup-yields", undefined, [], undefined, yieldTo.signal)
+    await runRound(w, "catchup-yields", undefined, [], undefined, yieldTo.signal, () => yielded++)
   } finally {
     vi.mocked(closeEnvironment).mockReset()
     vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
@@ -490,6 +493,32 @@ it("a catch-up told to yield mid-close starts no further close, and leaves the r
   // The close-request pass ran one close and yielded; the bounded cursor batch after it runs as it always does.
   expect(attempted[0]).toBe(paths[0])
   expect(listCloseRequests(w.workdir)).toEqual([paths[1]!, paths[2]!].map((path) => closeRequestFile(w.workdir, path)))
+  expect(yielded, "the pass says it stopped early, so the catch-up is queued again").toBe(1)
+})
+
+// #42288 post-merge review 10f9038c: a yield that arrives during the last close leaves nothing standing, so the
+// catch-up is finished and must not be queued again.
+it("a catch-up told to yield during its last close says nothing about yielding", async () => {
+  const w = await world()
+  const paths = await backlog(w, 1)
+  const yieldTo = new AbortController()
+  let yielded = 0
+  vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+    yieldTo.abort()
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+  try {
+    await runRound(w, "catchup-finishes", undefined, [], undefined, yieldTo.signal, () => yielded++)
+  } finally {
+    vi.mocked(closeEnvironment).mockReset()
+    vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+      callIo.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+  }
+  expect(listCloseRequests(w.workdir)).not.toContain(closeRequestFile(w.workdir, paths[0]!))
+  expect(yielded, "nothing was left standing").toBe(0)
 })
 
 it("starts no close after the round is told to stop mid-close, and leaves the rest standing", async () => {

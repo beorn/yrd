@@ -36,7 +36,12 @@ import { adaptProcessGit, createProcess, gitFailure, pidPresence, processStartId
 import { readIssueDisplay } from "./issue-resolver.ts"
 import { issueComparer, namesNoBead, samenessDetail } from "./issue-sameness.ts"
 import { formatYrdCommand } from "./command-format.ts"
-import { type AbandonedPostMerge, createPostMerge, readPostMergeIssueDiagnostics } from "./post-merge.ts"
+import {
+  type AbandonedPostMerge,
+  createPostMerge,
+  type PostMergeCleanupEnd,
+  readPostMergeIssueDiagnostics,
+} from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
 import { createEnvironmentCleanup, environmentBytes, type ClosedEnvironment } from "./env-cleanup.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
@@ -1128,7 +1133,9 @@ export async function coreQueueCommand(
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
-    localStatus === undefined ? createEventStore(repo, eventRemote, selection, git.backend) : createLocalEventStore(repo, selection, git.backend)
+    localStatus === undefined
+      ? createEventStore(repo, eventRemote, selection, git.backend)
+      : createLocalEventStore(repo, selection, git.backend)
   const refuseMissingEventMarker = async (eventRemote: string, name: string): Promise<never> => {
     const prefix = queueRefPrefix(name)
     const refs = await listRefs(`${prefix}/`, statusEventStore(eventRemote))
@@ -1620,8 +1627,10 @@ export async function coreQueueCommand(
     render: (record: LogRecord) => void,
     // #42288: set only for the startup catch-up; it aborts when a round's cleanup is queued. Only the close-request pass
     // honours it, between closes, and its standing requests stay filed: that pass is the one that runs to a ten-minute
-    // budget. The bounded branch loops, cursor batch and stage recovery finish as they always did.
+    // budget. The bounded branch loops, cursor batch and stage recovery finish as they always did. `onYielded` hears
+    // whether that pass actually stopped on it, so a catch-up that ran to its end is never queued again.
     yieldTo?: AbortSignal,
+    onYielded?: () => void,
   ): Promise<void> => {
     const config = declared.config
     const authorRepo = repositoryHere(io.cwd) ?? repo
@@ -1730,6 +1739,7 @@ export async function coreQueueCommand(
           selection,
           ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
           ...(yieldTo === undefined ? {} : { yieldTo }),
+          ...(onYielded === undefined ? {} : { onYielded }),
           onEnvironmentClosed: teller,
           // 29772: the round reruns a delegated release itself, --apply, under the same admission.
           releaseCheckout: async (filed) => {
@@ -1979,7 +1989,7 @@ export async function coreQueueCommand(
               remote: string
               /** hh #39534: the round's declaration value, `null` when it names none; absent when none was read. */
               eventActor?: string | null
-              cleanup: (merged: readonly string[], yieldTo?: AbortSignal) => Promise<void>
+              cleanup: (merged: readonly string[], yieldTo?: AbortSignal) => Promise<PostMergeCleanupEnd | void>
             },
             yieldTo?: AbortSignal,
           ) => context.cleanup(context.merged, yieldTo),
@@ -3005,7 +3015,12 @@ export async function coreQueueCommand(
       if (request.branch === config.target.branch || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.tip)) {
         throw new Error("drop --local requires a non-target branch and a full expected commit oid")
       }
-      const eventStore = createEventStore(authorRepo, await remoteUrl(git, config.target.remote), selection, git.backend)
+      const eventStore = createEventStore(
+        authorRepo,
+        await remoteUrl(git, config.target.remote),
+        selection,
+        git.backend,
+      )
       const reading = await Promise.all([
         readEventQueue(eventStore, config.target.branch),
         readBranchHistory(eventStore, config.target.branch, request.branch, { invalid: "return" }),
@@ -3782,14 +3797,18 @@ export async function coreQueueCommand(
       }
     }
     case "archive": {
-      const result = await archiveQueue(createEventStore(repo, config.target.remote, selection, git.backend), config.target.branch, {
-        dryRun: request.dryRun,
-        by: request.by,
-        at: new Date(),
-        minAgeDays: request.minAgeDays,
-        state: request.state,
-        limit: request.limit,
-      })
+      const result = await archiveQueue(
+        createEventStore(repo, config.target.remote, selection, git.backend),
+        config.target.branch,
+        {
+          dryRun: request.dryRun,
+          by: request.by,
+          at: new Date(),
+          minAgeDays: request.minAgeDays,
+          state: request.state,
+          limit: request.limit,
+        },
+      )
       emit(
         io,
         options.json === true,
@@ -3807,7 +3826,10 @@ export async function coreQueueCommand(
       let activeShas: Set<string>
       try {
         activeShas = new Set<string>()
-        const events = await readEventQueueWithChanges(createEventStore(repo, remote, selection, git.backend), config.target.branch)
+        const events = await readEventQueueWithChanges(
+          createEventStore(repo, remote, selection, git.backend),
+          config.target.branch,
+        )
         for (const [_, history] of events.histories) {
           if (
             history.state.status !== "merged" &&
@@ -5620,6 +5642,7 @@ export async function coreQueueCommand(
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
                 cleanup: async (acted, yieldTo) => {
+                  let yielded = false
                   await cleanupAfterRound(
                     {
                       run: startupLog.id,
@@ -5631,7 +5654,11 @@ export async function coreQueueCommand(
                     declared,
                     () => {},
                     yieldTo,
+                    () => {
+                      yielded = true
+                    },
                   )
+                  return { yielded }
                 },
               })
               startupCatchup = false
@@ -8433,11 +8460,9 @@ export async function sleepUntilWoken(
     const left = until - Date.now()
     if (left <= 0) return "interval"
     const step = seen === WAKE_UNREAD && outboxDue === undefined ? left : Math.min(WAKE_POLL_MS, left)
-    await delay(step, undefined, { signal: stop }).catch(
-      (error: unknown) => {
-        if (stop?.aborted !== true) throw error
-      },
-    )
+    await delay(step, undefined, { signal: stop }).catch((error: unknown) => {
+      if (stop?.aborted !== true) throw error
+    })
   }
 }
 
