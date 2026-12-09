@@ -3896,6 +3896,23 @@ it("publishes a round's verifying event only together with its checking event", 
   expect(pushed, "verifying was never a push of its own").not.toContain(verifying?.id)
 })
 
+/** @failure 42942 (queue 30 s phase 0(g5)): the round's numbered verifying push took 10.2 s median against 4.1 s for
+ * an unnumbered push of the same size, and no row said where the other 6 s went: the trace2 capture reads blank
+ * (#42237) and the push runs through Gitomic, which no row times.
+ * @level l3 @consumer the #42942 live breakdown and @cto's exact-head GO (read, stage, push per call)
+ */
+it("splits the round's numbered verifying push into its read, its staging and its push", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/split", "split.txt")
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/split"] })
+  const splits = logRecords(outcome).filter((row) => row.kind === "remote-split")
+  expect(splits, "one split row, for the round's one numbered append").toHaveLength(1)
+  expect(splits[0]).toMatchObject({ site: "verifyingWrite", reads: 1, prepares: 1 })
+  for (const field of ["readMs", "stageMs", "pushMs"]) expect(splits[0]?.[field]).toBeGreaterThanOrEqual(0)
+})
+
 /** @failure 41283 slice 2B: a round held each change chain from its own last append and still read the queue ref
  * and fetched the chain before every later append, three remote round trips for one leased push.
  * @level l3 @consumer the queue operator's round time: state writes were 33 s of a 145 s round

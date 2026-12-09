@@ -53,6 +53,7 @@ import {
   type EventChange,
   type EventQueue,
   type NotifyFloor,
+  type QueueLocation,
 } from "./events.ts"
 import { eventRows } from "./event-table.ts"
 import { NothingToWithdraw, withdraw } from "./withdraw.ts"
@@ -746,6 +747,65 @@ async function eventQueueRound(
     runNumber = number
     log.write({ kind: "run-number", number, queue, ref: runIndexRef(queue) })
   }
+  /**
+   * #42942: one `remote-split` row per numbered append, splitting its wait into the remote reads it made (the queue
+   * and run-index read), the local staging up to the prepared callback, and the push after it. `prepares` above 1
+   * means a lease refusal retried the whole append; that retry's read and staging fall inside `pushMs`.
+   */
+  const numberedSplit = (site: string) => {
+    const began = performance.now()
+    let readMs = 0
+    let reads = 0
+    let prepares = 0
+    let stagedAt: number | undefined
+    return {
+      store: (location: QueueLocation): QueueLocation => {
+        const fetchRefs = location.backend.fetchRefs
+        if (fetchRefs === undefined) return location
+        const timedFetch: typeof fetchRefs = async (...call) => {
+          const start = performance.now()
+          try {
+            return await fetchRefs.apply(location.backend, call)
+          } finally {
+            if (stagedAt === undefined) {
+              readMs += performance.now() - start
+              reads++
+            }
+          }
+        }
+        return { ...location, backend: { ...location.backend, fetchRefs: timedFetch } }
+      },
+      staged:
+        <Args extends readonly unknown[]>(callback: (...staged: Args) => void) =>
+        (...staged: Args): void => {
+          prepares++
+          stagedAt ??= performance.now()
+          callback(...staged)
+        },
+      timed: async <T>(work: () => Promise<T>): Promise<T> => {
+        let threw = false
+        try {
+          return await work()
+        } catch (error) {
+          threw = true
+          throw error
+        } finally {
+          const ended = performance.now()
+          const prepared = stagedAt ?? ended
+          log.write({
+            kind: "remote-split",
+            site,
+            readMs: Math.round(readMs),
+            reads,
+            stageMs: Math.round(prepared - began - readMs),
+            pushMs: Math.round(ended - prepared),
+            prepares,
+            ...(threw ? { threw: true } : {}),
+          })
+        }
+      },
+    }
+  }
   const appendOwnedChangeOnce = async (
     prepared: (staged: StagedEvent) => void,
     site: string,
@@ -773,8 +833,20 @@ async function eventQueueRound(
         )
         return { oid: events.at(-1)!, events }
       }
-      const numbered = await withRemoteSeamGap(site, () =>
-        appendNumberedChangeEvents(args[0], args[1], args[2], args[3], writes, runIdentity, onStaged, roundChains),
+      const split = numberedSplit(site)
+      const numbered = await split.timed(() =>
+        withRemoteSeamGap(site, () =>
+          appendNumberedChangeEvents(
+            split.store(args[0]),
+            args[1],
+            args[2],
+            args[3],
+            writes,
+            runIdentity,
+            split.staged(onStaged),
+            roundChains,
+          ),
+        ),
       )
       recordRunNumber(numbered.number)
       return { oid: numbered.events.at(-1)!, events: numbered.events, number: numbered.number }
@@ -786,8 +858,20 @@ async function eventQueueRound(
         ),
       }
     }
-    const written = await withRemoteSeamGap(site, () =>
-      appendNumberedChangeEvent(args[0], args[1], args[2], args[3], write, runIdentity, onPrepared, roundChains),
+    const split = numberedSplit(site)
+    const written = await split.timed(() =>
+      withRemoteSeamGap(site, () =>
+        appendNumberedChangeEvent(
+          split.store(args[0]),
+          args[1],
+          args[2],
+          args[3],
+          write,
+          runIdentity,
+          split.staged(onPrepared),
+          roundChains,
+        ),
+      ),
     )
     recordRunNumber(written.number)
     return { oid: written.event, number: written.number }
