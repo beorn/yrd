@@ -8,10 +8,10 @@
     "./testing/scripted-process": "./src/testing/scripted-process.ts"
   },
   "dependencies": {
-    "@silvery/scope": "0.27.0",
-    "git-super": "0.9.0",
-    "loggily": "0.13.0",
-    "zod": "4.6.5"
+    "@silvery/scope": "0.30.0",
+    "git-super": "0.10.0",
+    "loggily": "0.14.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "removely": "0.5.0"

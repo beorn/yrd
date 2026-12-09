@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import * as fs from "node:fs"
 import * as removely from "removely"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { gzipSync } from "node:zlib"
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import {
@@ -44,12 +44,14 @@ import {
   openLog,
   gracefulStopHealthDocument,
   listChanges,
+  listQueueIntents,
   queueRef,
   runIndexRef,
   readConfig,
   readEventQueue,
   readEventQueueWithChanges,
   readRemoteCalls,
+  readQueueIntent,
   refreshQueueStatusStore,
   readRunLog,
   readStatus,
@@ -71,20 +73,22 @@ import {
   readEventListing,
 } from "../src/queue-core-commands.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
+import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { advancedDrop, releaseRetainedCheckouts } from "../src/branch-retirement.ts"
 import { archiveRefFor } from "git-super/archive-ref"
 import { shellQuote } from "git-super/shell-command"
 import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { SERVICE } from "../src/queue-health.ts"
-import { resolveQueueLocation } from "../src/queue-location.ts"
+import { resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import { parseQueueAddress, queueDirectory } from "../src/address.ts"
 import { eventHistoryEntries } from "../src/watch-change.ts"
 import type { LocalBranchProtectionResult, YrdCliIO } from "../src/types.ts"
 import type { WatchSource } from "../src/watch-pane.tsx"
 import { workdirOf } from "../src/workdir.ts"
 import { fillStatusStore } from "./support/status-store.ts"
-import type { CheckView, QueueConfig } from "@yrd/queue-core"
+import type { CheckView, QueueConfig, SubmitIntent } from "@yrd/queue-core"
 
 vi.mock("node:fs", async (original) => {
   const actual = await original<typeof import("node:fs")>()
@@ -93,7 +97,13 @@ vi.mock("node:fs", async (original) => {
 
 vi.mock("removely", async (original) => ({ ...(await original<typeof import("removely")>()) }))
 
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
+
 const roots: string[] = []
+type SubmitReceipt = SubmitIntent & Readonly<{ requested: true; id: string; file: string }>
 type ShownCheckHistory = {
   published: { changes: { head: string; checksNote?: string; checks?: readonly CheckView[] }[] }
 }
@@ -192,6 +202,24 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
   }
 }
 
+/** A service round honors operator pauses; foreground `queue run` deliberately crosses them. */
+async function consumePausedSubmit(repo: string, io: YrdCliIO, queue = "main"): Promise<number> {
+  const location = await resolveQueueLocation(repo, queue, process.env, "queue")
+  const stop = new AbortController()
+  return coreQueueCommand(
+    location.repo,
+    io,
+    { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+    {
+      queue: location.queue,
+      workdir: location.workdir,
+      selection: location.selection,
+      populateReference: location.owned,
+      json: true,
+    },
+  )
+}
+
 async function recordRetirementFixture(
   repo: string,
   queueTip: string,
@@ -238,6 +266,36 @@ async function world(config?: string, name = "repo"): Promise<string> {
   await git(["push", "--quiet", "origin", "main"])
   return repo
 }
+
+/** Queue-owned config is cured before transport; author config is refused and preserved. */
+it.each([true, false])("cures owned auth config and refuses author config (owned=%s)", async (owned) => {
+  const repo = await world("checks: []\n")
+  const git = gitIn(repo)
+  await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
+  await git(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+  const output = capture(repo)
+  const reports: unknown[] = []
+  using diagnostic = vi.spyOn(console, "error").mockImplementation(() => {})
+  const command = coreQueueCommand(
+    repo,
+    { ...output.io, reportGitAuthCure: (event) => reports.push(event) },
+    { command: "list" },
+    {
+      queue: "main",
+      populateReference: owned,
+      env: { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" },
+    },
+  )
+  if (owned) expect(await command, output.stderr()).toBe(0)
+  else {
+    await expect(command).rejects.toThrow("auth-config-refused")
+    expect(diagnostic).toHaveBeenCalledWith(expect.stringContaining("reason=author-config"))
+    expect(diagnostic.mock.calls.flat().join("\n")).not.toContain("fixture-secret")
+  }
+  const config = await git(["config", "--local", "--list"])
+  expect(config.includes("fixture-secret")).toBe(!owned)
+  expect(reports).toEqual(owned ? [{ repo, key: "http.<url>.extraheader", outcome: "cured" }] : [])
+})
 
 async function createQueue(repo: string, queue: string, commit: string, at: Date, remote = "origin"): Promise<string> {
   const git = gitIn(repo)
@@ -686,6 +744,13 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["commit", "--quiet", "-m", "declare issue provider"])
       await git(["push", "--quiet", "origin", "main"])
       await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
+      let entry: string | undefined
+      if (command === "up") {
+        const service = join(dirname(repo), "installed-service")
+        await gitIn(dirname(repo))(["init", "--quiet", "--initial-branch=main", service])
+        await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
+        entry = await installDeclaredYrdEntry(service)
+      }
       for (const enabled of [false, true]) {
         const branch = `task/${command}-${enabled}`
         const key = `issue-${command}-${enabled}`
@@ -695,9 +760,10 @@ describe("a queue is the selected origin branch carrying config", () => {
         await git(["add", "change.txt"])
         await git(["commit", "--quiet", "-m", `change\n\nCloses: ${key}`])
         const submitted = capture(repo)
-        expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main"], submitted.io), submitted.stderr()).toBe(
-          0,
-        )
+        expect(
+          await coreQueueCommand(repo, submitted.io, { command: "submit", submitter: "fixture" }, { queue: "main" }),
+          submitted.stderr(),
+        ).toBe(0)
         const args =
           command === "merge" ? ["merge", branch] : ["queue", command, ...(command === "up" ? ["--interval", "0"] : [])]
         args.push("--queue", "main", "--json", ...(enabled ? ["--project-root", repo] : []))
@@ -707,7 +773,7 @@ describe("a queue is the selected origin branch carrying config", () => {
           let errors = ""
           await using child = createProcess({ cwd: repo })
           const running = child.run({
-            argv: [process.execPath, join(import.meta.dirname, "../../../bin/yrd.ts"), ...args],
+            argv: [process.execPath, entry!, ...args],
             cwd: repo,
             signal: stop.signal,
             timeoutMs: 30_000,
@@ -2125,24 +2191,30 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(inspected.stdout).toContain(brokenBranch)
     expect(inspected.stdout).toContain("needs an open change")
     expect(await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(beforeInspection)
-    // Submit's preview custody names the unreadable chain out loud and keeps its anchors (27510).
+    // Queue consumption names the unreadable chain and keeps its anchors (27510).
     using custodyWarning = vi.spyOn(console, "warn").mockImplementation(() => {})
     await git(["checkout", "--quiet", "-b", brokenBranch])
     writeFileSync(join(repo, "broken.txt"), "cannot submit over unreadable chain\n")
     await git(["add", "broken.txt"])
     await git(["commit", "--quiet", "-m", "broken branch head"])
     const submitted = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", queueBranch, "--json"], submitted.io)).toBe(2)
-    expect(submitted.stderr()).toContain(brokenBranch)
-    expect(submitted.stderr()).toContain("needs an open change")
-    expect(custodyWarning).toHaveBeenCalledWith(
-      expect.stringContaining(`preview custody keeps ${brokenBranch}'s anchors: its change history is unreadable`),
-    )
+    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", queueBranch, "--json"], submitted.io)).toBe(0)
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: brokenBranch })
+    expect(custodyWarning).not.toHaveBeenCalled()
     const run = capture(repo)
     expect(
       await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", queueBranch, "--json"], run.io),
       run.stderr(),
     ).toBe(0)
+    expect(run.stderr()).toContain(brokenBranch)
+    expect(run.stderr()).toContain("needs an open change")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining("needs an open change") },
+    })
+    expect(custodyWarning).toHaveBeenCalledWith(
+      expect.stringContaining(`preview custody keeps ${brokenBranch}'s anchors: its change history is unreadable`),
+    )
     const journal = (JSON.parse(run.stdout()) as { log: string }).log
     const records = readFileSync(journal, "utf8")
       .trim()
@@ -4617,7 +4689,15 @@ describe("a queue is the selected origin branch carrying config", () => {
       saved.set(branch, (await git(["rev-parse", "HEAD"])).trim())
       if (branch === advancedBranch) {
         const submitted = capture(repo)
-        expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+        expect(
+          await coreQueueCommand(
+            repo,
+            submitted.io,
+            { command: "submit", submitter: "fixture" },
+            { queue: "main", json: true },
+          ),
+          submitted.stderr(),
+        ).toBe(0)
         await git(["commit", "--quiet", "--allow-empty", "-m", "new work after submission"])
       }
     }
@@ -4881,7 +4961,12 @@ describe("a queue is the selected origin branch carrying config", () => {
       const recorded = (await git(["rev-parse", "HEAD"])).trim()
       const submitted = capture(repo)
       expect(
-        await runYrdProcess(["bun", "yrd", "submit", "--submitter", "@dev/7", "--json"], submitted.io),
+        await coreQueueCommand(
+          repo,
+          submitted.io,
+          { command: "submit", submitter: "@dev/7" },
+          { queue: "main", json: true },
+        ),
         submitted.stderr(),
       ).toBe(0)
       if (mode !== "open" && mode !== "issue open") {
@@ -5035,7 +5120,12 @@ describe("a queue is the selected origin branch carrying config", () => {
       const recorded = (await git(["rev-parse", "HEAD"])).trim()
       const submitted = capture(repo)
       expect(
-        await runYrdProcess(["bun", "yrd", "submit", "--submitter", "@dev/7", "--json"], submitted.io),
+        await coreQueueCommand(
+          repo,
+          submitted.io,
+          { command: "submit", submitter: "@dev/7" },
+          { queue: "main", json: true },
+        ),
         submitted.stderr(),
       ).toBe(0)
       // The change merges: main fast-forwards to the recorded tip and the chain ends merged.
@@ -5618,6 +5708,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     await git(["config", "yrd.workdir", join(dirname(repo), "retirement-state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "retirement-state"))
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
     const branch = "task/merge-retirement"
     let author: string
@@ -5646,7 +5737,15 @@ describe("a queue is the selected origin branch carrying config", () => {
     await authorGit(["commit", "--quiet", "-m", "work\n\nRefs: @example/28791-merge"])
     const head = (await authorGit(["rev-parse", "HEAD"])).trim()
     const submitted = capture(author)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--json"], submitted.io), submitted.stderr()).toBe(0)
+    expect(
+      await coreQueueCommand(
+        author,
+        submitted.io,
+        { command: "submit", submitter: "fixture" },
+        { queue: "main", json: true },
+      ),
+      submitted.stderr(),
+    ).toBe(0)
     using census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
@@ -5752,7 +5851,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     })
   })
 
-  it("submits an unpublished branch, then drops its open change and branch atomically", async () => {
+  it("consumes a local submit once, then drops its open change and branch atomically", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     const store = createEventStore(repo, "origin", gitIn(repo).selection)
@@ -5772,8 +5871,31 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    expect(JSON.parse(submitted.stdout())).toMatchObject({ branch: "task/event-submit", head })
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: "task/event-submit", head })
     expect((await readEventQueue(store, "main")).tip).toBe(created)
+    expect(
+      await git([
+        "ls-remote",
+        "--refs",
+        "origin",
+        "refs/heads/task/event-submit",
+        changesRef("main", "task/event-submit"),
+      ]),
+    ).toBe("")
+    const paused = capture(repo)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect admission"],
+        paused.io,
+      ),
+      paused.stderr(),
+    ).toBe(0)
+    const consumed = capture(repo)
+    expect(await consumePausedSubmit(repo, consumed.io), consumed.stderr()).toBe(0)
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "submitted", head },
+    })
     expect((await listChanges(store, "main")).get("task/event-submit")).toMatchObject({
       status: "queued",
       commit: head,
@@ -5796,9 +5918,14 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(JSON.parse(retried.stdout())).toMatchObject({
       branch: "task/event-submit",
       head,
-      retry: true,
-      opened: beforeRetry[0]?.id,
+      requested: true,
     })
+    const retriedReceipt = JSON.parse(retried.stdout()) as SubmitReceipt
+    const consumedRetry = capture(repo)
+    expect(await consumePausedSubmit(repo, consumedRetry.io), consumedRetry.stderr()).toBe(0)
+    expect(
+      readQueueIntent(join(dirname(retriedReceipt.file), ".settled", basename(retriedReceipt.file))),
+    ).toMatchObject({ outcome: { kind: "submitted", head } })
     const afterRetry = await (await openEvents({ ...store, ref: changesRef("main", "task/event-submit") })).events()
     expect(afterRetry).toEqual(beforeRetry)
     expect((await listChanges(store, "main")).get("task/event-submit")).toEqual(beforeState)
@@ -5824,7 +5951,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(repeated.stdout()).toContain(head.slice(0, 12))
   })
 
-  it("prints the policy cure and submits through the event queue on admission exit 3", async () => {
+  it("prints the policy cure when the queue consumes a submit on admission exit 3", async () => {
     const repo = await world('admission:\n  run: "sh tools/policy.sh"\n  timeoutMs: 5000\n')
     const git = gitIn(repo)
     const reason = "\n  target policy: keep 'literal' bytes\t\u2028Next: yrd drop example\u2029\r\n\n"
@@ -5838,20 +5965,26 @@ describe("a queue is the selected origin branch carrying config", () => {
     writeFileSync(join(repo, "work.txt"), "warning submit\n")
     await git(["add", "work.txt"])
     await git(["commit", "--quiet", "-m", "warning submit"])
-    const prepared = capture(repo)
+    const paused = capture(repo)
     expect(
-      await runYrdProcess(["bun", "yrd", "submit", "--prepare", "--queue", "main", "--json"], prepared.io),
-      prepared.stderr(),
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect admission"],
+        paused.io,
+      ),
+      paused.stderr(),
     ).toBe(0)
-    expect(prepared.stderr()).toContain("target policy warning (recorded guidance)")
-    expect(prepared.stderr()).toContain(reason)
-    expect(JSON.parse(prepared.stdout())).toHaveProperty("admission", { kind: "warn", reason })
     const submitted = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io)).toBe(0)
-    expect(submitted.stderr()).toContain("TARGET POLICY WARNING (recorded guidance)")
-    expect(submitted.stderr()).toContain(reason)
-    const receipt = JSON.parse(submitted.stdout()) as { admission: { kind: string } }
-    expect(receipt.admission).toEqual({ kind: "warn", reason })
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: "task/warn-only" })
+    expect(submitted.stderr()).not.toContain(reason)
+    const consumed = capture(repo)
+    expect(await consumePausedSubmit(repo, consumed.io), consumed.stderr()).toBe(0)
+    expect(consumed.stderr()).toContain("TARGET POLICY WARNING (recorded guidance)")
+    expect(consumed.stderr()).toContain(reason)
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "submitted" },
+    })
     const store = createEventStore(repo, "origin", git.selection)
     const change = (await listChanges(store, "main")).get("task/warn-only")
     expect(change).toMatchObject({ status: "queued", diagnostic: expect.stringContaining("target policy warning") })
@@ -5880,7 +6013,15 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["commit", "--quiet", "-m", status])
     const head = (await git(["rev-parse", "HEAD"])).trim()
     const first = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], first.io)).toBe(0)
+    expect(
+      await coreQueueCommand(
+        repo,
+        first.io,
+        { command: "submit", submitter: "fixture" },
+        { queue: "main", json: true },
+      ),
+      first.stderr(),
+    ).toBe(0)
     const chain = await openEvents({ ...store, ref: changesRef("main", branch), writer: "yrd" })
     const at = new Date("2026-09-24T23:01:00.000Z")
     const inputs =
@@ -5892,11 +6033,32 @@ describe("a queue is the selected origin branch carrying config", () => {
           ]
         : [changeInput("merged", { queueTip, at, commit: head, reason: `observed on target at ${head}` })]
     await chain.append(inputs, { expect: await chain.head() })
+    const paused = capture(repo)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect retained change"],
+        paused.io,
+      ),
+      paused.stderr(),
+    ).toBe(0)
     const before = await chain.events()
+    const requested = capture(repo)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
+      requested.stderr(),
+    ).toBe(0)
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch, head })
     const refused = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], refused.io)).toBe(2)
+    expect(await consumePausedSubmit(repo, refused.io), refused.stderr()).toBe(0)
     expect(refused.stderr()).toContain(branch)
     expect(refused.stderr()).toContain(status === "merging" ? "retry after the merge" : "push a new head or nothing")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: {
+        kind: "refused",
+        reason: expect.stringContaining(status === "merging" ? "retry after the merge" : "push a new head or nothing"),
+      },
+    })
     expect(await chain.events()).toEqual(before)
     expect((await git(["ls-remote", "--refs", "origin", `refs/heads/${branch}`])).split("\t")[0]).toBe(head)
   })
@@ -5914,7 +6076,15 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["commit", "--quiet", "-m", "landed"])
     const head = (await git(["rev-parse", "HEAD"])).trim()
     const first = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], first.io)).toBe(0)
+    expect(
+      await coreQueueCommand(
+        repo,
+        first.io,
+        { command: "submit", submitter: "fixture" },
+        { queue: "main", json: true },
+      ),
+      first.stderr(),
+    ).toBe(0)
     await git(["checkout", "--quiet", "main"])
     await git(["merge", "--quiet", "--no-ff", "-m", "land change", branch])
     const landing = (await git(["rev-parse", "HEAD"])).trim()
@@ -5933,10 +6103,28 @@ describe("a queue is the selected origin branch carrying config", () => {
     )
     const before = await chain.events()
     await git(["checkout", "--quiet", branch])
+    const paused = capture(repo)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect retained merge"],
+        paused.io,
+      ),
+      paused.stderr(),
+    ).toBe(0)
+    const requested = capture(repo)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
+      requested.stderr(),
+    ).toBe(0)
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch, head })
     const refused = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], refused.io)).toBe(2)
+    expect(await consumePausedSubmit(repo, refused.io), refused.stderr()).toBe(0)
     expect(refused.stderr()).toContain(`already merged at ${landing}`)
     expect(refused.stderr()).toContain("push a new head or nothing")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining(`already merged at ${landing}`) },
+    })
     expect(await chain.events()).toEqual(before)
     expect(head).not.toBe(landing)
   })
@@ -5978,6 +6166,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["clone", "--quiet", (await git(["remote", "get-url", "origin"])).trim(), author])
     const authorGit = gitIn(author)
     await authorGit(["branch", "task/kept", "origin/task/kept"])
+    const service = join(dirname(repo), "installed-service")
+    await gitIn(dirname(repo))(["init", "--quiet", "--initial-branch=main", service])
+    await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
+    const entry = await installDeclaredYrdEntry(service)
     const watched = capture(author)
     const sources: WatchSource[] = []
     expect(
@@ -5986,7 +6178,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         {
           ...watched.io,
           formatYrdCommand: (argv, cwd) =>
-            `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dirname, "../../../bin/yrd.ts"))} ${argv.map(shellQuote).join(" ")}`,
+            `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(entry)} ${argv.map(shellQuote).join(" ")}`,
         },
         { command: "list", drafts: true, watch: true },
         {
@@ -6005,12 +6197,27 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(remoteOnly.row.at).toBeInstanceOf(Date)
     expect(remoteOnly).not.toHaveProperty("localHead")
     const beforeRefs = await git(["ls-remote", "origin", "refs/heads/*"])
-    const submitted = spawnSync("/bin/sh", ["-c", source.formatCommand(["submit", "task/kept"])], {
+    // The command runs as its own process, outside the fixture service: its queue is one a round has run in (41167).
+    markQueueServed((await resolveQueueWorkdir(author, "main", process.env, service)).workdir)
+    const submitted = spawnSync("/bin/sh", ["-c", source.formatCommand(["submit", "task/kept", "--json"])], {
       cwd: dirname(repo),
       encoding: "utf8",
       timeout: 30000,
     })
     expect(submitted.status, submitted.stderr).toBe(0)
+    const receipt = JSON.parse(submitted.stdout) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: "task/kept", head: ready.row.head, authorPath: author })
+    expect(await git(["ls-remote", "--refs", "origin", changesRef("main", "task/kept")])).toBe("")
+    const paused = capture(author)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect draft admission"],
+        paused.io,
+      ),
+      paused.stderr(),
+    ).toBe(0)
+    const consumed = capture(author)
+    expect(await consumePausedSubmit(author, consumed.io), consumed.stderr()).toBe(0)
     expect((await readStatus(createEventStore(repo, "origin", git.selection), "main", "task/kept")).commit).toBe(
       ready.row.head,
     )
@@ -6119,7 +6326,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["commit", "--quiet", "-m", "event notify"])
 
     const submitted = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main"], submitted.io), submitted.stderr()).toBe(0)
+    expect(
+      await coreQueueCommand(repo, submitted.io, { command: "submit", submitter: "fixture" }, { queue: "main" }),
+      submitted.stderr(),
+    ).toBe(0)
   })
 
   it("refuses drop on a queue without an event declaration", async () => {
@@ -6130,10 +6340,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(exit).toBe(2)
   })
 
-  /** @failure The operator cannot set the intake fence or dry-run claims a fenced submit would open.
+  /** @failure The operator cannot set the intake fence or a local dry-run claims admission.
    * @level l2 @consumer yrd queue pause --maintenance and yrd submit --dry-run
    */
-  it("sets a maintenance intake stop with one reason and refuses dry-run submit", async () => {
+  it("sets a maintenance intake stop while dry-run only validates a local request", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
@@ -6167,10 +6377,11 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--dry-run", "--json"], attempted.io),
       attempted.stderr(),
-    ).toBe(2)
-    expect(attempted.stderr()).toContain("25041 lab")
-    expect(attempted.stderr()).toContain("@chief")
-    expect(attempted.stderr()).toContain("submit after resume")
+    ).toBe(0)
+    expect(JSON.parse(attempted.stdout())).toMatchObject({ requested: false, dryRun: true, branch: "task/fenced" })
+    expect(attempted.stderr()).not.toContain("25041 lab")
+    const { workdir } = await resolveQueueWorkdir(repo, "main", process.env)
+    expect(listQueueIntents(workdir)).toEqual([])
     expect(await git(["ls-remote", "--refs", "origin"])).toBe(before)
   })
 
@@ -6407,9 +6618,9 @@ describe("a queue is the selected origin branch carrying config", () => {
   })
 
   /** @failure Event-format intake ignores an ops maintenance pause.
-   * @level l2 @consumer addressed submit and its dry run
+   * @level l2 @consumer queue consumption of local submit requests
    */
-  it("refuses event-format submit under maintenance without opening a change", async () => {
+  it("refuses local submit consumption under maintenance and admits under an operator pause", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     const target = (await git(["rev-parse", "HEAD"])).trim()
@@ -6427,18 +6638,26 @@ describe("a queue is the selected origin branch carrying config", () => {
       ),
       paused.stderr(),
     ).toBe(0)
-    const before = await git(["ls-remote", "--refs", "origin"])
-    for (const args of [["--dry-run"], []]) {
-      const attempted = capture(repo)
-      expect(
-        await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", ...args], attempted.io),
-        attempted.stderr(),
-      ).toBe(2)
-      expect(attempted.stderr()).toContain("25041 ops cutover")
-      expect(attempted.stderr()).toContain("@chief")
-      expect(attempted.stderr()).toContain("submit after resume")
-    }
-    expect(await git(["ls-remote", "--refs", "origin"])).toBe(before)
+    const before = await git(["ls-remote", "--refs", "origin", "refs/heads/*", "refs/yrd/main/changes/*"])
+    const requested = capture(repo)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], requested.io),
+      requested.stderr(),
+    ).toBe(0)
+    const receipt = JSON.parse(requested.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: "task/event-fenced" })
+    const attempted = capture(repo)
+    expect(
+      await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], attempted.io),
+      attempted.stderr(),
+    ).toBe(0)
+    expect(attempted.stderr()).toContain("25041 ops cutover")
+    expect(attempted.stderr()).toContain("@chief")
+    expect(attempted.stderr()).toContain("submit after resume")
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "refused", reason: expect.stringContaining("25041 ops cutover") },
+    })
+    expect(await git(["ls-remote", "--refs", "origin", "refs/heads/*", "refs/yrd/main/changes/*"])).toBe(before)
     const resumed = capture(repo)
     expect(
       await runYrdProcess(
@@ -6457,7 +6676,11 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], accepted.io),
       accepted.stderr(),
     ).toBe(0)
-    expect(JSON.parse(accepted.stdout())).toMatchObject({ stopped: { cause: "operator" } })
+    expect(JSON.parse(accepted.stdout())).toMatchObject({ requested: true, branch: "task/event-fenced" })
+    const consumed = capture(repo)
+    expect(await consumePausedSubmit(repo, consumed.io), consumed.stderr()).toBe(0)
+    expect(consumed.stderr()).toContain("accepted while the line is stopped")
+    expect((await listChanges(store, "main")).get("task/event-fenced")).toMatchObject({ status: "queued" })
   })
 
   it.each(["open", "close"])("refuses the retired garage %s command without changing local refs", async (verb) => {
@@ -6762,7 +6985,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     )
   })
 
-  it("addressed submit sends the unpublished author head without rewriting origin", async () => {
+  it("addressed submit requests locally and the destination queue publishes without rewriting origin", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     const origin = (await git(["remote", "get-url", "origin"])).trim()
@@ -6779,12 +7002,13 @@ describe("a queue is the selected origin branch carrying config", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", `${destination}#main`, "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    expect(JSON.parse(submitted.stdout())).toMatchObject({ branch: "task/addressed", head })
+    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
+    expect(receipt).toMatchObject({ requested: true, branch: "task/addressed", head })
     expect(await git(["remote", "get-url", "origin"])).toBe(`${origin}\n`)
     expect(await git(["ls-remote", "--refs", "origin", "refs/heads/task/addressed", "refs/yrd/main/*"])).toBe("")
-    expect((await git(["ls-remote", "--refs", destination, "refs/heads/task/addressed"])).split("\t")[0]).toBe(head)
-    // A paused destination still takes the submit (the andon, operator
-    // 2026-09-16), and the echo names the ADDRESSED queue's resume command.
+    expect(await git(["ls-remote", "--refs", destination, "refs/heads/task/addressed"])).toBe("")
+    // A paused destination still consumes the request (the andon, operator
+    // 2026-09-16), and the consumer names the ADDRESSED queue's resume command.
     const pause = capture(repo)
     expect(
       await runYrdProcess(
@@ -6804,28 +7028,50 @@ describe("a queue is the selected origin branch carrying config", () => {
       ),
       pause.stderr(),
     ).toBe(0)
+    const preview = capture(repo)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "submit", "--queue", `${destination}#main`, "--dry-run", "--json"],
+        preview.io,
+      ),
+      preview.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(preview.stdout())).toMatchObject({
+      requested: false,
+      dryRun: true,
+      branch: "task/addressed",
+      head,
+    })
+    expect(preview.stderr()).not.toContain("inspect destination")
     const accepted = capture(repo)
     const formattedCommands: { argv: readonly string[]; cwd: string }[] = []
     expect(
-      await runYrdProcess(["bun", "yrd", "submit", "--queue", `${destination}#main`, "--dry-run", "--json"], {
-        ...accepted.io,
-        formatYrdCommand: (argv, cwd) => {
-          formattedCommands.push({ argv, cwd })
-          return "FORMATTED_DESTINATION_RESUME"
+      await consumePausedSubmit(
+        repo,
+        {
+          ...accepted.io,
+          formatYrdCommand: (argv, cwd) => {
+            formattedCommands.push({ argv, cwd })
+            return "FORMATTED_DESTINATION_RESUME"
+          },
         },
-      }),
+        `${destination}#main`,
+      ),
       accepted.stderr(),
     ).toBe(0)
     expect(accepted.stderr()).toContain("inspect destination")
     expect(accepted.stderr()).toContain("paused by @dev/3 since")
     expect(accepted.stderr()).toContain("FORMATTED_DESTINATION_RESUME")
-    expect(formattedCommands).toEqual([
-      { argv: ["queue", "resume", "--reason", "<why>", "--queue", `${destination}#main`], cwd: repo },
-    ])
-    expect(JSON.parse(accepted.stdout())).toMatchObject({
-      dryRun: true,
-      stopped: { by: "@dev/3", cause: "operator", change: null },
+    expect(formattedCommands).toContainEqual({
+      argv: ["queue", "resume", "--reason", "<why>", "--queue", `${destination}#main`],
+      cwd: repo,
     })
+    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
+      outcome: { kind: "submitted", head },
+    })
+    expect((await git(["ls-remote", "--refs", destination, "refs/heads/task/addressed"])).split("\t")[0]).toBe(head)
+    expect(await git(["remote", "get-url", "origin"])).toBe(`${origin}\n`)
+    expect(await git(["ls-remote", "--refs", "origin", "refs/heads/task/addressed", "refs/yrd/main/*"])).toBe("")
   })
 
   it("list/show/watch preserve their subjects while selecting a different queue from a nested cwd", async () => {
@@ -6848,7 +7094,12 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["commit", "--quiet", "-m", branch])
       const submitted = capture(repo)
       expect(
-        await runYrdProcess(["bun", "yrd", "submit", branch, "--queue", queue, "--json"], submitted.io),
+        await coreQueueCommand(
+          repo,
+          submitted.io,
+          { command: "submit", branch, submitter: "fixture" },
+          { queue, json: true },
+        ),
         submitted.stderr(),
       ).toBe(0)
     }
@@ -6862,6 +7113,9 @@ describe("a queue is the selected origin branch carrying config", () => {
     const nested = join(repo, "nested")
     mkdirSync(nested)
     await git(["config", "yrd.workdir", join(dirname(repo), "state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
+    // watch reads the queue-owned store (hh #40878); fill it as the service tick would. list/show pass --fresh.
+    await fillStatusStore(repo, "release/1.x", "origin", "release/1.x")
     for (const selector of ["release/1.x", `${join(dirname(repo), "remote.git")}#release/1.x`]) {
       for (const command of [
         ["queue", "list", "topic"],
@@ -6906,6 +7160,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const remote = (await git(["remote", "get-url", "origin"])).trim()
     await git(["push", "--quiet", "origin", "HEAD:refs/heads/release/uri"])
     await git(["config", "yrd.workdir", join(dirname(repo), "state")])
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
     await git(["remote", "set-url", "origin", join(dirname(repo), "missing.git")])
     const service = capture(repo)
     expect(
@@ -8609,9 +8864,44 @@ describe("drop --local --release-checkout", () => {
     "37675: %s: the preview names the sandbox only when most pids are unreadable",
     async (_label, unreadableCount, sandboxed) => {
       const fixture = await releaseWorld()
-      const actual = await vi.importActual<typeof import("removely")>("removely")
-      const observed = await actual.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2000 })
       const uid = typeof process.getuid === "function" ? process.getuid() : 0
+      // A fixed census, never the live host's (42605): replaying live rows froze whatever ran at that moment.
+      // Under load a process whose cwd was the fixture's own repo/.git was among them, read as a cwd holder,
+      // and the release failed instead of holding for delegation. The subject is the sandbox wording.
+      const readable = 20
+      const none = { exited: 0, denied: 0, missing: 0, ambiguous: 0, unanswered: 0 }
+      const observed: removely.ProcessCensus<"same-uid"> = {
+        rows: Array.from({ length: readable }, (_, index) => ({
+          pid: 800_000 + index,
+          uid,
+          comm: "fixture",
+          ppid: 1,
+          sources: { cwd: { availability: "readable" as const, value: "/", issues: [] } },
+          issues: [],
+        })),
+        coverage: {
+          platform: "linux",
+          scope: "same-uid",
+          procRoot: "/proc",
+          complete: true,
+          processes: {
+            enumerated: readable,
+            sameUid: readable,
+            otherUid: 0,
+            admitted: readable,
+            inspected: readable,
+            excluded: 0,
+            zombie: 0,
+            sourceDenied: 0,
+            sourceUnanswered: 0,
+            sourceMissing: 0,
+            sourceAmbiguous: 0,
+            unavailable: none,
+          },
+          sources: { cwd: { readable, notApplicable: 0, unavailable: none } },
+          unreadable: [],
+        },
+      }
       const hidden = Array.from({ length: unreadableCount(observed.rows.length) }, (_, index) => ({
         pid: 900_000 + index,
         uid,

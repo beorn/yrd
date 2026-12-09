@@ -27,7 +27,7 @@ import {
   statSync,
 } from "node:fs"
 import { hostname, tmpdir } from "node:os"
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
@@ -73,10 +73,38 @@ import {
   EVENT_TRAILERS,
   FULL_READ_RUNS_MS,
   trailer,
+  trailers,
   archivedChangesPrefix,
   archiveQueue,
   assertPlainEventQueueConfig,
   changeName,
+  pendingWithdrawBranches,
+  listQueueIntentsInRequestOrder,
+  listStagedQueueIntents,
+  queueIntentFile,
+  readQueueIntent,
+  settleQueueIntent,
+  stageQueueIntent,
+  unstageQueueIntent,
+  withdrawIntentFor,
+  readWithdrawIntent,
+  importSubmitIntent,
+  preflightQueueGitConfig,
+  isQueueEventShapeUnreadable,
+  supersededWithdrawals,
+  withdrawRequestFor,
+  listRetireIntents,
+  listStagedRetireIntents,
+  retireIntentFile,
+  retireRequestFor,
+  retireRequestLine,
+  standingSubmitRequests,
+  quarantineUnreadableIntents,
+  listQuarantinedRequests,
+  quarantinedRequestEffect,
+  submitRequestFor,
+  submitRequestLine,
+  withdrawRequestLine,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -93,6 +121,7 @@ import {
   EventRefsAcquireExhausted,
   EventRefsMoved,
   isOpen,
+  type ChangeStatus,
   createEventStore,
   createLocalEventStore,
   selectionFor,
@@ -158,6 +187,9 @@ import {
   mirrorReadInstant,
   refreshQueueStatusStore,
   invalidateMirrorStamp,
+  applyQueueIdentity,
+  declaredQueueIdentity,
+  UNDECLARED_QUEUE_IDENTITY,
   refAt,
   readDrafts,
   submit,
@@ -183,11 +215,25 @@ import {
   type OverrideTable,
   type PinCarrierPin,
   type PreparedPinCarrier,
+  hears,
+  conflictPassLine,
+  noticeConflicts,
   notifyOutsideRound,
   notifyRetiredRoot,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
+  notifyWorkflowPage,
+  type WorkflowPage,
+  type WorkflowPageNotice,
   notifyOutbox,
+  drainPendingNotifies,
+  requeueFailedNotifies,
+  notifyDrainLogPath,
+  notifyDrainDue,
+  notifiesAwaitingDrain,
+  notifyDrainRunning,
+  recordNotifyReceipt,
+  sweepNotifyDrain,
   outboxesDue,
   OUTBOX_EVERY_MS,
   dispatchNotifications,
@@ -200,6 +246,9 @@ import {
   ROUND_LOCK,
   relaunchStalledHealthDocument,
   roundHealthDocument,
+  withHeldIssueEvents,
+  withOpenCloses,
+  withMissingIssueVerbs,
   withLineFlow,
   type FlowReading,
   type LineFlow,
@@ -238,9 +287,16 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
+  type WorkflowJournalRow,
+  createWorkflows,
+  queueWorkflowMerge,
+  type HeldIssueEventsFact,
+  type OpenCloses,
+  type MissingIssueVerbs,
   type QueueHealthDocument,
   type ServiceExitFact,
   type ServiceIntentFact,
+  type IdleRound,
   type QueueRunOutcome,
   type RunnerClaim,
   type RoundLine,
@@ -267,6 +323,7 @@ import {
   holdQueueNotifyTree,
   removeWorktreeRunScaffold,
   type SubmitGitlink,
+  queueWakeMark,
 } from "@yrd/queue-core"
 import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
@@ -310,6 +367,7 @@ const CHECK_SERVICE_COMMAND = `hab ps ${SERVICE}`
 const ISSUE_DISPLAY_READ_CAP = 4
 
 import { queueTempRoot, workdirOf } from "./workdir.ts"
+import { listCloseRequests, listStagedCloseRequests } from "./env-close-requests.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
 import {
   formatDeclarationSkewCure,
@@ -320,6 +378,7 @@ import {
   launchIssueEvent,
   submittedIssueEvent,
   type IssueEventLauncher,
+  type IssueEventRecoveryClock,
   type IssueEventSubmitter,
 } from "./issue-event-edge.ts"
 
@@ -330,6 +389,7 @@ function issueOutput(io: YrdCliIO, branch: string, resolution: IssueResolution |
   }
   return {
     issue: resolution.issue,
+    ...(resolution.issues.length < 2 ? {} : { issues: resolution.issues }),
     issueSource: resolution.source,
     ...(resolution.commit === undefined ? {} : { issueCommit: resolution.commit }),
   }
@@ -364,7 +424,7 @@ async function launchSubmitEvent(input: {
     input.io.stderr(`yrd: ${submitted.branch} names no issue, so no submitted event was written for it\n`)
     return
   }
-  let issue = submitted.issue.issue
+  let issues: readonly string[] = submitted.issue.issues
   let declarationCommit = submitted.targetHead
   let url: string
   try {
@@ -375,31 +435,35 @@ async function launchSubmitEvent(input: {
       const opening = retained.history?.events.find((event) => event.id === submitted.opened && event.type === "opened")
       const base = opening === undefined ? undefined : trailer(opening, "Base")
       const originalIssue = opening === undefined ? undefined : trailer(opening, "Issue")
-      if (base === undefined || originalIssue === undefined) {
+      const original = opening === undefined ? [] : trailers(opening, EVENT_TRAILERS.issues)
+      const originalIssues = original.length > 0 ? original : originalIssue === undefined ? [] : [originalIssue]
+      if (base === undefined || originalIssues.length === 0) {
         throw new Error(`opening ${submitted.opened} has no original issue or provider pin`)
       }
       declarationCommit = base
-      issue = originalIssue
+      issues = originalIssues
     }
   } catch (error) {
     input.io.stderr(
-      `yrd: submitted event for ${issue} not launched: original operation could not be resolved: ${
+      `yrd: submitted event for ${issues.join(", ")} not launched: original operation could not be resolved: ${
         error instanceof Error ? error.message : String(error)
       }\n`,
     )
     return
   }
-  const outcome = launchIssueEvent({
-    ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
-    ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
-    projectRoot: input.repo,
-    declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
-    cwd: input.repo,
-    workdir: input.workdir,
-    env: input.env ?? process.env,
-  })
-  if (!outcome.launched) {
-    input.io.stderr(`yrd: submitted event for ${issue} not launched: ${outcome.why}\n`)
+  for (const issue of issues) {
+    const outcome = launchIssueEvent({
+      ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
+      ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
+      projectRoot: input.repo,
+      declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
+      cwd: input.repo,
+      workdir: input.workdir,
+      env: input.env ?? process.env,
+    })
+    if (!outcome.launched) {
+      input.io.stderr(`yrd: submitted event for ${issue} not launched: ${outcome.why}\n`)
+    }
   }
 }
 
@@ -414,6 +478,15 @@ async function launchSubmitEvent(input: {
  * is the alarm, not the freshness.
  */
 const RELAUNCH_WAIT_CAP_MS = ROUND_BUDGET_MS
+
+/**
+ * How long a relaunch exit waits for a running notify drain to deliver its notices (hh 42545). The drain stays in the
+ * runner's process group (41937), so exiting under it kills it, and its notices wait for the next runner's first
+ * round. The wait covers delivery only: on Hightea a drain delivers its rows in about ten seconds and then spends one to
+ * four minutes writing receipts (2026-12-08), which the next runner's first round finishes (hh 42517). Past the cap
+ * the runner relaunches anyway and says so.
+ */
+const RELAUNCH_DRAIN_WAIT_CAP_MS = 60_000
 
 // Observe this module's checkout when it loads, before declaration fetching or
 // any later queue call. A later disk HEAD is projection state, not loaded code.
@@ -549,6 +622,8 @@ export type CoreQueueCommand =
       pins?: readonly PinCarrierPin[]
     }>
   | Readonly<{ command: "pause"; by: string; reason: string; cause?: "operator" | "maintenance" }>
+  /** #41244: deliver the merged notices a round queued instead of paying for them, in journal order. */
+  | Readonly<{ command: "drain-notify"; requeueFailed?: string }>
   | Readonly<{ command: "resume"; by: string; reason?: string }>
   | Readonly<{
       command: "override"
@@ -648,6 +723,11 @@ export type CoreQueueCommand =
        */
       relaunchWaitCapMs?: number
       /**
+       * How long the relaunch exit waits for a running notify drain. Defaults to {@link RELAUNCH_DRAIN_WAIT_CAP_MS};
+       * a test names it for the reason it names `relaunchWaitCapMs`.
+       */
+      relaunchDrainWaitCapMs?: number
+      /**
        * How long the loop waits on another round's lock before it logs the wait
        * as long. Defaults to `ROUND_BUDGET_MS`. A test names it for the reason
        * it names `relaunchWaitCapMs`: the behaviour past the budget is the same
@@ -737,6 +817,7 @@ const NAMED: Readonly<Record<CoreQueueCommand["command"], string>> = {
   check: "check",
   archive: "queue archive",
   drop: "drop",
+  "drain-notify": "queue drain-notify",
   "drop-issue": "drop --issue",
   "drop-local": "drop --local",
   ignore: "ignore",
@@ -840,12 +921,16 @@ export async function coreQueueCommand(
      * A test names its own launcher so a merge round is proven without spawning a CLI.
      */
     launchEvent?: IssueEventLauncher
+    /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
+    issueEventClock?: IssueEventRecoveryClock
     /**
      * Whether `repo` is the queue's own clone (`QueueLocation.owned`). Only
      * then may a compose populate the submodule stores it borrows from;
      * composing from a seat's checkout leaves that tree exactly as it found it.
      */
     populateReference?: boolean
+    /** #41244: how the round-end sweep starts the detached notify drain; production leaves it absent. */
+    spawnDrain?: (input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }>) => void
   }> = {},
 ): Promise<YrdCliExitCode> {
   /**
@@ -940,15 +1025,24 @@ export async function coreQueueCommand(
     io.stderr("yrd: queue show --markdown requires one branch and excludes --all, --json and --project-root\n")
     return 2
   }
+  // The caller's own checkout, kept before a local status store replaces `repo`: a commit the caller names
+  // (stats --since <commit>) is theirs, and the store holds only what the queue tick fetched (hh #40878).
+  const callerRepo = repo
   if (options.localStatusStore !== undefined) {
-    if (request.command !== "list" && request.command !== "show" && request.command !== "ls") {
-      throw new Error("the local queue status store is only for list/show/ls")
+    if (
+      request.command !== "list" &&
+      request.command !== "show" &&
+      request.command !== "ls" &&
+      request.command !== "stats"
+    ) {
+      throw new Error("the local queue status store is only for list/show/ls/stats")
     }
     if (!existsSync(options.localStatusStore.path)) {
       throw new Error(`queue status store ${options.localStatusStore.path} is absent`)
     }
     repo = options.localStatusStore.path
   }
+  if (options.populateReference === true) await preflightQueueGitConfig(repo, env, io.reportGitAuthCure)
   const selection = options.selection ?? (await resolveGitSelection(repo, { env }))
   const git = gitIn(repo, undefined, selection, { env })
   const log = options.log?.child("queue")
@@ -983,7 +1077,7 @@ export async function coreQueueCommand(
       maxEvents: 50,
     }
     io.stdout(
-      `# Yrd change history\n\n\`\`\`json\n${JSON.stringify(scope, null, 2)}\n\`\`\`\n\n## Changes\n\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\`\n`,
+      `# Yrd change history\n\n${jsonFence(JSON.stringify(scope, null, 2))}\n\n## Changes\n\n${jsonFence(JSON.stringify(rows, null, 2))}\n`,
     )
     return 0
   }
@@ -1351,21 +1445,23 @@ export async function coreQueueCommand(
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
   const tempRoot = queueTempRoot(workdir, env ?? process.env)
-  const admission = config.admission
-  const admit =
-    admission === undefined
-      ? undefined
-      : (issue: string, branch: string, head: string, targetHead: string) =>
-          runAdmission(
-            git,
-            repo,
-            workdir,
-            targetHead,
-            admission,
-            { issue, branch, head },
-            env ?? process.env,
-            options.populateReference,
-          )
+  const admissionFor = (declared: CapturedDeclaration) => {
+    const admission = declared.config.admission
+    if (admission === undefined) return undefined
+    return (issue: string, branch: string, head: string, targetHead: string) =>
+      runAdmission(
+        git,
+        repo,
+        workdir,
+        targetHead,
+        admission,
+        { issue, branch, head },
+        env ?? process.env,
+        options.populateReference,
+        io.reportGitAuthCure,
+      )
+  }
+  const admit = admissionFor(captured)
   const invalidateStatusSnapshot = async (): Promise<void> => {
     // The queue-owned clone is the list/show reader. A remote write can leave
     // its refs and 60-second stamp behind, so its next read must fetch once.
@@ -1534,13 +1630,30 @@ export async function coreQueueCommand(
     }
     const authorGit = gitIn(authorRepo, undefined, selection, { env })
     const componentAuthors: Awaited<ReturnType<typeof captureMergedComponentAuthors>>[number][] = []
+    /**
+     * hh 41966: the queue is fixed once the round is durable, so every status read in this pass shares one
+     * projection. `readStatus` otherwise re-read the whole queue chain per merged branch — 197 branches cost
+     * 11 minutes before the pass reached its first environment close. Unreadable here, each read falls back to
+     * its own read and fails as loudly as before.
+     */
+    let queueSnapshot: EventQueue | undefined
+    try {
+      queueSnapshot = await readEventQueue(eventStore, config.target.branch)
+    } catch (error) {
+      retirementLog.write({
+        kind: "warning",
+        scope: "local-branch-retirement",
+        reason: `queue snapshot kept: ${String(error)}`,
+      })
+    }
+    const knownQueue = queueSnapshot === undefined ? {} : { knownQueue: queueSnapshot }
     if (outcome.merged.length > 0) {
       try {
         // Capture native identities before cleanup can destroy their checkout metadata.
         await authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
         for (const branch of outcome.merged) {
           if (postMergeSignal?.aborted) break
-          const change = await readStatus(eventStore, config.target.branch, branch)
+          const change = await readStatus(eventStore, config.target.branch, branch, knownQueue)
           let base = outcome.base
           if (change.componentAuthors?.length) {
             if (change.merge === undefined) throw new Error(`${branch}: merged history has no component landing commit`)
@@ -1593,47 +1706,52 @@ export async function coreQueueCommand(
           ),
         io,
       })
-      const proofs = await cleanupEnvironments({
-        repo,
-        git,
-        config,
-        workdir,
-        outcome,
-        io,
-        env,
-        selection,
-        ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
-        onEnvironmentClosed: teller,
-        // 29772: the round reruns a delegated release itself, --apply, under the same admission.
-        releaseCheckout: async (filed) => {
-          const filedGit = gitIn(filed.path, undefined, selection, { env })
-          const componentParent = await componentRetirementOwner({
-            repo: filed.path,
-            git: filedGit,
-            selection,
-            env,
-            targetDeclared: true,
-          })
-          return releaseRetainedCheckouts({
-            repo: filed.path,
-            git: filedGit,
-            selection,
-            env,
-            io,
-            log: retirementLog,
-            queue: componentParent !== undefined ? await remoteHead(filedGit, "origin") : config.target.branch,
-            remote: componentParent !== undefined ? "origin" : config.target.remote,
-            sameIssue: issueComparer({
-              projectRoot: filed.path,
-              cwd: filed.path,
-              ...(env === undefined ? {} : { env }),
-              stderr: (text) => io.stderr(text),
-            }),
-            componentStore: componentParent !== undefined,
-            request: { ...filed.release, apply: true },
-          })
-        },
-      }).finally(() => teller.flush())
+      let proofs: Awaited<ReturnType<typeof cleanupEnvironments>>
+      try {
+        proofs = await cleanupEnvironments({
+          repo,
+          git,
+          config,
+          workdir,
+          outcome,
+          io,
+          env,
+          selection,
+          ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
+          onEnvironmentClosed: teller,
+          // 29772: the round reruns a delegated release itself, --apply, under the same admission.
+          releaseCheckout: async (filed) => {
+            const filedGit = gitIn(filed.path, undefined, selection, { env })
+            const componentParent = await componentRetirementOwner({
+              repo: filed.path,
+              git: filedGit,
+              selection,
+              env,
+              targetDeclared: true,
+            })
+            return releaseRetainedCheckouts({
+              repo: filed.path,
+              git: filedGit,
+              selection,
+              env,
+              io,
+              log: retirementLog,
+              queue: componentParent !== undefined ? await remoteHead(filedGit, "origin") : config.target.branch,
+              remote: componentParent !== undefined ? "origin" : config.target.remote,
+              sameIssue: issueComparer({
+                projectRoot: filed.path,
+                cwd: filed.path,
+                ...(env === undefined ? {} : { env }),
+                stderr: (text) => io.stderr(text),
+              }),
+              componentStore: componentParent !== undefined,
+              request: { ...filed.release, apply: true },
+            })
+          },
+        })
+      } finally {
+        await teller.flush()
+      }
       await retireMergedComponentAuthors({
         authors: componentAuthors,
         proofs,
@@ -1697,7 +1815,7 @@ export async function coreQueueCommand(
               }
               continue
             }
-            const change = await readStatus(eventStore, config.target.branch, branch)
+            const change = await readStatus(eventStore, config.target.branch, branch, knownQueue)
             await retireMergedRootAuthor({
               repo: authorRepo,
               git: authorGit,
@@ -1782,9 +1900,35 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void housekeepingJournal
+  /**
+   * What this process's startup recovery holds; every line health document it writes states it (hh 41164): pending
+   * from this start until recovery reports, then its count, 0 included, never left out (hh 42551).
+   */
+  let heldIssueEvents: HeldIssueEventsFact = { state: "pending", since: new Date().toISOString() }
+  /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
+  let missingIssueVerbs: MissingIssueVerbs | undefined
+  /** Closes the post-merge runner still carries after a failure; every line document states them (hh 41733). */
+  let openCloses: OpenCloses | undefined
+  /**
+   * Startup recovery runs beside the first round and can report after that round wrote its document; the `up`
+   * loop sets this so the fact is stated then, not only at the next round's end (hh 41164).
+   */
+  let restateLineHealth: (() => void) | undefined
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
+          held: (held) => {
+            heldIssueEvents = held
+            restateLineHealth?.()
+          },
+          missing: (missing) => {
+            missingIssueVerbs = missing
+            restateLineHealth?.()
+          },
+          open: (open) => {
+            openCloses = open
+            restateLineHealth?.()
+          },
           workdir,
           cwd: repo,
           env,
@@ -1794,6 +1938,7 @@ export async function coreQueueCommand(
           store: eventStore,
           // hh #38766: production launches the detached child; a caller may name its own launcher, as the fixtures do.
           ...(options.launchEvent === undefined ? {} : { launchEvent: options.launchEvent }),
+          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
           report: (message) => io.stderr("yrd: " + message + "\n"),
           // A branch whose issue update failed every carried attempt reaches a reader over the notify rail
           // (37513, @cto 68bee3e1): the declaration's post-merge-abandoned entry decides who.
@@ -1824,6 +1969,61 @@ export async function coreQueueCommand(
           }) => context.cleanup(context.merged),
         })
       : undefined
+  /**
+   * hh #42032 (@cto 76b51267, 7e1b8acc): `workflows:` runs are the long-lived service's own children, never a one-shot
+   * command's. A round that merged hands its merge to the runner (`up`) or only queues it (`run`, `merge`), and the
+   * service's next pass starts it. The declaration a round read is the one each later run uses.
+   */
+  let workflowConfig: QueueConfig = config
+  let workflowRepo: string | undefined
+  const workflowRepoOf = async (): Promise<string> =>
+    (workflowRepo ??= normalizedRemote(await remoteUrl(git, config.target.remote)))
+  let workflowLog: ReturnType<typeof openLog> | undefined
+  const workflowJournal = (row: WorkflowJournalRow): void => {
+    workflowLog ??= openLog(join(workdir, "logs", "workflows"))
+    workflowLog.write(row)
+  }
+  await using workflows =
+    request.command === "up"
+      ? createWorkflows({
+          workdir,
+          cwd: repo,
+          workflows: () => workflowConfig.workflows ?? [],
+          ...(env === undefined ? {} : { env }),
+          stop: postMergeSignal,
+          journal: workflowJournal,
+          page: (page) =>
+            tellWorkflowPage(
+              { config: workflowConfig, git, repo, targetSha: page.mergeSha, workdir, tempRoot, env },
+              page,
+              io,
+            ),
+          report: (message) => io.stderr("yrd: " + message + "\n"),
+        })
+      : undefined
+  const handMergeToWorkflows = async (declared: QueueConfig, mergeSha: string): Promise<void> => {
+    workflowConfig = declared
+    const declaredWorkflows = declared.workflows ?? []
+    if (declaredWorkflows.length === 0) return
+    const merge = { repo: await workflowRepoOf(), mergeSha, mergedAt: new Date().toISOString() }
+    if (workflows !== undefined) workflows.nudge(merge)
+    else queueWorkflowMerge(workdir, declaredWorkflows, merge, workflowJournal)
+  }
+  /**
+   * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict checks a round that moved main started
+   * after it released the round lock, one at a time (@dev/5 9efad136). The next round never waits for one; the command
+   * waits for them only as it ends.
+   */
+  const conflictPasses = conflictPassLine()
+  await using conflictNoticesDrained = {
+    [Symbol.asyncDispose]: async (): Promise<void> => {
+      await conflictPasses.drained()
+    },
+  }
+  // The binding IS the disposal slot; the object holds no state of its own.
+  void conflictNoticesDrained
+  // #41727 (@cto 29227969): the last automatic round's empty reading, in memory only; a restart reads in full.
+  let idleRound: IdleRound | undefined
   const oneRound = async (
     declared: CapturedDeclaration,
     only?: Change,
@@ -1847,8 +2047,12 @@ export async function coreQueueCommand(
         options.log,
         options.populateReference,
       )
+      // A round that throws hands nothing on: the next one reads in full.
+      const handed = idleRound
+      if (only === undefined) idleRound = undefined
       outcome = await queueRun({
         ...baseOptions,
+        reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
         ...(onRecord === undefined
           ? {}
@@ -1866,7 +2070,9 @@ export async function coreQueueCommand(
         ...(stopAtMs === undefined ? {} : { stopAtMs }),
         ...(noCheck === undefined ? {} : { noCheck }),
         ...(onLineStop === undefined ? {} : { onLineStop }),
+        ...(only === undefined && handed !== undefined ? { idle: handed } : {}),
       })
+      if (only === undefined) idleRound = outcome.idle
       roundCleanup = async (merged) => {
         // The queue journal is complete. Housekeeping owns one shared log per
         // service start, so later cleanup cannot stale its projection and
@@ -1895,6 +2101,7 @@ export async function coreQueueCommand(
       // Cleanup used to run outside this catch. Keep its original process
       // failure path: the round judged, so reporting stuck() would be false.
       if (error instanceof QueueRunAfterRunFailed) throw error.cause
+      if (isQueueEventShapeUnreadable(error)) throw error
       if (error instanceof LegacyOverridePresent && request.command === "up") {
         return { kind: "legacy-override-present", error }
       }
@@ -1960,9 +2167,10 @@ export async function coreQueueCommand(
     author: Parameters<typeof submit>[0],
     remote: string,
     submission: Parameters<typeof submit>[2],
+    imported?: Parameters<typeof submit>[3],
   ): Promise<Submitted> => {
     try {
-      return await submit(author, remote, submission)
+      return await submit(author, remote, submission, imported)
     } catch (error) {
       if (transientPush5xxOf(error) !== undefined) {
         const queue = formatStoredQueueAddress(queueName(submission.target, await remoteUrl(author, remote)))
@@ -1993,6 +2201,17 @@ export async function coreQueueCommand(
         `${String(revert.count)} path(s)); recorded as admission-warning ${revert.event}\n`,
     )
   }
+  // 41358: what a resubmit did to the place in line of the head it replaced.
+  const echoPlace = (submitted: Submitted): void => {
+    const place = submitted.place
+    if (place === undefined) return
+    const short = place.replaces.slice(0, 12)
+    io.stderr(
+      place.kept
+        ? `yrd: replaces ${short}, a merge of main onto it: kept place, opened at ${place.since.toISOString()}\n`
+        : `yrd: replaces ${short}: ${place.why}\n`,
+    )
+  }
   const echoComponentAuthors = (published: Awaited<ReturnType<typeof prepareSubmit>>["published"]): void => {
     for (const row of published) {
       if (row.authorUnavailable !== undefined) io.stderr(`yrd: ${row.authorUnavailable}\n`)
@@ -2013,6 +2232,7 @@ export async function coreQueueCommand(
           setup: config.setup,
           env: env ?? process.env,
           populateReference: options.populateReference,
+          reportGitAuthCure: io.reportGitAuthCure,
         },
         "admission-warning",
         [
@@ -2036,6 +2256,202 @@ export async function coreQueueCommand(
       }
     } catch (cause) {
       io.stderr(`yrd: admission-warning ${warning.event} notification could not run: ${String(cause)}\n`)
+    }
+  }
+
+  /**
+   * hh 41081 (@cto 26ed4b36, 4286f8d5): a seat's retire request, run under the round lock by the service with the ONE
+   * `drop --retire` path, the requester as By:, and today's custody rules unchanged. A tip the branch no longer has
+   * settles `moved` naming both and removes nothing; a branch already gone settles `absent`; any refusal of the
+   * drop path is recorded word for word as `refused`. Every outcome names who asked.
+   */
+  const consumeRetireIntents = async (declared: CapturedDeclaration): Promise<void> => {
+    const queue = declared.config.target.branch
+    for (const staged of listStagedRetireIntents(workdir)) {
+      const intent = readQueueIntent(staged)
+      if (intent?.intent !== "retire" || intent.queue !== queue) continue
+      if (!unstageQueueIntent(staged, retireIntentFile(workdir, intent.queue, intent.branch))) {
+        throw new Error(
+          `retire request ${staged} could not be restored: a standing request occupies its slot; inspect both`,
+        )
+      }
+    }
+    for (const file of listRetireIntents(workdir)) {
+      const intent = readQueueIntent(file)
+      if (intent?.intent !== "retire" || intent.queue !== queue) continue
+      const staged = stageQueueIntent(file)
+      const requester = intent.requester
+      const at = (): string => new Date().toISOString()
+      try {
+        const remoteHead = await readRemoteCommit(git, declared.config.target.remote, `refs/heads/${intent.branch}`)
+        if (remoteHead === undefined) {
+          settleQueueIntent(staged, { kind: "absent", requester, at: at() })
+          io.stderr(`yrd: retire request ${file}: ${intent.branch} is already gone\n`)
+          continue
+        }
+        if (remoteHead !== intent.head) {
+          settleQueueIntent(staged, { kind: "moved", intentHead: intent.head, remoteHead, requester, at: at() })
+          io.stderr(
+            `yrd: retire request ${file}: ${intent.branch} is at ${remoteHead}, not the requested ${intent.head}; nothing removed\n`,
+          )
+          continue
+        }
+        let said = ""
+        const code = await coreQueueCommand(
+          repo,
+          { ...io, stdout: () => {}, stderr: (text) => (said += text) },
+          {
+            command: "drop",
+            branch: intent.branch,
+            by: requester,
+            reason: intent.reason,
+            retire: {
+              tip: intent.head,
+              ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+              ...(intent.supersededBy === undefined ? {} : { supersededBy: intent.supersededBy }),
+            },
+          },
+          { ...options, json: true },
+        )
+        if (code === 0) {
+          settleQueueIntent(staged, { kind: "retired", head: intent.head, requester, at: at() })
+          io.stderr(`yrd: retired ${intent.branch} at ${intent.head} for ${requester} from local request ${file}\n`)
+        } else {
+          const reason = said.trim().replace(/^yrd: /u, "") || `drop --retire exited ${String(code)} with no reason`
+          settleQueueIntent(staged, { kind: "refused", reason, requester, at: at() })
+          io.stderr(`yrd: retire request ${file} for ${intent.branch} refused: ${reason}\n`)
+        }
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        if (readQueueIntent(staged) === undefined) throw cause
+        settleQueueIntent(staged, { kind: "refused", reason, requester, at: at() })
+        io.stderr(`yrd: retire request ${file} for ${intent.branch} refused: ${reason}\n`)
+        if (isQueueEventShapeUnreadable(cause)) throw cause
+      }
+    }
+  }
+
+  /** Local intent is consumed under the round lock; only this queue-owned clone publishes. */
+  const consumeSubmitIntents = async (declared: CapturedDeclaration): Promise<void> => {
+    const queue = declared.config.target.branch
+    for (const staged of listStagedQueueIntents(workdir)) {
+      const intent = readQueueIntent(staged)
+      if (intent?.intent !== "submit" || intent.queue !== queue) continue
+      if (!unstageQueueIntent(staged, queueIntentFile(workdir, intent))) {
+        throw new Error(
+          `submit request ${staged} could not be restored: a standing request occupies its slot; inspect both requests`,
+        )
+      }
+    }
+    for (const file of listQueueIntentsInRequestOrder(workdir)) {
+      const intent = readQueueIntent(file)
+      if (intent?.intent !== "submit" || intent.queue !== queue) continue
+      const staged = stageQueueIntent(file)
+      try {
+        if (options.populateReference !== true) {
+          throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
+        }
+        const withdrawn = withdrawIntentFor(workdir, queue, intent.branch)
+        if (withdrawn !== undefined) {
+          throw new Error(
+            withdrawnSubmitRefusal(intent.branch, intent.head, readWithdrawIntent(withdrawn)?.head, intent.submitter),
+          )
+        }
+        const imported = await importSubmitIntent(git, repo, intent, declared.oid, {
+          env: env ?? process.env,
+          reportGitAuthCure: io.reportGitAuthCure,
+        })
+        const submitted = await submitWithInspection(
+          git,
+          declared.config.target.remote,
+          {
+            branch: intent.branch,
+            head: intent.head,
+            submitter: intent.submitter,
+            target: declared.config.target,
+            expectedTargetHead: declared.oid,
+            ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+            ...(intent.review === undefined ? {} : { ctoVerdict: intent.review }),
+            sameIssue: issueComparer({
+              projectRoot: repo,
+              cwd: repo,
+              env: env ?? process.env,
+              stderr: (text) => io.stderr(text),
+            }),
+            admit: admissionFor(declared),
+          },
+          imported,
+        )
+        settleQueueIntent(staged, { kind: "submitted", head: submitted.head, at: new Date().toISOString() })
+        io.stderr(`yrd: queued ${intent.branch} at ${submitted.head} from local request ${file}\n`)
+        await notifyAdmissionWarning(submitted, intent.submitter)
+        await launchSubmitEvent({
+          io,
+          git,
+          repo,
+          workdir,
+          env,
+          targetRemote: declared.config.target.remote,
+          targetBranch: queue,
+          submitted,
+        })
+        await echoStop(submitted.stop)
+        echoAdmission(submitted.admission)
+        echoRevertWarning(submitted)
+        echoPlace(submitted)
+        echoComponentAuthors(submitted.published)
+      } catch (cause) {
+        // A request is not queue authority. Preserve its named failure in the same archive;
+        // the published change chain remains authoritative if a transport reply was lost.
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        if (readQueueIntent(staged) === undefined) throw cause
+        const at = new Date().toISOString()
+        const receipt = settleQueueIntent(staged, { kind: "refused", reason, at })
+        io.stderr(
+          `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; receipt ${receipt}; inspect the queue before retrying\n`,
+        )
+        try {
+          const deliveries = await dispatchNotifications(
+            {
+              git,
+              repo,
+              targetSha: declared.oid,
+              workdir,
+              tempRoot,
+              notify: declared.config.notify,
+              setup: declared.config.setup,
+              env: env ?? process.env,
+              populateReference: options.populateReference,
+              reportGitAuthCure: io.reportGitAuthCure,
+            },
+            "submit-refused",
+            [
+              {
+                record: "submit-refused",
+                change: `${intent.branch}@${intent.head}`,
+                endingId: `submit-refused:${basename(file, ".json")}:${intent.at}`,
+                endedAt: at,
+                submitter: intent.submitter,
+                ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+                reason,
+                log: receipt,
+              },
+            ],
+          )
+          for (const delivery of deliveries) {
+            if (delivery.delivery !== "sent") {
+              io.stderr(
+                `yrd: submit-refused ${file} notification ${delivery.name} ${delivery.delivery}: ${delivery.failure ?? "no target notify entry declared"}; receipt ${receipt}\n`,
+              )
+            }
+          }
+        } catch (notificationCause) {
+          io.stderr(
+            `yrd: submit-refused ${file} notification could not run: ${String(notificationCause)}; receipt ${receipt}\n`,
+          )
+        }
+        if (isQueueEventShapeUnreadable(cause)) throw cause
+      }
     }
   }
 
@@ -2079,6 +2495,35 @@ export async function coreQueueCommand(
    * `waiting` to put the wait on its health document as a fact instead, and
    * stays healthy. Neither ever takes the lock over.
    */
+  /**
+   * Start the detached notify drain when the journal owes a row and no drain runs. Called when a round begins and
+   * again when it ends (hh 42517): the drain stays in the runner's process group (41937), so a runner relaunch kills
+   * a drain mid-journal, and a sweep at round end alone left its rows waiting a whole round (4.5 min on Hightea,
+   * 2026-12-08 15:10 PST) or, on a quiet queue, until the next merge (57 min). The child is handed THIS round's queue
+   * address and project root, so a non-default-branch queue drains its own journal rather than a default branch's
+   * (review 41244). Never throws: a failed sweep must not mask the round's result.
+   */
+  const sweepDueDrain = async (): Promise<void> => {
+    try {
+      // Resolve the address only when a drain is actually due, so a quiet round pays no extra remote read.
+      if (notifyDrainDue(workdir)) {
+        sweepNotifyDrain({
+          workdir,
+          repo,
+          queue: formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))),
+          ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
+          ...(options.env === undefined ? {} : { env: options.env }),
+          ...(options.spawnDrain === undefined ? {} : { spawn: options.spawnDrain }),
+        })
+      }
+    } catch (error) {
+      io.stderr(
+        `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
+          "the queued notices wait for the next round\n",
+      )
+    }
+  }
+
   const lockedRound = async (
     round: Readonly<{
       before?: (declared: CapturedDeclaration) => Promise<YrdCliExitCode | undefined>
@@ -2170,6 +2615,19 @@ export async function coreQueueCommand(
       }
       const before = await round.before?.(declared)
       if (before !== undefined) return before
+      // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
+      await sweepDueDrain()
+      // hh 42589 (@cto 8f87813f): a request no consumer can parse is set aside before any consumer reads one, so one
+      // corrupt file never stops every round on this host. ls and the health document name it until it is removed.
+      for (const row of quarantineUnreadableIntents(workdir)) {
+        io.stderr(
+          `yrd: set aside unreadable ${row.kind} request ${row.from} as ${row.file} (${String(row.size)} bytes, ` +
+            `written ${row.mtime}): ${row.reason}; ${quarantinedRequestEffect(row)}; find its writer in the submit ` +
+            `log by that time\n`,
+        )
+      }
+      if (round.only === undefined) await consumeSubmitIntents(declared)
+      if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
       try {
         outcome = await oneRound(
@@ -2193,6 +2651,49 @@ export async function coreQueueCommand(
         const cleanup = roundCleanup
         lock.release()
         lock = null
+        const checkConflicts =
+          (outcome.roundMerged?.length ?? 0) > 0 &&
+          outcome.target !== outcome.base &&
+          declared.config.notify.some((entry) => hears(entry.on, "conflict"))
+        if (checkConflicts && outcome.waiting === undefined) {
+          // A round scoped to one change (`yrd merge`) read no other change, so it has none to merge against main;
+          // said once here, and the next round that moves main checks every waiting head.
+          housekeepingFor().write({
+            kind: "observation",
+            subject: "conflict-check-skipped",
+            queueRun: outcome.run,
+            main: outcome.target,
+            reason: "a round scoped to one change reads no other waiting change",
+          })
+        } else if (checkConflicts && outcome.waiting !== undefined) {
+          // Everything the pass reads is fixed now: it may start after a later round has begun.
+          const round = outcome
+          const journal = housekeepingFor()
+          const outside = {
+            ...outsideRoundOf({
+              config: declared.config,
+              git,
+              repo,
+              targetSha: round.target,
+              workdir,
+              tempRoot,
+              ...(env === undefined ? {} : { env }),
+              ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+            }),
+            reportGitAuthCure: io.reportGitAuthCure,
+          }
+          conflictPasses.start(
+            () => noticeConflicts(outside, round.waiting ?? [], round.roundMerged ?? [], journal, round.run),
+            () =>
+              journal.write({
+                kind: "observation",
+                subject: "conflict-check-superseded",
+                queueRun: round.run,
+                main: round.target,
+                reason: "a newer round moved main before this check started; the newer check covers it",
+              }),
+          )
+        }
         if (cleanup !== undefined) {
           postMerge?.nudge({
             code: codeIdentity,
@@ -2211,11 +2712,25 @@ export async function coreQueueCommand(
             cleanup,
           })
         }
+        // hh #42032: a round that moved main hands its new main to every `workflows:` entry on merged. The run is
+        // never awaited here; a refusal to queue it is said and leaves the merge standing.
+        if ((outcome.roundMerged?.length ?? 0) > 0 && outcome.target !== outcome.base) {
+          try {
+            await handMergeToWorkflows(declared.config, outcome.target)
+          } catch (error) {
+            io.stderr(
+              `yrd: could not hand ${outcome.target.slice(0, 12)} to its workflows: ${error instanceof Error ? error.message : String(error)}\n`,
+            )
+          }
+        }
       }
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
       return outcome === undefined ? 2 : "kind" in outcome ? outcome : { declared, outcome }
     } finally {
       lock?.release()
+      // #41244: merged notices left the merge step, so the round returns without them; start the detached drain
+      // now that the lock is free. Detached and unref'd: the round never waits for a delivery.
+      await sweepDueDrain()
     }
   }
 
@@ -3338,6 +3853,7 @@ export async function coreQueueCommand(
             issue: canonicalIssue,
             pins: request.pins,
             env: env ?? process.env,
+            reportGitAuthCure: io.reportGitAuthCure,
           })
         } catch (error) {
           if (!(error instanceof PinCarrierConflict)) throw error
@@ -3451,6 +3967,7 @@ export async function coreQueueCommand(
         await echoStop(acceptedUnder)
         echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
+        echoPlace(submitted)
         echoComponentAuthors(submitted.published)
         return 0
       }
@@ -3551,6 +4068,7 @@ export async function coreQueueCommand(
       await echoStop(acceptedUnder)
       echoAdmission(submitted.admission)
       echoRevertWarning(submitted)
+      echoPlace(submitted)
       echoComponentAuthors(submitted.published)
       return 0
     }
@@ -3587,11 +4105,10 @@ export async function coreQueueCommand(
       // and on a stopped line too, in a foreground round that judges and merges
       // that change and no other (ADR-0015 decision 5).
       //
-      // Merge is submit, idempotent. A change already open is merged on its
-      // standing, so a checked verdict is kept rather than dropped by a
-      // same-head retry. A merged change is an answer: exit 0, nothing written
-      // and no round run. Anything else is submitted first, from the author's
-      // checkout, exactly as `yrd submit` would.
+      // A change already open is merged on its standing, preserving a checked
+      // verdict. A merged change is an answer: exit 0, nothing written and no
+      // round run. A local draft must enter through the local submit request;
+      // merge never publishes from the author's checkout.
       const { branch } = request
       const author =
         request.author === undefined
@@ -3632,31 +4149,12 @@ export async function coreQueueCommand(
       if (standing !== undefined && inLineState(standing.reading.state)) {
         change = { branch, head: standing.change.head }
       } else {
-        if (author === undefined || request.author === undefined) {
-          io.stderr(
-            `yrd: merge needs ${branch} submitted, and no change of it is in line on ${targetName(config.target)}; ` +
-              `submit from a clone that contains ${branch}, then merge its queued change\n`,
-          )
-          return 2
-        }
-        const remote = request.author.remote ?? "origin"
-        const submitted = await submitWithInspection(author, remote, {
-          branch,
-          submitter: request.submitter,
-          target: { branch: config.target.branch, remote },
-          ...(request.issue === undefined ? {} : { issue: request.issue }),
-        })
-        // The stop the submit was accepted under is not echoed here: this
-        // command does not wait for it to lift, and the stop that still stands
-        // once its rounds are done is said below.
-        const { stop: _acceptedUnder, ...accepted } = submitted
-        emit(
-          io,
-          options.json,
-          { ...accepted, ...issueOutput(io, branch, submitted.issue) },
-          `${submitted.retry ? "retried" : "submitted"} ${branch} at ${submitted.head.slice(0, 12)} to ${targetName(config.target)}; ${freshnessLine(submitted.targetHead)}`,
+        const queue = formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote)))
+        io.stderr(
+          `yrd: merge needs ${branch}${local === undefined ? "" : ` at ${local}`} admitted on ${targetName(config.target)}; ` +
+            `run yrd submit ${shellQuote(branch)} --queue ${shellQuote(queue)} from its author checkout, then merge after the queue admits the local request\n`,
         )
-        change = { branch, head: submitted.head }
+        return 2
       }
 
       const merging = await lockedRound({ only: change, noCheck: request.noCheck })
@@ -3702,6 +4200,65 @@ export async function coreQueueCommand(
           `it keeps its place and the queue merges it in turn, or run ${formatQueueCommand(io, formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))), ["merge", branch])} again\n`,
       )
       return 2
+    }
+    case "drain-notify": {
+      const requeue = request.requeueFailed === undefined ? undefined : requeueFailedNotifies(workdir)
+      if (requeue !== undefined) {
+        // Say both halves: what went back in line, and what was left alone (delivered, already queued, or refused by
+        // its entry), so a reader can see a second run before the drain spent nothing.
+        io.stderr(
+          `yrd: re-queued ${String(requeue.requeued)} failed notice row(s), one more delivery round each; ` +
+            `skipped ${String(requeue.delivered + requeue.queued + requeue.refused)} (${String(requeue.delivered)} already delivered, ` +
+            `${String(requeue.queued)} already queued, ${String(requeue.refused)} refused): ${request.requeueFailed}\n`,
+        )
+      }
+      const summary = await drainPendingNotifies(
+        {
+          ...outsideRoundOf({
+            config,
+            git,
+            repo,
+            targetSha: captured.oid,
+            workdir,
+            tempRoot,
+            ...(options.env === undefined ? {} : { env: options.env }),
+            ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+          }),
+          reportGitAuthCure: io.reportGitAuthCure,
+        },
+        // The receipt the round used to write inline is caught up here, from the journal row the drain settled.
+        { record: (row) => recordNotifyReceipt(eventStore, config.target.branch, row) },
+      )
+      if (summary === undefined) {
+        io.stderr("yrd: another notify drain holds the lock; this sweep leaves the queued rows to it\n")
+        return 3
+      }
+      if (summary.firstFailure !== undefined) {
+        // Loud, inside the existing drain: a count and the first reason reach the queue owner's output.
+        io.stderr(
+          `yrd: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
+            `first: ${summary.firstFailure.entry} ${summary.firstFailure.ending} (${summary.firstFailure.branch}): ` +
+            `${summary.firstFailure.reason}. Each failed row is terminal until drain-notify --requeue-failed <reason> retries them once\n`,
+        )
+      }
+      if (summary.unrecorded > 0) {
+        io.stderr(
+          `yrd: ${String(summary.unrecorded)} notice receipt(s) could not be recorded on their branch chain; each ` +
+            `delivery stands and ${notifyDrainLogPath(workdir)} names each missing receipt by ending, entry and reason\n`,
+        )
+      }
+      if (options.json === true) {
+        io.stdout(`${JSON.stringify(summary)}\n`)
+      } else {
+        io.stdout(
+          `drained ${String(summary.delivered)} delivered, ${String(summary.failed)} failed, ` +
+            `${String(summary.left)} left, ${String(summary.unrecorded)} unrecorded ` +
+            `(journal ${String(summary.journalBytes)} bytes)\n`,
+        )
+      }
+      // A missing receipt is a loud outcome, not a quiet zero (#41244 review): the rows above name it and so does
+      // the exit, so a caller that only reads the status still sees it.
+      return summary.unrecorded > 0 ? 1 : 0
     }
     case "up": {
       // The service: the same round on a loop, what hab runs. A STUCK CHANGE
@@ -4163,7 +4720,16 @@ export async function coreQueueCommand(
        * document is read every time anyone asks how this service is.
        */
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
-        const base = roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck)
+        const base = withOpenCloses(
+          withMissingIssueVerbs(
+            withHeldIssueEvents(
+              roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
+              heldIssueEvents,
+            ),
+            missingIssueVerbs,
+          ),
+          openCloses,
+        )
         return {
           ...base,
           facts: {
@@ -4172,8 +4738,20 @@ export async function coreQueueCommand(
             ...(launcherRevisionError === undefined ? {} : { launcherRevisionError }),
             serviceStarted,
             ...(chainPressure === undefined ? {} : { eventChainPressure: chainPressure }),
+            ...quarantinedRequestsFact(workdir),
           },
         }
+      }
+      // The last document, restated with the startup facts as they stand now. A stopping service's exit document
+      // ("absent") is never overwritten by a line one.
+      restateLineHealth = () => {
+        if (stated === undefined || stated.state === "absent" || stopped()) return
+        writeHealth(
+          withOpenCloses(
+            withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs),
+            openCloses,
+          ),
+        )
       }
       /**
        * The last stop the loop knows: read at start, then derived by every round.
@@ -4580,6 +5158,37 @@ export async function coreQueueCommand(
           if (recaptured !== undefined) return recaptured
           if (moved.length === 0) return undefined
         }
+        // The drain this runner started dies with it (41937): let it deliver first, bounded (hh 42545). Receipts are
+        // not waited for: the next runner's first round writes the ones this drain leaves (hh 42517).
+        const deliveryOwed = (): boolean =>
+          notifyDrainRunning(workdir) &&
+          notifiesAwaitingDrain(workdir).some((row) => row.state === "queued" || row.state === "delivering")
+        if (deliveryOwed()) {
+          const drainCapMs = request.relaunchDrainWaitCapMs ?? RELAUNCH_DRAIN_WAIT_CAP_MS
+          const drainWaitStartedAt = Date.now()
+          log?.info?.(
+            `a notify drain is delivering: the relaunch waits up to ${String(Math.round(drainCapMs / 1000))} s for its deliveries`,
+          )
+          let owed = true
+          while (owed && Date.now() - drainWaitStartedAt < drainCapMs) {
+            try {
+              await delay(1000, undefined, { signal: request.stop })
+            } catch (error) {
+              if (stopped()) return 0
+              throw error
+            }
+            owed = deliveryOwed()
+          }
+          if (owed) {
+            const message =
+              `yrd: the notify drain still owes deliveries after ${String(Math.round(drainCapMs / 1000))} s; relaunching ` +
+              "ends it, and the next runner's first round starts it again"
+            log?.warn?.(message)
+            io.stderr(`${message}\n`)
+          } else {
+            log?.info?.(`the notify drain delivered after ${String(Date.now() - drainWaitStartedAt)} ms; relaunching`)
+          }
+        }
         const exitFrom = primaryComponent().sha
         const exitTo = targetPin(primaryComponent().path)
         const movedLine = moved
@@ -4727,6 +5336,8 @@ export async function coreQueueCommand(
          * pages nobody.
          */
         let lockWaitStated = false
+        // hh #40878 (@cto 5e313b8c): read once per run; it addresses the declared event actor in every round.
+        const queueHost = hostname()
         const requiredRunIndex = runIndexRef(config.target.branch)
         let runIndexReady = false
         let runIndexWaitAnnounced = false
@@ -4750,6 +5361,8 @@ export async function coreQueueCommand(
         let retiredRootSaid: string | undefined
         let retiredRootNamed: string | undefined
         for (;;) {
+          // What the wake file said before this round: a request filed while the round runs wakes the next one at once.
+          const wakeSeen = readWakeMark(workdir, io)
           const conflict = runnerConflictExit()
           if (conflict !== undefined) return conflict
           // A carrier that needs a remote ref owns its own startup condition.
@@ -4887,7 +5500,14 @@ export async function coreQueueCommand(
                     const history = histories.histories.get(branch)
                     for (const hint of stale) {
                       const { mergedEvent } = hint
-                      if (history?.events.some((event) => event.type === "merged" && event.id === mergedEvent)) {
+                      // A planned close names no event yet (hh 41228): any native merged event on the branch proves
+                      // the delivery its row was planned for, and the pass re-reads which segment carries the trailers.
+                      const matched =
+                        mergedEvent === ""
+                          ? history?.events.some((event) => event.type === "merged") === true
+                          : history?.events.some((event) => event.type === "merged" && event.id === mergedEvent) ===
+                            true
+                      if (matched) {
                         retry.push(hint)
                       } else {
                         staleCloseWarning(branch, mergedEvent, "no matching native merge event")
@@ -4977,6 +5597,23 @@ export async function coreQueueCommand(
             tier: upRoundTier,
             before: async (declared) => {
               await refreshStatusStore(declared.config.target)
+              // hh #40878: every queue commit takes its author from this store's local config (the credential
+              // policy cuts inherited GIT_* and global config), so the round writes the declared actor there
+              // first, correcting a hand-set value. An undeclared actor writes nothing and says so every round.
+              const identity = declaredQueueIdentity(declared.config.eventActor, queueHost)
+              if (identity === undefined) {
+                log?.warn?.(UNDECLARED_QUEUE_IDENTITY)
+              } else {
+                const applied = await applyQueueIdentity(
+                  gitIn(join(workdir, "repo"), undefined, selection, { env }),
+                  identity,
+                )
+                const identityLine = `queue identity ${identity.name} <${identity.email}>${
+                  applied.corrected.length === 0 ? "" : ` (corrected ${applied.corrected.join(", ")})`
+                }`
+                log?.info?.(identityLine, { ...identity, corrected: applied.corrected })
+                if (applied.corrected.length > 0) io.stderr(`yrd: ${identityLine}\n`)
+              }
               // The round opens now, judged against the threshold THIS round's
               // declaration carries, so an edit to health.stallAfter is the next
               // round's, like every other key.
@@ -5140,6 +5777,15 @@ export async function coreQueueCommand(
             io,
           )
           if (stopped()) return 0
+          // hh #42032: every pass, a run the service ended during holds (fail closed), and every unheld pending merge
+          // starts; this is how a merge a one-shot round queued, or one behind a cleared hold, runs.
+          workflowConfig = roundConfig ?? config
+          try {
+            await workflows?.recover()
+          } catch (error) {
+            io.stderr(`yrd: workflows: ${error instanceof Error ? error.message : String(error)}\n`)
+          }
+          if (stopped()) return 0
 
           await request.afterRound?.(outcome)
           // The retired-root sweep, once per tick (28481 layer 3, @cto 6eb10b57):
@@ -5190,9 +5836,7 @@ export async function coreQueueCommand(
           const after = await reload(outcome.target)
           if (after !== undefined) return after
           if (stopped()) return 0
-          await new Promise((resolve) => {
-            setTimeout(resolve, sleepMs)
-          })
+          await sleepUntilWoken(workdir, wakeSeen, sleepMs, io, request.stop)
           if (stopped()) return 0
         }
       } finally {
@@ -5992,6 +6636,7 @@ export async function coreQueueCommand(
                 selection,
                 gitOptions,
                 populateReference: options.populateReference,
+                reportGitAuthCure: io.reportGitAuthCure,
                 plumbing: options.log?.child("worktree"),
                 setup: config.setup,
                 observeWorktree: (path, role) => recordMaterialization(path, [], 0, role),
@@ -6003,6 +6648,7 @@ export async function coreQueueCommand(
                 prepared = await prepareWorktree(checkGit, repo, head, join(worktrees, "check", head.slice(0, 12)), {
                   env: options.env,
                   populateReference: options.populateReference,
+                  reportGitAuthCure: io.reportGitAuthCure,
                   selection,
                   gitOptions,
                   plumbing: options.log?.child("worktree"),
@@ -6097,7 +6743,10 @@ export async function coreQueueCommand(
         if (parsed !== undefined) {
           window = { since: parsed.at, sinceFrom: { asked: request.since, kind: parsed.kind } }
         } else {
-          const committed = await instantOfCommit(git, request.since)
+          const committed = await instantOfCommit(
+            repo === callerRepo ? git : gitIn(callerRepo, undefined, selection, { env }),
+            request.since,
+          )
           if (committed === undefined) {
             io.stderr(
               `yrd: --since ${request.since} is not a duration (3h, 45m, 2d, 1w), an instant, or a commit this repository has\n`,
@@ -6110,7 +6759,12 @@ export async function coreQueueCommand(
       // Stats applies its own --since window to the drafts below, so it reads every draft (26014), and reads the
       // run journals of that same window, so a decision inside it is never left uncounted (28925).
       const statsSince = window?.since ?? new Date(now.getTime() - READ_HORIZON_MS)
-      const reading = await readEventListing(git, config, repo, workdir, captured.oid, eventStore, {
+      // hh #40878: stats reads the local store like list, so it checks the format on that store as list does.
+      const statsStore = statusEventStore(config.target.remote)
+      if (localStatus !== undefined && (await queueFormat(statsStore, config.target.branch)) === "legacy") {
+        await refuseMissingEventMarker(config.target.remote, config.target.branch)
+      }
+      const reading = await readEventListing(git, config, repo, workdir, captured.oid, statsStore, {
         onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
         all: true,
         draftWindow: "all",
@@ -6225,10 +6879,50 @@ export async function coreQueueCommand(
         ...(reading.journals.unread === undefined ? {} : { unreadRounds: reading.journals.unread }),
       })
 
+      // hh 42589 (@chief 5b8feaf4): a local submit request is the only record until a round imports it, so ls names
+      // it in its own section instead of leaving the branch in none (it read as a silent drop for 4m45s).
+      const terms = request.terms ?? []
+      const standing = standingSubmitRequests(workdir, config.target.branch)
+      const requested = standing.requested.filter(
+        (row) => terms.length === 0 || terms.some((term) => row.branch.includes(term)),
+      )
+      // An unreadable file has no branch to filter by, so it is always listed.
+      const unreadable = [
+        ...standing.unreadable,
+        ...listQuarantinedRequests(workdir).map((row) => ({
+          file: row.file,
+          reason: `set aside ${row.at} as a ${row.kind} (${quarantinedRequestEffect(row)}): ${row.reason}`,
+        })),
+      ]
       if (options.json === true) {
-        emit(io, true, lsResult, "")
+        emit(
+          io,
+          true,
+          {
+            ...lsResult,
+            requested: requested.map((row) => localValue(row)),
+            unreadableRequests: unreadable.map((row) => localValue(row)),
+          },
+          "",
+        )
       } else {
         io.stdout(`${formatQueueLs(lsResult)}\n`)
+        if (requested.length > 0) {
+          const lines = requested.map(
+            (row) =>
+              `  ${row.branch}  ${row.head.slice(0, 12)}  ${row.submitter}  filed ${row.requestedAt} (request ${row.id})`,
+          )
+          io.stdout(
+            `requested: ${String(requested.length)} local submit request(s) no round has imported yet (this host's ` +
+              `intake, not the published queue)\n${lines.join("\n")}\n`,
+          )
+        }
+        if (unreadable.length > 0) {
+          io.stdout(
+            `requested, unreadable: ${String(unreadable.length)} local request file(s) this host cannot read; ` +
+              `inspect or remove each\n${unreadable.map((row) => `  unreadable request ${row.file}: ${row.reason}`).join("\n")}\n`,
+          )
+        }
       }
 
       if (request.requireMatch === true && selectedNothing(request.terms, filtered)) return 1
@@ -6391,6 +7085,20 @@ export async function coreQueueCommand(
         // fact (#28522).
         const journal = journalFact(journalDiagnostics(reading.journals))
         const { dir: journalDir, malformed: journalMalformed, ...journalNotes } = journal
+        // hh 41034: this host's local withdraw request for the branch, read from the service's intake, so a seat
+        // with no fetch sees the request and its outcome rather than a stale "no change".
+        const withdrawRequest =
+          request.branch === undefined ? undefined : withdrawRequestFor(workdir, config.target.branch, request.branch)
+        const retireRequest =
+          request.branch === undefined ? undefined : retireRequestFor(workdir, config.target.branch, request.branch)
+        // hh 42589 (@chief 5b8feaf4): a submit request that no round has imported yet is the only record of it.
+        const submitRequest =
+          request.branch === undefined ? undefined : submitRequestFor(workdir, config.target.branch, request.branch)
+        const requestLines = [
+          ...(submitRequest === undefined ? [] : [`${request.branch}: ${submitRequestLine(submitRequest)}`]),
+          ...(withdrawRequest === undefined ? [] : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
+          ...(retireRequest === undefined ? [] : [`${request.branch}: ${retireRequestLine(retireRequest)}`]),
+        ]
         void journalDir
         void journalMalformed
         const execution =
@@ -6419,72 +7127,83 @@ export async function coreQueueCommand(
             },
             execution,
             localRunner: localValue(await readRunnerFacts(workdir)),
+            ...(submitRequest === undefined ? {} : { submitRequest: localValue(submitRequest) }),
+            ...(withdrawRequest === undefined ? {} : { withdrawRequest: localValue(withdrawRequest) }),
+            ...(retireRequest === undefined ? {} : { retireRequest: localValue(retireRequest) }),
             observation: reading.observation,
             scope,
           },
-          histories.length === 0
-            ? `no change for ${request.branch} on ${name}. ${scope}`
-            : [
-                histories
-                  .map((history, index) => {
-                    const { events, ...row } = history
-                    const view = views.get(history)
-                    // #28195: the row’s stored diagnostic is its reverted-paths reason, and `show` renders
-                    // that reason in FULL exactly once, from the event that carries it. The raw event line
-                    // below states the same finding as the one-line summary, so the report is neither
-                    // dropped nor printed twice; `list` shows that one line and never the full reason.
-                    const reverted = events.flatMap((event) => {
-                      if (event.type !== "admission-warning") return []
-                      if (event.props.find(([key]) => key === "Warning-Kind")?.[1] !== "reverted-paths") return []
-                      const reason = event.props.find(([key]) => key === "Reason")?.[1]
-                      return reason === undefined ? [] : [reason]
-                    })
-                    return [
-                      rowLine({ row }),
-                      ...(view?.note === undefined ? [] : [`  (${view.note})`]),
-                      ...(view?.checks ?? []).flatMap(checkLines),
-                      ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),
-                      ...(reverted.length === 0 ? [] : [`  diagnostic: ${reverted.join("; ")}`]),
-                      `  queue: ${config.target.branch}`,
-                      ...events.map((event) => {
-                        const at = event.props.find(([key]) => key === "Time")?.[1]
+          histories.length === 0 && requestLines.length > 0
+            ? requestLines.join("\n")
+            : histories.length === 0
+              ? `no change for ${request.branch} on ${name}. ${scope}`
+              : [
+                  ...requestLines,
+                  histories
+                    .map((history, index) => {
+                      const { events, ...row } = history
+                      const view = views.get(history)
+                      // #28195: the row’s stored diagnostic is its reverted-paths reason, and `show` renders
+                      // that reason in FULL exactly once, from the event that carries it. The raw event line
+                      // below states the same finding as the one-line summary, so the report is neither
+                      // dropped nor printed twice; `list` shows that one line and never the full reason.
+                      const reverted = events.flatMap((event) => {
+                        if (event.type !== "admission-warning") return []
+                        if (event.props.find(([key]) => key === "Warning-Kind")?.[1] !== "reverted-paths") return []
                         const reason = event.props.find(([key]) => key === "Reason")?.[1]
-                        const summarised =
-                          event.type === "admission-warning" &&
-                          event.props.find(([key]) => key === "Warning-Kind")?.[1] === "reverted-paths"
-                        // A warning the row’s own `diagnostic:` line already states is not repeated here: a
-                        // reverted-paths reason is printed there in full, and a policy or could-not-judge
-                        // sentence is folded into it. The raw JSON keeps every stored Reason verbatim.
-                        // The folded sentence is matched as a WHOLE `; `-separated segment that names the
-                        // admission and ends at the reason, never a bare substring: a short event reason
-                        // that merely occurs inside a longer, unrelated diagnostic must still print.
-                        const stated =
-                          reason !== undefined &&
-                          (reverted.includes(reason) ||
-                            (row.diagnostic !== undefined &&
-                              row.diagnostic
-                                .split("; ")
-                                .some((part) => part.startsWith("admission ") && part.endsWith(`: ${reason}`))))
-                        const detail = summarised
-                          ? row.revertWarning === undefined
-                            ? "the stored reason is the diagnostic above"
-                            : revertWarningLine(row)
-                          : stated
-                            ? "the stored reason is the diagnostic above"
-                            : reason
-                        return `  ${at ?? "Time absent"} ${event.type}${event.writer == null ? "" : ` by ${event.writer}`}${detail === undefined ? "" : ` — ${detail}`}`
-                      }),
-                      ...(index !== 0 ||
-                      request.branch === undefined ||
-                      reading.changes.get(request.branch) === undefined
-                        ? []
-                        : eventNoticeLines(reading.changes.get(request.branch) as EventChange)),
-                    ].join("\n")
-                  })
-                  .join("\n"),
-                ...extraDiagnostics,
-                ...inspectionLines,
-              ].join("\n"),
+                        return reason === undefined ? [] : [reason]
+                      })
+                      return [
+                        rowLine({ row }),
+                        ...(view?.note === undefined ? [] : [`  (${view.note})`]),
+                        ...(view?.checks ?? []).flatMap(checkLines),
+                        ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),
+                        ...(reverted.length === 0 ? [] : [`  diagnostic: ${reverted.join("; ")}`]),
+                        `  queue: ${config.target.branch}`,
+                        // #41915 (@cto f2c0bb3b): the GO this opening holds, by its Tribe id, newest submit's.
+                        ...events
+                          .flatMap((event) => event.props.filter(([key]) => key === "Cto-Verdict").map(([, id]) => id))
+                          .slice(-1)
+                          .map((id) => `  verdict: Tribe ${id}, the GO this opening holds`),
+                        ...events.map((event) => {
+                          const at = event.props.find(([key]) => key === "Time")?.[1]
+                          const reason = event.props.find(([key]) => key === "Reason")?.[1]
+                          const summarised =
+                            event.type === "admission-warning" &&
+                            event.props.find(([key]) => key === "Warning-Kind")?.[1] === "reverted-paths"
+                          // A warning the row’s own `diagnostic:` line already states is not repeated here: a
+                          // reverted-paths reason is printed there in full, and a policy or could-not-judge
+                          // sentence is folded into it. The raw JSON keeps every stored Reason verbatim.
+                          // The folded sentence is matched as a WHOLE `; `-separated segment that names the
+                          // admission and ends at the reason, never a bare substring: a short event reason
+                          // that merely occurs inside a longer, unrelated diagnostic must still print.
+                          const stated =
+                            reason !== undefined &&
+                            (reverted.includes(reason) ||
+                              (row.diagnostic !== undefined &&
+                                row.diagnostic
+                                  .split("; ")
+                                  .some((part) => part.startsWith("admission ") && part.endsWith(`: ${reason}`))))
+                          const detail = summarised
+                            ? row.revertWarning === undefined
+                              ? "the stored reason is the diagnostic above"
+                              : revertWarningLine(row)
+                            : stated
+                              ? "the stored reason is the diagnostic above"
+                              : reason
+                          return `  ${at ?? "Time absent"} ${event.type}${event.writer == null ? "" : ` by ${event.writer}`}${detail === undefined ? "" : ` — ${detail}`}`
+                        }),
+                        ...(index !== 0 ||
+                        request.branch === undefined ||
+                        reading.changes.get(request.branch) === undefined
+                          ? []
+                          : eventNoticeLines(reading.changes.get(request.branch) as EventChange)),
+                      ].join("\n")
+                    })
+                    .join("\n"),
+                  ...extraDiagnostics,
+                  ...inspectionLines,
+                ].join("\n"),
         )
         const projectRoot = options.projectRoot
         if (projectRoot === undefined) return 0
@@ -6683,7 +7402,7 @@ function gitlinks(listing: string): readonly Readonly<{ path: string; sha: strin
 }
 
 /** The outside-round facts every tell outside a round is built from. */
-type OutsideRoundTellContext = Readonly<{
+export type OutsideRoundTellContext = Readonly<{
   config: QueueConfig
   git: Git
   repo: string
@@ -6731,7 +7450,7 @@ async function handToEntries(
 ): Promise<readonly TellDelivery[]> {
   let handed: readonly TellDelivery[]
   try {
-    handed = await run(outsideRoundOf(context))
+    handed = await run({ ...outsideRoundOf(context), reportGitAuthCure: io.reportGitAuthCure })
   } catch (error) {
     handed = [{ delivery: "failed", failure: error instanceof Error ? error.message : String(error), name: "notify" }]
   }
@@ -7014,6 +7733,38 @@ async function tellPostMergeAbandoned(
   )
 }
 
+/**
+ * hh #42032 (@cto 7e1b8acc): a workflow run's page (exit 4) or its hold (exit 5, any other exit, a timeout, a run cut
+ * off) reaches the `notify:` entries that name `workflow-page`. Never gates: the merge stands. A page nobody hears is
+ * said on stderr, and a delivery that fails throws, so the runner journals workflow-page-failed.
+ */
+export async function tellWorkflowPage(
+  context: OutsideRoundTellContext,
+  page: WorkflowPage,
+  io: YrdCliIO,
+): Promise<void> {
+  const notice: WorkflowPageNotice = {
+    record: "workflow-page",
+    ...page,
+    endingId: `workflow-page:${page.workflow}:${page.mergeSha}:${page.outcome}`,
+    endedAt: new Date().toISOString(),
+  }
+  const what = `workflow ${page.workflow} ${page.outcome === "hold" ? "is held" : "paged"} on ${page.mergeSha.slice(0, 12)} (${page.reason})`
+  const handed = await handToEntries(
+    context,
+    (outside) => notifyWorkflowPage(outside, [notice]),
+    {
+      none: () => `yrd: no notify entry in .yrd.yml wants workflow-page, so nobody was told: ${what}\n`,
+      failed: (each) => `yrd: could not tell ${each.name} that ${what}: ${each.failure ?? "no reason given"}\n`,
+    },
+    io,
+  )
+  const failed = handed.filter((each) => each.delivery === "failed")
+  if (failed.length > 0) {
+    throw new Error(`${what}: ${failed.map((each) => `${each.name}: ${each.failure ?? "failed"}`).join("; ")}`)
+  }
+}
+
 /** The one line a retirement nobody wants env-retired for gets, whoever notices first. */
 function noEnvRetiredEntryLine(path: string): string {
   return `yrd: no notify entry in .yrd.yml wants env-retired, so nobody was told; the retired environment ${path} is on the record\n`
@@ -7171,6 +7922,9 @@ function runOptions(
     checks: config.checks,
     ...(config.environments === undefined ? {} : { environments: config.environments }),
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
+    ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
+    ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),
+    ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
     configBlob: config.blob,
     env,
     populateReference,
@@ -7193,6 +7947,9 @@ function runOptions(
     train: config.train,
     tempRoot,
     workdir,
+    // #41802: a close request standing in the workdir is work even when the queue listing is idle, so the round
+    // cannot skip before the cleanup that would consume it.
+    closeRequestsStanding: () => listCloseRequests(workdir).length + listStagedCloseRequests(workdir).length > 0,
   }
 }
 
@@ -7527,6 +8284,52 @@ export async function roundPhase(
         phaseUnread: `the run journal could not be read: ${error instanceof Error ? error.message : String(error)}`,
       },
     }
+  }
+}
+
+/** How often the sleep between rounds looks at the wake file: a submit starts a round within this, not the interval. */
+export const WAKE_POLL_MS = 250
+
+/** The wake file's mark, or undefined; an unreadable file is said once per round and leaves only the interval. */
+function readWakeMark(workdir: string, io: YrdCliIO): string | undefined | typeof WAKE_UNREAD {
+  try {
+    return queueWakeMark(workdir)
+  } catch (error) {
+    io.stderr(
+      `yrd: the queue's wake file in ${workdir} could not be read (${error instanceof Error ? error.message : String(error)}); ` +
+        "this sleep waits the full interval\n",
+    )
+    return WAKE_UNREAD
+  }
+}
+const WAKE_UNREAD = Symbol("wake file unreadable")
+
+/**
+ * The sleep between rounds (queue-30s phase 0(a), @cto design 2026-12-06): until a filed request rewrites the wake
+ * file, or `ms` at most, the interval now being only the fallback heartbeat. `seen` is the mark read before the round.
+ */
+export async function sleepUntilWoken(
+  workdir: string,
+  seen: string | undefined | typeof WAKE_UNREAD,
+  ms: number,
+  io: YrdCliIO,
+  stop?: AbortSignal,
+): Promise<"woken" | "interval" | "stopped"> {
+  const until = Date.now() + ms
+  for (;;) {
+    if (stop?.aborted === true) return "stopped"
+    if (seen !== WAKE_UNREAD) {
+      const now = readWakeMark(workdir, io)
+      if (now === WAKE_UNREAD) seen = WAKE_UNREAD
+      else if (now !== seen) return "woken"
+    }
+    const left = until - Date.now()
+    if (left <= 0) return "interval"
+    await delay(seen === WAKE_UNREAD ? left : Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch(
+      (error: unknown) => {
+        if (stop?.aborted !== true) throw error
+      },
+    )
   }
 }
 
@@ -8676,12 +9479,16 @@ export async function readEventListing(
     !draftWindowChanged
   ) {
     return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, cache.branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
+      projectPendingWithdrawals(
+        {
+          ...cache.reading,
+          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+          observation: await observe(cache.queueRefs, cache.branchRefs),
+          ...(await journalsFor(cache.reading.history, cache.reading.all)),
+        },
+        pendingWithdrawBranches(workdir, config.target.branch),
+        supersededWithdrawals(workdir, config.target.branch),
+      ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -8716,12 +9523,16 @@ export async function readEventListing(
   ) {
     cache.lastHeadListingAt = headListingAt
     return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
+      projectPendingWithdrawals(
+        {
+          ...cache.reading,
+          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+          observation: await observe(cache.queueRefs, branchRefs),
+          ...(await journalsFor(cache.reading.history, cache.reading.all)),
+        },
+        pendingWithdrawBranches(workdir, config.target.branch),
+        supersededWithdrawals(workdir, config.target.branch),
+      ),
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -9029,11 +9840,59 @@ export async function readEventListing(
   })
 
   return withPostMergeIssueDiagnostics(
-    reading,
+    projectPendingWithdrawals(
+      reading,
+      pendingWithdrawBranches(workdir, config.target.branch),
+      supersededWithdrawals(workdir, config.target.branch),
+    ),
     workdir,
     options?.onIssueDiagnosticsUnavailable,
     options?.issueDiagnosticsNotBefore,
   )
+}
+
+const WITHDRAW_PENDING_REASON = "withdrawn (awaiting the queue's next tick)"
+
+/**
+ * @cto ad1865f6: a LOCAL read projects a change with a standing withdraw intent
+ * as withdrawn at once, before the queue's next tick cancels it for real. The
+ * file is the only thing consulted; the projection is never cached with the
+ * reading, so a settled intent disappears from the next read.
+ */
+function projectPendingWithdrawals<Run extends JournalSummary>(
+  reading: EventListingResult<Run>,
+  pending: ReadonlySet<string>,
+  superseded: ReadonlyMap<string, Readonly<{ intentHead: string; queueHead: string }>>,
+): EventListingResult<Run> {
+  if (pending.size === 0 && superseded.size === 0) return reading
+  const overlay = (row: Row): Row => {
+    if (pending.has(row.branch) && isOpen(row.state as ChangeStatus)) {
+      return { ...row, state: "cancelled", reason: WITHDRAW_PENDING_REASON }
+    }
+    const settled = superseded.get(row.branch)
+    if (settled !== undefined && row.head === settled.queueHead) {
+      return {
+        ...row,
+        diagnostic: [
+          row.diagnostic,
+          `withdraw for ${settled.intentHead.slice(0, 12)} superseded by ${settled.queueHead.slice(0, 12)}`,
+        ]
+          .filter(Boolean)
+          .join("; "),
+      }
+    }
+    return row
+  }
+  return {
+    ...reading,
+    all: reading.all.map(overlay),
+    document: reading.document.map(overlay),
+    history: new Map(
+      [...reading.history].map(
+        ([branch, entries]) => [branch, entries.map((entry) => ({ ...entry, row: overlay(entry.row) }))] as const,
+      ),
+    ),
+  }
 }
 
 function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
@@ -9220,4 +10079,57 @@ function formatDryRunGitlinks(gitlinks: readonly SubmitGitlink[] | undefined): s
       return `\ncomponent ${row.path}: author head ${authorHead}, landing pin ${landingPin}${note}`
     })
     .join("")
+}
+
+/**
+ * A Markdown JSON block whose fence is one backtick longer than the longest backtick run in its content (at least
+ * three), so an authored reason holding ``` cannot close the block early (hh 41078).
+ */
+function jsonFence(content: string): string {
+  const longest = Math.max(0, ...[...content.matchAll(/`+/gu)].map((run) => run[0].length))
+  const fence = "`".repeat(Math.max(3, longest + 1))
+  return `${fence}json\n${content}\n${fence}`
+}
+
+/**
+ * hh 42589 (@cto 8f87813f): set-aside requests, stated where the queue's health is already read. A fact, never a page:
+ * the line keeps landing. The submitter cannot be named from an unparseable file; mtime and size identify it.
+ */
+function quarantinedRequestsFact(workdir: string): Readonly<Record<string, unknown>> {
+  const rows = listQuarantinedRequests(workdir)
+  if (rows.length === 0) return {}
+  return {
+    quarantinedRequests: {
+      count: rows.length,
+      files: rows.map((row) => ({ file: row.file, from: row.from, kind: row.kind, mtime: row.mtime, size: row.size })),
+      // @cto a44f5c7d: a withdraw set aside holds its branch's merge; say so on the line @chief reads.
+      held: rows
+        .filter((row) => row.kind === "withdraw")
+        .map((row) => `merges held: unreadable withdraw request ${row.file}; remove or repair it`),
+    },
+  }
+}
+
+/**
+ * hh 42518: a standing withdrawal holds the branch NAME, so a submit on it is refused whatever its head. The refusal
+ * says which head was withdrawn, which was submitted, and the one way forward: the head under a new branch name,
+ * as a command that runs as printed, submitter included (@cto b888797e).
+ * Seen twice on 2026-12-08, each costing about 15 minutes to find that cure.
+ */
+export function withdrawnSubmitRefusal(
+  branch: string,
+  submitted: string,
+  withdrawnHead: string | undefined,
+  submitter: string | undefined,
+): string {
+  const withdrawal = withdrawnHead === undefined ? "a withdrawal" : `a withdrawal of ${withdrawnHead.slice(0, 12)}`
+  const which =
+    withdrawnHead === submitted
+      ? `${submitted.slice(0, 12)} is the head that was withdrawn`
+      : `${submitted.slice(0, 12)} is ${withdrawnHead === undefined ? "a head" : "another head"} on the withdrawn name`
+  return (
+    `${branch}: ${withdrawal} already stands; this local submit will not reopen it. ${which}; ` +
+    `the withdrawal holds the branch name, so submit it under a new one: ` +
+    `git branch ${branch}-2 ${submitted} && yrd submit ${branch}-2 --submitter ${submitter === undefined || submitter === "" ? "<your seat>" : submitter}`
+  )
 }

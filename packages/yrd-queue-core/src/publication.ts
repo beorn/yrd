@@ -1,10 +1,12 @@
 /** Child-first publication of a checked merge, shared by legacy and event markers. */
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { createLocalGitProcess } from "git-super/process"
+import { join } from "node:path"
 import { readFrozenPushIntent, type FrozenPushIntent } from "git-super/push-intent"
 import { gitlinkRows, isAncestor, readRemoteCommit, runnerFor, type Git, type GitInvocationOptions } from "./git.ts"
 import { requireFrozenGitSuper } from "./git-super-selection.ts"
 import { gitSuperExecution, readSuperMergeDetail, type SuperMergeDetail } from "./verifying.ts"
+import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
 
 export type ChildPublication = Readonly<{
   state: "published" | "refused" | "recompose"
@@ -24,10 +26,12 @@ export async function publishCheckedChildren(
     marker: Readonly<{ ref: string; tip: string; verifying?: string }>
     process?: Process
     env?: NodeJS.ProcessEnv
+    reportGitAuthCure?: (event: GitAuthCure) => void
     hooksPath?: string
     gitOptions?: GitInvocationOptions
   }>,
 ): Promise<ChildPublication> {
+  await preflightQueueGitConfig(options.cwd, options.env ?? globalThis.process.env, options.reportGitAuthCure)
   // One fetch of the marker by name reads its tip AND brings the parent graph a
   // cold runner needs before Git-super can replay the exact frozen merge; it
   // changes no remote branch. `ls-remote <remote> <ref>` would carry the whole
@@ -219,10 +223,17 @@ async function proveForwardChildMoves(
  * applies to its own rows.
  */
 async function readFrozenPublicationPlan(
-  options: Readonly<{ git: Git; cwd: string; candidate: string; env?: NodeJS.ProcessEnv }>,
+  options: Readonly<{
+    git: Git
+    cwd: string
+    candidate: string
+    env?: NodeJS.ProcessEnv
+    reportGitAuthCure?: (event: GitAuthCure) => void
+  }>,
 ): Promise<Readonly<{ disagreement?: string; expected: readonly ExpectedChildRef[] }>> {
+  const env = options.env ?? globalThis.process.env
   const intent = await readFrozenPushIntent(
-    createLocalGitProcess(options.env ?? globalThis.process.env),
+    createLocalGitProcess(gitTransportEnvironment(env)),
     options.cwd,
     options.candidate,
   )
@@ -235,6 +246,9 @@ async function readFrozenPublicationPlan(
           .filter((row) => row.newMode === "160000")
           .map((row) => row.path)
   const children = intent?.children ?? []
+  for (const child of children) {
+    await preflightQueueGitConfig(join(options.cwd, child.path), env, options.reportGitAuthCure)
+  }
   const known = new Set(children.map((child) => child.path))
   const unexplained = changed.filter((path) => !known.has(path))
   if (unexplained.length > 0) {

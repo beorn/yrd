@@ -15,11 +15,12 @@ import { dirname, join } from "node:path"
 import { shellQuote } from "git-super/shell-command"
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as removely from "removely"
-import { createEventQueue, createEventStore, readConfig, type Git } from "@yrd/queue-core"
+import { createEventQueue, createEventStore, readConfig, readStatus, type Git } from "@yrd/queue-core"
 import { createGitWorkspace } from "@yrd/bay"
 import { createProcess } from "@yrd/process"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { formatYrdRuntimeVersion } from "../src/version.ts"
 import type { YrdCliIO } from "../src/types.ts"
@@ -34,6 +35,10 @@ vi.mock("removely", async (importOriginal) => {
   const actual = await importOriginal<typeof import("removely")>()
   return { ...actual, inspectProcessCensus: vi.fn(actual.inspectProcessCensus) }
 })
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const realProcessCensus = (await vi.importActual<typeof import("removely")>("removely")).inspectProcessCensus
 const processCensus = vi.mocked(removely.inspectProcessCensus)
@@ -559,8 +564,21 @@ describe("yrd env open prepares the retained environment", () => {
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
       submitted.stderr(),
     ).toBe(0)
-    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/child"])).trim()).toContain(
-      "refs/heads/task/child",
+    const receipt = JSON.parse(submitted.stdout()) as { requested: true; branch: string; head: string }
+    expect(receipt).toMatchObject({ requested: true, branch: "task/child" })
+    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/child"])).trim()).toBe("")
+    // The queue publishes the flat child and may retire its branch after merging.
+    const consumed = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], consumed.io),
+      consumed.stderr(),
+    ).toBe(0)
+    expect(
+      await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", "task/child"),
+      consumed.stdout() + consumed.stderr(),
+    ).toMatchObject({ commit: receipt.head, status: "merged" })
+    expect((await w.git(["ls-remote", "--heads", "origin", "refs/heads/task/parent"])).trim()).toContain(
+      "refs/heads/task/parent",
     )
   })
 
@@ -1693,15 +1711,148 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
 
-  it.each(["alias", "split", "fresh"] as const)(
+  // 41563: three task branches carried `Refs: @cto 019ac528`, a ruling and not an issue. km answers that raw by its
+  // last word ("019ac528": issue not found) and then prints its freshness notice, and every `env open --issue` refused.
+  it("opens a new issue's environment while another branch records a key the store says names no issue", async () => {
+    const w = await world(":")
+    const provider = join(w.work, "ruling.ts")
+    const freshnessNotice =
+      "km: answered from store revision 42d5e778cc5b004b2c53c96bc93d909756c3f204, 5 commits behind " +
+      "refs/km/retained/heads/main (at 2186189c9d7be116ec30bebedb606b932235a30d), so this answer may predate it."
+    writeFileSync(
+      provider,
+      `const raw = process.argv[2]
+if (raw === "@cto 019ac528") {
+  console.error('km bd resolve "@cto 019ac528" in /hh/pm (saved index only; files and Git history not searched):')
+  console.error('"019ac528": issue not found in saved state')
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+if (raw === "unanswered") {
+  console.error("km: the store is busy")
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+console.log(JSON.stringify({keys: [raw]}))\n`,
+    )
+    await w.git(["add", "ruling.ts"])
+    await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["switch", "--quiet", "-c", "task/fixer-leg", base])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", "Refs: @cto 019ac528"])
+    await w.git(["switch", "--quiet", "main"])
+    const run = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "new-issue", "--json"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
+
+    // A key the provider gave no answer for still refuses: silence is never "names no issue".
+    await w.git(["switch", "--quiet", "-c", "task/silent", base])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", "Refs: unanswered"])
+    await w.git(["switch", "--quiet", "main"])
+    const refused = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "other-issue", "--json"], refused.io),
+      refused.stderr(),
+    ).toBe(0)
+    const refusedBody = JSON.parse(refused.stdout()) as { branch: string; skippedIssueKeys: string[] }
+    expect(refusedBody.branch).toBe("task/other-issue")
+    expect(refusedBody.skippedIssueKeys).toHaveLength(1)
+    expect(refusedBody.skippedIssueKeys[0]).toContain("unanswered")
+    expect(refused.stderr()).toContain("skipped 1 recorded issue key(s) the issues store could not resolve for other-issue: unanswered")
+  })
+
+  // #42029 (@chief): the live repro (41996-open.log) refused fleet-wide with "No environment was created" because
+  // one recorded key hit a km read past its budget and another was a numbered key the saved index could not name.
+  // One bad record must not block everyone: skip it, name it, compare the rest; a resolvable equal key still refuses.
+  it("opens while naming recorded keys the store cannot resolve, and still refuses a resolvable equal key", async () => {
+    const w = await world(":")
+    const provider = join(w.work, "unresolvable.ts")
+    writeFileSync(
+      provider,
+      `const raw = process.argv[2]
+if (raw === "33632-timeout") {
+  console.error("km: the daemon accepted this read and is still running it, past its result budget (10000ms); km will not start the same read here a second time.")
+  process.exit(1)
+}
+if (raw === "@hh/tooling/41938") {
+  console.error('"@hh/tooling/41938": No numbered file 41938 among direct children of directory @hh/tooling; nearest candidate: @hh/tooling/41946-typecheck-names-say-bun-check.md')
+  process.exit(1)
+}
+if (raw === "@cto 019ac528") {
+  console.error('"019ac528": issue not found in saved state')
+  process.exit(1)
+}
+console.log(JSON.stringify({keys: [raw]}))\n`,
+    )
+    await w.git(["add", "unresolvable.ts"])
+    await declareIssues(w, `resolve: ${JSON.stringify([process.execPath, provider, "<raw>"])}\n`)
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    for (const [branch, key] of [
+      ["task/k-timeout", "33632-timeout"],
+      ["task/k-numbered", "@hh/tooling/41938"],
+      ["task/k-prose", "@cto 019ac528"],
+      ["task/k-bound", "41996"],
+      ["task/k-bound2", "41996"],
+    ] as const) {
+      await w.git(["switch", "--quiet", "-c", branch, base])
+      await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", `Refs: ${key}`])
+    }
+    await w.git(["switch", "--quiet", "main"])
+    const run = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "new-issue", "--json"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/new-issue" })
+    const skipped: string[] = (JSON.parse(run.stdout()) as { skippedIssueKeys: string[] }).skippedIssueKeys
+    expect(skipped).toHaveLength(2)
+    expect(skipped.some((row) => row.startsWith("33632-timeout: "))).toBe(true)
+    expect(skipped.some((row) => row.startsWith("@hh/tooling/41938: "))).toBe(true)
+    expect(run.stderr()).toContain("skipped 2 recorded issue key(s) the issues store could not resolve for new-issue")
+
+    // A recorded key that DOES resolve to the requested issue still refuses when two branches name it:
+    // the skip is never a difference.
+    const bound = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41996", "--json"], bound.io)).toBe(2)
+    expect(bound.stderr()).toContain("task/k-bound")
+    expect(bound.stderr()).toContain("task/k-bound2")
+
+    // @cto 029f8059: a number the text carries is a NAME, not silence. A record the store cannot resolve but whose
+    // own text names the requested issue refuses by name — km stalling every read must never switch the
+    // two-branches-one-issue guard off fleet-wide. Only a record that is unresolvable AND textually unrelated skips.
+    const named = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "41938", "--json"], named.io)).toBe(2)
+    expect(named.stderr()).toContain("recorded key @hh/tooling/41938 could not be resolved")
+    expect(named.stderr()).toContain("but it names issue 41938; refusing")
+  })
+
+  it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
     "compares opaque branch aliases before provisioning (%s)",
     async (mode) => {
       const w = await world(":")
       const provider = join(w.work, "aliases.ts")
+      const movedLeaf = "31743-app-mode-sgr-reset-setup"
+      const movedPath = `@si/terminfo/30211-terminfo-273/${movedLeaf}`
+      const recordedPath = mode === "vault-path" ? `pm/${movedPath}.md` : movedPath
+      // Replay the provider's two decisive stderr lines from the failed open (40872).
+      const freshnessNotice =
+        "km: answered from store revision a829849c4ba697fa8620953eae9e0d608d9c8f51, 1 commit behind " +
+        "refs/km/retained/heads/main (at 78115072c143ccb29abc3d6b13f1f12421cddb9a), so this answer may predate it."
       writeFileSync(
         provider,
         `const raw = process.argv[2]
-if (raw === "old/unrelated-leaf") { console.error("issue not found in saved state"); process.exit(1) }
+if (raw === ${JSON.stringify(recordedPath)}) {
+  console.error(JSON.stringify(${JSON.stringify(movedPath)}) + ": issue not found in saved state")
+  console.error(${JSON.stringify(freshnessNotice)})
+  process.exit(1)
+}
+if (${mode === "ambiguous-leaf"} && raw === ${JSON.stringify(movedLeaf)}) {
+  console.log(JSON.stringify({keys: ["new-issue", "different-issue"]}))
+  process.exit(0)
+}
 const aliases = ${JSON.stringify(["original-key", "requested-alias", ...(mode === "split" ? ["another-issue"] : [])])}
 const keys = raw === "bundled" ? ["unrelated-one", "unrelated-two"] : [aliases.includes(raw) ? "same-issue" : raw]
 console.log(JSON.stringify({keys}))\n`,
@@ -1712,7 +1863,7 @@ console.log(JSON.stringify({keys}))\n`,
       for (const [branch, key] of [
         ["task/renamed", "original-key"],
         ["task/unrelated", "another-issue"],
-        ["task/stale", "old/unrelated-leaf"],
+        ["task/stale", recordedPath],
         ["task/bundle", "bundled"],
       ] as const) {
         await w.git(["switch", "--quiet", "-c", branch, base])
@@ -1721,15 +1872,25 @@ console.log(JSON.stringify({keys}))\n`,
       await w.git(["switch", "--quiet", "main"])
       const before = await w.git(["worktree", "list", "--porcelain"])
       const run = capture(w.work)
-      const key = mode === "fresh" ? "new-issue" : "requested-alias"
+      const createNewBranch = mode === "fresh" || mode === "vault-path" || mode === "ambiguous-leaf"
+      const key = createNewBranch ? "new-issue" : "requested-alias"
       const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
       if (mode === "split") {
         expect(code, run.stderr()).toBe(2)
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else if (mode === "ambiguous-leaf") {
+        // #42029 (@cto 029f8059): when the answer's own keys name the requested issue the record may BE this
+        // issue's, so it blocks this issue's opens only — refuse by name; skip only an answer that names it nowhere.
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain(`resolve ${movedLeaf} returned 2 keys`)
+        expect(run.stderr()).toContain("could not be resolved")
+        expect(run.stderr()).toContain("but it names issue new-issue; refusing")
+        expect(await w.git(["branch", "--list", "task/new-issue"])).toBe("")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else {
         expect(code, run.stderr()).toBe(0)
-        expect(JSON.parse(run.stdout())).toMatchObject({ branch: mode === "fresh" ? "task/new-issue" : "task/renamed" })
+        expect(JSON.parse(run.stdout())).toMatchObject({ branch: createNewBranch ? "task/new-issue" : "task/renamed" })
       }
       expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
     },

@@ -20,7 +20,8 @@
  */
 
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { localMainsAtPin } from "git-super/local-main"
 import { pushRefUpdates } from "git-super/push"
 import { publishWithTransientRetry, retryTransientPush, transientPush5xxOf } from "./transient-push.ts"
 import { discardWorktree, removeWorktreeRunScaffold } from "./worktree.ts"
@@ -45,17 +46,20 @@ import {
   readRemoteCommit,
   refAt,
   seamProcess,
+  gitIn,
   type Git,
 } from "./git.ts"
 import { type PauseRecord } from "./pause.ts"
-import { remoteHead, remoteUrl } from "./remote.ts"
+import { preflightQueueGitConfig, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
 import {
   admissionWarningReason,
   changeInput,
   changesRef,
   createEventQueue,
   decide,
+  decidedState,
   initial,
+  isOpen,
   project,
   queueFormat,
   queueRef,
@@ -65,13 +69,24 @@ import {
   readSubmitterProvenance,
   readCtoVerdict,
   type ComponentAuthor,
+  type EventChange,
   type SubmitterProvenance,
 } from "./events.ts"
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
-import { gitlinksAt, holdsCommit, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
+import { conflictingFiles } from "./conflict-notice.ts"
+import {
+  declaredSubmoduleConfig,
+  declaredSubmodules,
+  gitlinksAt,
+  holdsCommit,
+  populateReferenceStores,
+  unmovedGitlinks,
+  type UnmovedGitlinks,
+} from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
+import type { SubmitIntent } from "./withdraw-intents.ts"
 
 /** Outward submission evidence observes the candidate rather than relabelling the producer's claims. */
 /**
@@ -262,6 +277,8 @@ async function composedChildCustody(
 export type SubmitRequest = Readonly<{
   /** The branch being submitted: the change's own. */
   branch: string
+  /** Exact head imported by the queue from a local intent; never overwrite an author-named branch. */
+  head?: string
   /** The queue's target: the branch it merges on, at the remote holding it. */
   target: Target
   /** Target declaration commit captured by the CLI; admission must not run newer code with older policy. */
@@ -304,11 +321,15 @@ export type AdmissionOutcome = Readonly<
  * conflicting binding, so a retirement may stand in a present issue and record the rebinding (38941); a provider
  * that is merely slow, down or undeclared never lists a key, so a real mismatch can never be waved through. A key
  * the provider resolved — even to an issue other than the requested one — is never listed.
+ *
+ * `names` on that variant is the answer's own content when the provider returned several concrete keys instead of
+ * one: it lists them, so a caller can tell "this record may be the requested issue" from silence, and refuse by
+ * name rather than treat the record as a difference or skip it (#42029).
  */
 export type IssueSameness = Readonly<
   | { same: true }
   | { same: false; resolved: true }
-  | { same: false; resolved: false; why: string; absent?: readonly string[] }
+  | { same: false; resolved: false; why: string; absent?: readonly string[]; names?: readonly string[] }
 >
 
 /** Asked only for byte-unequal keys. */
@@ -316,6 +337,12 @@ export type SameIssue = (a: string, b: string) => Promise<IssueSameness>
 
 export type IssueResolution = Readonly<{
   issue: string
+  /**
+   * Every issue the branch's commits bind, in history order, deduped by the sameness judge (#41245). A stack of
+   * linked changes on one branch binds one issue per commit; `issue` stays the first, so readers that know only one
+   * key keep working.
+   */
+  issues: readonly string[]
   source: "binding" | "declared"
   /** The first explicit binding's carrying commit, when source is binding. */
   commit?: string
@@ -352,7 +379,45 @@ export type Submitted = Readonly<{
   }>
   /** The stop the line stood under when this was accepted: the change waits behind it. */
   stop?: PauseRecord
+  /**
+   * Present when this submit replaced an open change's queued head (41358, @cto 9c98d98e): kept, with the place
+   * in line it kept, when the new head merges main onto that head; otherwise why it went to the back as new.
+   */
+  place?: SubmitPlace
 }>
+
+export type SubmitPlace = Readonly<
+  { replaces: string; kept: true; since: Date } | { replaces: string; kept: false; why: string }
+>
+
+/** Why a replaced head's place was not kept when the new head is not a merge of main onto it (41358). */
+const NOT_A_MERGE_OF_MAIN = "not a merge of main onto it; queued as new"
+
+/**
+ * Why `head` does not keep `queued`'s place, or undefined when it does: it merges the target onto `queued` (exactly
+ * two parents, the first `queued`, the other on `target`; 41358), and its tree differs from Git's standard merge of
+ * those two parents only in the paths that merge leaves conflicted (42336, @cto c02d579b). Parents alone cannot tell a
+ * conflict resolution from new content written inside the merge commit; any other difference is new content, so the
+ * change goes to the back, naming the first such path. A merge that cannot be read sends it to the back with the error.
+ */
+async function placeRefusal(git: Git, head: string, queued: string, target: string): Promise<string | undefined> {
+  const [first, other, ...more] = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u)
+  if (first !== queued || other === undefined || more.length !== 0 || !(await isAncestor(git, other, target))) {
+    return NOT_A_MERGE_OF_MAIN
+  }
+  let outside: string | undefined
+  try {
+    const merged = await conflictingFiles(git, queued, other)
+    const conflicted = new Set([...merged.files, ...merged.gitlinks])
+    const changed = await git(["diff-tree", "-r", "-z", "--no-renames", "--name-only", merged.tree, `${head}^{tree}`])
+    outside = changed.split("\0").find((path) => path !== "" && !conflicted.has(path))
+  } catch (error) {
+    return `a merge of main onto it whose difference from Git's merge of the two could not be read (${(error as Error).message}); queued as new`
+  }
+  return outside === undefined
+    ? undefined
+    : `a merge of main onto it that also changes ${outside}, which Git's merge of the two left unconflicted; queued as new`
+}
 
 export type PublishedGitlink = Readonly<{
   /** Root-relative, nested paths joined: `km`, `km/apps/maddoc`. */
@@ -396,6 +461,8 @@ export type MovedGitlink = Readonly<
 /** Observe actual checkout authorship, never infer it from equal-tip refs or the root branch name. */
 async function componentAuthor(
   pin: MovedGitlink,
+  remoteGit: Git = pin.child,
+  remote = pin.remote,
 ): Promise<{ author: NonNullable<PublishedGitlink["author"]> } | { authorUnavailable: string }> {
   const unavailable = (reason: string) => ({
     authorUnavailable: `component author unavailable for ${pin.path}@${pin.sha} in ${pin.checkout}: ${reason}; submit continues without author attribution`,
@@ -433,7 +500,9 @@ async function componentAuthor(
     const branch = ref.slice("refs/heads/".length)
     assertBranch(branch)
     if (branch === "main") return unavailable("protected component target branch main")
-    const defaultBranch = await remoteHead(pin.child, pin.remote)
+    // Imported pins retain the source's local identity, while only the queue
+    // contacts the declared remote to protect its current default branch.
+    const defaultBranch = await remoteHead(remoteGit, remote)
     if (branch === defaultBranch) return unavailable(`protected component default branch ${defaultBranch}`)
     const head = await refAt(pin.child, "HEAD")
     const tip = await refAt(pin.child, ref)
@@ -464,6 +533,7 @@ export async function collectMovedGitlinks(
   from: string | readonly string[],
   to: string,
   prefix = "",
+  localOnly = false,
 ): Promise<readonly MovedGitlink[]> {
   const pins: MovedGitlink[] = []
   const collect = async (git: Git, root: string, from: string | readonly string[], to: string, prefix: string) => {
@@ -479,8 +549,19 @@ export async function collectMovedGitlinks(
       const path = prefix === "" ? row.path : `${prefix}/${row.path}`
       const checkout = join(root, row.path)
       const child = runnerFor(git).at(checkout)
-      // The DECLARED submodule url is what the record names; the transport rewrite is the host's.
-      const remote = await remoteUrl(child, "origin")
+      // Local mode resolves the pin as an OBJECT: a checkout whose HEAD is parked elsewhere
+      // still holds it, and the root gitlink, not this checkout's HEAD, names the pin.
+      if (localOnly && !(await holdsCommit(child, row.sha))) {
+        const parked = await child(["rev-parse", "--verify", "HEAD^{commit}"]).then(
+          (value) => `HEAD now names ${value.trim()}`,
+          () => "its HEAD is unreadable",
+        )
+        throw new Error(`${path}: head ${row.sha} not found at ${checkout}; ${parked}`)
+      }
+      // A local import's source is this checkout; reading its remote config
+      // would disclose credentials the queue neither needs nor owns.
+      // Publication records instead name the DECLARED submodule URL.
+      const remote = localOnly ? checkout : await remoteUrl(child, "origin")
       // Where the pin is: this checkout, else the remote under some ref (a branch
       // somebody pushed by hand; the queue fetches by sha, so ask the same way),
       // else nowhere, which is a refusal before anything is pushed.
@@ -493,6 +574,9 @@ export async function collectMovedGitlinks(
         // next line goes and fetches it. Nothing is swallowed: if the fetch ALSO
         // fails, the inner catch below rethrows with `{ cause }` and the message
         // names the checkout, the remote and the sha.
+        if (localOnly) {
+          throw new Error(`${path}: head ${row.sha} not found at ${checkout}; no remote fallback for a local submit`)
+        }
         try {
           await child([
             "fetch",
@@ -814,7 +898,7 @@ function refuseMergedSubmit(events: readonly Event[], ref: string, root: string,
 /** The same read-only admission checks serve the action and its preview. */
 export async function inspectSubmit(git: Git, remote: string, request: SubmitRequest): Promise<SubmitInspection> {
   refuseTarget(request.branch, request.target.branch)
-  const head = (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  const head = await submissionHead(git, request)
   return inspectSubmitAtHead(git, remote, request, head)
 }
 
@@ -881,6 +965,9 @@ async function admitSubmitAtHead(
     )
   }
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
+  // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
+  // at submit, where the author is present, instead of letting the merge land and close nothing.
+  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1116,18 +1203,163 @@ async function composeSubmit(
   return { verifying, ...unmoved }
 }
 
-export async function prepareSubmit(git: Git, remote: string, request: SubmitRequest): Promise<Prepared> {
+/** Preserve only observed author fields; transport and custody facts stay queue-owned. */
+function withComponentAuthors(
+  published: readonly PublishedGitlink[],
+  observed: readonly Pick<PublishedGitlink, "path" | "sha" | "author" | "authorUnavailable">[],
+): readonly PublishedGitlink[] {
+  const byPath = new Map<string, (typeof observed)[number]>()
+  for (const source of observed) {
+    if (byPath.has(source.path)) throw new Error(`${source.path}: duplicate imported component author receipt`)
+    byPath.set(source.path, source)
+    if (!published.some((pin) => pin.path === source.path && pin.sha === source.sha)) {
+      throw new Error(`${source.path}: imported component author at ${source.sha} has no matching queue-owned receipt`)
+    }
+  }
+  return published.map((pin) => {
+    const source = byPath.get(pin.path)
+    if (source === undefined || source.sha !== pin.sha) {
+      throw new Error(`${pin.path}: queue-owned pin ${pin.sha} has no matching imported component author receipt`)
+    }
+    const { author: _author, authorUnavailable: _unavailable, ...receipt } = pin
+    return {
+      ...receipt,
+      ...(source.author === undefined ? {} : { author: source.author }),
+      ...(source.authorUnavailable === undefined ? {} : { authorUnavailable: source.authorUnavailable }),
+    }
+  })
+}
+
+export async function prepareSubmit(
+  git: Git,
+  remote: string,
+  request: SubmitRequest,
+  imported?: readonly PublishedGitlink[],
+): Promise<Prepared> {
   refuseTarget(request.branch, request.target.branch)
-  const head = (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  const head = await submissionHead(git, request)
   const admitted = await withRemoteSeam("inspectSubmit", () => admitSubmitAtHead(git, remote, request, head))
   const published = await withRemoteSeam("publishMovedGitlinks", () =>
     publishMovedGitlinks(git, admitted.root, admitted.bases, head),
   )
-  return { ...admitted, branch: request.branch, published }
+  return {
+    ...admitted,
+    branch: request.branch,
+    published: imported === undefined ? published : withComponentAuthors(published, imported),
+  }
 }
 
-export async function submit(git: Git, remote: string, request: SubmitRequest): Promise<Submitted> {
-  const { branch: _branch, published, ...admitted } = await prepareSubmit(git, remote, request)
+async function submissionHead(git: Git, request: SubmitRequest): Promise<string> {
+  if (request.head === undefined) {
+    return (await git(["rev-parse", "--verify", `refs/heads/${request.branch}^{commit}`])).trim()
+  }
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.head)) {
+    throw new Error(`${request.branch}: imported head must be a full commit SHA`)
+  }
+  await git(["cat-file", "-e", `${request.head}^{commit}`])
+  return request.head
+}
+
+async function requireLocalHead(git: Git, path: string, branch: string, head: string, ref: string): Promise<void> {
+  let observed: string
+  try {
+    observed = (await git(["rev-parse", "--verify", `${ref}^{commit}`])).trim()
+  } catch (cause) {
+    throw new Error(`${branch}: head ${head} not found at ${path}`, { cause })
+  }
+  if (observed !== head) {
+    throw new Error(`${branch}: head ${head} not found at ${path}; ${ref} now names ${observed}`)
+  }
+}
+
+/**
+ * Take custody of the exact local root and child objects before the queue's admission.
+ * The author is read only. All imports and child publications use the queue's Git runner.
+ */
+export async function importSubmitIntent(
+  git: Git,
+  repo: string,
+  intent: SubmitIntent,
+  targetHead: string,
+  options: Readonly<{ env?: NodeJS.ProcessEnv; reportGitAuthCure?: (event: GitAuthCure) => void }> = {},
+): Promise<readonly PublishedGitlink[]> {
+  assertBranch(intent.branch)
+  refuseTarget(intent.branch, intent.queue)
+  if (!isAbsolute(intent.authorPath) || !existsSync(intent.authorPath)) {
+    throw new Error(
+      `${intent.branch}: head ${intent.head} not found at ${intent.authorPath}; expected a local author repository`,
+    )
+  }
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(intent.head)) {
+    throw new Error(`${intent.branch}: imported head must be a full commit SHA`)
+  }
+  const env = options.env ?? globalThis.process.env
+  await preflightQueueGitConfig(repo, env, options.reportGitAuthCure)
+  const authorPath = resolve(intent.authorPath)
+  const queuePath = resolve(repo)
+  const author = gitIn(authorPath, undefined, selectionFor(git), { env: { ...env, GIT_NO_LAZY_FETCH: "1" } })
+  const within = (root: string, path: string): boolean => {
+    const suffix = relative(root, resolve(path))
+    return suffix === "" || (!isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(`..${sep}`))
+  }
+  const authorRef = `refs/heads/${intent.branch}`
+  await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
+  await git([
+    "-c",
+    "protocol.file.allow=always",
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--no-recurse-submodules",
+    "--no-write-fetch-head",
+    intent.authorPath,
+    `${intent.head}:refs/yrd-intake/${intent.head}`,
+  ])
+  const bases = await mergeBases(git, targetHead, intent.head)
+  const base = bases[0]
+  if (base === undefined) {
+    throw new Error(`${intent.branch}: head ${intent.head} has no common base with ${targetHead}`)
+  }
+  // Existing pin discovery also validates nested author stores. Its local mode resolves each
+  // pin as an object and never asks a checkout to move; absence still refuses loudly, so
+  // no local submit borrows a commit the author did not hand over.
+  const pins = await collectMovedGitlinks(author, intent.authorPath, bases, intent.head, "", true)
+  await refuseMovedPrivateGitlinks(git, repo, intent.branch, base, intent.head)
+  await populateReferenceStores({
+    env,
+    reportGitAuthCure: options.reportGitAuthCure,
+    repo,
+    commit: intent.head,
+    source: intent.authorPath,
+    // Population mutates queue stores but only inspects the author. Equal
+    // roots retain queue ownership; the explicit author validation stays
+    // immutable and no-lazy. A sibling with the same prefix is not a source.
+    gitIn: (path) => (!within(queuePath, path) && within(authorPath, path) ? author.at(path) : runnerFor(git).at(path)),
+  })
+  await requireLocalHead(author, intent.authorPath, intent.branch, intent.head, authorRef)
+  const observed: Pick<PublishedGitlink, "path" | "sha" | "author" | "authorUnavailable">[] = []
+  for (const pin of pins) {
+    if (!(await holdsCommit(pin.child, pin.sha))) {
+      throw new Error(
+        `${pin.path}: head ${pin.sha} not found at ${pin.checkout} after import; the author checkout no longer holds it`,
+      )
+    }
+    const remoteGit = runnerFor(git).at(join(repo, pin.path))
+    observed.push({ path: pin.path, sha: pin.sha, ...(await componentAuthor(pin, remoteGit, "origin")) })
+  }
+  // Uses the same retention publication as ordinary submit. A later admission refusal
+  // leaves permanent object receipts, exactly as the former --prepare operation did.
+  const published = await publishMovedGitlinks(git, repo, bases, intent.head)
+  return withComponentAuthors(published, observed)
+}
+
+export async function submit(
+  git: Git,
+  remote: string,
+  request: SubmitRequest,
+  imported?: readonly PublishedGitlink[],
+): Promise<Submitted> {
+  const { branch: _branch, published, ...admitted } = await prepareSubmit(git, remote, request, imported)
   const { ended, selected } = await withRemoteSeam("previewRetirement", () =>
     endedSubjects(git, admitted.root, remote, request),
   )
@@ -1206,6 +1438,30 @@ async function submitEvent(
     const componentAuthors = published.flatMap(({ path, author }) =>
       author !== undefined && "branch" in author ? [{ path, branch: author.branch, tip: author.tip }] : [],
     )
+    // One chain's state, or its fold's error named with the chain and its last event.
+    const projectChain = (events: readonly Event[]) => {
+      try {
+        return events.length === 0 ? initial : project(events, ref, root)
+      } catch (error) {
+        throw new Error(
+          `${ref}@${events.at(-1)?.id ?? "absent"}: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        )
+      }
+    }
+    // 41358 (@cto 9c98d98e): a resubmit whose head is a merge of main onto the queued head keeps that head's place.
+    // Git answers the claim's half here, from the new head's parents; the fold answers the queue's half at append.
+    const before = selected.history === undefined ? undefined : projectChain(selected.history.events)
+    const replacing =
+      before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
+        ? before.commit
+        : undefined
+    const refusal = replacing === undefined ? undefined : await placeRefusal(git, head, replacing, inspected.targetHead)
+    const replaces = replacing !== undefined && refusal === undefined ? replacing : undefined
+    const placeLine =
+      replacing === undefined
+        ? ""
+        : `; replaces ${replacing.slice(0, 12)}${refusal === undefined ? ", a merge of main onto it" : `: ${refusal}`}`
     const input = changeInput("opened", {
       queueTip: ops.queue.tip,
       base: inspected.targetHead,
@@ -1216,7 +1472,9 @@ async function submitEvent(
       ...(request.ctoVerdict === undefined ? {} : { ctoVerdict: request.ctoVerdict }),
       ...(componentAuthors.length === 0 ? {} : { componentAuthors }),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue.issue }),
-      title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}`,
+      ...(inspected.issue === undefined || inspected.issue.issues.length < 2 ? {} : { issues: inspected.issue.issues }),
+      ...(replaces === undefined ? {} : { replaces }),
+      title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}${placeLine}`,
     })
     const warningReason =
       inspected.admission.kind === "cannot-judge" || inspected.admission.kind === "warn"
@@ -1273,21 +1531,16 @@ async function submitEvent(
     let written: readonly PendingWarning[] = []
     // Lease the authoritative queue tip beside this change. A new maintenance
     // event between the read and publish makes the whole atomic push fail.
+    // The state this submit's append leaves, as the fold reads it: whether a replaced head kept its place.
+    let reopened: EventChange | undefined
     const decideSubmit = (events: readonly Event[]) => {
       // A chain selected hot may move to cold while transact refreshes. Never replay it as a new branch.
       if (selected.ref === ref && selected.history !== undefined && events.length === 0) {
         throw new Conflict(`${ref} moved after submit selected its history; retry submit`, { refs: [ref] })
       }
       written = []
-      let current
-      try {
-        current = events.length === 0 ? initial : project(events, ref, root)
-      } catch (error) {
-        throw new Error(
-          `${ref}@${events.at(-1)?.id ?? "absent"}: ${error instanceof Error ? error.message : String(error)}`,
-          { cause: error },
-        )
-      }
+      reopened = undefined
+      const current = projectChain(events)
       refuseMergedSubmit(events, ref, root, request.branch, head)
       retry =
         current.commit === head &&
@@ -1318,7 +1571,9 @@ async function submitEvent(
         return written.map((warning) => warning.input)
       }
       written = warningInputs
-      return [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
+      const decided = [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
+      reopened = decidedState(current, decided)
+      return decided
     }
     const also = [
       { ref: branchRef, expect: branchAt, oid: head },
@@ -1413,6 +1668,17 @@ async function submitEvent(
     })
     const policyWarning = warningEvents.find((warning) => warning.kind !== "reverted-paths")
     const revertWarning = warningEvents.find((warning) => warning.kind === "reverted-paths")
+    const replaced = reopened?.replaced
+    const place: SubmitPlace | undefined =
+      replacing === undefined || retry
+        ? undefined
+        : replaced?.kept === true && reopened?.since !== undefined
+          ? { replaces: replacing, kept: true, since: reopened.since }
+          : {
+              replaces: replacing,
+              kept: false,
+              why: replaced?.kept === false ? replaced.why : (refusal ?? NOT_A_MERGE_OF_MAIN),
+            }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)
@@ -1450,6 +1716,7 @@ async function submitEvent(
         : {}),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue }),
       ...(ops.stop === undefined ? {} : { stop: ops.stop }),
+      ...(place === undefined ? {} : { place }),
     }
   }
   throw new Error(`${remote}#${request.target.branch} queue tip moved twice during submit; resubmit`)
@@ -1497,7 +1764,12 @@ export async function issueCandidatesOf(
   return candidates
 }
 
-export async function issueOf(
+/**
+ * Resolve the issues a branch binds: one per commit, in history order (#41245). A commit naming two different keys is
+ * still a refusal — one commit speaks for one issue — but different commits naming different keys are a stack, not a
+ * conflict, so linked changes can land on one branch and close their issues together.
+ */
+export async function issuesOf(
   git: Git,
   branch: string,
   head: string,
@@ -1514,53 +1786,92 @@ export async function issueOf(
     )
   }
   const candidates = await issueCandidatesOf(git, branch, head, targetHead)
-  let binding: IssueResolution | undefined
+  const same = async (left: string, right: string): Promise<boolean> => {
+    if (left === right) return true
+    if (sameIssue === undefined) return false
+    return (await sameIssue(left, right))?.same === true
+  }
+  // One commit speaks for one issue: a commit naming two keys the sameness judge cannot merge refuses here.
+  const perCommit: { commit: string; keys: string[]; trailer?: string }[] = []
   for (const candidate of candidates) {
     if (candidate.source !== "binding") continue
-    const issue = candidate.issue
-    const commit = candidate.commit
-    if (binding === undefined) binding = { issue, source: "binding", commit }
-    else if (binding.issue !== issue) {
-      const judged = sameIssue === undefined ? undefined : await sameIssue(binding.issue, issue)
-      // The first spelling stays the binding: a second spelling of one issue is no conflict (31060).
-      if (judged?.same === true) continue
+    const row = perCommit.find((each) => each.commit === candidate.commit)
+    if (row === undefined) {
+      perCommit.push({
+        commit: candidate.commit,
+        keys: [candidate.issue],
+        ...(candidate.trailer === undefined ? {} : { trailer: candidate.trailer }),
+      })
+    } else if (!(await same(row.keys[0] ?? candidate.issue, candidate.issue))) {
+      const first = row.keys[0] ?? candidate.issue
+      const answer = sameIssue === undefined ? undefined : await sameIssue(first, candidate.issue)
+      const judged = answer === undefined || answer.same ? undefined : answer
       const trailer = candidate.trailer ?? "Refs/Resolves"
       throw new Error(
-        `conflicting issue bindings for ${branch}: ${binding.issue} at ${binding.commit}; ${issue} at ${commit}; ` +
-          (judged?.resolved === true
-            ? `${binding.issue} and ${issue} resolve to different issues; `
+        `conflicting issue bindings for ${branch} at ${candidate.commit}: ${first} and ${candidate.issue}; ` +
+          (judged !== undefined && judged.resolved
+            ? `${first} and ${candidate.issue} resolve to different issues; `
             : `Yrd compares issue keys exactly, so it cannot tell whether two keys name one issue; ` +
               (judged === undefined ? "" : `${judged.why}; `)) +
-          `the second binding is a ${trailer} trailer, and a Refs or Resolves trailer always binds; ` +
-          `keep a follow-up link without binding it with a "Follow-up: ${issue}" line` +
-          (judged?.resolved === true
+          `one commit names one issue, and the second binding is a ${trailer} trailer; ` +
+          `keep a follow-up link without binding it with a "Follow-up: ${candidate.issue}" line` +
+          (judged !== undefined && judged.resolved
             ? "; "
             : `, or, if both keys name one issue, rewrite one trailer to the other key; ` +
               `a bind commit made by yrd env open carries the --issue value exactly as given, so a split between two spellings can start there; `) +
-          `then fix trailer at ${commit}`,
+          `to stack two real issues, put each on its own commit; then fix trailer at ${candidate.commit}`,
       )
     }
   }
-  if (binding !== undefined) {
-    if (declared !== undefined && declared !== binding.issue) {
-      const judged = sameIssue === undefined ? undefined : await sameIssue(declared, binding.issue)
-      if (judged?.same === true) return binding
-      throw new Error(
-        `declared issue ${declared} conflicts with ${binding.issue} bound at ${binding.commit} on ${branch}; ` +
-          (judged?.resolved === true
-            ? `${declared} and ${binding.issue} resolve to different issues; ` +
-              `omit --issue to use the binding, or fix trailer at ${binding.commit}`
-            : `Yrd compares issue keys exactly, so the declared value must equal the binding; ` +
-              (judged === undefined ? "" : `${judged.why}; `) +
-              `omit --issue to use the binding, or pass it exactly as bound: ${binding.issue}; ` +
-              `or fix trailer at ${binding.commit}`),
-      )
+  const stack: string[] = []
+  let firstCommit: string | undefined
+  for (const row of perCommit) {
+    const key = row.keys[0]
+    if (key === undefined) continue
+    let known = false
+    for (const existing of stack) {
+      if (await same(existing, key)) {
+        known = true
+        break
+      }
     }
-    return binding
+    if (known) continue
+    stack.push(key)
+    firstCommit ??= row.commit
   }
-  if (declared !== undefined) return { issue: declared, source: "declared" }
+  if (stack.length > 0) {
+    const first = stack[0] ?? ""
+    if (declared !== undefined) {
+      let matches = false
+      for (const key of stack) {
+        if (await same(declared, key)) {
+          matches = true
+          break
+        }
+      }
+      if (!matches) {
+        const answer = sameIssue === undefined ? undefined : await sameIssue(declared, first)
+        const judged = answer === undefined || answer.same ? undefined : answer
+        throw new Error(
+          `declared issue ${declared} conflicts with ${first} bound at ${firstCommit ?? ""} on ${branch}; ` +
+            (judged !== undefined && judged.resolved
+              ? `${declared} and ${first} resolve to different issues; ` +
+                `omit --issue to use the binding, or fix trailer at ${firstCommit ?? ""}`
+              : `Yrd compares issue keys exactly, so the declared value must equal one of the branch's bound issues (${stack.join(", ")}); ` +
+                (judged === undefined ? "" : `${judged.why}; `) +
+                `omit --issue to use the first, or pass one exactly as bound; ` +
+                `or fix trailer at ${firstCommit ?? ""}`),
+        )
+      }
+    }
+    return { issue: first, issues: stack, source: "binding", commit: firstCommit }
+  }
+  if (declared !== undefined) return { issue: declared, issues: [declared], source: "declared" }
   return undefined
 }
+
+/** @deprecated #41245: `issuesOf` owns the name; this alias keeps an older caller compiling until it moves. */
+export const issueOf = issuesOf
 
 /** Read all explicit bindings through the submit decoder, preserving Git's commit order. */
 export async function* issueBindingsOf(
@@ -1583,6 +1894,97 @@ export async function* closingReferencesOf(
     }
     yield { value: field.issue, commit: field.commit, trailer: field.trailer }
   }
+}
+
+/**
+ * hh 41103 (@cto 2026-12-06): strict closing intent means a trailer-shaped `Closes:`/`Fixes:`/`Resolves:` line in
+ * the body — above a blank line, with the `Co-Authored-By` attribution in the last paragraph — would land and close
+ * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
+ * body shorthand on purpose (27041).
+ */
+export async function refuseBodyClosingLines(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+  tip: string,
+): Promise<void> {
+  let first: AuditIssueReference | undefined
+  const moved: string[] = []
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
+    first ??= reference
+    if (reference.commit !== first.commit) continue
+    const line = `${reference.trailer}: ${reference.value}`
+    if (!moved.includes(line)) moved.push(line)
+  }
+  if (first === undefined) return
+  // hh 41863 (@cto 942e217e): the refusal carries the corrected message, built from the commit's own lines, and an
+  // editor-free command that applies it, so the author (often an agent) pastes rather than rebuilds by hand.
+  const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
+  throw new Error(
+    `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
+      `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
+      rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
+  )
+}
+
+/**
+ * How the author rewrites the offending commit's message without an editor: --amend -F rewrites only the branch tip,
+ * so a commit below it gets an `amend! <sha>` commit that a non-interactive `git rebase --autosquash` (Git 2.44+)
+ * folds into it, leaving every later commit's content as it was (@dev/2 a5be1d7c, fe5b6403; @cto 90507c45).
+ */
+function rewriteInstruction(commit: string, tip: string, corrected: string): string {
+  if (commit === tip) {
+    return (
+      "Without an editor, save the message after the blank line to <file> and run:\n" +
+      `  git commit --amend -F <file>\n\n${corrected}`
+    )
+  }
+  const short = commit.slice(0, 12)
+  return (
+    `${short} is not the branch tip. Without an editor, with nothing staged, save the message after the blank line ` +
+    "to <file> and run:\n" +
+    `  git commit --allow-empty -F <file> && git rebase --autosquash '${short}^'\n\namend! ${short}\n\n${corrected}`
+  )
+}
+
+const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
+
+/** A trailer-shaped line in one spelling, `Key: value`, so a body line and the reader's value compare equal. */
+function trailerSpelling(line: string): string {
+  return line
+    .trim()
+    .replace(/^([A-Za-z0-9-]+)[ \t]*:[ \t]*/u, "$1: ")
+    .toLowerCase()
+}
+
+/**
+ * The message a commit needs once its body closing lines move into Git's trailer block (hh 41863): the moved lines
+ * leave the body, and they go directly under the last Co-Authored-By of its final trailer paragraph, or, where the
+ * final paragraph is prose rather than trailers, into a paragraph of their own at the end.
+ */
+export function correctedCommitMessage(message: string, moved: readonly string[]): string {
+  const isMoved = new Set(moved.map(trailerSpelling))
+  const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
+  const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
+  const first = last[0]
+  const isTrailerBlock =
+    first !== undefined &&
+    last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
+    TRAILER_LINE.test(first)
+  const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
+    .map((paragraph) =>
+      paragraph
+        .split(/\r?\n/u)
+        .filter((line) => !isMoved.has(trailerSpelling(line)))
+        .join("\n"),
+    )
+    .filter((paragraph) => paragraph.trim() !== "")
+  if (!isTrailerBlock) return [...body, moved.join("\n")].join("\n\n")
+  const kept = last.filter((line) => !isMoved.has(trailerSpelling(line)))
+  const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
+  const at = coauthor === -1 ? kept.length : coauthor + 1
+  return [...body, [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")].join("\n\n")
 }
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const

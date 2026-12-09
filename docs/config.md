@@ -28,6 +28,11 @@ notify: # the same shape as checks: a name, when it runs, what runs
   - admission-supervisor:
       on: admission-warning
       run: bun tools/notify.ts --to ops
+workflows: # commands the `yrd queue up` service runs on a merge, outside every round; see Workflows below
+  - release:
+      on: [merged] # the only trigger
+      run: bash deploy/release.sh
+      timeout: 30m # required
 health:
   stallAfter: 45m # waiting changes with none judged for this long is a stalled line; at least 10m
 event-actor: yrd # the name the queue's own km events (merged, and a superseded trailer's) are written under
@@ -38,6 +43,7 @@ Rules about the file itself:
 - Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse.
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
+- `github-credential-helper` is an optional non-empty argv list of single-line strings, beginning with an absolute executable path. It is retained as `QueueConfig.githubCredentialHelper` for a host launcher to consume from its installed landing's committed declaration. The hh launcher checks executable/file operands and rejects mismatched environment overrides before loading the CLI; the generic queue parser does not execute the helper or change authentication by itself.
 - `train` is a positive integer and defaults to four. A round composes up to that many waiting changes in queue order, capped at four. It checks the combined tip once and falls back to individual checking if the combined check fails. Changes to migrations, queue or daemon code, guards and hooks, and changes submitted with a CTO verdict run alone. Set `train: 1` for one change per round. `yrd merge <change>` always selects one change.
   - Singleton selection includes the queue's declared publication-review paths. Built-in scope covers Yrd queue, bay, and process code, Hightea's `yrd-scope` check selector, `habd` and daemon source, and Git or agent hook files and registrations. The built-in guard match uses the file name.
 - `event-actor:` names the queue itself on the events its own work writes. Yrd writes them through `km`, which takes an event's actor from the git author of the writing process; a launcher that hands the queue its supervisor's identity (ahpd's process-compose hands `ahpd-codex-trial-services`) would otherwise make every merged event read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name with the launcher's habitat domain kept, and submit-time events still name the seat that submitted.
@@ -96,3 +102,16 @@ Every ending runs the `notify` entries whose `on:` lists it. The command gets th
 - `admission-warning`: see [Admission](#admission).
 - `observed` (opt in with `on: [observed]`): a notice from the submodule tool about the child repositories, as `{ "record": "observed", "notice": { "id": "…", "text": "…" } }`. It can repeat on later rounds.
 - `retired-root-written`: the service found a new file under an old, retired queue directory spelling (`<root>/<host>/<path>%23<queue>`). It carries `root`, `address`, `path`, `writtenAt`, `cutover` (when the old spelling was retired), `branches` and `active`; `active: false` clears it once the newest write is a day old. The service only reads that directory, never deletes it.
+- `workflow-page`: a `workflows:` run paged or set a hold (see [Workflows](#workflows)). It names no change: it carries `workflow`, `repo`, `mergeSha`, `mergedAt`, `outcome` (`page` or `hold`), `reason`, `endingId` and `endedAt`, and `exit` or `timedOut` when they apply. With no submitter, the entry that hears it must name its own recipient.
+
+## Workflows
+
+A `workflows:` entry is a command Yrd runs on a merge, as its own supervised child, outside every round. A slow deploy never holds the line, and a failed one never reverts the merge.
+
+- **Its name** is a slug: lowercase letters, digits and dashes, starting with a letter or digit. It names the file `<workdir>/workflows/<name>.json`, so `.yrd.yml` and both verbs refuse any other name.
+- **When.** The `yrd queue up` service runs it after a round merges into the queue branch. The newest merge wins: a merge that arrives while a run is going waits, and a newer one replaces it (the journal says `workflow-superseded`). Workflows of one repository share one lock, `<workdir>/workflows/repository.lock`, so two never run at once. A round that merges several changes hands over one merge, its newest main, so it starts at most one run.
+- **What it gets.** The repository checkout as its working directory, and `YRD_WORKFLOW`, `YRD_WORKFLOW_REPO`, `YRD_WORKFLOW_MERGE_SHA` and `YRD_WORKFLOW_BY` in its environment, plus the same facts as one JSON line on stdin. A hand run adds `YRD_WORKFLOW_STARTED_BY` (and `startedBy` on stdin): the seat that ran it. Rounds keep moving that checkout while a run goes (a run never holds the round lock), so a workflow that reads files should first check out `$YRD_WORKFLOW_MERGE_SHA` into a tree it owns.
+- **How it ends.** Exit 0 is done. Exit 4 pages and carries on. Exit 5 sets a hold, with the reason on the last line of stdout. Any other exit, a run past `timeout:`, or a run the service stopped under pages and sets a hold. A page and a hold reach the `notify` entries that list `workflow-page`, once.
+- **A hold.** Later merges keep queueing behind it, and none runs over it. Only `yrd workflow clear-hold <name>` ends it; the service's next pass then runs the newest merge waiting.
+- **By hand.** `yrd workflow show` lists each workflow's hold, run and waiting merge, holds first. `yrd workflow run <name> [--merge-sha <sha>]` runs one now under the same lock, for the queue branch's head by default, and is refused while the workflow is held. Both `run` and `clear-hold` record who did it from the launcher's identity (`YRD_DEFAULT_SUBMITTER`), never from an argument, and refuse without one.
+- **The record.** Every step writes a row to `<workdir>/logs/workflows`: `workflow-queued`, `workflow-superseded`, `workflow-started`, `workflow-exit`, `workflow-held`, `workflow-hold-cleared` and `workflow-page-failed`.

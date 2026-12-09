@@ -1,5 +1,15 @@
 /** Submit against a real event queue and remote. */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -39,6 +49,9 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runnerFor } from "../src/git.ts"
 import { requireFrozenGitSuper } from "../src/git-super-selection.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
+import { importSubmitIntent } from "../src/submit.ts"
+import type { SubmitIntent } from "../src/withdraw-intents.ts"
+import { shellQuote } from "git-super/shell-command"
 
 const roots: string[] = []
 afterAll(() => {
@@ -79,6 +92,36 @@ async function branchWithCommit(w: World, branch: string, file: string): Promise
   await w.git(["checkout", "--quiet", "main"])
   return head
 }
+/** One more commit on `branch`, which must exist; returns its sha and leaves main checked out. */
+async function commitOn(w: World, branch: string, file: string): Promise<string> {
+  await w.git(["checkout", "--quiet", branch])
+  writeFileSync(join(w.work, file), `${file}\n`)
+  await w.git(["add", file])
+  await w.git(["commit", "--quiet", "-m", file])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  return head
+}
+/** Move the target: one commit on main, pushed to origin. */
+async function commitOnMain(w: World, file: string): Promise<string> {
+  const head = await commitOn(w, "main", file)
+  await w.git(["push", "--quiet", "origin", "main"])
+  return head
+}
+/** A merge commit of `from` onto `branch` (first parent the branch's head); returns its sha. */
+async function mergeInto(w: World, branch: string, from: string): Promise<string> {
+  await w.git(["checkout", "--quiet", branch])
+  await w.git(["merge", "--quiet", "--no-ff", "--no-edit", from])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  return head
+}
+async function lastOpened(w: World, branch: string) {
+  const events = (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get(branch)?.events
+  const opened = events?.findLast((event) => event.type === "opened")
+  if (opened === undefined) throw new Error(`${branch} has no opened event`)
+  return opened
+}
 async function remoteRefs(w: World): Promise<readonly string[]> {
   return (await w.git(["ls-remote", "--refs", "origin"]))
     .split("\n")
@@ -95,6 +138,155 @@ function store(w: World) {
   return createEventStore(w.work, "origin", selectionFor(w.git))
 }
 describe("event submit", () => {
+  /** @failure Queue intake's local author reads inherit lazy fetching and inspect author remote credentials.
+   * @level l2 @consumer local root/child custody import; prior cases exercise only complete root repositories.
+   */
+  it("keeps every author root and child read no-lazy without reading or changing their remote config", async () => {
+    const w = await world()
+    const parent = dirname(w.work)
+    const childSeed = join(parent, "child-seed")
+    const childRemote = join(parent, "child.git")
+    const queuePath = join(parent, "queue-clone")
+    mkdirSync(childSeed)
+    const seed = gitIn(childSeed)
+    await seed(["init", "--quiet", "--initial-branch=main"])
+    await seed([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@yrd.test",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "child base",
+    ])
+    await seed(["clone", "--quiet", "--bare", childSeed, childRemote])
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    await w.git(["checkout", "--quiet", "-b", "task/local-child"])
+    await w.git(["-c", "protocol.file.allow=always", "submodule", "add", "--quiet", childRemote, "vendor/dep"])
+    const childPath = join(w.work, "vendor/dep")
+    const child = gitIn(childPath)
+    await child([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@yrd.test",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "local child",
+    ])
+    await w.git(["add", ".gitmodules", "vendor/dep"])
+    await w.git(["commit", "--quiet", "-m", "local child pin"])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const authorUrl = "https://person:fixture-secret@github.com/owner/dep.git"
+    await child(["config", "remote.origin.url", authorUrl])
+    await child(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-secret"])
+    const calls = join(parent, "git-calls.tsv")
+    const wrapper = join(parent, "observe-git")
+    const native = Bun.which("git")
+    if (native === null) throw new Error("fixture needs Git")
+    writeFileSync(
+      wrapper,
+      `#!/bin/sh\nprintf '%s\\t%s\\t%s\\n' "$PWD" "$GIT_NO_LAZY_FETCH" "$*" >> ${shellQuote(calls)}\nexec ${shellQuote(native)} "$@"\n`,
+    )
+    chmodSync(wrapper, 0o700)
+    const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" }
+    const queue = gitIn(queuePath, undefined, { ...selectionFor(w.git), executable: wrapper }, { env })
+    await importSubmitIntent(
+      queue,
+      queuePath,
+      {
+        intent: "submit",
+        queue: "main",
+        authorPath: w.work,
+        branch: "task/local-child",
+        head,
+        submitter: "@dev/2",
+        uid: process.getuid!(),
+        at: new Date().toISOString(),
+      },
+      w.target,
+      { env },
+    )
+    const authorCalls = readFileSync(calls, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => line.split("\t"))
+      .filter(([cwd]) => cwd === w.work || cwd?.startsWith(`${w.work}${sep}`))
+    expect(authorCalls.some(([cwd]) => cwd === w.work)).toBe(true)
+    expect(authorCalls.some(([cwd]) => cwd === childPath)).toBe(true)
+    expect(authorCalls.every(([, noLazy]) => noLazy === "1")).toBe(true)
+    expect(authorCalls.some(([, , args]) => args?.includes("remote.origin.url"))).toBe(false)
+    expect((await child(["config", "--get", "remote.origin.url"])).trim()).toBe(authorUrl)
+    expect((await child(["config", "--get", "http.https://github.com/.extraHeader"])).trim()).toBe(
+      "Authorization: fixture-secret",
+    )
+  })
+
+  /** @failure A queue must import the recorded local commit, not a moved branch or an author-owned ref.
+   * @level l2 @consumer local-submit queue intake; synchronous submit tests use the author's repository.
+   */
+  it("imports and submits an exact local head without writing its branch in the queue clone", async () => {
+    const w = await world()
+    const queuePath = join(dirname(w.work), "queue-clone")
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    const queue = gitIn(queuePath)
+    const head = await branchWithCommit(w, "task/local-intake", "local-only.txt")
+    const intent: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      authorPath: w.work,
+      branch: "task/local-intake",
+      head,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }
+    await importSubmitIntent(queue, queuePath, intent, w.target)
+    expect(await refAt(queue, `refs/heads/${intent.branch}`)).toBeUndefined()
+    const submitted = await submit(queue, "origin", {
+      branch: intent.branch,
+      head,
+      submitter: intent.submitter,
+      target: { branch: "main", remote: "origin" },
+    })
+    expect(submitted.head).toBe(head)
+    expect(
+      (await readStatus(createEventStore(queuePath, "origin", queue.selection), "main", intent.branch)).status,
+    ).toBe("queued")
+    expect((await w.git(["rev-parse", `refs/heads/${intent.branch}`])).trim()).toBe(head)
+  })
+
+  it("refuses a gone author or drifted local branch before publishing", async () => {
+    const w = await world()
+    const queuePath = join(dirname(w.work), "queue-clone")
+    await w.git(["clone", "--quiet", w.remote, queuePath])
+    const queue = gitIn(queuePath)
+    const head = await branchWithCommit(w, "task/local-drift", "local-only.txt")
+    const intent: SubmitIntent = {
+      intent: "submit",
+      queue: "main",
+      authorPath: w.work,
+      branch: "task/local-drift",
+      head,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }
+    await w.git(["update-ref", `refs/heads/${intent.branch}`, w.target, head])
+    await expect(importSubmitIntent(queue, queuePath, intent, w.target)).rejects.toThrow(
+      `${intent.branch}: head ${head}`,
+    )
+    await expect(
+      importSubmitIntent(queue, queuePath, { ...intent, authorPath: join(w.work, "gone") }, w.target),
+    ).rejects.toThrow(/not found at .*gone/)
+    expect(await refAt(queue, `refs/heads/${intent.branch}`)).toBeUndefined()
+    expect((await remoteRefs(w)).includes(`refs/heads/${intent.branch}`)).toBe(false)
+  })
+
   /** @failure 28187: submit creates a registered candidate inside the inherited habitat scratch root.
    * @level l2 @consumer Yrd submit verification
    * Existing submit tests verify composition but never observe the live worktree's location.
@@ -818,11 +1010,13 @@ describe("event submit", () => {
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/renamed", head, target)).toEqual({
       issue: "canonical-issue",
+      issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
     })
     expect(await issueOf(w.git, "task/renamed", head, target, "canonical-issue")).toEqual({
       issue: "canonical-issue",
+      issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
     })
@@ -830,6 +1024,7 @@ describe("event submit", () => {
     expect(await issueOf(w.git, "task/123-label", target, target)).toBeUndefined()
     expect(await issueOf(w.git, "task/123-label", target, target, "requested-issue")).toEqual({
       issue: "requested-issue",
+      issues: ["requested-issue"],
       source: "declared",
     })
     for (const invalid of ["", " ", " leading", "trailing ", "issue\nRefs: injected", "issue\u0001"]) {
@@ -874,6 +1069,7 @@ describe("event submit", () => {
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/fixer-ladder-fails", head, w.target)).toEqual({
       issue: "26335",
+      issues: ["26335"],
       source: "binding",
       commit: head,
     })
@@ -902,6 +1098,7 @@ describe("event submit", () => {
     const head1 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/colonless-hash", head1, w.target)).toEqual({
       issue: "#26691",
+      issues: ["#26691"],
       source: "binding",
       commit: head1,
     })
@@ -919,6 +1116,7 @@ describe("event submit", () => {
     const head2 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/prose-resolves", head2, w.target)).toEqual({
       issue: "27041",
+      issues: ["27041"],
       source: "binding",
       commit: head2,
     })
@@ -930,6 +1128,7 @@ describe("event submit", () => {
     const head3 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/subject-resolves", head3, w.target)).toEqual({
       issue: "27041",
+      issues: ["27041"],
       source: "binding",
       commit: head3,
     })
@@ -953,6 +1152,7 @@ describe("event submit", () => {
     const head5 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/prose-refs", head5, w.target)).toEqual({
       issue: "colonless-binding",
+      issues: ["colonless-binding"],
       source: "binding",
       commit: head5,
     })
@@ -1006,15 +1206,20 @@ describe("event submit", () => {
     expect(closing).toEqual([{ commit: head, value: "opaque key, unchanged", trailer: "Closes" }])
   })
 
-  /** @failure An absolute vault path and a vault-relative bead reference refuse as conflicting bindings (25719).
+  /** @failure An absolute vault path and a vault-relative bead reference refine as conflicting bindings in ONE commit (25719; one commit names one issue, #41245).
    * @level l2 @consumer Yrd submit and its opened change record
    */
   it("refusal for conflicting issue bindings says which trailer to fix (25719)", async () => {
     const w = await world()
     await branchWithCommit(w, "task/conflict", "change.txt")
     await w.git(["checkout", "--quiet", "task/conflict"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "first\n\nRefs: @ag/hab/25488-first"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "second\n\nRefs: @ag/hab/25489-second"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "one commit naming two issues\n\nRefs: @ag/hab/25488-first\nRefs: @ag/hab/25489-second",
+    ])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     await expect(issueOf(w.git, "task/conflict", head, w.target)).rejects.toThrow(`fix trailer at ${head}`)
     // Automatic environment closure must inspect both bindings while submit still refuses the conflict.
@@ -1038,8 +1243,7 @@ describe("event submit", () => {
     const path = "@ag/code/29456-ag-quota-one-typed-reader-per-provider"
     await branchWithCommit(w, "task/two-keys", "change.txt")
     await w.git(["checkout", "--quiet", "task/two-keys"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind\n\nRefs: #29456"])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: ${path}`])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: #29456\nRefs: ${path}`])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     const message = await issueOf(w.git, "task/two-keys", head, w.target).then(
       () => "",
@@ -1061,7 +1265,7 @@ describe("event submit", () => {
    * @level   l2 (real git history through issueOf)
    * @consumer any submitter whose bind commit and later commits spell one issue two ways
    */
-  it("conflicting keys name the yrd env open bind commit as where the split starts (29738)", async () => {
+  it("two spellings on two commits are a stack, not a refusal (29738, 41245)", async () => {
     const w = await world()
     const path = "@i/1-instruments/one-seat-model/29731-status-truth-turn-marker"
     await branchWithCommit(w, "task/env-open-split", "change.txt")
@@ -1075,18 +1279,25 @@ describe("event submit", () => {
     ])
     await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: ${path}`])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
-    const message = await issueOf(w.git, "task/env-open-split", head, w.target).then(
-      () => "",
-      (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
-    )
-    expect(message).toContain("29731-status-truth-turn-marker")
-    expect(message).toContain(path)
-    // It names the fact a submitter needs: an env open bind commit carries the value exactly as given.
-    expect(message).toContain("yrd env open")
-    expect(message).toMatch(/carries the --issue value exactly as given/u)
-    expect(message).toMatch(/a split between two spellings can start there/u)
-    // No cure beyond the one it can stand behind: it never tells the author to re-run env open.
-    expect(message).not.toMatch(/re-run .*env open/u)
+    // #41245 (one commit names one issue): the env-open bind commit and the later commit are two commits, so this is
+    // a stack of two issues — the queue carries both, closes both, and the first spelling stays the row's issue.
+    expect(await issueOf(w.git, "task/env-open-split", head, w.target)).toEqual({
+      issue: "29731-status-truth-turn-marker",
+      issues: ["29731-status-truth-turn-marker", path],
+      source: "binding",
+      commit: expect.any(String),
+    })
+    // The durable row carries the same flattened stack, and `--issue` may name any key of it (#41245).
+    await submit(w.git, "origin", {
+      branch: "task/env-open-split",
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+      issue: path,
+    })
+    expect(await readStatus(store(w), "main", "task/env-open-split")).toMatchObject({
+      issue: "29731-status-truth-turn-marker",
+      issues: ["29731-status-truth-turn-marker", path],
+    })
   })
 
   /**
@@ -1112,12 +1323,14 @@ describe("event submit", () => {
     }
     expect(await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, sameIssue)).toEqual({
       issue: "26585",
+      issues: ["26585"],
       source: "binding",
       commit: bind,
     })
     // A declared spelling the provider also resolves to that issue is admitted against the binding.
     expect(await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, path, sameIssue)).toEqual({
       issue: "26585",
+      issues: ["26585"],
       source: "binding",
       commit: bind,
     })
@@ -1129,26 +1342,32 @@ describe("event submit", () => {
         () => "",
         (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
       )
-    // Two different issues: the refusal says so, and drops the rewrite hint that only fits one issue.
-    const different = await refusal(async () => ({ same: false, resolved: true }))
-    expect(different).toContain("conflicting issue bindings")
-    expect(different).toContain(`26585 and ${path} resolve to different issues`)
-    expect(different).not.toMatch(/rewrite .*trailer/u)
+    // Two issues the provider says resolve differently: on two commits that is a stack (#41245), not a refusal.
+    expect(
+      await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, async () => ({
+        same: false,
+        resolved: true,
+      })),
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
     // A declared key the provider names as another issue than the (one) binding.
     const other = "@hh/tooling/99999-other-issue"
     const declaredDifferent = await refusal(sameIssue, other)
     expect(declaredDifferent).toContain(`${other} and 26585 resolve to different issues`)
-    // No answer: exact comparison as today, plus what resolve returned.
+    // No answer: two commits are still a stack; the unanswerable comparison only surfaces against a declaration.
     const why = `resolve ${path}: yrd-issues-provider-failed: provider ended with exit 1`
-    const unresolved = await refusal(async () => ({ same: false, resolved: false, why }))
-    expect(unresolved).toContain("compares issue keys exactly")
-    expect(unresolved).toContain(why)
-    expect(unresolved).toMatch(/rewrite .*trailer/u)
+    expect(
+      await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, undefined, async () => ({
+        same: false,
+        resolved: false,
+        why,
+      })),
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
     const declaredUnresolved = await refusal(
       async (a, b) => ((await sameIssue(a, b)).same ? { same: true } : { same: false, resolved: false, why }),
       other,
     )
-    expect(declaredUnresolved).toContain("pass it exactly as bound: 26585")
+    expect(declaredUnresolved).toContain("compares issue keys exactly")
+    expect(declaredUnresolved).toContain("pass one exactly as bound")
     expect(declaredUnresolved).toContain(why)
   })
 
@@ -1198,6 +1417,7 @@ describe("event submit", () => {
       const headColon = (await w.git(["rev-parse", "HEAD"])).trim()
       expect(await issueOf(w.git, `task/colon-${slug}`, headColon, w.target)).toEqual({
         issue: `@yrd/29962-${slug}`,
+        issues: [`@yrd/29962-${slug}`],
         source: "binding",
         commit: headColon,
       })
@@ -1217,8 +1437,13 @@ describe("event submit", () => {
       const w = await world()
       await branchWithCommit(w, "task/conflict", "change.txt")
       await w.git(["checkout", "--quiet", "task/conflict"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", "first\n\nRefs: @ag/hab/25488-first"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", `second\n\n${key}: @ag/hab/25489-follow-up`])
+      await w.git([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        `one commit naming two issues\n\nRefs: @ag/hab/25488-first\n${key}: @ag/hab/25489-follow-up`,
+      ])
       const head = (await w.git(["rev-parse", "HEAD"])).trim()
       const error = await issueOf(w.git, "task/conflict", head, w.target).then(
         () => new Error("issueOf resolved despite conflicting issue bindings"),
@@ -1239,11 +1464,14 @@ describe("event submit", () => {
       const w = await world()
       await branchWithCommit(w, "task/bound", "change.txt")
       await w.git(["checkout", "--quiet", "task/bound"])
-      await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind\n\nRefs: first-issue"])
+      await w.git([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        kind === "later binding" ? "bind\n\nRefs: first-issue\nResolves: other-issue" : "bind\n\nRefs: first-issue",
+      ])
       const first = (await w.git(["rev-parse", "HEAD"])).trim()
-      if (kind === "later binding") {
-        await w.git(["commit", "--quiet", "--allow-empty", "-m", "conflict\n\nResolves: other-issue"])
-      }
       const head = (await w.git(["rev-parse", "HEAD"])).trim()
       await w.git(["checkout", "--quiet", "main"])
       await w.git(["commit", "--quiet", "--allow-empty", "-m", "target advanced"])
@@ -1282,8 +1510,9 @@ describe("event submit", () => {
             message = cause instanceof Error ? cause.message : String(cause)
           }
           expect(message).toContain("Yrd compares issue keys exactly")
-          expect(message).toContain("omit --issue to use the binding")
-          expect(message).toContain("pass it exactly as bound: first-issue")
+          // #41245: the declared value may be any issue the branch binds; the exit is the first key or one as bound.
+          expect(message).toContain("omit --issue to use the first")
+          expect(message).toContain("pass one exactly as bound")
           expect(message).toContain(`fix trailer at ${first}`)
         }
       }
@@ -1825,9 +2054,135 @@ describe("event submit", () => {
     expect(events?.map((event) => event.type)).toEqual(["opened", "cancelled", "opened"])
     // #38923 (@chief ruling 2026-11-26): a resubmit of the same branch at a new head SUPERSEDES the earlier head. The
     // cancelled row names why, so a reader of this one chain can never treat the stale head as still open and land it.
-    expect(trailer(events?.[1]!, "Reason")).toBe("resubmitted")
+    const cancelled = events?.[1]
+    if (cancelled === undefined) throw new Error("expected the prior segment's cancellation")
+    expect(trailer(cancelled, "Reason")).toBe("resubmitted")
     expect((await readStatus(store(w), "main", "task/advance")).commit).toBe(second)
     expect(first).not.toBe(second)
+  })
+
+  // @failure a resubmit that only merges main into the queued head goes to the back of the line (41358, @cto 9c98d98e).
+  it("41358: a resubmit whose head merges main onto the queued head keeps its place", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/keep", "one.txt")
+    const request = { branch: "task/keep", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    const opened = await readStatus(store(w), "main", "task/keep")
+    await commitOnMain(w, "main-moved.txt")
+    const merged = await mergeInto(w, "task/keep", "main")
+    const result = await submit(w.git, "origin", request)
+    expect(result).toMatchObject({ head: merged, place: { replaces: queued, kept: true, since: opened.since } })
+    const status = await readStatus(store(w), "main", "task/keep")
+    expect(status).toMatchObject({ commit: merged, since: opened.since, replaced: { commit: queued, kept: true } })
+    const reopened = await lastOpened(w, "task/keep")
+    expect(trailer(reopened, "Replaces")).toBe(queued)
+    expect(new Date(trailer(reopened, "Time") ?? "").getTime()).toBeGreaterThan(opened.since?.getTime() ?? Infinity)
+  })
+
+  // @failure a resubmit that adds its own commits, or merges what main lacks, keeps a place it did not earn (41358).
+  it("41358: a resubmit that adds its own commits, or merges a branch not on main, goes to the back with the reason", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/back", "one.txt")
+    const request = { branch: "task/back", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    await commitOnMain(w, "main-moved.txt")
+    await mergeInto(w, "task/back", "main")
+    const own = await commitOn(w, "task/back", "two.txt")
+    const added = await submit(w.git, "origin", request)
+    const why = "not a merge of main onto it; queued as new"
+    const line = (head: string) => `replaces ${head.slice(0, 12)}: ${why}`
+    expect(added).toMatchObject({ head: own, place: { replaces: queued, kept: false, why } })
+    const ownOpened = await lastOpened(w, "task/back")
+    expect(trailer(ownOpened, "Replaces")).toBeUndefined()
+    expect(ownOpened.title).toContain(line(queued))
+    const ownStatus = await readStatus(store(w), "main", "task/back")
+    expect(ownStatus.replaced).toBeUndefined()
+    expect(ownStatus.since).toEqual(new Date(trailer(ownOpened, "Time") ?? ""))
+    // A side branch main does not hold, merged onto the queued head, is not a merge of main either.
+    await branchWithCommit(w, "side/unlanded", "side.txt")
+    const sideMerge = await mergeInto(w, "task/back", "side/unlanded")
+    const merged = await submit(w.git, "origin", request)
+    expect(merged).toMatchObject({ head: sideMerge, place: { replaces: own, kept: false, why } })
+    const sideOpened = await lastOpened(w, "task/back")
+    expect(trailer(sideOpened, "Replaces")).toBeUndefined()
+    expect(sideOpened.title).toContain(line(own))
+  })
+
+  /** A merge of `from` onto `branch` whose commit also writes `files` (first parent the branch's head). A conflicted
+   * merge stops before its commit, so the files written are the resolution; returns the merge's sha. */
+  async function mergeWriting(w: World, branch: string, from: string, files: Record<string, string>): Promise<string> {
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["merge", "--quiet", "--no-ff", "--no-commit", from]).catch(() => undefined)
+    for (const [file, text] of Object.entries(files)) {
+      writeFileSync(join(w.work, file), text)
+      await w.git(["add", file])
+    }
+    await w.git(["commit", "--quiet", "--no-edit"])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    return head
+  }
+
+  /** One file both sides write: `branch` queued with its side, then main moves with the other. */
+  async function queuedAgainstMain(w: World, branch: string) {
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "shared.txt"), "branch side\n")
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", "branch side"])
+    const queued = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    const request = { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    const opened = await readStatus(store(w), "main", branch)
+    writeFileSync(join(w.work, "shared.txt"), "main side\n")
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", "main side"])
+    await w.git(["push", "--quiet", "origin", "main"])
+    return { queued, request, opened }
+  }
+
+  // @failure a resubmit whose merge of main also carries edits Git's merge never made keeps a place it did not earn
+  // (42336, @cto c02d579b): parents alone cannot tell a conflict resolution from new content inside the merge commit.
+  it("42336: a merge of main that also changes a path Git's merge left unconflicted goes to the back, naming it", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/evil", "one.txt")
+    const request = { branch: "task/evil", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    await commitOnMain(w, "main-moved.txt")
+    const evil = await mergeWriting(w, "task/evil", "main", { "extra.txt": "extra\n" })
+    const result = await submit(w.git, "origin", request)
+    const why =
+      "a merge of main onto it that also changes extra.txt, which Git's merge of the two left unconflicted; queued as new"
+    expect(result).toMatchObject({ head: evil, place: { replaces: queued, kept: false, why } })
+    const opened = await lastOpened(w, "task/evil")
+    expect(trailer(opened, "Replaces")).toBeUndefined()
+    expect(opened.title).toContain(`replaces ${queued.slice(0, 12)}: ${why}`)
+  })
+
+  // @failure a resubmit that only resolves the merge's conflicts loses its place, or one that resolves them and edits
+  // another file keeps it (42336): the head may differ from merge-tree's conflicted tree in the conflicted paths only.
+  it("42336: a merge of main that differs from Git's merge only in its conflicted paths keeps its place", async () => {
+    const w = await world()
+    const { queued, request, opened } = await queuedAgainstMain(w, "task/resolve")
+    const resolved = await mergeWriting(w, "task/resolve", "main", { "shared.txt": "both sides\n" })
+    expect(await submit(w.git, "origin", request)).toMatchObject({
+      head: resolved,
+      place: { replaces: queued, kept: true, since: opened.since },
+    })
+    const v = await world()
+    const other = await queuedAgainstMain(v, "task/resolve-more")
+    const more = await mergeWriting(v, "task/resolve-more", "main", {
+      "shared.txt": "both sides\n",
+      "more.txt": "more\n",
+    })
+    expect(await submit(v.git, "origin", other.request)).toMatchObject({
+      head: more,
+      place: {
+        replaces: other.queued,
+        kept: false,
+        why: "a merge of main onto it that also changes more.txt, which Git's merge of the two left unconflicted; queued as new",
+      },
+    })
   })
   /** @failure Submit fails to request local Equal reads while the queue round must keep its old argv.
    * @level l2 @consumer Yrd submit admission
@@ -1895,5 +2250,184 @@ describe("event submit", () => {
         "--unbounded-local-main",
       ],
     ])
+  })
+})
+
+describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", () => {
+  /**
+   * @failure The three real shapes from hightea #41065, #40601 and #40426 submit clean, the merge says succeeded,
+   *          and the issue stays open: a `Closes:` line above a blank line is body text Git never parses.
+   * @level l2 @consumer yrd submit admission, before composition or any publication.
+   */
+  const shapes = [
+    ["41065", "Closes: @i/20-hightea/41065-hightea-posts-and-actions-never-acked"],
+    [
+      "40601",
+      "Closes: @i/30-layers/32350-new-architecture-ahp-ade/34955-hightea-umbrella/40601-hightea-the-issue-menu-has",
+    ],
+    ["40426", "Closes: #40426"],
+  ] as const
+  for (const [issue, line] of shapes) {
+    it(`refuses the body-only Closes line of hightea #${issue} by name, with the cure`, async () => {
+      const w = await world()
+      const branch = `task/body-closes-${issue}`
+      await w.git(["checkout", "--quiet", "-b", branch, "main"])
+      writeFileSync(join(w.work, `body-${issue}.txt`), `${issue}\n`)
+      await w.git(["add", `body-${issue}.txt`])
+      await w.git([
+        "commit",
+        "--quiet",
+        "-m",
+        `feat: the change hightea #${issue} describes\n\n${line}\n\nCo-Authored-By: Fixture <fixture@yrd.test>`,
+      ])
+      const head = (await w.git(["rev-parse", "HEAD"])).trim()
+      await w.git(["checkout", "--quiet", "main"])
+      await expect(
+        submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } }),
+      ).rejects.toThrow(
+        new RegExp(
+          `${line.split(": ")[0]}: ${line.split(": ")[1]!.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")} at ${head} ` +
+            "is in the body, not the last paragraph",
+        ),
+      )
+      await expect(
+        submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } }),
+      ).rejects.toThrow("move it under Co-Authored-By with no blank line between, then resubmit")
+      expect(await remoteRefs(w), "nothing was published").not.toContain(branch)
+    })
+  }
+
+  /** The refusal's own instruction, run as printed: its file written, its command run, editors made to fail. */
+  async function runPrinted(w: World, refusal: string): Promise<void> {
+    const lines = refusal.split("\n")
+    const at = lines.findIndex((line) => line.endsWith("to <file> and run:"))
+    expect(at, refusal).toBeGreaterThanOrEqual(0)
+    const file = join(w.work, "..", "corrected-message.txt")
+    writeFileSync(file, `${lines.slice(at + 3).join("\n")}\n`)
+    execFileSync("sh", ["-c", lines[at + 1]!.trim().replaceAll("<file>", `'${file}'`)], {
+      cwd: w.work,
+      env: { ...process.env, GIT_EDITOR: "false", GIT_SEQUENCE_EDITOR: "false", EDITOR: "false", VISUAL: "false" },
+      stdio: "pipe",
+    })
+  }
+  async function refusalOf(w: World, branch: string): Promise<string> {
+    const refused = await submit(w.git, "origin", {
+      branch,
+      submitter: "author",
+      target: { branch: "main", remote: "origin" },
+    }).then(
+      () => undefined,
+      (error: unknown) => error as Error,
+    )
+    expect(refused, "refused").toBeInstanceOf(Error)
+    return refused!.message
+  }
+  const submits = (w: World, branch: string) =>
+    submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } })
+
+  /**
+   * @failure Four hightea heads on 2026-12-07 (#41695, #41810, #41848, a room-lifecycle cure) were refused for where
+   *          the closing trailer sat, and each author rebuilt the final paragraph by hand: an amend and a re-GO apiece
+   *          (hh 41863, @cto 942e217e). The refusal now prints the corrected message and an editor-free command.
+   * @level l2 @consumer yrd submit admission refusal text, run as printed by the author.
+   */
+  it("prints the corrected message, Closes directly under Co-Authored-By, and its printed command makes it submit", async () => {
+    const w = await world()
+    const branch = "task/paste-ready-trailers"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "paste-ready.txt"), "paste ready\n")
+    await w.git(["add", "paste-ready.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: the change hightea #41848 describes\n\nThe page shows the refusal.\n\nCloses: #41848\n\n" +
+        "Signed-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>",
+    ])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    expect(refusal).toContain("  git commit --amend -F <file>\n")
+    expect(
+      refusal.endsWith(
+        "\n\nfeat: the change hightea #41848 describes\n\nThe page shows the refusal.\n\n" +
+          "Signed-off-by: Author <author@yrd.test>\nCo-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41848",
+      ),
+      refusal,
+    ).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
+
+  // Proved on the flake's declared Git 2.56.0 (/hh/dev/flake.nix declaredGit): --fixup=reword refuses -F there, so the
+  // instruction writes the amend! commit itself; rebase --autosquash without -i needs Git 2.44+ (@cto 916d5bf0).
+  it("rewords a commit below the tip by its printed command, never --amend, and leaves the tip's content", async () => {
+    const w = await world()
+    const branch = "task/offender-below-tip"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "below.txt"), "below\n")
+    await w.git(["add", "below.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: two\n\nCloses: #41695\n\nCo-Authored-By: Fixture <fixture@yrd.test>",
+    ])
+    const offender = (await w.git(["rev-parse", "HEAD"])).trim()
+    writeFileSync(join(w.work, "tip.txt"), "tip\n")
+    await w.git(["add", "tip.txt"])
+    await w.git(["commit", "--quiet", "-m", "style: format\n\nCo-Authored-By: Fixture <fixture@yrd.test>"])
+    const tipTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
+    const tipMessage = await w.git(["log", "-1", "--format=%B", "HEAD"])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    // Amending would rewrite the clean tip's message and the resubmit would refuse again (@dev/2 a5be1d7c).
+    expect(refusal).not.toContain("--amend")
+    expect(refusal).toContain(`git rebase --autosquash '${offender.slice(0, 12)}^'`)
+    expect(refusal.endsWith("Co-Authored-By: Fixture <fixture@yrd.test>\nCloses: #41695"), refusal).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    expect((await w.git(["rev-parse", "HEAD^{tree}"])).trim(), "the clean tip's content is unchanged").toBe(tipTree)
+    expect(await w.git(["log", "-1", "--format=%B", "HEAD"]), "the clean tip's message is unchanged").toBe(tipMessage)
+    expect(await w.git(["rev-list", "--count", "main..HEAD"])).toBe("2\n")
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
+
+  it("puts the closing lines in a final paragraph of their own when the last paragraph is prose", async () => {
+    const w = await world()
+    const branch = "task/no-trailer-block"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "no-block.txt"), "no block\n")
+    await w.git(["add", "no-block.txt"])
+    await w.git(["commit", "--quiet", "-m", "fix: one\n\nCloses: #41810\n\nThe last paragraph is prose."])
+    await w.git(["checkout", "--quiet", "main"])
+    const refusal = await refusalOf(w, branch)
+    expect(refusal.endsWith("\n\nfix: one\n\nThe last paragraph is prose.\n\nCloses: #41810"), refusal).toBe(true)
+    await w.git(["checkout", "--quiet", branch])
+    await runPrinted(w, refusal)
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(submits(w, branch)).resolves.toBeDefined()
+  })
+
+  it("accepts the same line once it is in the last paragraph", async () => {
+    const w = await world()
+    const branch = "task/trailer-block"
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "trailer.txt"), "in the block\n")
+    await w.git(["add", "trailer.txt"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "-m",
+      "feat: the change lands\n\nCo-Authored-By: Fixture <fixture@yrd.test>\nCloses: #40426",
+    ])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "author", target: { branch: "main", remote: "origin" } })
+    const status = await readStatus(store(w), "main", branch)
+    expect(status.status).toBe("queued")
+    expect(head).toHaveLength(40)
   })
 })

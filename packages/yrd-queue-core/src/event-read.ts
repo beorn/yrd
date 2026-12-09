@@ -177,6 +177,14 @@ export async function readEventChain(chain: Chain, acquiredTip?: Oid, maxEvents?
   return events
 }
 
+/**
+ * #41727 (@cto c87c2223): the events above `from`, newest first, at most `limit`: the bounded window an idle round's
+ * receipt walk reads, never the whole chain. The caller checks the window reaches `from`.
+ */
+export async function readEventsAbove(chain: Chain, from: Oid, limit: number): Promise<Event[]> {
+  return chain.events({ from, limit, order: "newest-first" })
+}
+
 /** Decode one already-retained immutable parent without walking its branch chain. */
 export async function readRetainedEvent(chain: Chain, id: Oid): Promise<Event> {
   const [event] = await chain.events({ at: id, limit: 1 })
@@ -191,8 +199,10 @@ export async function readRetainedEvent(chain: Chain, id: Oid): Promise<Event> {
 export type AlsoRead = Readonly<{ refs: readonly string[]; seen: Map<string, Oid | null> }>
 
 /**
- * Every chain under a prefix, each read to its root in the one shared complete walk. A local multi-prefix read may
- * take `listed`, the caller's own `refs/` listing of the same store, as its advertisement instead of listing again.
+ * Every chain under a prefix, each read to its root in the one shared complete walk. A multi-prefix read may take
+ * `listed`, the caller's own `refs/` listing of the same store, as its advertisement instead of listing again. On a
+ * remote store the fetch that follows still fences it: a selected ref whose fetched tip differs from the listing
+ * raises EventRefsMoved, and the retry lists afresh, so a stale listing costs a retry and never a wrong selection.
  */
 export async function readEventChains(
   prefix: string | readonly string[],
@@ -217,8 +227,8 @@ export async function readEventChains(
     }
     return chains
   }
-  if (listed !== undefined && (typeof prefix === "string" || store.remote !== undefined)) {
-    throw new TypeError("a shared refs/ listing serves only a local multi-prefix event read")
+  if (listed !== undefined && typeof prefix === "string") {
+    throw new TypeError("a shared refs/ listing serves only a multi-prefix event read")
   }
   if (typeof prefix === "string") {
     if (also !== undefined) throw new TypeError("refs read alongside event chains need named chain refs, not a prefix")

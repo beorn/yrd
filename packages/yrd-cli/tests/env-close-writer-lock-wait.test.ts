@@ -3,21 +3,58 @@
  *          ran out while another writer had removed the worktree, its registration and the ref — and a
  *          retry then refused "not registered at an existing path". A close that removed nothing must
  *          still fail, so the two halves are driven through the real close against a wrapper git.
+ *          Author authentication config must also refuse direct close before a module remote read,
+ *          including a header introduced after status inspection but before retained native removal.
  * @level l2 (a real repository, a real worktree registration, and git-super's own busy refusal text)
  * @consumer an author or queue round closing an environment while a second writer holds the lock
  * @reach fs-walk <fixture-only: temporary repositories and one removed environment>
  * @testonly none
  */
-import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import { afterAll, expect, it } from "vitest"
+import { afterAll, afterEach, expect, it, vi } from "vitest"
 import { BUSY_PREFIX } from "git-super/exclusive"
 import { inspectProcessCensus, type ProcessCensus } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { closeEnvironment, gitSuperRefusalDetail, isWriterLockWaitFailure } from "../src/env-commands.ts"
 import type { YrdCliIO } from "../src/types.ts"
+import type { GitAuthCure } from "@yrd/queue-core"
+
+// The real remover still runs. This seam inserts author config only after the
+// CLI's status admission, so an earlier one-time preflight cannot satisfy it.
+const nativeBoundary = vi.hoisted(() => ({
+  beforeRemove: undefined as ((path: string) => Promise<void>) | undefined,
+  requests: [] as (readonly string[])[],
+}))
+vi.mock("git-super/worktree", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("git-super/worktree")>()
+  return {
+    ...actual,
+    createGitWorktreeStore: (...args: Parameters<typeof actual.createGitWorktreeStore>) => {
+      if (nativeBoundary.beforeRemove === undefined) return actual.createGitWorktreeStore(...args)
+      const [options] = args
+      const store = actual.createGitWorktreeStore({
+        ...options,
+        gitProcess: {
+          ...options.gitProcess,
+          run(request) {
+            nativeBoundary.requests.push(request.args)
+            return options.gitProcess.run(request)
+          },
+        },
+      })
+      return {
+        ...store,
+        async remove(...removeArgs: Parameters<typeof store.remove>) {
+          await nativeBoundary.beforeRemove?.(removeArgs[0])
+          return store.remove(...removeArgs)
+        },
+      }
+    },
+  }
+})
 
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
@@ -26,6 +63,10 @@ process.env.GIT_CONFIG_VALUE_0 = "always"
 const roots: string[] = []
 afterAll(() => {
   for (const root of roots.splice(0)) rmSync(root, { force: true, recursive: true })
+})
+afterEach(() => {
+  nativeBoundary.beforeRemove = undefined
+  nativeBoundary.requests.length = 0
 })
 
 type World = Readonly<{ git: ReturnType<typeof gitIn>; work: string }>
@@ -187,6 +228,87 @@ async function idleCensus(): Promise<ProcessCensus<"same-uid">> {
   const observed = await inspectProcessCensus({ scope: "same-uid", sources: ["cwd", "fd"], deadlineMs: 2_000 })
   return { ...observed, rows: [], coverage: { ...observed.coverage, complete: true, unreadable: [] } }
 }
+
+// Existing writer-lock cases have no selected credential policy and cannot
+// detect either a synchronous status bypass or a once-only auth preflight.
+it("direct close refuses a declared-empty component's scoped header before its remote status proof", async () => {
+  const w = await world()
+  await addMaterializedDependency(w)
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  const { path } = await openEnvironment(w.work, head)
+  const tree = gitIn(path)
+  await tree(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "vendor/dependency"])
+  const component = join(path, "vendor/dependency")
+  const child = gitIn(component)
+  const store = (await child(["rev-parse", "--absolute-git-dir"])).trim()
+  await child(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-close-secret"])
+  await tree(["submodule", "deinit", "-f", "vendor/dependency"])
+  const before = readFileSync(join(store, "config"), "utf8")
+  const reports: GitAuthCure[] = []
+  const run = capture(w.work)
+  const io = {
+    ...run.io,
+    commandEnv: {
+      ...process.env,
+      YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!printf 'quit=1\\n'; exit 1", mode: "refuse" }),
+    },
+    reportGitAuthCure: (event: GitAuthCure) => reports.push(event),
+  }
+  const failure = await closeEnvironment(path, { json: true }, io, idleCensus).then(
+    () => "",
+    (error: unknown) => String(error),
+  )
+  expect(failure, run.stdout() + run.stderr()).toContain("auth-config-refused")
+  expect(reports).toContainEqual({
+    repo: store,
+    key: "http.<url>.extraheader",
+    outcome: "refused",
+    reason: "author-config",
+  })
+  expect(failure + run.stdout() + run.stderr() + JSON.stringify(reports)).not.toContain("fixture-close-secret")
+  expect(readFileSync(join(store, "config"), "utf8")).toBe(before)
+  expect(existsSync(path)).toBe(true)
+  expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
+  expect(run.stdout()).toBe("")
+})
+
+it("direct close with policy alone rechecks a scoped header before retained native refresh fetch", async () => {
+  const w = await world()
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  const { path } = await openEnvironment(w.work, head)
+  const config = join(w.work, ".git", "config")
+  let before: string | undefined
+  let nativeRemovals = 0
+  nativeBoundary.beforeRemove = async (target) => {
+    expect(target).toBe(path)
+    nativeRemovals += 1
+    await gitIn(path)(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-close-secret"])
+    before = readFileSync(config, "utf8")
+  }
+  const run = capture(w.work)
+  const io = {
+    ...run.io,
+    commandEnv: {
+      ...process.env,
+      YRD_GITHUB_CREDENTIAL_HELPER: undefined,
+      GIT_SUPER_AUTH_POLICY: JSON.stringify({ version: 1, helper: "!printf 'quit=1\\n'; exit 1", mode: "refuse" }),
+    },
+  }
+  const failure = await closeEnvironment(path, { json: true }, io, idleCensus).then(
+    () => "",
+    (error: unknown) => String(error),
+  )
+  expect(nativeRemovals, failure + run.stdout() + run.stderr()).toBe(1)
+  expect(nativeBoundary.requests.some((args) => args.includes("fetch"))).toBe(true)
+  expect(run.stderr()).toContain(`auth-config-refused repo=${JSON.stringify(path)} key=http.<url>.extraheader`)
+  expect(failure, run.stdout() + run.stderr()).toContain("auth-config-refused")
+  expect(failure + run.stdout() + run.stderr()).not.toContain("fixture-close-secret")
+  expect(readFileSync(config, "utf8")).toBe(before)
+  expect(existsSync(path)).toBe(true)
+  expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
+  expect(run.stdout()).toBe("")
+})
 
 it("settles a close whose writer-lock wait ran out after another writer removed the environment (37624)", async () => {
   const w = await world()

@@ -478,6 +478,221 @@ export function withLineFlow(
   )
 }
 
+/**
+ * Issue events that startup recovery could neither confirm nor replay, grouped by why (hh 41164). Each cause names
+ * the cure in flight for it; a cause with none is an unowned gap.
+ */
+export type HeldIssueEvents = Readonly<{
+  count: number
+  /** When the startup recovery that counted them ended. */
+  at: string
+  causes: readonly Readonly<{ cause: string; count: number; cure?: string }>[]
+}>
+
+/**
+ * What a line health document states about held issue events, in every state (hh 42551): `pending` from the serving
+ * start until startup recovery reports, then that report, count 0 included. An absent fact read as zero held while
+ * two queues' recoveries held 490 and 858.
+ */
+export type HeldIssueEventsFact = HeldIssueEvents | Readonly<{ state: "pending"; since: string }>
+
+export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
+
+/** How long a serving start may say its startup recovery has not reported before that pages (@cto a7539bb6). */
+export const HELD_ISSUE_EVENTS_PENDING_MAX_MS = 10 * 60_000
+
+/** A merged change's close that failed and is still carried: neither settled nor given up on (hh 41733). */
+export type OpenClose = Readonly<{
+  branch: string
+  merge: string
+  /** The newest failure's diagnostic. */
+  error: string
+  /** When this close first failed; a restart keeps it, read from the post-merge records. */
+  since: string
+}>
+
+/** Every close the post-merge runner still carries after a failure (hh 41733, @cto dd2fe3c7). */
+export type OpenCloses = Readonly<{ count: number; closes: readonly OpenClose[] }>
+
+/** How long a failed close may stay open before the line pages for it (the 41164 provider-outage bound). */
+export const OPEN_CLOSE_PAGES_AFTER_MS = 30 * 60_000
+
+/** The page's code carries the close it is about, so one stuck close pages once, never once a pass. */
+export const OPEN_CLOSE_CODE = "queue-close-open"
+
+/**
+ * The open closes as a fact every reader of the health document sees, beside any other fault the document carries.
+ * The oldest close open past {@link OPEN_CLOSE_PAGES_AFTER_MS} pages, keyed by its own branch, unless a
+ * line fault already pages; the fact clears when the close settles or is given up on by name.
+ */
+export function withOpenCloses(
+  given: QueueHealthDocument,
+  open: OpenCloses | undefined,
+  now: Date = new Date(),
+): QueueHealthDocument {
+  // Health is restated on top of the last document written, which may already carry this fact and its page: both come
+  // off first, so a close that settled leaves health and a changed oldest close re-pages by its own name (hh 41733).
+  const document = withoutFact(given, "openCloses", (code) => code.startsWith(`${OPEN_CLOSE_CODE}:`))
+  if (open === undefined || open.count === 0) return document
+  const facts = { ...document.facts, openCloses: open }
+  const overdue = open.closes
+    .filter((row) => now.getTime() - Date.parse(row.since) >= OPEN_CLOSE_PAGES_AFTER_MS)
+    .sort((a, b) => a.since.localeCompare(b.since))
+  const oldest = overdue[0]
+  if (oldest === undefined || document.error !== undefined) return { ...document, facts }
+  const name = oldest.branch
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: `${OPEN_CLOSE_CODE}:${name}`,
+      cause: `the close for ${name} (merged ${oldest.merge.slice(0, 12)}) has failed since ${oldest.since} and is still open: ${oldest.error}`,
+      resolution: [
+        "Read facts.openCloses and the newest post-merge record for each open close and its diagnostic.",
+        "Cure the provider fault; the runner retries the close and this page clears when it settles.",
+        "After its last allowed attempt the close is given up on by name (post-merge-abandoned) and leaves this fact.",
+      ],
+    },
+  }
+}
+
+/**
+ * A verb Yrd calls that a repository's `issues.yml` does not declare (hh 41193, @cto 6f03b379). Missing `event` loses
+ * merged and submitted events; a verb that only holds events (`receipt`) is named once without degrading the line.
+ */
+export type MissingIssueVerb = Readonly<{
+  verb: string
+  /** The repository whose declaration was read, as the queue names it. */
+  repository: string
+  /** What the absence causes, in one sentence. */
+  cause: string
+  /** The cure in flight, or undefined when nobody owns it. */
+  cure?: string
+  /** True when the absence loses provider writes; false when it only holds recovery. */
+  losesEvents: boolean
+}>
+
+/** Every verb a start-time declaration read found missing, named once each (hh 41193). */
+export type MissingIssueVerbs = Readonly<{
+  /** When the start-time read that found them ran. */
+  at: string
+  causes: readonly MissingIssueVerb[]
+}>
+
+export const MISSING_ISSUE_VERBS_CODE = "queue-issue-verbs-missing"
+
+/**
+ * The one gap that is not a verb: a declaration that exists and cannot be read. It loses events because nobody can
+ * tell which verbs it declares (hh 41193, @cto 50acc379), and it names itself by its own sentence.
+ */
+export const ISSUES_DECLARATION_GAP_VERB = "issues.yml"
+
+/** A gap's own name: a missing verb with its repository, or an unreadable declaration's own sentence. */
+const declarationGapName = (row: MissingIssueVerb): string =>
+  row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository}`
+
+/**
+ * The missing verbs as a fact every reader of the health document sees. A missing verb that loses events marks the
+ * line unhealthy; one that only holds events (receipt) stays healthy, the way 41164's cured holds do. A line fault
+ * already on the document keeps its own page.
+ */
+export function withMissingIssueVerbs(
+  given: QueueHealthDocument,
+  missing: MissingIssueVerbs | undefined,
+): QueueHealthDocument {
+  const document = withoutFact(given, "missingIssueVerbs", (code) => code === MISSING_ISSUE_VERBS_CODE)
+  if (missing === undefined || missing.causes.length === 0) return document
+  const facts = { ...document.facts, missingIssueVerbs: missing }
+  const losing = missing.causes.filter((row) => row.losesEvents)
+  if (losing.length === 0 || document.error !== undefined) return { ...document, facts }
+  const named = losing.map(declarationGapName).join("; ")
+  const cures = losing.flatMap((row) => (row.cure === undefined ? [] : [row.cure]))
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: MISSING_ISSUE_VERBS_CODE,
+      cause: `a verb Yrd calls is missing from an issues declaration, or that declaration cannot be read, so its provider writes may be lost: ${named}`,
+      resolution: [
+        "Declare the verb with the argv Yrd calls; hh-dev's issues.yml is the reference shape.",
+        ...cures,
+        "The line keeps landing; this page clears at the next start that finds no event-losing verb missing.",
+      ],
+    },
+  }
+}
+
+/**
+ * The held events as a fact every reader of the health document sees, in every state (hh 42551): pending until
+ * startup recovery reports, then its count, 0 included. The line stays healthy while every cause names its cure; a
+ * cause with no cure pages, unless a line fault already does. Pending past HELD_ISSUE_EVENTS_PENDING_MAX_MS pages too
+ * (@cto a7539bb6): a start that skipped its recovery, or a recovery that hung, would otherwise read pending forever.
+ */
+export function withHeldIssueEvents(
+  given: QueueHealthDocument,
+  held: HeldIssueEventsFact,
+  now: Date = new Date(),
+): QueueHealthDocument {
+  const document = withoutFact(given, "heldIssueEvents", (code) => code === HELD_ISSUE_EVENTS_CODE)
+  const facts = { ...document.facts, heldIssueEvents: held }
+  if ("state" in held) {
+    const waited = now.getTime() - Date.parse(held.since)
+    if (!(waited > HELD_ISSUE_EVENTS_PENDING_MAX_MS) || document.error !== undefined) return { ...document, facts }
+    return {
+      ...document,
+      state: "unhealthy",
+      facts,
+      error: {
+        code: HELD_ISSUE_EVENTS_CODE,
+        cause: `startup recovery has not reported held issue events since ${held.since}`,
+        resolution: [
+          "Read this queue's service log since that time for the startup recovery's start and any error before it.",
+          "A start that skipped recovery, or a recovery that hung, never reports: restart the queue service.",
+          "This page clears when recovery reports, with its count of held events, 0 included.",
+        ],
+      },
+    }
+  }
+  if (held.count === 0) return { ...document, facts }
+  const unowned = held.causes.filter((row) => row.cure === undefined)
+  if (unowned.length === 0 || document.error !== undefined) return { ...document, facts }
+  const named = unowned.map((row) => `${String(row.count)} held because ${row.cause}`).join("; ")
+  return {
+    ...document,
+    state: "unhealthy",
+    facts,
+    error: {
+      code: HELD_ISSUE_EVENTS_CODE,
+      cause: `startup recovery holds issue events for a cause with no named cure: ${named}`,
+      resolution: [
+        "Read facts.heldIssueEvents and the newest post-merge record for the held events and their diagnostics.",
+        "Cure the cause, or file its cure and name it in Yrd's table of held causes.",
+        "The line keeps landing; this page clears at the next startup that holds none for an unowned cause.",
+      ],
+    },
+  }
+}
+
+/**
+ * The document without one decorator's own fact, and without its page when the page is that decorator's: a restate
+ * re-applies the decorator to the document it last wrote, so the decorator first takes back what it stated there
+ * (hh 41900, the shape of 41733). A page it owns only ever sat on a healthy document, since each decorator pages only
+ * when no other error is present, so dropping that page restores healthy; any other page is left untouched.
+ */
+function withoutFact(
+  document: QueueHealthDocument,
+  fact: "heldIssueEvents" | "missingIssueVerbs" | "openCloses",
+  ownsPage: (code: string) => boolean,
+): QueueHealthDocument {
+  if (document.facts?.[fact] === undefined) return document
+  const { [fact]: _dropped, ...facts } = document.facts
+  if (document.error === undefined || !ownsPage(document.error.code)) return { ...document, facts }
+  const { error: _page, ...rest } = document
+  return { ...rest, state: "healthy", facts }
+}
+
 /** One more condition on the existing line-health rail, without claiming an unknown waiting count. */
 function withRoundReadFailure(
   document: QueueHealthDocument,

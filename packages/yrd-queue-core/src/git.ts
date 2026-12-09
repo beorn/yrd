@@ -24,6 +24,7 @@ import {
   createProcess,
   adaptProcessGit,
   gitCaptureOptions,
+  gitTransportEnvironment,
   resolveExecutable,
   type Process,
   type ProcessRequest,
@@ -50,7 +51,8 @@ import {
   applyGitObjectContext,
   type GitObjectContext,
 } from "git-super/process"
-import type { QueueObservation } from "./remote.ts"
+import type { GitAuthCure, QueueObservation } from "./remote.ts"
+import { preflightGitProcess, preflightGitRequest } from "./preflight-git-process.ts"
 import { remoteSeam } from "./remote-calls.ts"
 import { projectPrivateGitWorktree } from "git-super"
 import { readFrozenPushIntent, type FrozenPushIntent } from "git-super/push-intent"
@@ -143,6 +145,12 @@ export type GitOutputSink = Readonly<{
 
 export type GitInvocationOptions = Readonly<{
   env?: NodeJS.ProcessEnv
+  reportGitAuthCure?: (event: GitAuthCure) => void
+  /**
+   * The identity a caller DELIBERATELY authors as (fixtures, a tool asked to write as a person). Omitted
+   * always means yrd: an identity the process merely inherited never names a commit (@cto 0b3f0f06).
+   */
+  author?: Readonly<{ name: string; email: string }>
   /** Host-owned public stores, asserted physically closed before constructing the runner. */
   objects?: GitObjectContext
   signal?: AbortSignal
@@ -339,8 +347,14 @@ export function gitIn(
           directory: options.objects.directory,
           alternates: [...(options.objects.alternates ?? [])],
         }
-  const env = gitEnvironment(source, objects)
-  const runner = process ?? createProcess({ cwd, env })
+  const env = gitEnvironment(source, objects, options.author)
+  const baseRunner = process ?? createProcess({ cwd, env })
+  const runner = preflightGitProcess(baseRunner, {
+    cwd,
+    env,
+    executable: selection.executable,
+    reportGitAuthCure: options.reportGitAuthCure,
+  })
   let backend: GitomicBackend | undefined
   let lastInvocation: GitInvocation | undefined
   const invoke = async (originalArgs: readonly string[], input?: string, observation = false) => {
@@ -439,7 +453,7 @@ export function gitIn(
           ? undefined
           : Object.freeze({ directory: objects.directory, alternates: Object.freeze([...(objects.alternates ?? [])]) }),
     },
-    at: { value: (path: string) => gitIn(path, runner, selection, { ...options, env: source, objects }) },
+    at: { value: (path: string) => gitIn(path, baseRunner, selection, { ...options, env: source, objects }) },
     backend: { get: () => (backend ??= createLegacyBackend(selection.executable, source, objects, options)) },
     lastInvocation: { get: () => lastInvocation },
     observe: {
@@ -852,28 +866,27 @@ const ROUTING_VARIABLES = new Set<string>([
 export function gitEnvironment(
   source: NodeJS.ProcessEnv,
   objects?: GitInvocationOptions["objects"],
+  author?: GitInvocationOptions["author"],
 ): NodeJS.ProcessEnv {
   const env = Object.fromEntries(
-    Object.entries(source).filter(([key, value]) => value !== undefined && !ROUTING_VARIABLES.has(key)),
+    Object.entries(gitTransportEnvironment(source)).filter(
+      ([key, value]) => value !== undefined && !ROUTING_VARIABLES.has(key),
+    ),
   )
   const declared = Number(env.GIT_CONFIG_COUNT ?? "0")
   const count = Number.isInteger(declared) && declared >= 0 ? declared : 0
-  // An identity the CALLER deliberately chose wins, and yrd is the default for every other case: a caller
-  // that names an author — a fixture, or a tool asked to write as a person — keeps it, while the identity a
-  // queue command merely INHERITED never names the commit. Inherited is what the host unit (D14: 88 of the
-  // last 300 hh-dev merges authored as ahpd-codex-trial-services) and an agent's shell are; both name the
-  // launcher, not the writer. So a value equal to the ambient one is replaced, a different one is honoured.
-  const ambient = globalThis.process.env
-  const chosen = (key: "GIT_AUTHOR_EMAIL" | "GIT_AUTHOR_NAME" | "GIT_COMMITTER_EMAIL" | "GIT_COMMITTER_NAME") => {
-    const value = env[key]
-    return value !== undefined && value !== ambient[key] ? value : undefined
-  }
+  // yrd names its own commits, unless a caller passes the identity it deliberately authors as. Inferring
+  // "chosen" by comparing with process.env was implicit and fragile: a caller naming the ambient identity
+  // silently got yrd, and a launcher passing a copied env with an unrelated GIT_AUTHOR silently named the
+  // commit after the launcher — the D14 leak by another route (@cto 0b3f0f06).
+  const chosenName = author === undefined ? "yrd" : author.name
+  const chosenEmail = author === undefined ? `yrd@${hostname()}` : author.email
   const composed: NodeJS.ProcessEnv = {
     ...env,
-    GIT_AUTHOR_EMAIL: chosen("GIT_AUTHOR_EMAIL") ?? `yrd@${hostname()}`,
-    GIT_AUTHOR_NAME: chosen("GIT_AUTHOR_NAME") ?? "yrd",
-    GIT_COMMITTER_EMAIL: chosen("GIT_COMMITTER_EMAIL") ?? `yrd@${hostname()}`,
-    GIT_COMMITTER_NAME: chosen("GIT_COMMITTER_NAME") ?? "yrd",
+    GIT_AUTHOR_EMAIL: chosenEmail,
+    GIT_AUTHOR_NAME: chosenName,
+    GIT_COMMITTER_EMAIL: chosenEmail,
+    GIT_COMMITTER_NAME: chosenName,
     GIT_CONFIG_COUNT: String(count + 2),
     [`GIT_CONFIG_KEY_${count}`]: "fetch.recurseSubmodules",
     [`GIT_CONFIG_VALUE_${count}`]: "no",
@@ -896,7 +909,7 @@ export function createLegacyBackend(
   gitExecutable = "git",
   source: NodeJS.ProcessEnv = globalThis.process.env,
   objects?: GitInvocationOptions["objects"],
-  options: Pick<GitInvocationOptions, "onReadRetry" | "signal"> = {},
+  options: Pick<GitInvocationOptions, "onReadRetry" | "signal" | "reportGitAuthCure"> = {},
 ): GitomicBackend {
   const baseEnv = gitEnvironment(source, objects)
   const makeReader = (env: NodeJS.ProcessEnv) => {
@@ -916,14 +929,39 @@ export function createLegacyBackend(
     ) {
       throw new Error("yrd: the selected Gitomic shell backend lacks a required remote operation")
     }
+    const preflightRemoteOperation =
+      <Args extends readonly unknown[], Result>(
+        verb: "fetch" | "ls-remote" | "push",
+        operation: (repo: string, ...args: Args) => Promise<Result>,
+        isRemote: (...args: NoInfer<Args>) => boolean = () => true,
+      ) =>
+      async (repo: string, ...args: Args): Promise<Result> => {
+        if (isRemote(...args)) {
+          // Gitomic owns its spawn; its typed remote entry uses the same per-call
+          // parser/check as native Process calls, including every retry.
+          await preflightGitRequest(
+            { argv: [gitExecutable, verb], cwd: repo, env },
+            { cwd: repo, env, executable: gitExecutable, reportGitAuthCure: options.reportGitAuthCure },
+          )
+        }
+        return operation(repo, ...args)
+      }
     return {
       backend,
-      fetchRefs: fetchRefs.bind(backend),
+      fetchRefs: preflightRemoteOperation("fetch", fetchRefs.bind(backend)),
       fetchedTip: fetchedTip.bind(backend),
-      listRefs: listRefs.bind(backend),
-      fetchRemote: fetchRemote.bind(backend),
-      compareAndSwapRemote: compareAndSwapRemote.bind(backend),
-      publish: publish.bind(backend),
+      listRefs: preflightRemoteOperation(
+        "ls-remote",
+        listRefs.bind(backend),
+        (_prefix, remote?: string) => remote !== undefined,
+      ),
+      fetchRemote: preflightRemoteOperation("fetch", fetchRemote.bind(backend)),
+      compareAndSwapRemote: preflightRemoteOperation("push", compareAndSwapRemote.bind(backend)),
+      publish: preflightRemoteOperation(
+        "push",
+        publish.bind(backend),
+        (_updates, remote?: string) => remote !== undefined,
+      ),
     }
   }
   const first = makeReader(baseEnv)
@@ -1154,19 +1192,58 @@ export function seamProcess(
     // reach the wrong repository. A root owning everything beneath it is true of checkouts, not git dirs.
     return asked === commonDir
   }
+  // #42261: a named root's OWN git dir. For a linked worktree - every yrd environment and every check tree -
+  // it is `<common>/worktrees/<name>`, outside every root, and its `modules/` holds that tree's own submodule
+  // stores, which git-super's removal reads to prove custody and then destroys with the tree. Those stores
+  // belong to the root, so they are answered - but in the STORE (the cwd the request names, through `at`),
+  // never in the reference checkout, so the common-dir rule above still holds for every other repository.
+  // Read once per root, and only after a request has fallen outside every root and the common dir.
+  const rootGitDirs = new Map<string, Promise<string | undefined>>()
+  const gitDirCauses: string[] = []
+  const ownStoreOf = async (asked: string): Promise<string | undefined> => {
+    for (const root of roots) {
+      let read = rootGitDirs.get(root)
+      if (read === undefined) {
+        read = (async () => {
+          try {
+            const runner = root === resolve(repo) ? git : await options.at?.(root)
+            if (runner === undefined) return undefined
+            return resolve((await runner(["rev-parse", "--absolute-git-dir"])).trim())
+          } catch (error) {
+            // Kept, never swallowed: a refusal that could not read a root's git dir says why.
+            gitDirCauses.push(`${root}: ${error instanceof Error ? error.message : String(error)}`)
+            // silent-fallback-allow: an unread git dir owns no store, so the request is refused, and that refusal names this cause under "unread:".
+            return undefined
+          }
+        })()
+        rootGitDirs.set(root, read)
+      }
+      const gitDir = await read
+      // A MAIN checkout's git dir IS the common dir, whose `modules/` holds the stores every worktree shares:
+      // those are never one root's own, so such a root owns no store here (@dev/22 88fd7022, @cto 0538c332).
+      // An unread common dir cannot tell the two apart, so it owns none either; the refusal names that cause.
+      if (gitDir === undefined || commonDir === undefined || gitDir === commonDir) continue
+      if (asked.startsWith(join(gitDir, "modules") + sep)) return root
+    }
+    return undefined
+  }
   return {
     async run(request) {
       const asked = resolve(request.repo)
       const named = owns(asked)
-      if (!named && !(await ownedByTheRepository(asked))) {
+      const byRepository = !named && (await ownedByTheRepository(asked))
+      const ownStore = named || byRepository ? undefined : await ownStoreOf(asked)
+      if (!named && !byRepository && ownStore === undefined) {
+        const unread = [...(commonDirCause === undefined ? [] : [commonDirCause]), ...gitDirCauses]
         throw new Error(
-          `git-super's worktree store asked Git about ${request.repo}; its seam answers for ${roots.join(", ")} only, or the reference repository's own git dir${commonDirCause === undefined ? "" : ` (unread: ${commonDirCause})`}`,
+          `git-super's worktree store asked Git about ${request.repo}; its seam answers for ${roots.join(", ")} only, the module stores under their own git dirs, or the reference repository's own git dir${unread.length === 0 ? "" : ` (unread: ${unread.join("; ")})`}`,
         )
       }
       // `at` may answer asynchronously: a caller that has to resolve a Git selection for the other
       // root first (removal asks about the TREE, 28665) resolves it only when the store asks, so a
-      // stubbed store still makes no Git calls.
-      const bound = asked === resolve(repo) || !named ? git : await options.at?.(request.repo)
+      // stubbed store still makes no Git calls. A root's own module store runs in that store (#42261).
+      const bound =
+        asked === resolve(repo) || (!named && ownStore === undefined) ? git : await options.at?.(request.repo)
       if (bound === undefined) {
         throw new Error(
           `git-super's worktree store asked Git about ${request.repo}, which this seam was given no Git runner for`,
@@ -1511,13 +1588,34 @@ export async function readCompleteGitSuperDiff(git: Git, from: string, to: strin
   ) {
     throw new Error("git-super diff returned incomplete replay comparison")
   }
-  if (difference.notCompared.length > 0) {
-    throw new Error(`replay comparison left an unread component: ${JSON.stringify(difference.notCompared[0])}`)
+  // One component the comparison could not read is one difference nobody proved, so it still refuses - except
+  // for a component this diff itself REMOVED (git-super reports old 160000 to new 000000 as reason "removed").
+  // There is nothing left to read there, and refusing made every submodule removal unlandable (#41039: the
+  // 40993 terminfo subtree could not pass @gate/yrd-cto-verdict). A removal is a change TO that path, never an
+  // absence of one, so the path joins the returned set twice: itself, and with a trailing slash for the globs
+  // that address a component's contents (`vendor/x/**` matches `vendor/x/`, not `vendor/x` - measured).
+  const removedPaths: string[] = []
+  for (const entry of difference.notCompared as readonly unknown[]) {
+    const path =
+      typeof entry === "object" && entry !== null && "path" in entry && typeof entry.path === "string"
+        ? entry.path
+        : undefined
+    const reason =
+      typeof entry === "object" && entry !== null && "reason" in entry && typeof entry.reason === "string"
+        ? entry.reason
+        : undefined
+    if (reason !== "removed" || path === undefined) {
+      throw new Error(`replay comparison left an unread component: ${JSON.stringify(entry)}`)
+    }
+    removedPaths.push(path, `${path}/`)
   }
   if (!("consultedRepositories" in difference) || !Array.isArray(difference.consultedRepositories)) {
     throw new Error("git-super diff returned no compared repository inventory")
   }
-  return { paths: difference.paths as string[], consultedRepositories: difference.consultedRepositories as unknown[] }
+  return {
+    paths: [...new Set([...(difference.paths as string[]), ...removedPaths])],
+    consultedRepositories: difference.consultedRepositories as unknown[],
+  }
 }
 
 /** The existing recursive diff supplies both incoming pins and the final content comparison. */

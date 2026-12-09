@@ -2,16 +2,19 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { shellQuote } from "git-super/shell-command"
-import { dirname, join, resolve } from "node:path"
+import { dirname, isAbsolute, join, resolve } from "node:path"
 import {
   configValue,
   gitIn,
   populateReferenceStores,
+  preflightQueueGitConfig,
   queueName,
+  queueTransportUrl,
   remoteHead,
   remoteUrl,
   resolveGitSelection,
   type Git,
+  type GitAuthCure,
   type GitSelection,
   type ReferenceStore,
   type YrdQueueRunnerDeclaration,
@@ -79,8 +82,17 @@ export async function resolveDeclaredQueueLocations(
   cwd: string,
   declarations: readonly DeclaredQueue[],
   env: NodeJS.ProcessEnv,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<readonly DeclaredQueueLocation[]> {
-  const base = unaddressedRepository(cwd) ?? resolve(cwd)
+  // A declared queue names its own repository, so the caller's repository is only the
+  // anchor for a RELATIVE declaration path; every path is validated by name below. A
+  // watch whose declarations all carry absolute paths must therefore not refuse because
+  // cwd happens to sit inside a container repository (hab1's TMPDIR is under /hh, which
+  // made the two-queue watch row red on the host alone). A relative declaration keeps
+  // the container refusal, and never falls back to the container as a base: `path: "."`
+  // must not silently watch the container repo.
+  const anchored = declarations.some((declaration) => !isAbsolute(declaration.repository.path))
+  const base = anchored ? (unaddressedRepository(cwd) ?? resolve(cwd)) : resolve(cwd)
   const locations: DeclaredQueueLocation[] = []
   for (const declaration of declarations) {
     try {
@@ -106,6 +118,9 @@ export async function resolveDeclaredQueueLocations(
           ).canonical,
           env,
           "queue",
+          undefined,
+          undefined,
+          reportGitAuthCure,
         ),
       })
     } catch (error: unknown) {
@@ -131,7 +146,7 @@ export async function originHead(git: Git, remote = "origin", offline = false): 
   if (recorded.startsWith(prefix) && recorded.length > prefix.length) return recorded.slice(prefix.length)
   if (offline) {
     throw new Error(
-      `this clone records no refs/remotes/${remote}/HEAD and queue health reads no network; ` +
+      `this clone records no refs/remotes/${remote}/HEAD and this command reads no network; ` +
         `run \`git remote set-head ${remote} --auto\` or pass --queue <repo>@<branch>`,
     )
   }
@@ -243,6 +258,63 @@ async function resolveHostWorkdir(
   }
 }
 
+/**
+ * The state root the installed Yrd service declares (its repository's local `yrd.workdir`), or undefined when no
+ * service is installed or it declares none. Read only, with none of resolveServiceWorkdir's caller checks: a verb
+ * asks whether the queue it addresses IS the service's, and a caller-selected root simply is not (hh 41034).
+ */
+export async function installedServiceRoot(
+  env: NodeJS.ProcessEnv,
+  ownLocation: string = yrdOwnLocation(),
+): Promise<string | undefined> {
+  const own = ownRepository(ownLocation)
+  if ("none" in own) return undefined
+  const ownGit = gitIn(own.repository, undefined, await resolveGitSelection(own.repository, { env }), { env })
+  const declared = (await ownGit(["config", "--local", "--default=", "--get", "yrd.workdir"])).trim()
+  return declared === "" ? undefined : resolve(own.repository, declared)
+}
+
+/** Local intake and its runner share the installed service's declaration, never caller-selected state. */
+async function resolveServiceWorkdir(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  ownLocation: string = yrdOwnLocation(),
+): Promise<WorkdirResolution> {
+  const own = ownRepository(ownLocation)
+  if ("none" in own) {
+    throw new Error(
+      `local queue intake has no installed service repository: ${own.none}; install Yrd in its service repository and set git config --local yrd.workdir <directory> there`,
+    )
+  }
+  const ownGit = gitIn(own.repository, undefined, await resolveGitSelection(own.repository, { env }), { env })
+  const declared = (await ownGit(["config", "--local", "--default=", "--get", "yrd.workdir"])).trim()
+  if (declared === "") {
+    throw new Error(
+      `installed Yrd service repository ${own.repository} has no local yrd.workdir; configure it with git -C ${shellQuote(own.repository)} config --local yrd.workdir <directory> before submitting or starting the runner`,
+    )
+  }
+  const root = resolve(own.repository, declared)
+  if (env.YRD_WORKDIR !== undefined && resolve(cwd, env.YRD_WORKDIR) !== root) {
+    throw new Error(
+      `YRD_WORKDIR selects ${resolve(cwd, env.YRD_WORKDIR)}, but the service declares ${root} in ${own.repository}; remove the caller override or match the service declaration`,
+    )
+  }
+  const caller = repositoryHere(cwd) ?? cwd
+  const callerGit = gitIn(caller, undefined, await resolveGitSelection(caller, { env }), { env })
+  const callerDeclared = await configValue(callerGit, "yrd.workdir")
+  if (callerDeclared !== undefined && resolve(caller, callerDeclared) !== root) {
+    throw new Error(
+      `yrd.workdir at ${caller} selects ${resolve(caller, callerDeclared)}, but the service declares ${root} in ${own.repository}; remove the caller override or match the service declaration`,
+    )
+  }
+  return {
+    root,
+    kind: "own-repository",
+    source: `local yrd.workdir (installed service repository ${own.repository})`,
+    tried: [],
+  }
+}
+
 export async function hostWorkdir(
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -294,8 +366,10 @@ async function ensureOwnedClone(
   address: QueueAddress,
   selection: GitSelection,
   env: NodeJS.ProcessEnv,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<Readonly<{ repo: string; referenceStores: readonly ReferenceStore[] }>> {
   const repo = queueDirectory(root, address)
+  const transport = queueTransportUrl(address.transport, env)
   if (!existsSync(repo)) {
     // 27065: a legacy percent-escaped root beside an absent tilde root is a stopped-line cutover, never a
     // silent second tree. Creating the new root here would leave two live queues for one address.
@@ -314,20 +388,23 @@ async function ensureOwnedClone(
       "--origin",
       "origin",
       "--no-checkout",
-      address.transport,
+      transport,
       repo,
     ])
   }
+  await preflightQueueGitConfig(repo, env, reportGitAuthCure)
   const git = gitIn(repo, undefined, selection, { env })
   // Identity is the DECLARED url (remoteUrl); `remote get-url` expands url.<base>.insteadOf, so a
   // host's transport rewrite would read as a clone of another repository.
   const actual = await remoteUrl(git, "origin")
-  if (actual !== address.transport) {
+  if (actual !== transport) {
     throw new Error(
-      `queue clone ${repo} has origin ${actual}, not ${address.transport}; move the mismatched clone aside and retry ${address.canonical}`,
+      `queue clone ${repo} has origin ${actual}, not ${transport}; move the mismatched clone aside and retry ${address.canonical}`,
     )
   }
   const referenceStores = await populateReferenceStores({
+    env,
+    reportGitAuthCure,
     gitIn: (cwd) => gitIn(cwd, undefined, selection, { env }),
     repo,
   })
@@ -380,7 +457,7 @@ async function resolveQueueAddress(
   cwd: string,
   value: string | undefined,
   env: NodeJS.ProcessEnv,
-  context: "queue" | "reader" | "submit",
+  context: "queue" | "reader" | "submit" | "runner",
   offline: boolean,
 ): Promise<ResolvedAddress> {
   const addressed =
@@ -390,7 +467,7 @@ async function resolveQueueAddress(
       value.startsWith("/") ||
       /^[A-Za-z][A-Za-z0-9+.-]*:\/\//u.test(value))
   const inside = addressed ? repositoryHere(cwd) : unaddressedRepository(cwd)
-  if (inside === undefined && context !== "queue") {
+  if (inside === undefined && context !== "queue" && context !== "runner") {
     throw new Error(
       `${context === "submit" ? "submit" : "queue list/show/watch"} at ${cwd} needs a repository; run inside a clone${context === "submit" ? " containing the branch to submit" : " or the queue-owned clone"}`,
     )
@@ -406,11 +483,11 @@ async function resolveQueueAddress(
         `queue command at ${cwd} needs a repository; run inside a clone or pass --queue <repo>@<branch>, for example --queue beorn/hh@main`,
       )
     }
-    let selected = value
+    let selected = queueTransportUrl(value, env)
     if (!selected.includes("#") && !hasHumanQueueBranch(selected)) {
       if (offline) {
         throw new Error(
-          `queue health reads no network, so it cannot ask ${selected} for its default branch; ` +
+          `this command reads no network, so it cannot ask ${selected} for its default branch; ` +
             `name the branch: --queue ${selected}@<branch>`,
         )
       }
@@ -440,10 +517,10 @@ export async function resolveQueueWorkdir(
   value: string | undefined,
   env: NodeJS.ProcessEnv,
   ownLocation?: string,
-): Promise<Readonly<{ workdir: string; resolution: WorkdirResolution }>> {
+): Promise<Readonly<{ workdir: string; resolution: WorkdirResolution; address: QueueAddress }>> {
   const { git, address } = await resolveQueueAddress(cwd, value, env, "queue", true)
   const resolution = await resolveHostWorkdir(cwd, env, git, ownLocation)
-  return { workdir: queueRoot(resolution.root, address), resolution }
+  return { workdir: queueRoot(resolution.root, address), resolution, address }
 }
 
 /** Resolve the one queue selector; only submission retains the author's checkout. */
@@ -451,12 +528,21 @@ export async function resolveQueueLocation(
   cwd: string,
   value: string | undefined,
   env: NodeJS.ProcessEnv,
-  context: "queue" | "reader" | "submit" = "queue",
+  context: "queue" | "reader" | "submit" | "runner" = "queue",
   reportWorkdir?: (workdir: string, resolution: WorkdirResolution) => void,
   ownLocation?: string,
+  reportGitAuthCure?: (event: GitAuthCure) => void,
 ): Promise<QueueLocation> {
-  const { inside, addressed, selection, git, address } = await resolveQueueAddress(cwd, value, env, context, false)
-  const resolution = await resolveHostWorkdir(cwd, env, git, ownLocation)
+  const service =
+    context === "submit" || context === "runner" ? await resolveServiceWorkdir(cwd, env, ownLocation) : undefined
+  const { inside, addressed, selection, git, address } = await resolveQueueAddress(
+    cwd,
+    value,
+    env,
+    context,
+    context === "submit",
+  )
+  const resolution = service ?? (await resolveHostWorkdir(cwd, env, git, ownLocation))
   const host = resolution.root
   const workdir = queueRoot(host, address)
   reportWorkdir?.(workdir, resolution)
@@ -472,7 +558,7 @@ export async function resolveQueueLocation(
       workdir,
     }
   }
-  const owned = await ensureOwnedClone(host, address, selection, env)
+  const owned = await ensureOwnedClone(host, address, selection, env, reportGitAuthCure)
   return {
     address,
     selection,

@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -33,8 +33,12 @@ import { readCheckTrailer } from "../src/check.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
 import { incidentTrailers } from "../src/incident.ts"
+import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from "../src/notify-drain.ts"
+import { type PendingNotifyRow, readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
 import { reminderDue } from "../src/override.ts"
+import { writeFixesMainMark } from "../src/fixes-main-mark.ts"
+import type { IdleRound } from "../src/run.ts"
 import {
   changeName,
   checkLogPath,
@@ -58,10 +62,14 @@ import {
   runCheck,
   runDiedInPreamble,
   selectionFor,
+  stageWithdrawIntent,
   submit,
   trailer,
   trailers,
   withdraw,
+  withdrawIntentDirectory,
+  withdrawIntentFile,
+  writeQueueIntent,
   writeQueueEvent,
   OverrideRefused,
   parseUntil,
@@ -80,6 +88,10 @@ import { gitSuperBin } from "../../../tests/support/git-super-bin.ts"
 import { runYrdProcess } from "../../yrd-cli/src/cli.ts"
 import { transientPushRetry } from "../src/transient-push.ts"
 import { roundHealthDocument } from "../src/service-health.ts"
+
+/** Rows not yet delivered, read the way the drain reads them. */
+const pendingNotifies = (workdir: string) =>
+  readPendingNotifies(workdir).filter((row) => row.state === "queued" || row.state === "delivering")
 
 const roots: string[] = []
 // The real queue child needs GitSuper even when the worker's PATH is sealed.
@@ -292,7 +304,9 @@ async function world(
         FAKE_HOLD: check.hold ?? "",
         PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
       },
-      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier }],
+      // #41244: the recorder's command is absolute, but these tests assert the notify SETUP and its tree, so the
+      // entry declares that it reads the checkout.
+      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier, tree: true }],
       // What the CLI passes for a queue-owned clone (`QueueLocation.owned`).
       // A run against a seat's checkout leaves that tree alone instead, which
       // is the other branch and lives in reference.test.ts.
@@ -333,7 +347,9 @@ async function authorCommit(w: World, branch: string, file: string): Promise<str
   const path = join(w.work, file)
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, `${file}\n`)
-  await w.git(["add", file])
+  // The fixture names the exact file it commits; a host-wide ignore rule (for example
+  // **/.claude/settings.local.json in ~/.config/git/ignore) must not refuse it (hh 41089).
+  await w.git(["add", "--force", file])
   await w.git(["commit", "--quiet", "-m", file])
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   await w.git(["checkout", "--quiet", "main"])
@@ -376,36 +392,7 @@ it.each([
   await createWorldEventQueue(w)
   const branch = "task/cto-publication-review"
   const verdict = "b7f390e8-ec3d-44b3-9b2b-36b30da7e4dd"
-  const head = await authorCommit(w, branch, scenario.file)
-  let stdout = ""
-  let stderr = ""
-  const exit = await runYrdProcess(
-    [
-      "bun",
-      "yrd",
-      "--workdir",
-      w.workdir,
-      "submit",
-      branch,
-      "--submitter",
-      "@dev/2",
-      "--issue",
-      "@i/10-yrd/1",
-      ...(scenario.receipt ? ["--cto-verdict", verdict] : []),
-      "--json",
-    ],
-    {
-      cwd: w.work,
-      color: false,
-      localBranchProtections: null,
-      stdout: (line) => void (stdout += line),
-      stderr: (line) => void (stderr += line),
-    },
-  )
-  expect(exit, stderr).toBe(0)
-  const receipt = JSON.parse(stdout) as { head: string; ctoVerdict?: string }
-  expect(receipt.head).toBe(head)
-  expect(receipt.ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
+  const head = await submitCommit(w, branch, scenario.file, scenario.receipt ? verdict : undefined)
   expect((await readStatus(store, "main", branch)).ctoVerdict).toBe(scenario.receipt ? verdict : undefined)
   const journalPath = join(w.workdir, "tribe.db")
   const proveCarrier = scenario.case === "equivalent GO" || scenario.case === "changed tree"
@@ -434,7 +421,15 @@ it.each([
     readPublicationVerdict,
   })
   expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
-  if (scenario.reads > 0) expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function))
+  // #41679: the fourth argument is plain shas and the git dir, so a host reader in a child proves equivalence itself.
+  if (scenario.reads > 0) {
+    expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function), {
+      gitDir: expect.stringMatching(/\.git$/u),
+      submitted: head,
+      base: expect.stringMatching(/^[0-9a-f]{40}$/u),
+      candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
+    })
+  }
   const records = logRecords(outcome)
   const proof = records.findIndex((record) => record.subject === "publication-cto-verdict")
   if (scenario.case === "exact GO" || scenario.case === "equivalent GO") {
@@ -447,7 +442,9 @@ it.each([
       reason: expect.stringContaining(`verified CTO verdict ${verdict} from ${journalPath}`),
     })
     if (proveCarrier) {
-      expect(records[proof]?.reason).toContain(`approved ${approvedHead} ≡ submitted ${head} (tree, parents)`)
+      expect(records[proof]?.reason).toContain(
+        `approved ${approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`,
+      )
     }
     expect(proof).toBeLessThan(records.findIndex((record) => record.kind === "merge"))
   } else {
@@ -467,21 +464,75 @@ it.each([
   }
 })
 
-/** @failure Commit equivalence treats reordered parents or an ambiguous abbreviated name as approved.
+/** @failure 40998: a re-cut whose files are identical asks for a second review.
  * @level l2 @consumer The protected publication decision on the queue's Git objects.
  */
-it.each(["reordered parents", "ambiguous prefix"] as const)("refuses a carrier with %s", async (scenario) => {
+it("carries an approval across a re-cut whose files are identical", async () => {
   const w = await world()
   const content = await authorCommit(w, "task/carrier-content", "protected.txt")
   const otherParent = (await w.git(["commit-tree", `${w.target}^{tree}`, "-p", w.target, "-m", "other parent"])).trim()
   const tree = `${content}^{tree}`
   const head = (await w.git(["commit-tree", tree, "-p", w.target, "-p", otherParent, "-m", "submitted"])).trim()
   const approved = (await w.git(["commit-tree", tree, "-p", otherParent, "-p", w.target, "-m", "approved"])).trim()
+  const decision = await reviewPublication(
+    w.git,
+    {
+      publicationReviewPaths: ["protected.txt"],
+      readPublicationVerdict: async (_receipt, _head, proveEquivalent) => {
+        const proof = await proveEquivalent(approved.slice(0, 12))
+        return proof.kind === "refuse" ? proof : { kind: "go", journalPath: "test-journal", approvedHead: proof.head }
+      },
+    },
+    { head, candidate: head, targetParent: w.target, receipt: "verified-test-verdict" },
+  )
+  expect(decision).toMatchObject({ kind: "go", approvedHead: approved })
+})
+
+/** @failure 40998: a carried approval publishes a protected path the approved head's own diff never covered.
+ * @level l2 @consumer The protected publication decision on the queue's Git objects.
+ */
+it("refuses a carry when the candidate would publish a protected path the approval never covered", async () => {
+  const w = await world()
+  await w.git(["checkout", "--quiet", "-b", "task/carrier-rich", "main"])
+  mkdirSync(join(w.work, "secrets"), { recursive: true })
+  writeFileSync(join(w.work, "secrets", "key.txt"), "k\n")
+  writeFileSync(join(w.work, "protected.txt"), "p\n")
+  await w.git(["add", "-A"])
+  await w.git(["commit", "--quiet", "-m", "rich"])
+  const richTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  const head = await authorCommit(w, "task/carrier-content", "protected.txt")
+  const approved = (await w.git(["commit-tree", richTree, "-p", w.target, "-m", "approved"])).trim()
+  const candidate = (await w.git(["commit-tree", richTree, "-p", w.target, "-m", "candidate"])).trim()
+  const decision = await reviewPublication(
+    w.git,
+    {
+      publicationReviewPaths: ["protected.txt", "secrets/**"],
+      readPublicationVerdict: async (_receipt, _head, proveEquivalent) => {
+        const proof = await proveEquivalent(approved.slice(0, 12))
+        return proof.kind === "refuse" ? proof : { kind: "go", journalPath: "test-journal", approvedHead: proof.head }
+      },
+    },
+    { head, candidate, targetParent: w.target, receipt: "verified-test-verdict" },
+  )
+  expect(decision).toMatchObject({
+    kind: "refuse",
+    reason: expect.stringMatching(/secrets\/key\.txt.*review class changed/u),
+  })
+})
+
+/** @failure An ambiguous abbreviated commit name is treated as an approval.
+ * @level l2 @consumer The protected publication decision on the queue's Git objects.
+ */
+it("refuses a carrier whose approved prefix is ambiguous", async () => {
+  const w = await world()
+  const content = await authorCommit(w, "task/carrier-content", "protected.txt")
+  const tree = `${content}^{tree}`
+  const head = (await w.git(["commit-tree", tree, "-p", w.target, "-m", "submitted"])).trim()
+  const approved = (await w.git(["commit-tree", tree, "-p", w.target, "-m", "approved"])).trim()
   const name = approved.slice(0, 12)
   const git: Git = (args, input) =>
-    scenario === "ambiguous prefix" && args.includes(`--disambiguate=${name}`)
-      ? Promise.resolve(`${approved}\n${head}\n`)
-      : w.git(args, input)
+    args.includes(`--disambiguate=${name}`) ? Promise.resolve(`${approved}\n${head}\n`) : w.git(args, input)
   const decision = await reviewPublication(
     git,
     {
@@ -493,10 +544,7 @@ it.each(["reordered parents", "ambiguous prefix"] as const)("refuses a carrier w
     },
     { head, candidate: head, targetParent: w.target, receipt: "verified-test-verdict" },
   )
-  expect(decision).toMatchObject({
-    kind: "refuse",
-    reason: expect.stringContaining(scenario === "ambiguous prefix" ? "is ambiguous" : "different ordered parent list"),
-  })
+  expect(decision).toMatchObject({ kind: "refuse", reason: expect.stringContaining("is ambiguous") })
 })
 
 /** @failure Local retirement loses protected work or deletes before remote custody.
@@ -857,7 +905,7 @@ it("merged local retirement reports only changed component branches without owne
  * Backend retry tests cannot observe either round-owned store's journal wiring.
  * Uses the existing real-remote fixture and existing Gitomic fault boundary; no production test seam.
  */
-it.each([CHANGES, "refs/heads/main"])("journals one recovered remote read retry for %s", async (refs) => {
+it.each([CHANGES, "refs/"])("journals one recovered remote read retry for %s", async (refs) => {
   const w = await world()
   await createWorldEventQueue(w)
   const options = { ...(await w.options({ exit: 0 })), checks: [], notify: undefined }
@@ -897,7 +945,7 @@ it.each([CHANGES, "refs/heads/main"])("journals one recovered remote read retry 
  * @level l3 @consumer queue operator reading acquisition failure and the durable journal
  * Backend-only tests cannot prove that the round refrains from a third read.
  */
-it.each([CHANGES, "refs/heads/main"])("stops after two exhausted acquisition reads for %s", async (refs) => {
+it.each([CHANGES, "refs/"])("stops after two exhausted acquisition reads for %s", async (refs) => {
   const w = await world()
   await createWorldEventQueue(w)
   const options = { ...(await w.options({ exit: 0 })), checks: [], notify: undefined }
@@ -1056,7 +1104,7 @@ it("keeps nonempty queue and notify parents after their worktrees close", async 
   const options = {
     ...(await w.options({ exit: 0, setup: "touch ../keep" })),
     checks: [],
-    notify: [{ name: "marker", on: ["merged" as const], run: "touch ../keep" }],
+    notify: [{ name: "marker", on: ["merged" as const], run: "touch ../keep", tree: true }],
   }
 
   const warnings: string[] = []
@@ -1066,6 +1114,7 @@ it("keeps nonempty queue and notify parents after their worktrees close", async 
   const outcome = await queueRun(options).finally(() => warning.mockRestore())
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/parent-content"] })
+  await settleMergedNotices(w, options.notify, options.setup)
   const parent = join(w.workdir, "worktrees")
   const names = readdirSync(parent)
   // #28503 moved the check tree into the pool, so the round's OWN parent has no
@@ -1682,6 +1731,7 @@ it("keeps explicit cancellations terminal and silent when another branch lands t
   expect((await queueRun(options)).merged).toEqual([delivery])
   const observed = await queueRun({ ...options, targetSha: await remoteTarget(w) })
   expect.soft(observed).toMatchObject({ exitCode: 0, merged: [] })
+  await settleMergedNotices(w)
   for (const branch of cancelled) {
     const state = await readStatus(store, "main", branch)
     expect.soft(state, branch).toMatchObject({
@@ -1782,7 +1832,8 @@ it.each([false, true])("leaves an unconfirmed change open with a ready batch pre
     [
       "#!/bin/sh",
       'case " $* " in',
-      '  *"ls-remote"*"refs/heads/*"*)',
+      // The round's one opening listing (queue-30s phase 0(g)) omits the branch; the exact probe below fails.
+      '  *"ls-remote"*"refs/*"*)',
       '    output=$(git "$@") || exit $?',
       '    printf "%s\\n" "$output" | sed "/refs\\/heads\\/task\\/unconfirmed$/d"',
       "    exit 0;;",
@@ -2023,7 +2074,12 @@ it("applies CTO publication review after recovery of an interrupted merging mark
     publicationReviewPaths: ["task-cto-recovery.txt"],
     readPublicationVerdict,
   })
-  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function))
+  expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, interrupted.head, expect.any(Function), {
+    gitDir: expect.stringMatching(/\.git$/u),
+    submitted: interrupted.head,
+    base: expect.stringMatching(/^[0-9a-f]{40}$/u),
+    candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
+  })
   expect(await remoteTarget(w)).toBe(w.target)
   expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
   expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")
@@ -2271,8 +2327,14 @@ it("runs submit and merge checks with setup before each phase and retains both v
   const outcome = await queueRun(options)
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/two-phases"] })
+  await settleMergedNotices(w, undefined, w.setupCommand(0))
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
-  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(3)
+  // Submit, then notify; the merge phase reuses the submit phase's setup in the same pooled tree, because
+  // the composed merge moves no install input past it (queue-30s phase 0(c)), and says so in its own row.
+  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(2)
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ kind: "setup-reused", branch: "task/two-phases", phase: "merge" }),
+  )
   expect(checkLines.find((line) => /^setup cwd=.*\/notify repo=/u.test(line))).toMatch(/ queue=1$/u)
   expect(checkLines).toEqual(
     expect.arrayContaining([
@@ -2874,10 +2936,25 @@ it("a resubmission between merged and the notice record stays queued, and the ru
   const branch = "task/resubmit-mid-notice"
   await submitCommit(w, branch, "one.txt")
   const notifier = holdingNotifier(w)
-  const run = queueRun({
+  const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
     notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
   })
+  // #41244: the merge step queued the notice and returned; delivery now runs in the drain.
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
   await noticeStarted(notifier.started)
 
   // The seat resubmits the same branch with one more commit while the merged notice is being delivered.
@@ -2895,24 +2972,15 @@ it("a resubmission between merged and the notice record stays queued, and the ru
   })
   writeFileSync(notifier.release, "")
 
-  const outcome = await run
-  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  // The delivery stands; the receipt cannot land behind the resubmission, and nothing stops the queue over it.
+  expect(await draining).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 1 })
+  // The missing receipt is named in the drain's own log (ending, entry, reason), never only counted.
+  expect(readFileSync(notifyDrainLogPath(w.workdir), "utf8")).toMatch(
+    /"kind":"receipt".*"ending":"[0-9a-f]+".*"entry":"recorder".*"receipt":"unrecorded".*"reason":"a resubmission opened/u,
+  )
   expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: head })
   expect(readFileSync(w.notifyLog, "utf8")).toContain('"record":"merged"')
-  const opened = (await (await openEvents({ ...store, ref: changesRef("main", branch) })).events()).findLast(
-    (event) => event.type === "opened",
-  )
-  expect(logRecords(outcome)).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        kind: "notice-unrecorded",
-        branch,
-        to: "recorder",
-        result: "delivered",
-        opened: opened?.id,
-      }),
-    ]),
-  )
+  expect((await readStatus(store, "main", branch)).notices?.[`${queuedRow.eventId}:recorder`]).toBeUndefined()
 })
 
 /** @failure A resubmit in the interval after notice status selection but before ending lookup changes the selected outcome.
@@ -2947,44 +3015,70 @@ it.each([
   }
   let newHead: string | undefined
   const branchRef = changesRef("main", branch)
-  const interleave = async (_repo: string, refs: string | readonly string[], remote: string): Promise<void> => {
-    const requested = typeof refs === "string" ? [refs] : refs
-    if (!mergedPublished || resubmitted || remote !== "origin" || !requested.includes(branchRef)) return
+  // 41283 slice 2C: the notice's status read is one listing of the chain ref, so the resubmission is placed around
+  // that listing. Before it: the listing sees the moved tip and the round reads afresh. After it: the round holds
+  // the answer it listed, and the resubmission lands behind it.
+  const interleave = async (
+    _repo: string,
+    prefix: string | readonly string[],
+    remote?: string,
+  ): Promise<ReadonlyMap<string, string> | undefined> => {
+    const requested = typeof prefix === "string" ? [prefix] : prefix
+    if (!mergedPublished || resubmitted || remote !== "origin" || !requested.includes(branchRef)) return undefined
     resubmitted = true
+    if (!afterStatus) {
+      newHead = await resubmit()
+      return undefined
+    }
+    const listed = (await w.git(["ls-remote", "origin", branchRef])).trim().split(/\s+/u)[0]
+    if (listed === undefined || listed === "") throw new Error(`${branchRef}: nothing listed before the resubmission`)
     newHead = await resubmit()
+    return new Map([[branchRef, listed]])
   }
   using _backend = beforeGitomicPublish(
     async () => {},
-    afterStatus ? undefined : interleave,
+    undefined,
     async (_repo, updates) => {
       if (updates.some((update) => update.ref === "refs/heads/main" && update.oid !== w.target)) {
         mergedPublished = true
       }
     },
-    undefined,
-    afterStatus ? interleave : undefined,
+    interleave,
   )
 
-  const run = queueRun({
-    ...(await w.options({ exit: 0 })),
-    notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
-  })
+  const bare = async () =>
+    queueRun({
+      ...(await w.options({ exit: 0 })),
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    })
   if (!afterStatus) {
-    await expect(run).rejects.toThrow(/notice lost its merged event/u)
-    expect(messages(w)).toHaveLength(0)
+    // The interleaving ran before the round read its merged ending: it refuses by name and queues nothing.
+    await expect(bare()).rejects.toThrow(/notice lost its merged event/u)
+    expect(readPendingNotifies(w.workdir)).toHaveLength(0)
     expect(resubmitted).toBe(true)
     expect(newHead).toEqual(expect.any(String))
     expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: newHead })
     return
   }
-
-  const outcome = await run
+  const outcome = await bare()
+  // #41244: the merge step queued the notice and returned; the resubmission landed before the drain read the chain.
   expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
-  const calls = logRecords(outcome).find((row) => row.kind === "remote-calls")
-  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2 })
-  expect(calls).not.toHaveProperty("seam.noticeHistory.fetch")
   expect(resubmitted).toBe(true)
   expect(newHead).toEqual(expect.any(String))
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const drained = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(drained).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 1 })
   expect(await readStatus(store, "main", branch)).toMatchObject({ status: "queued", commit: newHead })
 
   const notice = messages(w)[0]
@@ -2997,15 +3091,8 @@ it.each([
   expect(ending.type).toBe("merged")
   expect(notice?.endingId).toBe(ending.id)
   expect(notice?.merge).toBe(trailer(ending, "Commit"))
-  expect(logRecords(outcome)).toContainEqual(
-    expect.objectContaining({
-      kind: "notice-unrecorded",
-      branch,
-      to: "recorder",
-      result: "delivered",
-      opened: opened.id,
-    }),
-  )
+  // The selected notice stands, and its receipt was not written behind the new opening.
+  expect((await readStatus(store, "main", branch)).notices?.[queuedRow.key]).toBeUndefined()
 })
 
 /** @failure Reading every moved chain tip as a resubmission would let a rewound or forged change chain pass silently.
@@ -3018,10 +3105,24 @@ it("a change chain moved any other way during the notice still stops the run wit
   const branch = "task/rewound-mid-notice"
   await submitCommit(w, branch, "one.txt")
   const notifier = holdingNotifier(w)
-  const run = queueRun({
+  const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
     notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
   })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [branch] })
+  const queuedRow = readPendingNotifies(w.workdir)[0]
+  if (queuedRow === undefined) throw new Error("the merge round queued no notify row")
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: queuedRow.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
   await noticeStarted(notifier.started)
 
   const ref = changesRef("main", branch)
@@ -3032,14 +3133,15 @@ it("a change chain moved any other way during the notice still stops the run wit
   await w.git(["push", "--quiet", "--force", "origin", `${prior}:${ref}`])
   writeFileSync(notifier.release, "")
 
-  // Today's words for a moved chain: the pre-append read refuses a rewind, the CAS a forward move.
-  await expect(run).rejects.toThrow(/rewound-mid-notice (moved after the selected reading|is at .* not the expected)/u)
+  // #41244: the delivery stands, and a rewind that is NOT a resubmission is loud — never read as an `opened`.
+  await expect(draining).rejects.toThrow(/moved while the merged notice receipt .* was being recorded/u)
 })
 
-/** @failure An event ending gave the notifier no message or repeatable receipt after the journal vanished.
+/** @failure #41244: the merge step waited for every notify entry (~50 s of a ~57 s merge), and an ending whose
+ * delivery left the round came back with no message or repeatable receipt.
  * @level l3 @consumer queue operator and notified recipient
  */
-it("delivers an event ending and settles its recipient on the branch chain", async () => {
+it("queues a merged notice off the merge step, delivers it once, and records the receipt", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3049,10 +3151,38 @@ it("delivers an event ending and settles its recipient on the branch chain", asy
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/notified-event"] })
   const calls = logRecords(outcome).find((row) => row.kind === "remote-calls")
-  expect(calls).toMatchObject({ unreadable: 0, "seam.noticeStatus.fetch": 2, "seam.noticeWrite.push": 1 })
+  // 41283 slice 2C: the status reads before the publication and the notice list the one chain ref and fetch nothing,
+  // because the round still holds the chain it wrote last.
+  expect(calls).toMatchObject({ unreadable: 0 })
+  expect(calls).not.toHaveProperty("seam.noticeStatus.fetch")
+  expect(calls).not.toHaveProperty("seam.publishStatus.fetch")
   expect(calls).not.toHaveProperty("seam.noticeHistory.fetch")
+  // The merge step paid for no delivery: the entry never ran, and the round logged the row it queued instead.
+  expect(existsSync(w.notifyLog)).toBe(false)
+  const queued = logRecords(outcome).find((row) => row.kind === "notice-queued")
+  expect(queued).toMatchObject({ branch: "task/notified-event", to: "recorder" })
+  const journal = readPendingNotifies(w.workdir)
+  expect(journal).toHaveLength(1)
+  const row = journal[0]
+  if (row === undefined) throw new Error("the merge round queued no notify row")
+  expect(row).toMatchObject({ entry: "recorder", state: "queued" })
+
+  // The sweep's drain delivers exactly once, off the round, and catches the chain up with the receipt.
+  const drained = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(drained).toMatchObject({ delivered: 1, failed: 0, left: 0, unrecorded: 0 })
   expect(readFileSync(w.notifyLog, "utf8")).toContain('"record":"merged"')
   expect(messages(w)[0]?.endingId).toEqual(expect.any(String))
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   const events = await (await openEvents({ ...store, ref: changesRef("main", "task/notified-event") })).events()
   const merged = events.find((event) => event.type === "merged")
   expect(merged).toBeDefined()
@@ -3069,8 +3199,138 @@ it("delivers an event ending and settles its recipient on the branch chain", asy
       [`${merged?.id}:recorder`]: { for: merged?.id, to: "recorder", result: "delivered" },
     },
   })
+  // A second sweep has nothing left to deliver: the journal row is settled and the entry ran once.
+  expect(
+    await drainPendingNotifies({
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+    }),
+  ).toMatchObject({ delivered: 0, failed: 0, left: 0, unrecorded: 0 })
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   // @failure 26272: notification teardown leaves its empty worktree parent behind.
   expect(runParents(w)).toEqual([])
+})
+
+/** @failure #41244 review: a receipt write that throws ran outside any guard, so it skipped every later row in the
+ *   drain and no later drain retried the delivered row's receipt — the receipt was lost for good.
+ * @level l3 @consumer queue operator and notified recipient
+ */
+it("a receipt write that throws leaves the receipt owed, never skips the row behind it, and is retried alone", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  // Two endings (one entry each), so a throw on the first row's receipt proves the row behind it still runs.
+  const branches = ["task/throw-a", "task/throw-b"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `throw-${index}.txt`)
+  const entries = [{ name: "recorder", on: ["merged"] as const, run: w.notifier }]
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: entries, train: 2 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  const queued = readPendingNotifies(w.workdir)
+  expect(queued.map((each) => each.branch)).toEqual(branches)
+  const row = queued[0]
+  if (row === undefined) throw new Error("the merge round queued no notify row")
+  let threw = false
+  const draining = drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: entries,
+    },
+    {
+      record: async (settled) => {
+        if (settled.branch === "task/throw-a" && !threw) {
+          threw = true
+          throw new Error("the change chain read failed mid-write")
+        }
+        return recordNotifyReceipt(store, "main", settled)
+      },
+    },
+  )
+  // The first row's thrown receipt is surfaced (loud), but only after the row behind it got its receipt.
+  await expect(draining).rejects.toThrow(/the change chain read failed mid-write/u)
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-a")).toMatchObject({
+    state: "delivered",
+    receipt: "pending",
+  })
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-b")?.receipt).toBe("recorded")
+  expect(readFileSync(notifyDrainLogPath(w.workdir), "utf8")).toMatch(
+    /"kind":"receipt".*"branch":"task\/throw-a".*"receipt":"pending"/u,
+  )
+
+  // The next drain retries the receipt alone: no second delivery, and the receipt lands.
+  const second = await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha: row.targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify: entries,
+    },
+    { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+  )
+  expect(second).toMatchObject({ delivered: 0, failed: 0, left: 0, unrecorded: 0 })
+  expect(readPendingNotifies(w.workdir).find((each) => each.branch === "task/throw-a")?.receipt).toBe("recorded")
+  // Each ending ran the entry once: the receipt retry made no second delivery.
+  expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(2)
+})
+
+/** @failure hh 42523 (2026-12-08): three Hightea receipts were refused by the chain on every sweep and retried forever,
+ *   ~22 s a sweep: a delivered row that kept its failed first attempt's Reason:, a Reason: spanning lines, and a row
+ *   whose ending a later event had superseded. Each case below is one of those refusals.
+ * @level l3 @consumer queue operator and notified recipient
+ */
+describe("a receipt the chain refused every sweep (42523)", () => {
+  const mergedRow = async (branch: string) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    await submitCommit(w, branch, `${branch.replace(/\W/gu, "-")}.txt`)
+    expect(await queueRun(await w.options({ exit: 0 }))).toMatchObject({ exitCode: 0, merged: [branch] })
+    const row = readPendingNotifies(w.workdir)[0]
+    if (row === undefined) throw new Error("the merge round queued no notify row")
+    const as = (entry: string, extra: Partial<PendingNotifyRow>): PendingNotifyRow => ({
+      ...row,
+      entry,
+      key: `${row.eventId}:${entry}`,
+      ...extra,
+    })
+    return { store, row, as }
+  }
+
+  it("records a row delivered on its retry without the failed attempt's Reason:", async () => {
+    const { store, as } = await mergedRow("task/receipt-retried")
+    const retried = as("retried", { state: "delivered", result: "delivered", reason: "exit 1\nfirst attempt" })
+    expect(await recordNotifyReceipt(store, "main", retried)).toBe("recorded")
+    const notice = (await readStatus(store, "main", "task/receipt-retried")).notices?.[retried.key]
+    expect(notice).toMatchObject({ result: "delivered" })
+    expect(notice).not.toHaveProperty("reason")
+  })
+
+  it("records a failed row's Reason: spanning lines as one trimmed line", async () => {
+    const { store, as } = await mergedRow("task/receipt-lines")
+    const failed = as("failed", { state: "failed", result: "failed", reason: "  exit 42\n  stderr: refused \n" })
+    expect(await recordNotifyReceipt(store, "main", failed)).toBe("recorded")
+    expect((await readStatus(store, "main", "task/receipt-lines")).notices?.[failed.key]).toMatchObject({
+      result: "failed",
+      reason: "exit 42 stderr: refused",
+    })
+  })
+
+  it("settles a row whose ending is no longer the change's last notifiable event as superseded", async () => {
+    const { store, row } = await mergedRow("task/receipt-stale")
+    const stale = "f".repeat(40)
+    const superseded = { ...row, eventId: stale, key: `${stale}:${row.entry}` }
+    expect(await recordNotifyReceipt(store, "main", superseded)).toBe("superseded")
+    expect((await readStatus(store, "main", "task/receipt-stale")).notices?.[superseded.key]).toBeUndefined()
+  })
 })
 
 /** @failure 27198: a run compared only receipts, so a newly declared entry was owed every past ending.
@@ -3185,6 +3445,7 @@ it("preserves an undelivered past ending on the first snapshot and never re-send
   const recorder = { name: "recorder", on: ["merged" as const], run: w.notifier }
   const migrated = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: [recorder] })
   expect(migrated).toMatchObject({ exitCode: 0, merged: [] })
+  await settleMergedNotices(w, [recorder])
   // The migration mints at the queue's created instant, so the owed ending is delivered once.
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
   expect(Object.values((await readStatus(store, "main", "task/undelivered")).notices ?? {})).toMatchObject([
@@ -3213,6 +3474,7 @@ it("mints a later-added notify entry at now instead of backfilling the passed en
   await submitCommit(w, "task/after-latecomer", "two.txt")
   const second = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: [recorder, latecomer] })
   expect(second).toMatchObject({ exitCode: 0, merged: ["task/after-latecomer"] })
+  await settleMergedNotices(w, [recorder, latecomer])
   // 29697 row 2: the round that records a CHANGED notify set reads the queue chain under its caller's own name,
   // never `unattributed`, whose bar is its SHARE of `remote_ms` (@cto c6505435).
   expect(seamKeysNamed(second)).toContain("seam.notifyFloorsChainRead.ls-remote")
@@ -3320,6 +3582,7 @@ it("settles refused and finally failed event recipients once", async () => {
   const first = await queueRun({ ...base, checks: [], notify })
 
   expect(first).toMatchObject({ exitCode: 0, merged: ["task/notice-final"] })
+  await settleMergedNotices(w, notify)
   const receipts = Object.values((await readStatus(store, "main", "task/notice-final")).notices ?? {})
   expect(receipts).toEqual(
     expect.arrayContaining([
@@ -3331,7 +3594,16 @@ it("settles refused and finally failed event recipients once", async () => {
       }),
     ]),
   )
-  expect(logRecords(first).filter((row) => row.kind === "message" && row.to === "unreachable")).toHaveLength(2)
+  // #41244: the entries ran in the drain, so the journal (not a round `message` row) names each answer.
+  expect(readPendingNotifies(w.workdir)).toMatchObject([
+    { entry: "refuser", state: "failed", result: "refused", reason: "recipient refused" },
+    {
+      entry: "unreachable",
+      state: "failed",
+      result: "failed",
+      reason: expect.stringContaining("temporary outage"),
+    },
+  ])
   const second = await queueRun({ ...base, targetSha: await remoteTarget(w), checks: [], notify })
   expect(logRecords(second).filter((row) => row.kind === "message")).toHaveLength(0)
 })
@@ -3571,10 +3843,79 @@ it("keeps a local post-append error loud after an event ending lands", async () 
   expect((await readStatus(store, "main", "task/own-append")).status).toBe("failed")
 })
 
-/** @failure A local failure after the merged event and its notice was mistaken for a rival tip move.
+/** @failure 41283 slice 2B: a round held each change chain from its own last append and still read the queue ref
+ * and fetched the chain before every later append, three remote round trips for one leased push.
+ * @level l3 @consumer the queue operator's round time: state writes were 33 s of a 145 s round
+ * The events tests prove an append on a held chain is one push; only a round shows it hands its held chains over.
+ */
+it("fetches a change's chain for none of the round's appends, the first one included (41355)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/held", "held.txt")
+  const hot = changesRef("main", "task/held")
+  let fetches = 0
+  using _backend = beforeGitomicPublish(
+    async () => {},
+    async (_repo, refs) => {
+      if (Array.isArray(refs) && refs[0] === hot) fetches++
+    },
+  )
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/held"] })
+  // One merged change: only the reads the round makes outside its appends are left. Each later append of the round
+  // (checking, merging) fetched this chain once more before 2B, the status read before the publication fetched it
+  // again before 2C, and the first (numbered) append fetched it before #41355 seeded the round from prePick.
+  expect(fetches).toBe(2)
+})
+
+/** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
+ * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
+ * three times at its start and once more per train member.
+ * @level l3 @consumer the queue operator reading where a round's minutes went
+ * No narrower test sees the round's own journal rows or how many listings one round asks for.
+ */
+it("times every remote call outside a step, and lists the remote once for the whole train", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const members = ["task/timed-0", "task/timed-1"]
+  for (const [index, branch] of members.entries()) await submitCommit(w, branch, `timed-${index}.txt`)
+
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: members })
+  const remote = logRecords(outcome).filter((row) => row.kind === "remote")
+  expect(remote.length).toBeGreaterThan(0)
+  for (const row of remote) {
+    expect(row).toMatchObject({ site: expect.any(String), start: expect.any(String), ms: expect.any(Number) })
+    expect(Number.isNaN(Date.parse(String(row.start)))).toBe(false)
+    expect(Number(row.ms)).toBeGreaterThanOrEqual(0)
+  }
+  const sites = remote.map((row) => row.site)
+  expect(sites.filter((site) => site === "roundListing")).toHaveLength(1)
+  // Slice 2: the pre-pick read is one call (the fetch of the change chains); it read the operational state a second
+  // time and listed every ref again before.
+  expect(sites.filter((site) => site === "prePick")).toHaveLength(1)
+  // The listing answered each of these; a branch it did not hold would still be probed live.
+  for (const gone of ["lineAdvertise", "targetRead", "branchHeadsRepair", "branchPresence"]) {
+    expect(sites).not.toContain(gone)
+  }
+
+  const other = await world()
+  await createWorldEventQueue(other)
+  const failing = "task/timed-fails"
+  await submitCommit(other, failing, "one.txt")
+  const failed = await queueRun(await other.options({ exit: 1 }))
+  expect(failed).toMatchObject({ exitCode: 1, failed: [failing] })
+  expect(logRecords(failed).filter((row) => row.kind === "remote" && row.site === "notify.failed")).toEqual([
+    expect.objectContaining({ branch: failing, ms: expect.any(Number) }),
+  ])
+}, 60_000)
+
+/** @failure A local failure after the merged event was mistaken for a rival tip move. And (#41244, replacing
+ *  queue-30s phase 0(b)): the merged notice runs after the merge's own record, so a round that dies before queueing
+ *  leaves it owed, and the next round's sweep queues it once for the drain to deliver.
  * @level l3 @consumer queue operator and notified recipient
  */
-it("keeps a local post-notice error loud after the receipt lands", async () => {
+it("keeps a local post-merge error loud, and the next round sends the notice the dead round owed", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
@@ -3592,7 +3933,16 @@ it("keeps a local post-notice error loud after the receipt lands", async () => {
   ).rejects.toThrow(/local post-notice witness/u)
   const change = await readStatus(store, "main", "task/own-notice")
   expect(change.status).toBe("merged")
-  expect(Object.values(change.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
+  expect(Object.values(change.notices ?? {})).toEqual([])
+  const next = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
+  expect(next.exitCode).toBe(0)
+  expect(pendingNotifies(w.workdir).length).toBe(1)
+  await settleMergedNotices(w)
+  const swept = await readStatus(store, "main", "task/own-notice")
+  expect(Object.values(swept.notices ?? {})).toContainEqual(expect.objectContaining({ result: "delivered" }))
+  const again = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
+  expect(logRecords(again).filter((row) => row.kind === "message")).toEqual([])
+  expect(pendingNotifies(w.workdir)).toEqual([])
 })
 
 /** The queue checks a four-change tip once and lands all four receipts with that exact tip. */
@@ -3644,7 +3994,14 @@ it("checks the combined tip once and lands all four distinct merges atomically",
       ...branches.map((branch) => expect.objectContaining({ ref: changesRef("main", branch) })),
     ]),
   )
+  // #41244 (replacing queue-30s phase 0(b)'s in-memory hold): every member's notice is queued on the journal, in
+  // merge order, and nothing is delivered inside the round.
+  const rows = logRecords(outcome)
+  expect(rows.filter((row) => row.kind === "step" && row.name === "notify")).toEqual([])
+  expect(rows.filter((row) => row.kind === "notice-queued").map((row) => row.branch)).toEqual(branches)
+  expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual(branches)
   const journals = readJournals(dirname(outcome.log), { runIds: [outcome.run] })
+  await settleMergedNotices(w)
   let parent = w.target
   for (const [index, branch] of branches.entries()) {
     const change = await readStatus(store, "main", branch)
@@ -3848,6 +4205,7 @@ it("keeps an intervening root commit and rechecks the entire unlanded batch", as
     expect.stringContaining(`base=${w.target}`),
     expect.stringContaining(`candidate=${resumed.target} base=${intervening}`),
   ])
+  await settleMergedNotices(w)
   const notices = readFileSync(w.notifyLog, "utf8")
     .trim()
     .split("\n")
@@ -3937,6 +4295,177 @@ it.each([
   60_000,
 )
 
+/** @failure hh 41357 (@cto 0948aa44): a target that requires the CTO verdict on every path (Hightea, `'**'`) lost
+ * batching, because a gated path and a change carrying a verdict each land alone, and the batch path read no verdict.
+ * `verdict-paths` keeps the verdict and the batch: the members land as one batch after each member's own verdict is
+ * read, once, after the checks. @level l3 @consumer The Hightea queue's round, and the seat that submitted the change.
+ */
+it("lands verdict-paths members as one batch after reading each member's own verdict", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11"]
+  const heads: string[] = []
+  for (const [index, branch] of branches.entries()) {
+    heads.push(await submitCommit(w, branch, `train-${index}.txt`, verdicts[index]))
+  }
+  const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(async (_id, head) => {
+    // The one read sits after the checks: by now the combined check has run.
+    expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
+    return { kind: "go", journalPath: "/journal", approvedHead: head }
+  })
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+
+  expect(outcome).toMatchObject({ exitCode: 0, merged: branches })
+  // One combined check for both members is the batch; two rounds or a serial fallback would have run two.
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
+    expect.stringContaining(`candidate=${outcome.target} base=${w.target}`),
+  ])
+  expect(readPublicationVerdict.mock.calls.map(([id, head]) => [id, head])).toEqual([
+    [verdicts[0], heads[0]],
+    [verdicts[1], heads[1]],
+  ])
+  const subjects = logRecords(outcome).map((record) => record.subject)
+  expect(subjects.filter((subject) => subject === "publication-cto-verdict")).toHaveLength(2)
+  expect(subjects).not.toContain("train-suffix-deferred")
+}, 60_000)
+
+it.each([
+  ["has no verdict", undefined, "requires an exact-head CTO GO"],
+  ["has a verdict the reader refuses", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11", "a later NO-GO revokes it"],
+])(
+  "stops the batch when a verdict-paths member %s, lands the member before it and fails that one by name",
+  async (_label, second, reason) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const [first, refused] = ["task/train-a", "task/train-b"]
+    await submitCommit(w, first!, "train-0.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57")
+    const refusedHead = await submitCommit(w, refused!, "train-1.txt", second)
+    const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (id, head) =>
+      id === second
+        ? { kind: "refuse", reason: "a later NO-GO revokes it" }
+        : { kind: "go", journalPath: "/journal", approvedHead: head }
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+
+    expect(outcome).toMatchObject({ exitCode: 1, merged: [first], failed: [refused] })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "batch-verdict-refused", branch: refused, head: refusedHead }),
+    )
+    const ended = await readStatus(store, "main", refused!)
+    expect(ended.status).toBe("failed")
+    expect(ended.reason).toContain("@gate/yrd-cto-verdict")
+    expect(ended.reason).toContain(reason)
+    expect((await readStatus(store, "main", first!)).status).toBe("merged")
+  },
+  60_000,
+)
+
+/** @failure hh #41357 (@cto a43ebe23): one member whose verdict names another head fails the whole train, or takes
+ *   the members after it down with it, instead of being dropped by name while the others land.
+ * @level l3 @consumer Hightea's queue under `verdict-paths: ['**']`.
+ */
+it("drops a middle member whose verdict names another head by name, and the members around it still land", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const [first, wrong, last] = ["task/train-a", "task/train-b", "task/train-c"]
+  const verdicts = [
+    "7c814aa0-e0b4-424a-98ed-d655a5925e57",
+    "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11",
+    "5a1e7c2d-0b9f-4c3e-8d21-6f4b2a9e7c10",
+  ]
+  const heads = [
+    await submitCommit(w, first!, "train-0.txt", verdicts[0]),
+    await submitCommit(w, wrong!, "train-1.txt", verdicts[1]),
+    await submitCommit(w, last!, "train-2.txt", verdicts[2]),
+  ]
+  const elsewhere = "f".repeat(40)
+  // The reader as the queue runs it: a GO binds one exact head, and b's GO names another.
+  const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (id, head) =>
+    id === verdicts[1]
+      ? { kind: "refuse", reason: `the GO names ${elsewhere}, not ${head}` }
+      : { kind: "go", journalPath: "/journal", approvedHead: head }
+  const options = { ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict }
+
+  const round = await queueRun(options)
+  expect(round.merged).toEqual([first])
+  expect(round.failed).toEqual([wrong])
+  expect(logRecords(round)).toContainEqual(
+    expect.objectContaining({ subject: "batch-verdict-refused", branch: wrong, head: heads[1] }),
+  )
+  const dropped = await readStatus(store, "main", wrong!)
+  expect(dropped.status).toBe("failed")
+  expect(dropped.reason).toContain("@gate/yrd-cto-verdict")
+  expect(dropped.reason).toContain(`the GO names ${elsewhere}`)
+  // The member after it was never refused: it stays in line and lands on the next round, with its own verdict read.
+  expect((await readStatus(store, "main", last!)).status).not.toBe("failed")
+  const next = await queueRun({ ...(await w.options({})), train: 4, verdictPaths: ["**"], readPublicationVerdict })
+  expect(next.merged).toEqual([last])
+  expect((await readStatus(store, "main", last!)).status).toBe("merged")
+}, 90_000)
+
+/** @failure hh #41357 (@cto a43ebe23): a train deferred behind a verdict-carrying change says only "candidate needs a
+ *   singleton round", so a measurement cannot tell a missing `verdict-paths` declaration from a mid-merge recovery.
+ * @level l3 @consumer The queue-round measurement (`train-suffix-deferred` observations).
+ */
+it("names the missing verdict-paths declaration when a verdict-carrying change defers the train behind it", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branches = ["task/train-a", "task/train-b"]
+  const verdicts = ["7c814aa0-e0b4-424a-98ed-d655a5925e57", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `train-${index}.txt`, verdicts[index])
+  const readPublicationVerdict: NonNullable<QueueRunOptions["readPublicationVerdict"]> = async (_id, head) => ({
+    kind: "go",
+    journalPath: "/journal",
+    approvedHead: head,
+  })
+
+  const outcome = await queueRun({
+    ...(await w.options({})),
+    train: 4,
+    publicationReviewPaths: ["**"],
+    readPublicationVerdict,
+  })
+
+  expect(outcome.merged).toEqual([branches[0]])
+  const deferred = logRecords(outcome).filter((record) => record.subject === "train-suffix-deferred")
+  expect(deferred).toEqual([
+    expect.objectContaining({
+      branch: branches[0],
+      branches: [branches[1]],
+      reason: "verdict-carrying change, target declares no verdict-paths",
+    }),
+  ])
+}, 60_000)
+
+/** @failure hh #41357 (@cto residual on the GO for 2ebcb06b): a train deferred behind a change still merging under its
+ *   live round must name that cause, so a measurement can tell a mid-merge recovery from a missing `verdict-paths`.
+ * @level l3 @consumer The queue-round measurement (`train-suffix-deferred` observations).
+ */
+it("names the mid-merge recovery when a change still merging defers the train behind it", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await mergingUnderRound(w, store, "task/live-merge", process.pid)
+  const behind = "task/train-behind"
+  await submitCommit(w, behind, "train-behind.txt")
+
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined, train: 4 })
+
+  expect(outcome.exitCode).toBe(0)
+  const deferred = logRecords(outcome).filter((record) => record.subject === "train-suffix-deferred")
+  expect(deferred).toEqual([
+    expect.objectContaining({
+      branch: "task/live-merge",
+      branches: [behind],
+      reason: "candidate is mid-merge and finishes alone",
+    }),
+  ])
+}, 60_000)
+
 it("defers a conflict against an unchecked predecessor and can land its successor later", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
@@ -3962,6 +4491,84 @@ it("defers a conflict against an unchecked predecessor and can land its successo
   expect((await readStatus(store, "main", later)).status).toBe("queued")
   expect(await queueRun(options)).toMatchObject({ exitCode: 0, merged: [later], failed: [] })
 }, 60_000)
+
+/** Commits `shared.txt` holding the branch's own name, so any two such branches conflict. */
+async function submitShared(w: World, branch: string): Promise<void> {
+  await w.git(["switch", "--quiet", "-c", branch, "main"])
+  writeFileSync(join(w.work, "shared.txt"), `${branch}\n`)
+  await w.git(["add", "shared.txt"])
+  await w.git(["commit", "--quiet", "-m", branch])
+  await w.git(["switch", "--quiet", "main"])
+  await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+}
+
+/** @failure queue phase 0 (h)+(i) (@dev/5, @cto 21284e14): a leading member that fails while the members behind it
+ * merge in the combined check must still be named failed, with the round's exit 1 a failed change has always given.
+ * @level l3 @consumer The dev queue's round outcome, and the submitter of the failed change.
+ */
+it("names a leading member that failed while the train behind it merges, and exits 1", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const failing = "task/train-bad-config"
+  await w.git(["checkout", "--quiet", "-b", failing, "main"])
+  writeFileSync(join(w.work, ".yrd.yml"), "notAKey: true\n")
+  await w.git(["add", ".yrd.yml"])
+  await w.git(["commit", "--quiet", "-m", "a key no parser knows"])
+  await w.git(["checkout", "--quiet", "main"])
+  await submit(w.git, "origin", { branch: failing, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+  const passing = ["task/train-after-0", "task/train-after-1"]
+  for (const [index, branch] of passing.entries()) await submitCommit(w, branch, `after-${index}.txt`)
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+  expect(outcome).toMatchObject({ exitCode: 1, merged: passing, failed: [failing], deferred: [] })
+  expect(logRecords(outcome)).toContainEqual(
+    expect.objectContaining({ subject: "train-member-dropped", branch: failing }),
+  )
+  const checks = readFileSync(w.checkLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line.startsWith("check "))
+  expect(checks).toEqual([expect.stringContaining(`candidate=${outcome.target} base=${w.target}`)])
+}, 60_000)
+
+/** @failure queue phase 0 (h)+(i): a train member that does not compose on its predecessor ends the train, so the
+ * independent members behind it wait a whole round and the members before it are checked one at a time.
+ * @level l3 @consumer The dev queue's train, and every submitter queued behind a conflicting change.
+ */
+it.each([
+  { case: "a dropped middle member", order: ["shared", "shared", "independent"], merged: [0, 2], dropped: 1 },
+  { case: "a dropped last member", order: ["shared", "independent", "shared"], merged: [0, 1], dropped: 2 },
+])(
+  "trains the members around $case in one combined check",
+  async ({ order, merged, dropped }) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const branches = order.map((_, index) => `task/train-drop-${index}`)
+    for (const [index, kind] of order.entries()) {
+      if (kind === "shared") await submitShared(w, branches[index]!)
+      else await submitCommit(w, branches[index]!, `independent-${index}.txt`)
+    }
+
+    const outcome = await queueRun({ ...(await w.options({})), train: 4 })
+    expect(outcome).toMatchObject({
+      exitCode: 0,
+      merged: merged.map((index) => branches[index]),
+      failed: [],
+      deferred: [branches[dropped]],
+    })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ subject: "train-member-dropped", branch: branches[dropped] }),
+    )
+    expect((await readStatus(store, "main", branches[dropped]!)).status).toBe("queued")
+    const checks = readFileSync(w.checkLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line.startsWith("check "))
+    expect(checks).toEqual([expect.stringContaining(`candidate=${outcome.target} base=${w.target}`)])
+  },
+  60_000,
+)
 
 it.each([
   { transient: false, exitCode: 2, code: "yrd-publication-rejected" },
@@ -4103,6 +4710,7 @@ it("recovers every batch receipt when the atomic push loses its acknowledgement"
   expect(targetPushes).toBe(1)
   expect(await remoteTarget(w)).toBe(outcome.target)
   for (const branch of branches) expect((await readStatus(store, "main", branch)).status).toBe("merged")
+  await settleMergedNotices(w)
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 }, 60_000)
 
@@ -4171,13 +4779,19 @@ it.runIf(process.platform === "linux")(
     }
     const landedTip = (await readStatus(store, "main", third)).candidate
     expect(await remoteTarget(w)).toBe(landedTip)
-    expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(1)
+    // #41244 (supersedes queue-30s phase 0(b)'s in-memory hold): the round died on its first merge row, before it
+    // could queue that member's notice; nothing was delivered. The next round's sweep queues what the chain owes,
+    // and the drain delivers it once.
+    expect(existsSync(w.notifyLog)).toBe(false)
 
     const resumed = await queueRun({ ...(await w.options({})), train: 4 })
 
     expect(resumed).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [], target: landedTip })
     expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
+    expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual([first, second, third])
+    await settleMergedNotices(w)
     expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(3)
+    expect(pendingNotifies(w.workdir)).toEqual([])
   },
   60_000,
 )
@@ -5654,8 +6268,10 @@ it("settles a direct-merge notice on the queue chain across an empty journal", a
   ])
   // 29697 row 1: a round attributes its remote calls to a caller, and its bar is `unattributed`'s SHARE of
   // `remote_ms`, never the absence of a key (@cto c6505435). The positive anchor here is the round's own
-  // pre-pick read: 29729 leaves a quiet round naming no `seam.noticeOwed` at all, which is a fact about an
-  // absent read and cannot carry this row by itself (@cto 2005254e).
+  // opening read: 29729 leaves a quiet round naming no `seam.noticeOwed` at all, which is a fact about an
+  // absent read and cannot carry this row by itself (@cto 2005254e). The anchor was the pre-pick read until
+  // queue-30s phase 0(g) slice 2: with no change chain in the round's listing that read now asks the remote
+  // nothing, so this round names no `seam.prePick` either.
   const counted = logRecords(restarted).at(-1)
   const seamKeys = Object.keys(counted ?? {}).filter((key) => key.startsWith("seam."))
   const shares = JSON.stringify({
@@ -5663,7 +6279,11 @@ it("settles a direct-merge notice on the queue chain across an empty journal", a
     remote_ms: counted?.remote_ms,
     unattributed_ms: counted?.["seam.unattributed.remote_ms"],
   })
-  expect(seamKeys.filter((key) => key.startsWith("seam.prePick.")).length, shares).toBeGreaterThan(0)
+  expect(seamKeys.filter((key) => key.startsWith("seam.roundOpen.")).length, shares).toBeGreaterThan(0)
+  expect(
+    seamKeys.filter((key) => key.startsWith("seam.prePick.")),
+    shares,
+  ).toEqual([])
   expect(Number(counted?.["seam.unattributed.remote_ms"] ?? 0), JSON.stringify(seamKeys)).toBeLessThan(
     Number(counted?.remote_ms) * 0.05,
   )
@@ -6245,6 +6865,7 @@ it("observes a submitted head on the target without attributing its unsubmitted 
 
   const observed = await queueRun(options)
 
+  await settleMergedNotices(w)
   expect(observed).toMatchObject({ directMerges: [head], merged: ["task/observed-by-run"] })
   const listed = await cliChanges()
   expect(listed.find((row) => row.branch === "task/observed-by-run")).toMatchObject({ head, state: "merged" })
@@ -6370,10 +6991,10 @@ it("names an observed merge after a failed candidate in its notice", async () =>
 
   const observed = await queueRun({ ...(await w.options({ exit: 0 })), checks: [] })
   expect(observed.merged).toEqual(["task/observed-after-failure"])
+  await settleMergedNotices(w)
   expect(messages(w).filter((message) => message.record === "merged")).toEqual([expect.objectContaining({ merge })])
-  expect(logRecords(observed).find((record) => record.kind === "message" && record.says === "merged")?.text).toContain(
-    `merged as ${merge.slice(0, 12)}`,
-  )
+  // #41244: the round queued the notice instead of logging a `message` row; the notice it queued names the merge.
+  expect(logRecords(observed).filter((record) => record.kind === "notice-queued")).not.toEqual([])
 })
 
 /** One commit on the target, pushed around the queue: the thing only the queue may do. */
@@ -6604,6 +7225,35 @@ function messages(w: World): readonly Record<string, string>[] {
 }
 
 /**
+ * #41244: the merge step queues merged notices and a detached drain delivers them. A case that asserts what the
+ * notifier received settles the journal here, exactly as the service's sweep does, and records the receipt.
+ */
+async function settleMergedNotices(
+  w: World,
+  notify: Parameters<typeof drainPendingNotifies>[0]["notify"] = [
+    { name: "recorder", on: ["merged"], run: w.notifier, tree: true },
+  ],
+  setup?: string,
+): Promise<void> {
+  const rows = readPendingNotifies(w.workdir)
+  if (rows.length === 0) return
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  const targetSha = rows[0]?.targetSha ?? w.target
+  await drainPendingNotifies(
+    {
+      git: w.git,
+      repo: w.work,
+      targetSha,
+      tempRoot: join(w.workdir, "tmp"),
+      workdir: w.workdir,
+      notify,
+      ...(setup === undefined ? {} : { setup }),
+    },
+    { record: (row) => recordNotifyReceipt(store, "main", row) },
+  )
+}
+
+/**
  * A notify entry whose transport answered and refused: exit 4, the reason on
  * its last stdout line and the daemon's words on stderr, as the root's
  * notifier says a deaf mailbox refused the send (24581).
@@ -6803,7 +7453,6 @@ describe("event queue setup and journal", () => {
     expect(stepNames).toContain("remove")
     expect(stepNames).toContain("publish")
     expect(stepNames).toContain("merge")
-    expect(stepNames).toContain("notify")
     for (const step of steps) {
       expect(step.start).toBeDefined()
       if (step.end !== undefined) {
@@ -6954,7 +7603,12 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
       notify: undefined,
     })
     expect(outcome.merged).toEqual(["task/manifest"])
-    expect(setupPhases(outcome)).toEqual(["submit", "merge"])
+    // Setup runs at submit, where the manifest first moves; the merge phase reuses that pass, since nothing
+    // setup reads moved after it (queue-30s phase 0(c)), and its own row says so.
+    expect(setupPhases(outcome)).toEqual(["submit"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({ kind: "setup-reused", branch: "task/manifest", phase: "merge" }),
+    )
   })
 
   it("prepares the combined merge tree when an earlier batch member moves install inputs", async () => {
@@ -7113,5 +7767,583 @@ describe("28503 — a round's check tree is materialized once, not per phase or 
     })
     expect(outcome.merged).toEqual([])
     expect(existsSync(join(w.workdir, "worktrees", "pool", "main", "candidate"))).toBe(false)
+  })
+})
+
+/** The intent a seat files when it cannot hold the queue's own credential (@cto ad1865f6). */
+function fileWithdrawIntent(w: World, branch: string, head: string | undefined, reason: string): void {
+  writeQueueIntent(w.workdir, {
+    intent: "withdraw",
+    queue: "main",
+    branch,
+    ...(head === undefined ? {} : { head }),
+    requester: "@dev/2",
+    uid: process.getuid?.() ?? 0,
+    at: new Date().toISOString(),
+    reason,
+  })
+}
+
+/** What a settled intent recorded, read back from the queue workdir. */
+function settledIntent(w: World, branch: string): Record<string, unknown> | undefined {
+  const name = basename(withdrawIntentFile(w.workdir, "main", branch))
+  const directory = join(withdrawIntentDirectory(w.workdir), ".settled")
+  if (!existsSync(join(directory, name))) return undefined
+  return JSON.parse(readFileSync(join(directory, name), "utf8")) as Record<string, unknown>
+}
+
+describe("withdraw intents", () => {
+  /** @failure @cto ad1865f6: an intent filed while a change's checks ran did not stop its merge.
+   * @level l1 @consumer a seat that cannot hold the queue credential but must withdraw
+   */
+  it("stops a merge whose withdraw intent was filed while its checks ran", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-mid-round", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const hold = join(w.workdir, "release-check")
+    const running = queueRun({ ...(await w.options({ exit: 0, hold })), notify: undefined })
+    await checkRunning(w)
+    fileWithdrawIntent(w, "task/intent-mid-round", head, "a seat withdraws it mid-round")
+    writeFileSync(hold, "go\n")
+
+    const outcome = await running
+
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [] })
+    const change = await readStatus(store, "main", "task/intent-mid-round")
+    expect(change.status).toBe("cancelled")
+    expect(change.reason).toBe("withdrawn")
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent-before-merge",
+        branch: "task/intent-mid-round",
+      }),
+    )
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-mid-round",
+        outcome: "withdrawn",
+      }),
+    )
+    expect(settledIntent(w, "task/intent-mid-round")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "withdrawn", head }),
+    })
+  })
+
+  /** @failure @cto ad1865f6: an intent whose change the queue had already merged was not reported too late.
+   * @level l1 @consumer the seat that filed a withdraw intent
+   */
+  it("reports an intent for a change the queue already merged as too late", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-too-late", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const first = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+    expect(first.merged).toEqual(["task/intent-too-late"])
+    const merged = (await readStatus(store, "main", "task/intent-too-late")).merge
+    expect(merged).toBeDefined()
+    fileWithdrawIntent(w, "task/intent-too-late", head, "filed after the queue merged it")
+
+    const second = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(second.merged).toEqual([])
+    expect(logRecords(second)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-too-late",
+        outcome: "too-late",
+        mergedAs: merged,
+      }),
+    )
+    expect(settledIntent(w, "task/intent-too-late")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "too-late", mergedAs: merged }),
+    })
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-too-late"))).toBe(false)
+  })
+
+  /** @failure @cto 9cab4601: an intent filed at an old head was left standing, refusing the author's
+   *          resubmitted head every round — a wedge with only a journal line to explain it.
+   * @level l1 @consumer the author who resubmitted a head after asking for a withdrawal
+   */
+  it("settles an intent as superseded so the author's resubmitted head can land", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const first = await submitCommit(w, "task/intent-superseded", "one.txt")
+    fileWithdrawIntent(w, "task/intent-superseded", first, "filed at the first head")
+    // A new head is a new submission: the same branch, resubmitted at different content.
+    await w.git(["checkout", "--quiet", "task/intent-superseded"])
+    writeFileSync(join(w.work, "two.txt"), "two.txt\n")
+    await w.git(["add", "two.txt"])
+    await w.git(["commit", "--quiet", "-m", "two.txt"])
+    const second = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", {
+      branch: "task/intent-superseded",
+      submitter: "@dev/2",
+      target: { branch: "main", remote: "origin" },
+      issue: "@i/10-yrd/1",
+    })
+    expect(second).not.toBe(first)
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/intent-superseded"])
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent",
+        branch: "task/intent-superseded",
+        outcome: "superseded",
+      }),
+    )
+    expect(settledIntent(w, "task/intent-superseded")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "superseded", intentHead: first, queueHead: second }),
+    })
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-superseded"))).toBe(false)
+  })
+
+  /** @failure hh 41034 (@cto 3ba4ca3a): a request naming a head the queue never had must settle naming it, never
+   * withdraw the change that is in line, and never vanish.
+   * @level l1 @consumer the seat that filed `yrd withdraw --head <sha>`
+   */
+  it("settles an intent whose head the queue never had as superseded, naming both heads", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const inLine = await submitCommit(w, "task/intent-unknown-head", "one.txt")
+    const never = "f".repeat(40)
+    fileWithdrawIntent(w, "task/intent-unknown-head", never, "named a head that was never submitted")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/intent-unknown-head"])
+    expect(settledIntent(w, "task/intent-unknown-head")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "superseded", intentHead: never, queueHead: inLine }),
+    })
+  })
+
+  /** @failure P0 @chief 86e06524: a withdraw intent for a branch with no change chain was restored and retried every
+   * round, and its "missing event chain" abort stopped the whole line (Hightea, 2026-12-06 00:39-01:00).
+   * @level l1 @consumer every change waiting behind a seat's mistaken withdraw
+   */
+  it("settles a withdraw for a branch with no change as refused, and the line keeps landing", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/in-line", "one.txt")
+    fileWithdrawIntent(w, "task/never-submitted", "e".repeat(40), "a branch this queue never had")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/in-line"])
+    expect(settledIntent(w, "task/never-submitted")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "refused", reason: "no such change task/never-submitted" }),
+    })
+  })
+
+  it("settles a headless withdraw for a branch with no change as refused, and the line keeps landing", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/in-line", "one.txt")
+    fileWithdrawIntent(w, "task/never-submitted", undefined, "a branch this queue never had")
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(outcome.merged).toEqual(["task/in-line"])
+    expect(settledIntent(w, "task/never-submitted")).toMatchObject({
+      outcome: expect.objectContaining({ kind: "refused", reason: "no such change task/never-submitted" }),
+    })
+  })
+
+  /** @failure @cto ad1865f6: a withdrawal the round could not reach was dropped, landed anyway, or lost its ref name.
+   * @level l1 @consumer a seat that filed a withdraw intent against an unreachable remote
+   */
+  it("holds the intent and names the ref when the remote read the withdrawal needs fails", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const head = await submitCommit(w, "task/intent-unreachable", "one.txt")
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const branchRef = "refs/heads/task/intent-unreachable"
+    const fault = new gitomic.GitTimeout(`git fetch origin ${branchRef}`, 300_000)
+    using _backend = beforeGitomicPublish(
+      async () => {},
+      async (_repo, refs, remote) => {
+        if (remote === "origin" && (refs === branchRef || (Array.isArray(refs) && refs.includes(branchRef)))) {
+          throw fault
+        }
+      },
+    )
+    fileWithdrawIntent(w, "task/intent-unreachable", head, "the remote went away")
+    // The timed-out read is retried once with an announcement on stderr (hh 41108): assert it, never leak it.
+    using announced = vi.spyOn(console, "error").mockImplementation(() => {})
+
+    const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+
+    expect(announced.mock.calls.map(([message]) => String(message))).toEqual([
+      expect.stringContaining(`git fetch origin "${branchRef}"`),
+      expect.stringContaining(`git fetch origin "${branchRef}"`),
+    ])
+    expect(outcome).toMatchObject({ exitCode: 0, merged: [], failed: [], stuck: [] })
+    expect(logRecords(outcome)).toContainEqual(
+      expect.objectContaining({
+        kind: "observation",
+        subject: "withdraw-intent-held",
+        branch: "task/intent-unreachable",
+        ref: changesRef("main", "task/intent-unreachable"),
+      }),
+    )
+    expect(existsSync(withdrawIntentFile(w.workdir, "main", "task/intent-unreachable"))).toBe(true)
+    expect((await readStatus(store, "main", "task/intent-unreachable")).status).not.toBe("merged")
+  })
+})
+
+/**
+ * @failure #41727 (@cto 29227969): an idle round ends after its opening listing when nothing moved since the last
+ *          empty round. Time and local files can still owe a round with no ref moving: an override's reminder or
+ *          expiry coming due, a standing fixes-main mark (2 h expiry), a filed withdraw intent. Each must run the
+ *          round in full, or the notice, expiry or withdrawal it owes waits for an unrelated submit.
+ * @level l2 (queueRun against a real remote and event queue, with the round's injected clock)
+ * @consumer the queue service, which hands one round's empty reading to the next
+ */
+describe("#41727 an idle round lists and stops unless the clock or a local file owes it a full read", () => {
+  type Rows = ReturnType<typeof readRunLog>
+  const rowsOf = (outcome: { log: string; run: string }): Rows => readRunLog(dirname(outcome.log), outcome.run)
+  const subjectRow = (rows: Rows, subject: string) =>
+    rows.find((row) => row.kind === "observation" && row.subject === subject)
+  const roundOpened = (rows: Rows) => rows.some((row) => row.kind === "remote" && row.site === "roundOpen")
+
+  /** Two empty rounds, the second reading what the first wrote; the second's reading is what a third is handed. */
+  async function settledIdle(w: World, now: number) {
+    const options = { ...(await w.options({ exit: 0 })), now: () => now }
+    const first = await queueRun(options)
+    const second = await queueRun({ ...options, ...(first.idle === undefined ? {} : { idle: first.idle }) })
+    expect(second.idle, "an empty round hands on its reading").toBeDefined()
+    return { options, idle: second.idle! }
+  }
+
+  it("with nothing due, the next round lists and stops, and carries the line it matched", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    const third = await queueRun({ ...options, idle, now: () => now + 60_000 })
+    const rows = rowsOf(third)
+    expect(roundOpened(rows)).toBe(false)
+    expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: idle.run })
+    expect(third).toMatchObject({ exitCode: 0, merged: [], line: idle.line, idle: { run: idle.run } })
+  })
+
+  it("an override whose reminder comes due runs the round in full, and the clock writes its record", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const now = Date.now()
+    await writeQueueOverride(
+      store,
+      "main",
+      {
+        kind: "off",
+        check: "verify",
+        until: new Date(now + 3_600_000),
+        reason: "window",
+        actor: { by: "@chief", verified: true },
+      },
+      ["verify"],
+      new Date(now),
+    )
+    const { options, idle } = await settledIdle(w, now)
+    // Before the half-window reminder: nothing is due, so the round stops after its listing.
+    const early = await queueRun({ ...options, idle, now: () => now + 10 * 60_000 })
+    expect(roundOpened(rowsOf(early))).toBe(false)
+    // Past it: the round reads in full, says why, and the clock records the reminder.
+    const due = await queueRun({ ...options, idle: early.idle ?? idle, now: () => now + 40 * 60_000 })
+    const rows = rowsOf(due)
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "an override is due to expire or be reminded",
+    })
+    expect(roundOpened(rows)).toBe(true)
+    const entry = (await readEventOps(store, w.git, "main", await remoteTarget(w))).overrides.entries[0]
+    expect(entry?.remindedAt).toBeInstanceOf(Date)
+  })
+
+  it("a standing fixes-main mark runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    writeFixesMainMark(w.workdir, {
+      kind: "fixes-main",
+      queue: "main",
+      branch: "task/41727-mark",
+      head: "a".repeat(40),
+      cures: "a red main",
+      by: "@dev/5",
+      at: new Date(now).toISOString(),
+    })
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 3 * 3_600_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a fixes-main mark stands" })
+    expect(roundOpened(rows)).toBe(true)
+  })
+
+  it("a filed withdraw intent runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    fileWithdrawIntent(w, "task/41727-withdrawn", undefined, "a seat withdraws a change the queue never saw")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
+    expect(roundOpened(rows)).toBe(true)
+  })
+
+  // #41755 (@cto 2eb5d9b2, @dev/21 78b24b5e): the reminder arm above never reaches an expiry, because a reminded
+  // override is still active. Past its until, reminderDue is false and only the expired operand owes the round.
+  it("an override whose window passes runs the round in full, and the clock writes its expiry", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    const now = Date.now()
+    await writeQueueOverride(
+      store,
+      "main",
+      {
+        kind: "off",
+        check: "verify",
+        until: new Date(now + 3_600_000),
+        reason: "window",
+        actor: { by: "@chief", verified: true },
+      },
+      ["verify"],
+      new Date(now),
+    )
+    const { options, idle } = await settledIdle(w, now)
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 2 * 3_600_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "an override is due to expire or be reminded",
+    })
+    expect(roundOpened(rows)).toBe(true)
+    expect((await readEventOps(store, w.git, "main", await remoteTarget(w))).overrides.entries).toMatchObject([
+      { check: "verify", state: "expired" },
+    ])
+  })
+
+  // #41755: a round that died after staging an intent leaves it only under .processing; the filed list is empty.
+  it("a withdraw intent left staged by a dead round runs the round in full", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    fileWithdrawIntent(w, "task/41755-staged", undefined, "a round died after staging it")
+    stageWithdrawIntent(withdrawIntentFile(w.workdir, "main", "task/41755-staged"))
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a withdraw intent is filed" })
+    expect(roundOpened(rows)).toBe(true)
+  })
+
+  // #41727 row 4 (@cto 8da0b29e): live, 17 of 66 empty rounds were the round right after a merge, which ran in full
+  // only to confirm nothing was waiting. A round that merged hands on a reading from a listing made after it.
+  it("after a merge with nothing waiting, the next poll lists and stops", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-after-work", "one.txt")
+    const now = Date.now()
+    const options = { ...(await w.options({ exit: 0 })), notify: undefined, now: () => now }
+    const working = await queueRun(options)
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-after-work"] })
+    expect(subjectRow(rowsOf(working), "idle-kept-after-work")).toBeDefined()
+    expect(working.idle, "a round that merged with nothing waiting hands on its reading").toMatchObject({
+      run: working.run,
+      line: { waiting: 0 },
+    })
+    // The service reads the target afresh for every round; the merge moved it.
+    const after = { ...(await w.options({ exit: 0 })), notify: undefined }
+    const next = await queueRun({ ...after, idle: working.idle!, now: () => now + 60_000 })
+    const rows = rowsOf(next)
+    expect(subjectRow(rows, "round-skipped")).toMatchObject({ matched: working.run })
+    expect(roundOpened(rows)).toBe(false)
+  })
+
+  it("a submit landing mid-round is taken by the next poll, never skipped", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    await submitCommit(w, "task/41727-first", "one.txt")
+    const now = Date.now()
+    // The check holds until the second submit has landed: it is always mid-round.
+    const hold = `${w.startedLog}.release`
+    const options = { ...(await w.options({ exit: 0, hold })), notify: undefined, now: () => now }
+    const running = queueRun(options)
+    await checkRunning(w)
+    await submitCommit(w, "task/41727-mid-round", "two.txt")
+    writeFileSync(hold, "")
+    const working = await running
+    expect(working).toMatchObject({ exitCode: 0, merged: ["task/41727-first"] })
+    expect(working.idle, "a change the round never saw keeps the reading back").toBeUndefined()
+    expect(subjectRow(rowsOf(working), "idle-not-kept")).toMatchObject({
+      reason: expect.stringContaining("task/41727-mid-round"),
+    })
+    const next = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => now + 60_000 })
+    expect(next).toMatchObject({ exitCode: 0, merged: ["task/41727-mid-round"] })
+  })
+
+  // #41727 (c) (@cto 8da0b29e): 10 live rounds ran because "the opening listing moved" and took nothing. The row names
+  // what moved, so the ref that moves without changing what can be taken shows itself.
+  it("a round that runs because the listing moved names what moved", async () => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const now = Date.now()
+    const { options, idle } = await settledIdle(w, now)
+    await submitCommit(w, "task/41727-moved", "one.txt")
+    const rows = rowsOf(await queueRun({ ...options, idle, now: () => now + 60_000 }))
+    expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+      reason: "the opening listing moved since the last empty round",
+      moved: expect.arrayContaining([expect.stringMatching(/\/changes\/task\/41727-moved added$/u)]),
+    })
+  })
+
+  // #41727 (c) (@cto c87c2223): live, all 10 rounds that ran because "the opening listing moved" were moved only by the
+  // notify drain's own `notified` receipts on a merged change's chain. A submit moves that same ref, so the round walks
+  // the chain from the idle reading's tip and stops only when every event above it is a receipt.
+  describe("a change ref moved between polls", () => {
+    /** A round merges the branch with nothing else waiting, and hands on its after-work reading. */
+    async function mergedThenIdle(w: World, branch: string, now: number) {
+      await submitCommit(w, branch, "one.txt")
+      const working = await queueRun({ ...(await w.options({ exit: 0 })), now: () => now })
+      expect(working).toMatchObject({ exitCode: 0, merged: [branch] })
+      expect(working.idle, "the merge round hands on its reading").toBeDefined()
+      return working.idle!
+    }
+    /** The detached drain delivers the merge's notice and writes its receipt on the merged change's chain. */
+    async function drainReceipt(w: World): Promise<void> {
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      const row = readPendingNotifies(w.workdir)[0]
+      if (row === undefined) throw new Error("the merge round queued no notice row")
+      const drained = await drainPendingNotifies(
+        {
+          git: w.git,
+          repo: w.work,
+          targetSha: row.targetSha,
+          tempRoot: join(w.workdir, "tmp"),
+          workdir: w.workdir,
+          notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
+        },
+        { record: (settled) => recordNotifyReceipt(store, "main", settled) },
+      )
+      expect(drained).toMatchObject({ delivered: 1, unrecorded: 0 })
+    }
+    async function resubmit(w: World, branch: string): Promise<void> {
+      await w.git(["checkout", "--quiet", branch])
+      writeFileSync(join(w.work, "two.txt"), "two\n")
+      await w.git(["add", "two.txt"])
+      await w.git(["commit", "--quiet", "-m", "two"])
+      await w.git(["checkout", "--quiet", "main"])
+      await submit(w.git, "origin", {
+        branch,
+        submitter: "@dev/5",
+        target: { branch: "main", remote: "origin" },
+        issue: "@i/10-yrd/41727",
+      })
+    }
+    const nextPoll = async (w: World, idle: IdleRound, now: number) =>
+      rowsOf(await queueRun({ ...(await w.options({ exit: 0 })), idle, now: () => now + 60_000 }))
+
+    it("a receipt alone: the next poll lists, walks the chain and stops", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-receipt", now)
+      await drainReceipt(w)
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-skipped")).toMatchObject({
+        receiptsOnly: [changesRef("main", "task/41727-receipt")],
+      })
+      expect(roundOpened(rows)).toBe(false)
+    })
+
+    it("a resubmit: the next poll runs the round and says which event moved the ref", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-resubmit", now)
+      await resubmit(w, "task/41727-resubmit")
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        reason: "the opening listing moved since the last empty round",
+        movedBy: expect.stringMatching(/task\/41727-resubmit: a (?!notified)\S+ event moved it$/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
+
+    it("a receipt and then a resubmit: the next poll runs the round", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const idle = await mergedThenIdle(w, "task/41727-both", now)
+      await drainReceipt(w)
+      await resubmit(w, "task/41727-both")
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        movedBy: expect.stringMatching(/task\/41727-both: a (?!notified)\S+ event moved it$/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
+
+    // @dev/21 PASS f8184f0d: the walk's bound is the one place a wrong limit would skip a round silently.
+    it("twenty receipts are walked and skipped; a twenty-first runs the round", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const branch = "task/41727-many-receipts"
+      const idle = await mergedThenIdle(w, branch, now)
+      const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+      const status = await readStatus(store, "main", branch)
+      if (status.tip === undefined) throw new Error(`${branch}: the merged chain has no tip`)
+      const ending = (await readChangeEvents(store, "main", branch, status.tip)).findLast((e) => e.type === "merged")
+      if (ending === undefined) throw new Error(`${branch}: no merged event to receipt`)
+      let tip = status.tip
+      const receipt = async (n: number): Promise<void> => {
+        tip = await appendChangeEvent(store, "main", branch, tip, {
+          type: "notified",
+          at: new Date(),
+          notice: {
+            for: ending.id,
+            to: `recorder-${String(n)}`,
+            key: `${ending.id}:recorder-${String(n)}`,
+            result: "delivered",
+          },
+        })
+      }
+      for (let n = 0; n < 20; n++) await receipt(n)
+      expect(subjectRow(await nextPoll(w, idle, now), "round-skipped")).toMatchObject({
+        receiptsOnly: [changesRef("main", branch)],
+      })
+      await receipt(20)
+      const rows = await nextPoll(w, idle, now)
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({
+        movedBy: expect.stringMatching(/is not within 20 events below/u),
+      })
+      expect(roundOpened(rows)).toBe(true)
+    })
+
+    // #41802 (@dev/3): cleanup is reached only from a round, so an idle round that skipped before it stranded every
+    // standing close request until an unrelated merge (129 standing on hh-dev, oldest a day old, 2026-12-08). A
+    // request standing in the workdir is local work the skip must see, exactly like a withdraw intent.
+    it("a standing env-close request runs the idle round and names why", async () => {
+      const w = await world()
+      await createWorldEventQueue(w)
+      const now = Date.now()
+      const { options, idle } = await settledIdle(w, now)
+      const rows = rowsOf(
+        await queueRun({
+          ...options,
+          idle,
+          now: () => now + 60_000,
+          closeRequestsStanding: () => true,
+        }),
+      )
+      expect(subjectRow(rows, "round-not-skipped")).toMatchObject({ reason: "a standing env-close request" })
+      expect(roundOpened(rows)).toBe(true)
+    })
   })
 })

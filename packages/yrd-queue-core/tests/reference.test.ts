@@ -113,6 +113,53 @@ async function queueClone(root: string, product: string): Promise<string> {
 }
 
 describe("populateReferenceStores", () => {
+  /** @failure A credential-bearing .gitmodules URL is sent to clone before the new store can be cured.
+   * @level l2 @consumer queue-owned reference-store creation
+   * The config-cure tests inspect existing repositories; only this boundary sees an uncreated store.
+   */
+  it.each(["explicit", "inherited"])(
+    "removes URL userinfo before issuing a component clone (%s environment)",
+    async (source) => {
+      const root = mkdtempSync(join(tmpdir(), "yrd-reference-clone-auth-"))
+      roots.push(root)
+      const sha = await repository(join(root, "source"), "child.txt")
+      const repo = join(root, "queue")
+      await repository(repo, "root.txt")
+      const git = gitIn(repo)
+      writeFileSync(
+        join(repo, ".gitmodules"),
+        '[submodule "vendor/dep"]\n path = vendor/dep\n url = https://person:fixture-secret@github.com/owner/dep.git\n',
+      )
+      await git(["add", ".gitmodules"])
+      await git(["update-index", "--add", "--cacheinfo", `160000,${sha},vendor/dep`])
+      await git([...author, "commit", "--quiet", "--message", "declare child"])
+      const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!exit 1" }
+      if (source === "inherited") vi.stubEnv("YRD_GITHUB_CREDENTIAL_HELPER", env.YRD_GITHUB_CREDENTIAL_HELPER)
+      const clones: string[] = []
+      try {
+        await expect(
+          populateReferenceStores({
+            repo,
+            ...(source === "explicit" ? { env } : {}),
+            gitIn: (cwd) => {
+              const native = gitIn(cwd, undefined, undefined, { env })
+              return async (args, input) => {
+                if (args.includes("clone")) {
+                  clones.push(args.at(-2)!)
+                  throw new Error("fixture stops before transport")
+                }
+                return native(args, input)
+              }
+            },
+          }),
+        ).rejects.toThrow("fixture stops before transport")
+        expect(clones).toEqual(["https://github.com/owner/dep.git"])
+      } finally {
+        vi.unstubAllEnvs()
+      }
+    },
+  )
+
   it("gives every gitlink a real store with its own origin refs, nested ones included", async () => {
     const root = mkdtempSync(join(tmpdir(), "yrd-reference-populate-"))
     roots.push(root)
@@ -473,6 +520,41 @@ describe("queue worktree removal shares git-super's worktree lock", () => {
     expect(existsSync(worktree.path)).toBe(false)
     expect(await registered(git)).not.toContain(worktree.path)
   })
+
+  // @failure #42261: a check worktree whose submodules keep their module stores under the tree's OWN git dir
+  // (`<common>/worktrees/<name>/modules/...`) was never removed: git-super's removal reads each store to prove
+  // its custody, the seam refused every path beneath the common dir, and each run left a 0.3-3.4 GB tree behind.
+  it("removes a composed tree whose submodule stores live under its own git dir (#42261)", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-worktree-module-stores-")))
+    roots.push(root)
+    const { product } = await superproject(root)
+    // A checked-out main clone whose components are initialized, like /hh/dev: git-super borrows every
+    // module store from the main checkout, so a `--no-checkout` queue clone would hold none to lend.
+    const clone = join(root, "main-clone")
+    await gitIn(root)(["clone", "--quiet", product, clone])
+    await gitIn(clone)(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"])
+    const commit = (await gitIn(clone)(["rev-parse", "HEAD"])).trim()
+    // Every yrd environment is a linked worktree, so the common dir - and every tree's own git dir beneath
+    // it - sits outside the reference checkout's root; a main-checkout reference would contain it and hide this.
+    const repo = join(root, "reference")
+    await gitIn(clone)(["worktree", "add", "--detach", "--quiet", repo, commit])
+    const git = composingGit(repo)
+    await git(["-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive", "--quiet"])
+    const worktree = await freshWorktree(git, repo, commit, join(root, "candidate"), {
+      env: superEnv,
+      populateReference: true,
+    })
+    const treeGitDir = (await gitIn(worktree.path)(["rev-parse", "--absolute-git-dir"])).trim()
+    const store = (await gitIn(join(worktree.path, "vendor/dep"))(["rev-parse", "--absolute-git-dir"])).trim()
+    // The premise: the component's store sits under the tree's own git dir, which is beneath the common dir.
+    expect(store.startsWith(join(treeGitDir, "modules") + "/")).toBe(true)
+
+    await worktree.remove()
+
+    expect(existsSync(worktree.path)).toBe(false)
+    expect(existsSync(store)).toBe(false)
+    expect(await registered(git)).not.toContain(worktree.path)
+  }, 120_000)
 })
 
 describe("freshWorktree", () => {

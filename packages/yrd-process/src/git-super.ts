@@ -1,8 +1,9 @@
-import { createGitLineStream } from "git-super/process"
+import { createGitLineStream, gitAuthenticationEnvironment } from "git-super/process"
 import type { GitProcess, GitProcessResult } from "git-super/process"
 import type { OutputTruncation, Process, ProcessRequest } from "./index.ts"
 
 export type GitProcessDefaults = Readonly<{
+  executable?: string
   env?: NodeJS.ProcessEnv
   signal?: AbortSignal
   timeoutMs?: number
@@ -13,18 +14,53 @@ export type GitProcessDefaults = Readonly<{
  * this scrubber rather than allowing ambient hook state to change authority. */
 export function cleanGitEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return Object.fromEntries(
-    Object.entries(source).filter(([key, value]) => value !== undefined && !key.startsWith("GIT_")),
+    Object.entries(source).filter(
+      ([key, value]) => value !== undefined && (!key.startsWith("GIT_") || key === "GIT_SUPER_AUTH_POLICY"),
+    ),
+  )
+}
+
+/** Yrd's launcher setting selects GitSuper's shared authentication policy. */
+export function gitTransportEnvironment(
+  source: NodeJS.ProcessEnv,
+  helper: string | undefined = source.YRD_GITHUB_CREDENTIAL_HELPER,
+): NodeJS.ProcessEnv {
+  return gitAuthenticationEnvironment(
+    helper === undefined ? source : { ...source, YRD_GITHUB_CREDENTIAL_HELPER: helper },
+    helper,
   )
 }
 
 function gitEnvironment(source: NodeJS.ProcessEnv, overlay: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
-  return {
-    ...cleanGitEnvironment(source),
-    ...overlay,
-    GIT_TERMINAL_PROMPT: "0",
-    LC_ALL: "C",
-    TZ: "UTC",
+  const env = gitTransportEnvironment(
+    {
+      ...cleanGitEnvironment(source),
+      ...overlay,
+      ...((source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined || source.GIT_SUPER_AUTH_POLICY !== undefined) &&
+      source.GIT_NO_LAZY_FETCH === "1"
+        ? { GIT_NO_LAZY_FETCH: "1" }
+        : {}),
+      GIT_TERMINAL_PROMPT: "0",
+      LC_ALL: "C",
+      TZ: "UTC",
+    },
+    source.YRD_GITHUB_CREDENTIAL_HELPER,
+  )
+  // GitSuper supplies these for its selected private index/object store and
+  // bounded, read-only proofs. They are explicit call context, never ambient
+  // repository pointers or credential settings.
+  if (source.YRD_GITHUB_CREDENTIAL_HELPER !== undefined || source.GIT_SUPER_AUTH_POLICY !== undefined) {
+    for (const key of [
+      "GIT_INDEX_FILE",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+      "GIT_NO_REPLACE_OBJECTS",
+      "GIT_OPTIONAL_LOCKS",
+    ]) {
+      if (overlay?.[key] !== undefined) env[key] = overlay[key]
+    }
   }
+  return env
 }
 
 /** Complete index and tree reads used to materialize or retire worktree pins. */
@@ -46,11 +82,27 @@ export function gitCaptureOptions(args: readonly string[]): Pick<ProcessRequest,
   return headTree || fullTree ? { maxStdoutBytes: 128 * 1024 * 1024 } : {}
 }
 
+/**
+ * #41781 (@cto edcbfc6d): git-super derives a child's timeout from a shared deadline on a performance.now clock, so it
+ * is often a fraction, and Process takes whole positive milliseconds only. This door is the one home of that unit
+ * conversion: a live budget rounds up, never down to 0. A spent (0 or less) or non-finite one is not a timeout, and is
+ * refused here by name; git-super's callers refuse a spent deadline before they call.
+ */
+function wholeTimeoutMs(timeoutMs: number | undefined): number | undefined {
+  if (timeoutMs === undefined) return undefined
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(
+      `yrd: git-super handed Process a timeout of ${String(timeoutMs)} ms; a spent or unbounded deadline is refused before the call, never run`,
+    )
+  }
+  return Math.ceil(timeoutMs)
+}
+
 /** Yrd's only adapter from its supervised process port to git-super's Git port. */
 export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProcessDefaults = {}): GitProcess {
   return {
     async run(request) {
-      const argv = ["git", "-C", request.repo, ...request.args]
+      const argv = [defaults.executable ?? "git", "-C", request.repo, ...request.args]
       const env = gitEnvironment(defaults.env ?? globalThis.process.env, request.env)
       const result = await process.run({
         argv,
@@ -61,7 +113,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...((request.signal ?? defaults.signal) === undefined ? {} : { signal: request.signal ?? defaults.signal }),
         ...((request.timeoutMs ?? defaults.timeoutMs) === undefined
           ? {}
-          : { timeoutMs: request.timeoutMs ?? defaults.timeoutMs }),
+          : { timeoutMs: wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs) }),
       })
       const truncation = truncationFailure(argv, result.outputTruncation ?? [])
       const settlement =
@@ -87,7 +139,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
      * stderr truncation still does, because a warning Git wrote there is evidence the read is short.
      */
     stream(request) {
-      const argv = ["git", "-C", request.repo, ...request.args]
+      const argv = [defaults.executable ?? "git", "-C", request.repo, ...request.args]
       const env = gitEnvironment(defaults.env ?? globalThis.process.env, request.env)
       // One signal stops the child for both causes: the caller cancelling, and a framing bound being crossed.
       const stop = new AbortController()
@@ -103,7 +155,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         ...(request.onQueueHighWater === undefined ? {} : { onQueueHighWater: request.onQueueHighWater }),
         onCap: () => stop.abort(),
       })
-      const timeoutMs = request.timeoutMs ?? defaults.timeoutMs
+      const timeoutMs = wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs)
       void process
         .run({
           argv,
@@ -117,7 +169,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
           async (result) => {
             await framer.end()
             const failure = streamSettlementFailure(argv, result)
-            framer.settle({
+            return framer.settle({
               code: result.exitCode,
               stderr: result.stderr,
               ...(result.timedOut ? { timedOut: true } : {}),
@@ -155,8 +207,9 @@ function streamSettlementFailure(
   if (result.verdict !== undefined && result.verdict !== "EXITED") parts.push(`process verdict ${result.verdict}`)
   if (result.sweepFailure !== undefined) parts.push(result.sweepFailure)
   if (result.stalled === true) parts.push("the process stalled and was stopped")
-  if (result.escapedDescendant === true)
+  if (result.escapedDescendant === true) {
     parts.push("a descendant held stdout open past the child's exit, so the drain was abandoned")
+  }
   const stderrTruncation = truncationFailure(
     argv,
     (result.outputTruncation ?? []).filter((entry) => entry.stream === "stderr"),

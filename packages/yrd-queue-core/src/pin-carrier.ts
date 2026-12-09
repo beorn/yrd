@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { join } from "node:path"
 import { composeGitlinkCarrier, type GitlinkCarrierPin } from "git-super/gitlink-carrier"
 import { createLocalGitProcess } from "git-super/process"
+import { gitTransportEnvironment } from "@yrd/process"
 import type { Target } from "./config.ts"
 import {
   createEventStore,
@@ -15,7 +16,7 @@ import {
 } from "./git.ts"
 import { isOpen, listChanges, queueFormat, queueRef } from "./events.ts"
 import { isRepositoryAt, populateReferenceStores } from "./reference.ts"
-import { remoteUrl } from "./remote.ts"
+import { preflightQueueGitConfig, remoteUrl, type GitAuthCure } from "./remote.ts"
 
 export type PinCarrierPin = Readonly<{ path: string; sha: string }>
 export type PreparedPinCarrier = Readonly<{ branch: string; head: string; targetHead: string }>
@@ -74,6 +75,7 @@ export async function preparePinCarrier(
     issue: string
     pins: readonly PinCarrierPin[]
     env: NodeJS.ProcessEnv
+    reportGitAuthCure?: (event: GitAuthCure) => void
   }>,
 ): Promise<PreparedPinCarrier> {
   const { git, repo, target, issue, env } = options
@@ -81,10 +83,17 @@ export async function preparePinCarrier(
     throw new Error("--issue needs a nonempty single-line value without surrounding whitespace")
   }
   const pins = orderedPins(options.pins)
+  await preflightQueueGitConfig(repo, env, options.reportGitAuthCure)
   const targetHead = await readRemoteCommit(git, target.remote, `refs/heads/${target.branch}`)
   if (targetHead === undefined) throw new Error(`${target.remote}/${target.branch} has no advertised target branch`)
   const childGit = (path: string) => runnerFor(git).at(path)
-  await populateReferenceStores({ repo, commit: targetHead, gitIn: childGit })
+  await populateReferenceStores({
+    repo,
+    commit: targetHead,
+    gitIn: childGit,
+    env,
+    reportGitAuthCure: options.reportGitAuthCure,
+  })
   const subjects: string[] = []
   for (const pin of pins) {
     // The queue clone materializes a component only as the store populateReferenceStores gives it, and
@@ -193,7 +202,7 @@ export async function preparePinCarrier(
     base: targetHead,
     pins: carrierPins,
     message,
-    git: createLocalGitProcess(env),
+    git: createLocalGitProcess(gitTransportEnvironment(env)),
   })
   return { branch, head: carrier.commit, targetHead }
 }

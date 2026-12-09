@@ -1,0 +1,415 @@
+/**
+ * @failure the detached drain delivers a journal row twice or out of order, runs two splices at once, or
+ *          publishes a settled receipt that does not match what was delivered (hh 41244).
+ * @level   l3 (real journal files and flock locks under its own fixture workdir)
+ * @consumer queue operator and merge-queue notification recipient
+ * @reach   fs-walk <fixture-only: counts setup stamp directories under its own fixture workdir>
+ * @testonly none
+ */
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
+import { afterAll, describe, expect, it } from "vitest"
+import { tryAcquireFlock } from "@bearly/flock"
+import {
+  appendPendingNotify,
+  type PendingNotifyRow,
+  pendingStates,
+  readPendingNotifies,
+} from "../src/notify-pending.ts"
+import {
+  detachDrain,
+  drainPendingNotifies,
+  notifyDrainDue,
+  notifyDrainLock,
+  notifyDrainLogPath,
+  notifyDrainRunning,
+  requeueFailedNotifies,
+  sweepNotifyDrain,
+} from "../src/notify-drain.ts"
+import { selfInvocation } from "../src/self-invocation.ts"
+import type { OutsideRound } from "../src/with-notify.ts"
+import { testGitIn } from "../../../tests/support/test-git-in.ts"
+
+const roots: string[] = []
+afterAll(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+type Fixture = Readonly<{
+  workdir: string
+  log: string
+  context: OutsideRound
+  row(key: string, state: PendingNotifyRow["state"], extra?: Partial<PendingNotifyRow>): PendingNotifyRow
+}>
+
+async function fixture(entries: readonly string[] = ["recorder"]): Promise<Fixture> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-notify-drain-")))
+  roots.push(root)
+  const repo = join(root, "repo")
+  const seed = testGitIn(root)
+  await seed(["init", "--quiet", "--initial-branch=main", repo])
+  const git = testGitIn(repo)
+  await git(["config", "user.email", "notify@yrd.test"])
+  await git(["config", "user.name", "yrd"])
+  writeFileSync(join(repo, "file.txt"), "x\n")
+  await git(["add", "file.txt"])
+  await git(["commit", "--quiet", "-m", "one commit"])
+  const targetSha = (await git(["rev-parse", "HEAD"])).trim()
+  const log = join(root, "notify.log")
+  const script = join(root, "notify.sh")
+  writeFileSync(script, `#!/bin/sh\ncat >> "${log}"\n`)
+  chmodSync(script, 0o755)
+  const workdir = join(root, "queue")
+  const row = (key: string, state: PendingNotifyRow["state"], extra: Partial<PendingNotifyRow> = {}) => {
+    const [eventId, entry] = key.split(":")
+    if (eventId === undefined || entry === undefined) throw new Error(`${key} is not endingId:entry`)
+    return {
+      key,
+      state,
+      branch: "task/thing",
+      targetSha,
+      eventId,
+      entry,
+      notice: {
+        record: "merged" as const,
+        change: `task/thing@${"b".repeat(40)}`,
+        endingId: eventId,
+        endedAt: "2026-12-06T00:00:00.000Z",
+      },
+      queuedAt: "2026-12-06T00:00:01.000Z",
+      ...extra,
+    }
+  }
+  return {
+    context: {
+      git,
+      repo,
+      targetSha,
+      workdir,
+      tempRoot: join(root, "tmp"),
+      notify: entries.map((name) => ({ name, on: ["merged"] as const, run: script })),
+      setup: "true",
+    },
+    log,
+    row,
+    workdir,
+  }
+}
+
+function lines(log: string): string[] {
+  return existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []
+}
+
+describe("the notify drain", () => {
+  it("delivers queued rows in journal order and journals each answer", async () => {
+    const f = await fixture(["recorder", "release"])
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendPendingNotify(f.workdir, f.row("e2:release", "queued"))
+    const summary = await drainPendingNotifies(f.context)
+    expect(summary).toMatchObject({ delivered: 2, failed: 0, left: 0, unrecorded: 0 })
+    const sent = lines(f.log).map((line) => /"endingId":"(e\d)"/u.exec(line)?.[1])
+    expect(sent).toEqual(["e1", "e2"])
+    expect(readPendingNotifies(f.workdir).map((each) => [each.key, each.state, each.result])).toEqual([
+      ["e1:recorder", "delivered", "delivered"],
+      ["e2:release", "delivered", "delivered"],
+    ])
+    expect(notifyDrainDue(f.workdir)).toBe(false)
+  })
+
+  it("delivers every queued row before it records any receipt, so a slow receipt delays no notice (42517)", async () => {
+    const f = await fixture(["recorder", "release"])
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendPendingNotify(f.workdir, f.row("e1:release", "queued"))
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "queued"))
+    // A row whose receipt always fails, ahead of the new rows, as Hightea's three stuck rows were on 2026-12-08.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e0:recorder", "delivered", { result: "delivered", attempts: 1, receipt: "pending" }),
+    )
+    const deliveredAtEachReceipt: number[] = []
+    const draining = drainPendingNotifies(f.context, {
+      record: async (row) => {
+        deliveredAtEachReceipt.push(lines(f.log).length)
+        if (row.eventId === "e0") throw new Error("this receipt always fails")
+        return "recorded"
+      },
+    })
+    // The failed receipt is still surfaced, after every row behind it got its delivery and its receipt.
+    await expect(draining).rejects.toThrow("this receipt always fails")
+    expect(lines(f.log)).toHaveLength(3)
+    expect(deliveredAtEachReceipt).toEqual([3, 3, 3, 3])
+    expect(readPendingNotifies(f.workdir).map((each) => [each.key, each.receipt])).toEqual([
+      ["e1:recorder", "recorded"],
+      ["e1:release", "recorded"],
+      ["e2:recorder", "recorded"],
+      ["e0:recorder", "pending"],
+    ])
+  })
+
+  it("retries a row a killed drain left delivering, exactly once", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "delivering"))
+    expect((await drainPendingNotifies(f.context))?.delivered).toBe(1)
+    expect((await drainPendingNotifies(f.context))?.delivered).toBe(0)
+    expect(lines(f.log)).toHaveLength(1)
+    expect(pendingStates(f.workdir).get("e1:recorder")?.state).toBe("delivered")
+  })
+
+  it("fails a row naming an entry the declaration no longer lists, without blocking the row behind it", async () => {
+    const f = await fixture(["recorder"])
+    appendPendingNotify(f.workdir, f.row("e1:gone", "queued"))
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const summary = await drainPendingNotifies(f.context)
+    expect(summary).toMatchObject({ delivered: 1, failed: 1, left: 0, unrecorded: 0 })
+    expect(pendingStates(f.workdir).get("e1:gone")).toMatchObject({
+      state: "failed",
+      result: "failed",
+      failure: expect.stringContaining("entry gone, which the declaration no longer lists"),
+    })
+    expect(pendingStates(f.workdir).get("e1:recorder")?.state).toBe("delivered")
+  })
+
+  it("re-queues every failed row once, so a failure the system caused is retried", async () => {
+    const f = await fixture(["recorder"])
+    // A settled failure and a settled delivery: only the failure may come back, and a second failure stays terminal.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e1:gone", "failed", {
+        attempts: 2,
+        failure: "credential file is unreadable: ENOENT",
+        reason: "credential file is unreadable: ENOENT",
+        result: "failed",
+      }),
+    )
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "delivered", { result: "delivered" }))
+    // An entry's own refusal is its answer, not a system-caused failure: it is never handed back.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e3:recorder", "failed", {
+        result: "refused",
+        reason: "entry refused",
+        failure: "entry refused",
+      }),
+    )
+    expect(requeueFailedNotifies(f.workdir)).toEqual({ requeued: 1, delivered: 1, queued: 0, refused: 1 })
+    expect(pendingStates(f.workdir).get("e1:gone")).toMatchObject({ state: "queued", attempts: 0 })
+    expect(pendingStates(f.workdir).get("e1:gone")?.failure).toBeUndefined()
+    expect(pendingStates(f.workdir).get("e2:recorder")?.state).toBe("delivered")
+    // Idempotent: a second run requeues nothing and skips the row it just put back in line.
+    expect(requeueFailedNotifies(f.workdir)).toEqual({ requeued: 0, delivered: 1, queued: 1, refused: 1 })
+    expect(pendingStates(f.workdir).get("e3:recorder")).toMatchObject({ state: "failed", result: "refused" })
+    // The drain spends exactly the one try the requeue opened, and the row is terminal again.
+    const summary = await drainPendingNotifies(f.context)
+    expect(summary).toMatchObject({
+      delivered: 0,
+      failed: 1,
+      left: 0,
+      firstFailure: {
+        entry: "gone",
+        ending: "e1",
+        branch: "task/thing",
+        reason: expect.stringContaining("entry gone"),
+      },
+    })
+    expect(pendingStates(f.workdir).get("e1:gone")?.state).toBe("failed")
+    expect(lines(f.log)).toHaveLength(0)
+    // The drain says the failure itself, with a count and the first reason, in its own log.
+    const drainLog = readFileSync(notifyDrainLogPath(f.workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    expect(drainLog).toContainEqual(
+      expect.objectContaining({ kind: "drain-failed", failed: 1, entry: "gone", ending: "e1" }),
+    )
+  })
+
+  it("answers undefined while another drain holds the lock, delivering nothing", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const held = tryAcquireFlock(notifyDrainLock(f.workdir), { createParent: true, body: "" })
+    if (held === null) throw new Error("the fixture could not take the drain lock it just created")
+    expect(notifyDrainRunning(f.workdir)).toBe(true)
+    try {
+      expect(await drainPendingNotifies(f.context)).toBeUndefined()
+    } finally {
+      held.release()
+    }
+    expect(lines(f.log)).toHaveLength(0)
+    expect(pendingStates(f.workdir).get("e1:recorder")?.state).toBe("queued")
+    expect(notifyDrainRunning(f.workdir)).toBe(false)
+  })
+
+  it("does nothing at all when the journal is empty", async () => {
+    const f = await fixture()
+    expect(await drainPendingNotifies(f.context)).toMatchObject({ delivered: 0, failed: 0, left: 0, unrecorded: 0 })
+    expect(existsSync(notifyDrainLock(f.workdir))).toBe(false)
+  })
+
+  it("sweeps once when a row is due, and never while another drain runs or nothing is owed", async () => {
+    const f = await fixture()
+    const started: { argv: readonly string[]; cwd: string }[] = []
+    const spawn = (input: { argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }) => {
+      started.push({ argv: [...input.argv], cwd: input.cwd })
+    }
+    expect(sweepNotifyDrain({ workdir: f.workdir, repo: f.context.repo, spawn })).toBe(false)
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    expect(sweepNotifyDrain({ workdir: f.workdir, repo: f.context.repo, spawn })).toBe(true)
+    expect(started).toHaveLength(1)
+    expect(started[0]?.argv.slice(-2)).toEqual(["queue", "drain-notify"])
+    expect(started[0]?.cwd).toBe(f.context.repo)
+    const held = tryAcquireFlock(notifyDrainLock(f.workdir), { createParent: true, body: "" })
+    if (held === null) throw new Error("the fixture could not take the drain lock it just created")
+    try {
+      expect(sweepNotifyDrain({ workdir: f.workdir, repo: f.context.repo, spawn })).toBe(false)
+    } finally {
+      held.release()
+    }
+    expect(started).toHaveLength(1)
+  })
+  it("starts the drain inside the runner's process group, so the identity file it inherits outlives it (41937)", () => {
+    const calls: Array<{ options: Record<string, unknown> }> = []
+    const bun = Bun as unknown as { spawn: typeof Bun.spawn }
+    const original = bun.spawn
+    bun.spawn = ((_argv: readonly string[], options: Record<string, unknown>) => {
+      calls.push({ options })
+      return { unref() {} }
+    }) as unknown as typeof Bun.spawn
+    try {
+      const root = mkdtempSync(join(tmpdir(), "yrd-drain-detach-"))
+      roots.push(root)
+      detachDrain({
+        argv: ["bun", "yrd"],
+        cwd: process.cwd(),
+        env: { HAB_ID_TOKEN_FILE: "/tmp/identity" },
+        log: join(root, "sweep.log"),
+      })
+      expect(calls).toHaveLength(1)
+      // A detached child leaves the runner's group; ahpd then discards the identity it inherited.
+      expect(calls[0]?.options.detached).not.toBe(true)
+    } finally {
+      bun.spawn = original
+    }
+  })
+
+  it("re-enters the runtime launcher with its `yrd` program name, so the child parses `queue`, not the mode", () => {
+    const original = process.argv
+    process.argv = ["/usr/bin/bun", "/hh/dev/tools/yrd-runtime.mjs", "yrd", "queue", "run"]
+    try {
+      expect(selfInvocation()).toEqual(["/usr/bin/bun", "/hh/dev/tools/yrd-runtime.mjs", "yrd"])
+    } finally {
+      process.argv = original
+    }
+  })
+
+  it("says so on stderr when the sweep cannot start, instead of dropping the rows silently", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const said: string[] = []
+    const original = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      said.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      expect(
+        sweepNotifyDrain({
+          workdir: f.workdir,
+          repo: f.context.repo,
+          spawn: () => {
+            throw new Error("no such executable")
+          },
+        }),
+      ).toBe(false)
+    } finally {
+      process.stderr.write = original
+    }
+    expect(said.join("")).toMatch(/could not start \(no such executable\); 1 row\(s\) stay queued/u)
+  })
+
+  it("hands the child the round's own queue address and project root, and a log outside the caller's stdio", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    const started: { argv: readonly string[]; log: string }[] = []
+    expect(
+      sweepNotifyDrain({
+        workdir: f.workdir,
+        repo: f.context.repo,
+        queue: "/somewhere/yrd-high.git#main",
+        projectRoot: "/hh/high",
+        spawn: (input) => {
+          started.push({ argv: [...input.argv], log: input.log })
+        },
+      }),
+    ).toBe(true)
+    expect(started).toHaveLength(1)
+    const argv = started[0]?.argv ?? []
+    expect(argv).toContain("--queue")
+    expect(argv[argv.indexOf("--queue") + 1]).toBe("/somewhere/yrd-high.git#main")
+    expect(argv).toContain("--project-root")
+    expect(argv[argv.indexOf("--project-root") + 1]).toBe("/hh/high")
+    // The child's output goes to its own file under the queue's log tree, never the caller's stderr.
+    expect(started[0]?.log).toBe(join(f.workdir, "logs", "notify-drain", basename(started[0]?.log ?? "")))
+  })
+
+  it("reads the rows under the lock, so a row written just before the lock is taken is delivered", async () => {
+    const f = await fixture()
+    // A rival drain settles e1 and releases just before this one takes the lock; the row must be seen, not missed.
+    const summary = await drainPendingNotifies(f.context, {
+      beforeLock: () => appendPendingNotify(f.workdir, f.row("e1:recorder", "queued")),
+    })
+    expect(summary).toMatchObject({ delivered: 1, failed: 0, left: 0 })
+    expect(lines(f.log)).toHaveLength(1)
+  })
+
+  it("tolerates a torn final line (a killed append) and says so once, keeping the rows before it", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendFileSync(join(f.workdir, "notify-pending.jsonl"), '{"key":"e2:recorder","state":"que')
+    const said: string[] = []
+    const original = process.stderr.write.bind(process.stderr)
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      said.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      expect(readPendingNotifies(f.workdir).map((row) => row.key)).toEqual(["e1:recorder"])
+      expect(readPendingNotifies(f.workdir).map((row) => row.key)).toEqual(["e1:recorder"])
+    } finally {
+      process.stderr.write = original
+    }
+    expect(said.filter((line) => line.includes("torn line"))).toHaveLength(1)
+    expect((await drainPendingNotifies(f.context))?.delivered).toBe(1)
+  })
+
+  it("repairs a torn tail by byte, so a multibyte row is never cut mid-character", async () => {
+    const f = await fixture()
+    // An em dash, check mark and arrow make the string index and the byte offset disagree.
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued", { reason: "refused — ✓ → keep going" }))
+    appendFileSync(join(f.workdir, "notify-pending.jsonl"), '{"key":"e2:recorder","state":"que')
+    // The next append repairs the torn tail first; a character-index truncate would cut e1's multibyte row.
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "queued"))
+    const rows = readPendingNotifies(f.workdir)
+    expect(rows.map((each) => each.key)).toEqual(["e1:recorder", "e2:recorder"])
+    expect(rows[0]?.reason).toBe("refused — ✓ → keep going")
+  })
+
+  it("is loud when the lock cannot be opened, instead of reading it as another drain holding it", async () => {
+    const f = await fixture()
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    // A directory where the lock file belongs makes the open fail (EISDIR); that is an error, not "held".
+    mkdirSync(notifyDrainLock(f.workdir))
+    await expect(drainPendingNotifies(f.context)).rejects.toThrow()
+  })
+})

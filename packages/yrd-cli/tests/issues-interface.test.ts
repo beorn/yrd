@@ -9,7 +9,7 @@
  * @testonly none
  * @consumer Yrd's issue reads (slice Y1, in-process) · Tent, staffing and tools through the CLI
  */
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -17,8 +17,14 @@ import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it } from "vitest"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { readIssueEventReceipt, recoverIssueEvent } from "../src/issue-event-edge.ts"
+import {
+  ISSUE_EVENT_WRITE_TIMEOUT_MS,
+  issueEventReceiptWindow,
+  readIssueEventReceipt,
+  recoverIssueEvent,
+} from "../src/issue-event-edge.ts"
 import { tryAcquireFlock } from "@bearly/flock"
+import { heldIssueEvents } from "../src/post-merge.ts"
 import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { notJsonEvidence, runIssuesVerb } from "../src/issues/run.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
@@ -106,17 +112,21 @@ async function yrd(cwd: string, ...args: string[]): Promise<Ran> {
   return { exitCode, stdout, stderr }
 }
 
+/** An event whose write's attempt window (hh #37333: ISSUE_EVENT_WRITE_TIMEOUT_MS) ended 60 s ago. */
+const EVENT_AGE_PAST_WINDOW_MS = ISSUE_EVENT_WRITE_TIMEOUT_MS + 60_000
+
 const ALL_READS = { view: provider("json", "<key>"), list: provider("json") }
 
 describe("yrd issues", () => {
   /**
-   * @failure A receipt snapshot predating current writer custody authorizes replay of an operation that might have landed since.
+   * @failure An absence that ends before the original write's attempt window authorizes replay of a write that might still have landed.
    * @level l2
    * @consumer Yrd startup issue-event recovery
    */
-  it("holds a certified absence older than the current writer lock", async () => {
+  it("holds a certified absence that ends before the write's attempt window", async () => {
     const key = `yrd-merged-${"c".repeat(40)}`
-    const asOf = new Date(Date.now() - 60_000).toISOString()
+    // The event's write window ended 60 s ago; this absence stops 30 s short of that.
+    const asOf = new Date(Date.now() - 90_000).toISOString()
     const root = project({
       "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, status: "absent", asOf }), "<key>") }),
     })
@@ -137,7 +147,7 @@ describe("yrd issues", () => {
         env: GIT_ENV,
         workdir,
       },
-      new Date(Date.now() - 120_000),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
       (input) => {
         launches.push(input.opId)
         return { launched: true, log: "fixture", exited: Promise.resolve(0) }
@@ -145,9 +155,306 @@ describe("yrd issues", () => {
     )
     expect(outcome).toMatchObject({
       status: "unavailable",
-      diagnostic: expect.stringContaining("current absent receipt"),
+      diagnostic: expect.stringContaining("or an absence through "),
     })
     expect(launches).toEqual([])
+  })
+
+  /** A provider that answers as km does: it names the window it was asked for, and records each ask. */
+  const windowed = (calls: string, status: "absent" | "applied" | "refused" | "ended") => [
+    BUN,
+    "-e",
+    'const [calls,status,key,since,through]=process.argv.slice(-5); require("node:fs").appendFileSync(calls, [key,since,through].join(" ")+"\\n"); console.log(JSON.stringify(status==="applied"?{key,status,at:since}:status==="absent"?{key,status,asOf:through,since,through}:status==="ended"?{key,status,outcome:"conflict",reason:"the write recorded under this id ended as conflict"}:{key,status,reason:"daemon could not be asked within 2000 ms"}))',
+    calls,
+    status,
+    "<key>",
+    "<since>",
+    "<through>",
+  ]
+  const recovering = (root: string, workdir: string, key: string) => ({
+    kind: "merged" as const,
+    issue: "issue-held",
+    source: "repo@head",
+    text: "original merge",
+    opId: key,
+    projectRoot: root,
+    cwd: root,
+    env: GIT_ENV,
+    workdir,
+  })
+  const stoppedWriter = (workdir: string, key: string): void => {
+    const previous = tryAcquireFlock(join(workdir, "logs", "issue-events", `${key}.lock`))
+    if (previous === null) throw new Error("fixture writer lock was already held")
+    previous.release()
+  }
+
+  /**
+   * @failure Yrd asks while the original write can still land, takes the provider's "nothing yet" as absence and writes the event twice (hh 41167).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("never asks for a receipt before the write's attempt window has ended", async () => {
+    const key = `yrd-merged-${"d".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const since = new Date("2026-12-04T16:05:04.000Z")
+    const through = since.getTime() + ISSUE_EVENT_WRITE_TIMEOUT_MS
+    const launch = (input: { opId: string }) => {
+      launches.push(input.opId)
+      return { launched: true as const, log: "fixture", exited: Promise.resolve(0) }
+    }
+    const early = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => through - 1,
+    })
+    expect(early).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining(
+        "not yet provable: the original write's attempt window ends at 2026-12-04T16:08:04.000Z",
+      ),
+    })
+    expect(existsSync(calls)).toBe(false)
+    expect(launches).toEqual([])
+    // At the window's end the same event is asked, with its own time and that end, and the proven absence replays it.
+    const due = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => through,
+    })
+    expect(due).toEqual({ status: "fulfilled" })
+    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:08:04.000Z\n`)
+    expect(launches).toEqual([key])
+  })
+
+  /**
+   * @failure hh #37333: the write ran under the project's declared event-timeout-ms, but recovery proved an absence
+   * over Yrd's shorter default, while km could still answer, and recorded a landed write as missing.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("proves an absence only over the declared event-timeout-ms, the bound the write ran under (hh #37333)", async () => {
+    const key = `yrd-merged-${"f".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({
+      "issues.yml": declare({ receipt: windowed(calls, "absent"), "event-timeout-ms": 780_000 }),
+    })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const since = new Date("2026-12-04T16:05:04.000Z")
+    const launch = (input: { opId: string }) => {
+      launches.push(input.opId)
+      return { launched: true as const, log: "fixture", exited: Promise.resolve(0) }
+    }
+    // Past Yrd's default window, still inside the declared one: held, nothing asked.
+    const early = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => since.getTime() + ISSUE_EVENT_WRITE_TIMEOUT_MS + 1,
+    })
+    expect(early).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining("attempt window ends at 2026-12-04T16:18:04.000Z"),
+    })
+    expect(existsSync(calls)).toBe(false)
+    const due = await recoverIssueEvent(recovering(root, workdir, key), since, launch, undefined, {
+      now: () => since.getTime() + 780_000,
+    })
+    expect(due).toEqual({ status: "fulfilled" })
+    expect(readFileSync(calls, "utf8")).toBe(`${key} 2026-12-04T16:05:04.000Z 2026-12-04T16:18:04.000Z\n`)
+    expect(launches).toEqual([key])
+  })
+
+  /**
+   * @failure A provider that cannot yet prove its bounds is read as absent (a second write) or as a failure (an alarm for a state that cures itself).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it.each([
+    ["refused", "unavailable", 0],
+    ["ended", "ended", 0],
+    ["applied", "fulfilled", 0],
+    ["absent", "fulfilled", 1],
+  ] as const)("a %s answer ends %s after %i redispatch(es)", async (answer, status, redispatches) => {
+    const key = `yrd-merged-${"e".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, answer) }) })
+    const workdir = scratch()
+    stoppedWriter(workdir, key)
+    const launches: string[] = []
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      (input) => {
+        launches.push(input.opId)
+        return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+      },
+    )
+    expect(outcome.status).toBe(status)
+    if (answer === "refused") {
+      expect(outcome).toMatchObject({
+        diagnostic: expect.stringContaining("provider refused the receipt: daemon could not be asked within 2000 ms"),
+      })
+    }
+    const held = heldIssueEvents([{ recovery: true, providerId: key, ...outcome }])
+    if (answer === "refused") {
+      // Transient: the cause names a cure (the next recovery asks again), so the queue stays healthy.
+      expect(held.causes).toEqual([expect.objectContaining({ count: 1, cure: expect.stringContaining("asks again") })])
+    }
+    if (answer === "ended") {
+      // hh 41283: settled, not a fault. It names the event, the issue and the outcome, and is never counted as held,
+      // so health stays healthy; a second service lifetime reads the same answer and counts it zero times again.
+      expect(outcome).toMatchObject({
+        outcome: "conflict",
+        note: expect.stringContaining(
+          `the merged event ${key} for issue issue-held ended as conflict at the provider; nothing to close`,
+        ),
+      })
+      expect(held.count, "hh 42551: never counted as held is count 0").toBe(0)
+      const again = await recoverIssueEvent(
+        recovering(root, workdir, key),
+        new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+        () => {
+          throw new Error("an ended event is never replayed")
+        },
+      )
+      expect(again.status).toBe("ended")
+      expect(
+        heldIssueEvents([
+          { recovery: true, providerId: key, ...outcome },
+          { recovery: true, providerId: key, ...again },
+        ]).count,
+      ).toBe(0)
+    }
+    expect(launches).toHaveLength(redispatches)
+    expect(readFileSync(calls, "utf8").trim().split("\n")).toHaveLength(answer === "ended" ? 2 : 1)
+  })
+
+  /**
+   * @failure A certified absence for an event whose writer lock file is gone (retained before locks, or its log dir
+   *          cleaned) is held as "no local writer lock" on every pass forever: nothing redelivers it and nothing pages
+   *          (hh 41167, found curing 41283).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("redelivers a certified absence under a fresh writer lock when no lock file is left", async () => {
+    const key = `yrd-merged-${"9".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    const lock = join(workdir, "logs", "issue-events", `${key}.lock`)
+    expect(existsSync(lock)).toBe(false)
+    const launches: string[] = []
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      (input) => {
+        launches.push(input.opId)
+        return { launched: true, log: "fixture", exited: Promise.resolve(0) }
+      },
+    )
+    expect(outcome.status).toBe("fulfilled")
+    expect(launches).toEqual([key])
+    expect(existsSync(lock)).toBe(true)
+  })
+
+  /**
+   * @failure A fresh lock is taken while another writer still holds the existing one, so the same event is written by two processes.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("still holds a certified absence while another writer holds the lock", async () => {
+    const key = `yrd-merged-${"8".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare({ receipt: windowed(calls, "absent") }) })
+    const workdir = scratch()
+    const holder = tryAcquireFlock(join(workdir, "logs", "issue-events", `${key}.lock`))
+    if (holder === null) throw new Error("fixture writer lock was already held")
+    using _holder = holder
+    const outcome = await recoverIssueEvent(
+      recovering(root, workdir, key),
+      new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS),
+      () => {
+        throw new Error("a held lock is never redispatched")
+      },
+    )
+    expect(outcome).toMatchObject({
+      status: "unavailable",
+      diagnostic: expect.stringContaining("a writer still holds"),
+    })
+  })
+
+  /**
+   * @failure A receipt read the runner killed at its bound is held under the runner's kill text, which matches no cause, so health shows a held event with no cure named (hh 41249: km reads took 40 to 60 s).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("names a receipt read that timed out as its own held cause, asked again next pass", async () => {
+    const key = `yrd-merged-${"f".repeat(40)}`
+    const root = project({ "issues.yml": declare({ receipt: ["sh", "-c", "sleep 20", "receipt", "<key>"] }) })
+    const window = issueEventReceiptWindow(new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS))
+    const got = await readIssueEventReceipt(
+      { opId: key, projectRoot: root, cwd: root, env: GIT_ENV },
+      window,
+      undefined,
+      300,
+    )
+    expect(got).toMatchObject({
+      status: "held",
+      reason: expect.stringContaining("receipt read timed out after 0.3 s (km slow)"),
+    })
+    const held = heldIssueEvents([
+      { recovery: true, status: "unavailable", providerId: key, diagnostic: (got as { reason: string }).reason },
+    ])
+    expect(held.causes).toEqual([
+      {
+        cause: "receipt read timed out after 60 s (km slow)",
+        count: 1,
+        cure: expect.stringContaining("the next pass asks again"),
+      },
+    ])
+  })
+
+  /**
+   * @failure An event retained before the project declared `receipt` can never be confirmed, so every such event stays held forever (hh 41164: 182 on hh-dev).
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("reads the receipt from the current target when the event's own declaration predates the verb", async () => {
+    const key = `yrd-submitted-${"f".repeat(40)}`
+    const calls = join(scratch(), "calls")
+    const root = project({ "issues.yml": declare(ALL_READS) })
+    const before = git(root, "rev-parse", "HEAD")
+    writeFileSync(join(root, "issues.yml"), declare({ ...ALL_READS, receipt: windowed(calls, "applied") }))
+    git(root, "commit", "--quiet", "-am", "declare receipt")
+    const target = git(root, "rev-parse", "HEAD")
+    const window = issueEventReceiptWindow(new Date("2026-12-04T16:05:04Z"))
+    const ask = (commit: string) =>
+      readIssueEventReceipt(
+        { opId: key, projectRoot: root, cwd: root, env: GIT_ENV, declaration: { repository: root, commit, target } },
+        window,
+      )
+    expect(await ask(before)).toEqual({ status: "applied", declaredAt: target })
+    // hh 41249: a held or ended answer names the declaration that gave it too.
+    for (const [answer, status] of [
+      ["refused", "held"],
+      ["ended", "ended"],
+    ] as const) {
+      writeFileSync(join(root, "issues.yml"), declare({ ...ALL_READS, receipt: windowed(calls, answer) }))
+      git(root, "commit", "--quiet", "-am", `receipt answers ${answer}`)
+      const tip = git(root, "rev-parse", "HEAD")
+      const got = await readIssueEventReceipt(
+        {
+          opId: key,
+          projectRoot: root,
+          cwd: root,
+          env: GIT_ENV,
+          declaration: { repository: root, commit: before, target: tip },
+        },
+        window,
+      )
+      expect(got).toMatchObject({ status, declaredAt: tip })
+    }
+    // An event whose own declaration has the verb is answered there, and names no other commit.
+    expect(await ask(target)).toEqual({ status: "applied" })
   })
 
   /**
@@ -157,9 +464,9 @@ describe("yrd issues", () => {
    */
   it.each([
     ["applied", { status: "applied", at: "2026-12-04T16:05:05Z" }, "applied"],
-    ["absent", { status: "absent", asOf: "2026-12-04T16:05:06Z" }, "absent"],
-    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:05:06Z" }, "held"],
-    ["stale absence", { status: "absent", asOf: "2026-12-04T16:05:03Z" }, "held"],
+    ["absent", { status: "absent", asOf: "2026-12-04T16:08:04Z" }, "absent"],
+    ["wrong key", { status: "absent", key: "other", asOf: "2026-12-04T16:08:04Z" }, "held"],
+    ["absence short of the window", { status: "absent", asOf: "2026-12-04T16:08:03Z" }, "held"],
     ["missing timestamp", { status: "absent" }, "held"],
     ["conflict", { status: "refused", reason: "conflicting answers" }, "held"],
     ["busy", { status: "refused", reason: "provider busy" }, "held"],
@@ -168,8 +475,8 @@ describe("yrd issues", () => {
     const root = project({
       "issues.yml": declare({ receipt: provider("reply", JSON.stringify({ key, ...reply }), "<key>") }),
     })
-    const observedAt = new Date("2026-12-04T16:05:04Z")
-    const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, observedAt)
+    const window = issueEventReceiptWindow(new Date("2026-12-04T16:05:04Z"))
+    const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, window)
     expect(receipt.status).toBe(status)
     if (receipt.status === "held") {
       expect(receipt.reason).toContain(key)
@@ -184,7 +491,10 @@ describe("yrd issues", () => {
       [{ receipt: provider("text", "<key>") }, "stdout is not JSON"],
     ] as const) {
       const root = project({ "issues.yml": declare(declaration) })
-      const receipt = await readIssueEventReceipt({ opId: key, projectRoot: root, cwd: root, env: GIT_ENV }, new Date())
+      const receipt = await readIssueEventReceipt(
+        { opId: key, projectRoot: root, cwd: root, env: GIT_ENV },
+        issueEventReceiptWindow(new Date()),
+      )
       expect(receipt).toMatchObject({ status: "held", reason: expect.stringContaining(expected) })
     }
   })
@@ -1066,6 +1376,71 @@ describe("yrd issues", () => {
     const ran = await yrd(root, "issues", "comment", "--id", "ev 1", "k", "--", "-rf $HOME; echo hi")
     expect(ran.exitCode, ran.stderr).toBe(0)
     expect(envelopeOf(ran).result).toEqual({ argv: ["k", "--text", "-rf $HOME; echo hi", "ev 1"] })
+  })
+
+  /**
+   * @failure hh #37333: Yrd killed its km event write at a fixed 60 s, under km's own deadline, so writes that landed
+   * were recorded "outcome unknown"; the kill must use the project's declared bound and say where it came from.
+   * @level l2
+   * @consumer Yrd's detached issue-event child
+   */
+  it("bounds an event write by the declared event-timeout-ms, says where the bound came from, and lets a caller's bound win (hh #37333)", async () => {
+    const event = provider("sleep", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    const root = project({ "issues.yml": declare({ event, "event-timeout-ms": 1000 }) })
+    const args = ["raw", "merged", "repo@head", "text"]
+    const lines: string[] = []
+    const stderr = (text: string) => void lines.push(text)
+    const declared = await runIssuesVerb({
+      verb: "event",
+      args,
+      id: "ev-declared",
+      cwd: root,
+      defaultEventTimeoutMs: 60_000,
+      stderr,
+    })
+    expect(declared).toMatchObject({ ok: false, code: "yrd-issues-provider-timed-out" })
+    expect(declared.ok ? "" : declared.message).toMatch(/killed after 1000 ms/u)
+    expect(lines.join("")).toMatch(/yrd issues: event bound 1000 ms \(declared event-timeout-ms in .+:issues\.yml\)/u)
+    lines.length = 0
+    const named = await runIssuesVerb({ verb: "event", args, id: "ev-named", cwd: root, timeoutMs: 300, stderr })
+    expect(named.ok ? "" : named.message).toMatch(/killed after 300 ms/u)
+    expect(lines.join("")).toContain("yrd issues: event bound 300 ms (the caller's --timeout-ms)")
+  })
+
+  it("bounds an event write by the caller's default when the declaration names none, and says so (hh #37333)", async () => {
+    const event = provider("sleep", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    const root = project({ "issues.yml": declare({ event }) })
+    const lines: string[] = []
+    const outcome = await runIssuesVerb({
+      verb: "event",
+      args: ["raw", "merged", "repo@head", "text"],
+      id: "ev-default",
+      cwd: root,
+      defaultEventTimeoutMs: 300,
+      stderr: (text) => void lines.push(text),
+    })
+    expect(outcome.ok ? "" : outcome.message).toMatch(/killed after 300 ms/u)
+    expect(lines.join("")).toMatch(
+      /yrd issues: event bound 300 ms \(Yrd's default; .+:issues\.yml declares no event-timeout-ms\)/u,
+    )
+  })
+
+  it("refuses an event-timeout-ms that is not a whole number of milliseconds of at least 1000, naming the file (hh #37333)", async () => {
+    const event = provider("json", "<raw>", "<kind>", "<source>", "<text>", "<id>")
+    for (const bad of ['"780000"', "0", "999", "1.5", "-5"]) {
+      const root = project({ "issues.yml": `event: ${JSON.stringify(event)}\nevent-timeout-ms: ${bad}\n` })
+      const outcome = await runIssuesVerb({
+        verb: "event",
+        args: ["raw", "merged", "repo@head", "text"],
+        id: "ev",
+        cwd: root,
+        stderr: () => {},
+      })
+      expect(outcome, bad).toMatchObject({ ok: false, code: "yrd-issues-declaration-invalid" })
+      expect(outcome.ok ? "" : outcome.message).toMatch(
+        /issues\.yml: event-timeout-ms must be a whole number of milliseconds, at least 1000/u,
+      )
+    }
   })
 
   it("kills a provider past the in-process timeout and names it (rule: bounded in-process call)", async () => {

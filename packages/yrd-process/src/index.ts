@@ -19,6 +19,7 @@ export {
   cleanGitEnvironment,
   gitCaptureOptions,
   gitFailure,
+  gitTransportEnvironment,
   type GitProcessDefaults,
 } from "./git-super.ts"
 

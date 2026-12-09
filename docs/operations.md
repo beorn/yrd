@@ -22,14 +22,52 @@ A red batch runs its members through the serial path. A later change is recompos
 - A stuck caused by the remote (a setup that could not fetch, a submodule remote that did not answer) is retried once inside the round before it is recorded. Its record then carries `Retried: 1`.
 - A merge commit carries `Change: <branch>@<sha>`, `Merged-By: yrd queue main [<run id>]` and, when the change recorded one, `Submitter: <seat>`; it is authored and committed as `yrd` (never the host unit the queue process runs under).
 
+## Setup once, not every pass
+
+Status: built (yrd `3217af855`, hardened by `42b91709d` and `8ec76c0cc`, 2026-12-06).
+
+- A pooled check tree keeps its `node_modules`. The install runs only when the change's own install inputs moved (`bun.lock` or a `package.json`), read from the same "installs changed" diff the submit phase uses.
+- A target that declares `dev-env: nix` gets one Nix dev environment for its setup and every check, instead of one `nix develop` per line. `nix print-dev-env` is cached under a key of `flake.lock` plus every tracked `*.nix` file, written whole or not at all, and rooted against Nix garbage collection. The cache is `$HOME/.cache/yrd/dev-env`; an entry unused for 7 days is removed.
+- A failed evaluation is never cached and never falls back to the bare PATH: the line exits non-zero with Nix's own error in its log.
+- Known limit: a devShell that reads other files from the tree would go stale on a change to them.
+
+## A fix for a broken main goes first
+
+Status: the mark and its place in a round's order are built (yrd `a42ae1491`, hardened by `fb16bb622` and `59a03a27f`, 2026-12-06). Its place at the head of a predicted main is target, phase 1, not yet built.
+
+- `yrd queue mark <branch> --head <sha> --fixes-main "<the red or outage it cures>"` marks one change. The next round takes it first among the waiting changes; a round already running finishes first.
+- Only a seat the target's `.yrd.yml` lists under `fixes-main-markers` may mark. With no list, nobody can. The seat is self-declared, so the journal line naming it is the audit record, not an access control.
+- At most one mark stands at a time. A second is refused, naming the first. The mark is bound to the exact head: a new head clears it, and so does withdrawing that head (`yrd withdraw`). A mark whose head never enters the line expires after 2 hours.
+- It is not a priority lane. It is only for a main that is broken: a red, a Worker that will not boot, a failed deploy.
+- `yrd queue mark` with no branch shows the standing mark; `--clear` withdraws it.
+
+## Paths that need a review verdict
+
+A target can require the host reviewer's verdict before a change is published. Its `.yrd.yml` names the paths in two lists of root-relative glob patterns:
+
+- `publication-review-paths`: a change touching one needs the verdict and lands alone, in a round of its own. Use it for what cannot be undone, such as a migration.
+- `verdict-paths`: a change touching one needs the same verdict but may land in a batch with others. Use it when every change needs a verdict (`["**"]`), so the requirement does not cost the batch.
+
+A change that carries a verdict also lands alone, whatever it touches, unless the target declares `verdict-paths`. Where every change needs a verdict, that rule would otherwise undo the batch.
+
+For both, `yrd submit` refuses a change that touches a listed path without `--cto-verdict <message id>`, and files nothing. The round reads the verdict again just before it publishes: the verdict must be a GO naming the submitted head, or a head proven equivalent, and a later NO-GO revokes it. A refused change ends `failed`, with the reason. In a batch, each member's own verdict is read after the checks and before anything is published; if one is refused, the round lands the members ahead of it one at a time, fails that one by name, and leaves the rest for the next round.
+
+## Deferral causes come down to the real ones
+
+Status: target, phase 2, not yet built. Two parts of it already hold (below).
+
+- Today a change that touches a publication-review path, or carries a CTO verdict, takes a round to itself, and the changes behind it wait for the next round. The target is that it still lands alone but no longer stops the changes behind it from being checked.
+- Every other deferral is to be either a red or a case a measurement shows is still needed. A reason that never fires is deleted.
+- Already built (queue phase 0): a head that cannot be prepared leaves the round and the changes behind it go on; a batch whose last member fails to compose checks the members already built as one tip, never one by one.
+
 ## A stopped line
 
 A stopped queue does no automatic checking or merging, and `yrd queue up` stays up. A stop always has a cause, and no timer ever lifts one.
 
 - **Operator stop.** `yrd queue pause --reason <text>`. Only `yrd queue resume` lifts it.
 - **Stuck stop.** A stuck change stops the line by itself, naming that change. It lifts when the change leaves the line (withdrawn or merged), or when `yrd queue resume` follows a repair. While it stands, the health probe reports unhealthy, with the stuck record's cures.
-- **Maintenance stop.** `yrd queue pause --maintenance <reason>` also closes submit intake. Submit and `--dry-run` refuse with who, why, when, and the instruction to submit after resume.
-- Operator and stuck stops still accept submits; the submit says who stopped the line, and the change waits.
+- **Maintenance stop.** `yrd queue pause --maintenance <reason>` closes admission. The queue archives a local submit request as refused, naming who stopped admission, why, when, and the instruction to submit after resume. Local `submit --dry-run` does not inspect queue state.
+- Operator and stuck stops still accept local requests; the queue admits them and reports the stop while the change waits.
 - `yrd queue list --json` carries `stopped: {cause, change, by, since}`, or `null` while the line runs.
 - An explicit `yrd queue run` works on a stopped line and leaves the stop in place.
 - `yrd merge <branch>` merges on a stopped line too. Once it has merged, the stuck change is judged once more on the new queue branch; if it passes, it merges and the stop lifts.
@@ -82,9 +120,17 @@ Every round walks the queue branch since the queue's first record and reports ea
 - `refs/yrd/<queue>/queue`: the queue's own record. `refs/yrd/<queue>/pause`: its pause.
 - `<queue>` is encoded, so `release/stable` becomes `release%2Fstable`.
 
-The submitter and the queue share only the remote. The submitter pushes a branch and its first record; the queue fetches it into its own clone, works in fresh checkouts, and pushes merges back. They can be on different machines.
+The submitter writes a local request into the queue's request directory, naming its author checkout and exact branch head. The queue must be able to read that checkout and its component stores. Under its round lock it imports those exact objects, runs admission, and publishes the change and child commits. It then works in fresh checkouts and pushes merges back.
 
-**On the queue's machine**, the root is `YRD_WORKDIR`, else `git config yrd.workdir` as the current repository reads it, else the `yrd.workdir` declared by the main checkout of the repository Yrd itself ships in (the outermost superproject when Yrd is a submodule), otherwise `$XDG_STATE_HOME/yrd` (default `~/.local/state/yrd`). An ssh address (`git@host:owner/repo.git`, `ssh://git@host/owner/repo.git`) is the same queue, at the same root, as its `https://host/owner/repo.git` twin. `yrd queue health` computes this path and reads one file there; it never clones, and an absent document names the root and where it came from. Each queue gets `<host>/<repository-path>~<encoded-queue>` under it; a repository on the local disk uses `local/<absolute-path-without-leading-slash>~<encoded-queue>`.
+`yrd submit <branch>` says `submit requested locally (request <id>)`; this is not an admission receipt. Keep the author checkout and its heads until the queue consumes the request. Missing objects, deleted paths and changed heads are refused by name. Requests and their outcomes use the existing `state/yrd/withdraw-requests` lifecycle beside withdrawal requests. A refused request emits `submit-refused` to the target's `notify:` entries on `failed` or `submit-refused` (each hears it once; with neither, only the queue's stderr names it), with its submitter, request identity, reason and durable receipt path; it never emits an admitted change's `failed` ending. A standing withdrawal takes precedence.
+
+Submit refuses a repository whose queue has never run a round: when the queue directory holds neither a round lock nor a service health document, it exits non-zero with `has no queue: no Yrd round has ever run for it`, names both missing files, and writes nothing, the queue directory included. Such a repository does not land through Yrd. When the last round or health write is more than five minutes old, submit accepts the request and says on stderr how long ago that was, because a service that is down still reads the request when it comes back.
+
+`--dry-run` checks the local path and head and makes the same has-no-queue check, and writes no request. `--prepare` and `--gitlink` are removed: commit the gitlink locally with GitSuper, then submit its branch. The queue imports and publishes unpublished child commits. `yrd merge` requires an admitted change; it no longer submits a local draft.
+
+**Local submit and queue startup** use the local `yrd.workdir` declared by the main checkout of the repository the installed Yrd ships in (the outermost superproject when Yrd is a submodule). Set it explicitly with `git -C <service-repository> config --local yrd.workdir <directory>`. A missing declaration refuses with that setup command. A caller's `YRD_WORKDIR`, `--workdir`, or `yrd.workdir` may match that directory, but a different directory refuses before a request or clone is written. Startup never writes the declaration. This keeps local requests in the directory their consumer reads.
+
+**Other queue readers** retain workdir selection: `YRD_WORKDIR`, else the current repository's `git config yrd.workdir`, else the installed Yrd main checkout's declaration, otherwise `$XDG_STATE_HOME/yrd` (default `~/.local/state/yrd`). An ssh address (`git@host:owner/repo.git`, `ssh://git@host/owner/repo.git`) is the same queue, at the same root, as its `https://host/owner/repo.git` twin. `yrd queue health` computes this path and reads one file there; it never clones, and an absent document names the root and where it came from. Each queue gets `<host>/<repository-path>~<encoded-queue>` under it; a repository on the local disk uses `local/<absolute-path-without-leading-slash>~<encoded-queue>`.
 
 ```
 ~/.local/state/yrd/github.com/example/app~main/
@@ -125,3 +171,30 @@ $ yrd queue archive --queue main --min-age 30 --state merged --limit 200 --json
 ## Repository hooks
 
 The queue's own Git operations never run repository hooks; put checks in `.yrd.yml`. The reason is in [development.md](development.md#why-the-queue-skips-repository-hooks).
+
+## GitHub queue credentials
+
+A queue launcher can set `YRD_GITHUB_CREDENTIAL_HELPER` to one standard Git
+credential-helper command. The helper receives Git's operation and credential
+request, including the exact repository path (`credential.useHttpPath=true`).
+The helper owns credential acquisition and repository scope. Yrd reads no token
+or key and writes no credential file.
+
+When this setting is present, Yrd rebuilds its Git environment from a fixed
+transport policy. It removes inherited Git configuration, GitHub token variables
+and SSH agent access, resets credential helpers and HTTP authorization headers,
+disables prompts and SSH, and rewrites GitHub SSH URLs to HTTPS. An unavailable
+helper fails the Git operation; there is no inherited credential fallback.
+An empty or multiline helper setting is refused before spawning Git.
+
+Before using a queue-owned store, Yrd removes inherited local credential and
+HTTP-header settings and strips credentials from transport URLs. A failed cure
+refuses the operation. Author stores are read-only: unsafe auth configuration
+refuses the affected cleanup proof and preserves that branch. Each cure or
+refusal reports the repository, a redacted key name and outcome, never the value.
+Hosts can route these typed reports through `YrdCliIO.reportGitAuthCure`; without
+a host callback, Yrd writes the safe diagnostic to stderr.
+
+Without this setting, Yrd retains its ordinary configured Git transport. The
+launcher must set it on a queue that requires this credential boundary. Checks
+and submitted changes do not choose the queue's helper.

@@ -9,11 +9,12 @@
  * @testonly none
  * @reach fs-walk <fixture-only: every git listing reads a mkdtemp fixture repository, never the real tree>
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { createProcess, type Process } from "@yrd/process"
+import { nativeGitExecutable } from "git-super/process"
 import { gitSuperBin } from "../../../tests/support/git-super-bin.ts"
 import { testGitIn as rawGitIn } from "../../../tests/support/test-git-in.ts"
 import { DeriveFailed, deriveInWorktree } from "../src/derive.ts"
@@ -22,7 +23,9 @@ import { createEventQueue, createEventStore, queueRun, readConfig, submit } from
 
 const roots: string[] = []
 afterAll(() => {
-  for (const root of roots) rmSync(root, { recursive: true, force: true })
+  for (const root of roots) {
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 
 type World = Readonly<{
@@ -137,7 +140,9 @@ async function world(
   }
   const head = (await git(["rev-parse", "HEAD"])).trim()
   await git(["checkout", "--quiet", "main"])
-  if (options.componentMain === undefined) return { root, work, git, childRemote, target, head, env }
+  if (options.componentMain === undefined) {
+    return { root, work, git, childRemote, target, head, env }
+  }
 
   // Equal pins: the target takes the bump too, and the change moves only a root file on top of it.
   await git(["merge", "--quiet", "--ff-only", "task/bump"])
@@ -150,7 +155,9 @@ async function world(
   const equalHead = (await git(["rev-parse", "HEAD"])).trim()
   await git(["checkout", "--quiet", "main"])
   // lib's main moves past (or beside) the pin, rewriting the derived file as a published derivation would.
-  if (options.componentMain === "forks") await lib(["checkout", "--quiet", l1])
+  if (options.componentMain === "forks") {
+    await lib(["checkout", "--quiet", l1])
+  }
   writeFileSync(
     join(libWork, "derived.txt"),
     options.componentMain === "published" ? "derived-from: two\n" : "derived-from: a published derivation\n",
@@ -177,10 +184,11 @@ async function world(
  */
 function deriveScript(
   root: string,
-  variant: "ok" | "root" | "fail" | "quiet" | "perfile" | "staged" | "declared" = "ok",
+  variant: "ok" | "root" | "fail" | "quiet" | "perfile" | "staged" | "declared" | "dirty" = "ok",
 ): string {
   const script = join(root, `derive-${variant}.sh`)
-  const touchesLib = variant === "ok" || variant === "root" || variant === "fail" || variant === "declared"
+  const touchesLib =
+    variant === "ok" || variant === "root" || variant === "fail" || variant === "declared" || variant === "dirty"
   writeFileSync(
     script,
     [
@@ -189,6 +197,11 @@ function deriveScript(
       touchesLib ? 'pin=$(git -C "$YRD_REPO/lib" show HEAD:lib.txt)' : "",
       variant === "fail" ? 'echo "derive broke on purpose" >&2; exit 7' : "",
       touchesLib ? 'printf "derived-from: %s\\n" "$pin" > "$YRD_REPO/lib/derived.txt"' : "",
+      // Keyed on lib's commit COUNT, not its content: the second run on the derived candidate sees one more commit and
+      // writes different bytes, so this derive is not a function of the merged gitlinks.
+      variant === "dirty"
+        ? 'printf "derived-from: %s commits\\n" "$(git -C "$YRD_REPO/lib" rev-list --count HEAD)" > "$YRD_REPO/lib/derived.txt"'
+        : "",
       variant === "root" ? 'printf "root\\n" > "$YRD_REPO/root-derived.txt"' : "",
       variant === "declared" ? 'printf "declared\\n" > "$YRD_REPO/target.txt"' : "",
       variant === "quiet" ? 'echo "chore: nothing to derive"' : "",
@@ -250,7 +263,9 @@ async function compose(
  */
 function ambientTransport(w: World): Disposable {
   for (const [key, value] of Object.entries(w.env)) {
-    if (key.startsWith("GIT_CONFIG_")) vi.stubEnv(key, value)
+    if (key.startsWith("GIT_CONFIG_")) {
+      vi.stubEnv(key, value)
+    }
   }
   return {
     [Symbol.dispose]() {
@@ -260,6 +275,109 @@ function ambientTransport(w: World): Disposable {
 }
 
 describe("derive: the compose regenerates what the merged gitlinks decide", () => {
+  /** @failure The carrier's native child loses options.env-selected Git policy or its explicit object/index context.
+   * @level l2 @consumer queue derive with a launcher-selected helper and queue-owned object store
+   * Existing compose cases use ambient URL rewrites, so cannot detect a native constructor ignoring caller env.
+   */
+  it.each([false, true])(
+    "carries selected policy into native carrier Git (private objects: %s)",
+    async (privateObjects) => {
+      const w = await world()
+      await w.git(["submodule", "update", "--init"])
+      const bin = join(w.root, "observe-native")
+      mkdirSync(bin)
+      const observed = join(w.root, "carrier-git.jsonl")
+      const realGit = nativeGitExecutable(w.env.PATH)
+      writeFileSync(
+        join(bin, "git"),
+        [
+          `#!${process.execPath}`,
+          'import { appendFileSync } from "node:fs"',
+          'import { spawnSync } from "node:child_process"',
+          `const realGit = ${JSON.stringify(realGit)}`,
+          "const args = process.argv.slice(2)",
+          'if (process.env.GIT_INDEX_FILE?.includes("git-super-carrier-")) {',
+          '  const helpers = spawnSync(realGit, ["config", "--get-all", "credential.helper"], { encoding: "utf8" })',
+          '  const ssh = spawnSync(realGit, ["config", "--get", "protocol.ssh.allow"], { encoding: "utf8" })',
+          "  if (helpers.error) throw helpers.error",
+          "  if (ssh.error) throw ssh.error",
+          `  appendFileSync(${JSON.stringify(observed)}, JSON.stringify({ args, helpers: helpers.stdout.trimEnd().split("\\n"), ssh: ssh.stdout.trim(), index: process.env.GIT_INDEX_FILE, objects: process.env.GIT_OBJECT_DIRECTORY, prompt: process.env.GIT_TERMINAL_PROMPT, inheritedToken: process.env.GH_TOKEN !== undefined }) + "\\n")`,
+          "}",
+          'const ran = spawnSync(realGit, args, { stdio: "inherit" })',
+          "if (ran.error) throw ran.error",
+          "process.exit(ran.status ?? 2)",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      )
+      const objects = privateObjects
+        ? { directory: join(w.root, "derived-objects"), alternates: [join(w.work, ".git", "objects")] }
+        : undefined
+      if (objects !== undefined) {
+        mkdirSync(objects.directory)
+      }
+      const env = {
+        ...w.env,
+        PATH: `${bin}:${w.env.PATH}`,
+        YRD_GITHUB_CREDENTIAL_HELPER: "!false",
+        GH_TOKEN: "fixture-not-a-secret",
+      }
+      const beforeIndex = (await w.git(["write-tree"])).trim()
+      const derived = await deriveInWorktree({
+        cwd: w.work,
+        repo: w.work,
+        candidate: w.target,
+        targetHead: w.target,
+        env,
+        selection: w.git.selection,
+        ...(objects === undefined ? {} : { gitOptions: { objects } }),
+        derive: {
+          run: 'printf "derived root\\n" > "$YRD_REPO/target.txt"; echo "derive root"',
+          rootPaths: ["target.txt"],
+          logDir: join(w.root, "derive-logs"),
+          tmpdir: join(w.root, "derive-tmp"),
+        },
+      })
+      if (derived === undefined) {
+        throw new Error("fixture derive produced no carrier")
+      }
+      expect(existsSync(observed), "options.env must select the actual private-index carrier child").toBe(true)
+      const rows = readFileSync(observed, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              args: string[]
+              helpers: string[]
+              ssh: string
+              index: string
+              objects?: string
+              prompt: string
+              inheritedToken: boolean
+            },
+        )
+      expect(rows.some((row) => row.args.includes("commit-tree"))).toBe(true)
+      for (const row of rows) {
+        expect(row).toMatchObject({ helpers: ["", "!false"], ssh: "never", prompt: "0", inheritedToken: false })
+        expect(row.index).not.toBe(join(w.work, ".git", "index"))
+        if (objects !== undefined) {
+          expect(row.objects).toBe(objects.directory)
+        }
+      }
+      const selected = rawGitIn(w.work, undefined, undefined, {
+        env: w.env,
+        ...(objects === undefined ? {} : { objects }),
+      })
+      expect(await selected(["show", `${derived.carrier}:target.txt`])).toBe("derived root\n")
+      expect((await w.git(["write-tree"])).trim()).toBe(beforeIndex)
+      expect(readFileSync(join(w.work, "target.txt"), "utf8")).toBe("base\n")
+      if (objects !== undefined) {
+        await expect(w.git(["cat-file", "-e", `${derived.carrier}^{commit}`])).rejects.toThrow()
+      }
+    },
+  )
+
   /** @failure 27176 AC1: child publication can precede verification or publish a different derived candidate.
    * @level l2 @consumer the real event queue's check and child-publication path
    */
@@ -269,7 +387,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     using _fixtureEnvironment = ambientTransport(w)
     const target = { branch: "main", remote: "origin" }
     const config = await readConfig(w.git, w.target, target)
-    if (config === undefined) throw new Error("fixture target lost its declaration")
+    if (config === undefined) {
+      throw new Error("fixture target lost its declaration")
+    }
     await createEventQueue(createEventStore(w.work, "origin", w.git.selection), "main", w.target, config, new Date())
     await submit(w.git, "origin", { branch: "task/bump", target, submitter: "fixture", issue: "@i/10-yrd/1" })
     const checked = join(w.root, "checked-candidate.txt")
@@ -292,7 +412,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
       async run(request) {
         if (request.argv.includes("--recurse-submodules=only")) {
           const refspec = request.argv.find((arg) => arg.endsWith(":refs/heads/main"))
-          if (refspec === undefined) throw new Error("child publication omitted its candidate")
+          if (refspec === undefined) {
+            throw new Error("child publication omitted its candidate")
+          }
           const candidate = refspec.split(":")[0]!
           // This receipt exists only after the real merge check has inspected the derived file.
           expect(readFileSync(checked, "utf8").trim()).toBe(candidate)
@@ -330,10 +452,14 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
   it("commits the regenerated file on the settled pin and composes it in as a two-parent merge", async () => {
     const w = await world()
     const verified = await compose(w, deriveScript(w.root), "ok")
-    if (verified.state !== "verified") throw new Error(`compose failed: ${verified.verifying.detail.message}`)
+    if (verified.state !== "verified") {
+      throw new Error(`compose failed: ${verified.verifying.detail.message}`)
+    }
     const { candidate, derived } = verified.verifying
     expect(derived).toBeDefined()
-    if (derived === undefined) throw new Error("no derivation recorded")
+    if (derived === undefined) {
+      throw new Error("no derivation recorded")
+    }
     // The land compares-and-swaps the target onto the candidate's FIRST parent, so a derived candidate's parents
     // are the target and the change head — exactly a plain compose's — while its tree carries the derived pin.
     const parents = (await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")
@@ -376,12 +502,16 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const noop = join(w.root, "noop.sh")
     writeFileSync(noop, "#!/bin/sh\necho nothing to derive\n", { mode: 0o755 })
     const verified = await compose(w, noop, "noop")
-    if (verified.state !== "verified") throw new Error(`compose failed: ${verified.verifying.detail.message}`)
+    if (verified.state !== "verified") {
+      throw new Error(`compose failed: ${verified.verifying.detail.message}`)
+    }
     expect(verified.verifying.derived).toBeUndefined()
     const parents = (await w.git(["show", "-s", "--format=%P", verified.verifying.candidate])).trim().split(" ")
     expect(parents).toEqual([w.target, w.head])
     const plain = await compose(w, undefined, "plain")
-    if (plain.state !== "verified") throw new Error("plain compose failed")
+    if (plain.state !== "verified") {
+      throw new Error("plain compose failed")
+    }
     expect((await w.git(["rev-parse", `${plain.verifying.candidate}:lib`])).trim()).toBe(
       (await w.git(["rev-parse", `${verified.verifying.candidate}:lib`])).trim(),
     )
@@ -394,7 +524,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const lib = rawGitIn(join(w.work, "lib"), undefined, undefined, { env: w.env })
     const pin = (await w.git(["rev-parse", `${w.head}:lib`])).trim()
     const main = (await lib(["ls-remote", "origin", "refs/heads/main"])).split("\t")[0]?.trim()
-    if (main === undefined) throw new Error("lib has no main at its remote")
+    if (main === undefined) {
+      throw new Error("lib has no main at its remote")
+    }
     expect(main).not.toBe(pin)
     expect((await lib(["rev-parse", "refs/remotes/origin/main"])).trim()).toBe(pin)
     await w.git(["checkout", "--quiet", "task/bump"])
@@ -410,7 +542,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
       derive: { run: deriveScript(w.root), logDir, tmpdir: join(w.root, "tmp") },
       env: w.env,
     })
-    if (derived === undefined) throw new Error("no derivation recorded")
+    if (derived === undefined) {
+      throw new Error("no derivation recorded")
+    }
     const to = derived.submodules[0]?.to
     expect(derived.submodules).toEqual([{ path: "lib", from: pin, to }])
     // main's child, so publication fast-forwards main; the content is the derive's, not the stale publication's.
@@ -425,7 +559,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const lib = rawGitIn(join(w.work, "lib"), undefined, undefined, { env: w.env })
     const pin = (await w.git(["rev-parse", `${w.head}:lib`])).trim()
     const main = (await lib(["ls-remote", "origin", "refs/heads/main"])).split("\t")[0]?.trim()
-    if (main === undefined) throw new Error("lib has no main at its remote")
+    if (main === undefined) {
+      throw new Error("lib has no main at its remote")
+    }
     await w.git(["checkout", "--quiet", "task/bump"])
     await w.git(["submodule", "--quiet", "update", "--init", "lib"])
     const logDir = join(w.root, "logs", "published")
@@ -438,7 +574,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
       derive: { run: deriveScript(w.root), logDir, tmpdir: join(w.root, "tmp") },
       env: w.env,
     })
-    if (derived === undefined) throw new Error("no derivation recorded")
+    if (derived === undefined) {
+      throw new Error("no derivation recorded")
+    }
     expect(derived.submodules).toEqual([{ path: "lib", from: pin, to: main }])
     expect((await lib(["rev-parse", "HEAD"])).trim()).toBe(main)
     expect((await w.git(["rev-parse", `${derived.carrier}:lib`])).trim()).toBe(main)
@@ -469,7 +607,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
       env: w.env,
     }).catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(DeriveFailed)
-    if (!(failure instanceof DeriveFailed)) throw new Error("expected DeriveFailed")
+    if (!(failure instanceof DeriveFailed)) {
+      throw new Error("expected DeriveFailed")
+    }
     expect(failure.message).toMatch(/refreshing refs\/remotes\/origin\/main in .* failed/u)
     expect(failure.message).toMatch(/refuses rather than reading a stored ref it cannot prove current/u)
     const log = readFileSync(join(logDir, "derive-base.log"), "utf8")
@@ -483,7 +623,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const w = await world({ componentMain: "forks" })
     const failure = await compose(w, deriveScript(w.root), "forked").catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(DeriveFailed)
-    if (!(failure instanceof DeriveFailed)) throw new Error("expected DeriveFailed")
+    if (!(failure instanceof DeriveFailed)) {
+      throw new Error("expected DeriveFailed")
+    }
     expect(failure.message).toMatch(/composing the carrier \S+ into \S+ returned failed/u)
     expect(failure.message).toMatch(/derived\.txt/u)
     expect(readFileSync(join(w.root, "logs", "forked", "derive-base.log"), "utf8")).toContain("does not descend")
@@ -496,6 +638,25 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     )
   })
 
+  /** @cto ad64e4ba condition 2: the derive-again proof holds only while it runs, so the compose proves it on the final
+   * candidate — a derive that writes different bytes on the second run is not a function of the merged gitlinks, and
+   * the change is stuck by name before any candidate exists to publish. Remove the derive-again block in
+   * verifying.ts and this row fails: the compose returns a candidate instead of refusing.
+   */
+  it("a derive that changes again on the derived candidate stops the compose by name, before any candidate", async () => {
+    const w = await world()
+    const failure = await compose(w, deriveScript(w.root, "dirty"), "dirty").catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(DeriveFailed)
+    if (!(failure instanceof DeriveFailed)) {
+      throw new Error("expected DeriveFailed")
+    }
+    expect(failure.message).toMatch(
+      /a second run on the derived candidate changed lib again; derive must be a function of the merged gitlinks/u,
+    )
+    // The compose discarded its worktree instead of returning a candidate: nothing publishable was left behind.
+    expect(existsSync(join(w.root, "candidates", "dirty"))).toBe(false)
+  })
+
   /** hh #38155, @cto dcf4a12e condition 1: the target names exactly one root path, and the file the derive regenerates
    * there rides the same carrier as the pins — so the composed tree never pairs a raised pin with a stale root file.
    */
@@ -503,7 +664,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const w = await world()
     const verified = await compose(w, deriveScript(w.root, "declared"), "declared", undefined, ["target.txt"])
     expect(verified.state).toBe("verified")
-    if (verified.state !== "verified") throw new Error("declared root file refused")
+    if (verified.state !== "verified") {
+      throw new Error("declared root file refused")
+    }
     const derived = verified.verifying.derived
     expect(derived?.files.map((file) => file.path)).toEqual(["target.txt"])
     expect(derived?.submodules.map((entry) => entry.path)).toEqual(["lib"])
@@ -521,7 +684,9 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
     const w = await world()
     const failure = await compose(w, deriveScript(w.root, "fail"), "fail").catch((error: unknown) => error)
     expect(failure).toBeInstanceOf(DeriveFailed)
-    if (!(failure instanceof DeriveFailed)) throw new Error("expected DeriveFailed")
+    if (!(failure instanceof DeriveFailed)) {
+      throw new Error("expected DeriveFailed")
+    }
     expect(failure.message).toMatch(/exit 7/u)
     expect(failure.message).toMatch(/log /u)
     const log = /log (\S+)/u.exec(failure.message)?.[1]

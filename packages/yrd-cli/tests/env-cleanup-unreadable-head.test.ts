@@ -87,6 +87,7 @@ async function runRound(
   run: string,
   liveEnvironmentUse?: YrdCliIO["liveEnvironmentUse"],
   merged: string[] = [],
+  stop?: AbortSignal,
 ): Promise<number> {
   const census = vi
     .spyOn(removely, "inspectProcessCwds")
@@ -116,6 +117,7 @@ async function runRound(
       },
       selection: w.git.selection,
       outcome: { run, log: join(w.workdir, "journal.jsonl"), merged, target: w.head } as never,
+      ...(stop === undefined ? {} : { stop }),
     })
     return census.mock.calls.length
   } finally {
@@ -172,8 +174,8 @@ it.each(["held", "unheld", "late-held", "reader-failure", "reader-undefined"] as
       const rows = cleanupRows(w.workdir).filter((row) => row.run === `terminal-${evidence}`)
       const skipped = rows.filter((row) => row.path === w.env && row.result === "skipped-held")
       const filed = rows.filter((row) => row.path === w.env && row.result === "filed")
-      expect(listCloseRequests(w.workdir)).toEqual([])
       if (evidence === "held") {
+        expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toEqual([])
         expect(skipped).toHaveLength(1)
         expect(skipped[0]?.why).toContain(holder)
@@ -188,21 +190,26 @@ it.each(["held", "unheld", "late-held", "reader-failure", "reader-undefined"] as
         expect(released.filter((row) => row.result === "filed")).toHaveLength(1)
         expect(released).toContainEqual(expect.objectContaining({ result: "closed", path: w.env }))
       } else if (evidence === "reader-failure" || evidence === "reader-undefined") {
+        expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toEqual([])
         expect(skipped).toEqual([])
         expect(rows).toContainEqual(
           expect.objectContaining({ result: "file-failed", why: expect.stringContaining("reader unavailable") }),
         )
       } else {
+        // late-held: the request files, then the live-use refusal keeps it standing bounded (#41802).
+        if (evidence === "late-held") expect(listCloseRequests(w.workdir)).toHaveLength(1)
+        else expect(listCloseRequests(w.workdir)).toEqual([])
         expect(filed).toHaveLength(1)
         expect(skipped).toEqual([])
         expect(rows).toContainEqual(
-          expect.objectContaining({ result: evidence === "late-held" ? "retired" : "closed", path: w.env }),
+          expect.objectContaining({ result: evidence === "late-held" ? "kept" : "closed", path: w.env }),
         )
         if (evidence === "late-held") {
-          const retired = rows.find((row) => row.result === "retired")
-          expect(retired?.why).toContain(holder)
-          expect(retired?.why).toContain("no locked close attempted")
+          const kept = rows.find((row) => row.result === "kept")
+          expect(kept?.why).toContain(holder)
+          expect(kept?.why).toContain("no locked close attempted")
+          expect(kept?.why).toContain("close refused 1 of 3")
           expect(rows.filter((row) => row.result === "closed")).toEqual([])
         }
       }
@@ -261,7 +268,7 @@ it("reads past unreadable head requests and consumes a valid later request in on
 it.each([
   { scenario: "oldest request beyond eight newer filenames", newerAt: "2026-10-15T00:00:01.000Z", olderFirst: true },
   { scenario: "filename tie-break for equal request times", newerAt: "2026-10-15T00:00:00.000Z", olderFirst: false },
-])("closes only the oldest request in order using $scenario", async ({ newerAt, olderFirst }) => {
+])("closes the whole cheap backlog in one round, oldest first, using $scenario", async ({ newerAt, olderFirst }) => {
   const w = await world()
   const uid = process.getuid?.()
   if (uid === undefined) throw new Error("this cleanup case needs a real unix uid")
@@ -288,25 +295,105 @@ it.each([
   // All eight newer names precede the old intent, so sorting only the selected batch cannot pass this case.
   expect(listCloseRequests(w.workdir).at(-1)).toBe(older)
   await runRound(w, "cleanup-request-order")
-  const expectedClosed = olderFirst ? [w.env] : [newer[0]!]
-  const expectedStanding = olderFirst
-    ? newer.map((path) => closeRequestFile(w.workdir, path))
-    : [...newer.slice(1).map((path) => closeRequestFile(w.workdir, path)), older]
-  // The independent sweep may close a different target; this is the request route's order and allowance.
+  // #41802 (@cto a842a026): one close per round left 62 requests standing on the live queue; nine cheap closes now
+  // all land inside the round's budget, in request order (the independent sweep may close other targets).
+  const expectedClosed = olderFirst ? [w.env, ...newer] : [...newer, w.env]
   const closed = cleanupRows(w.workdir).filter((row) => row.result === "closed" && row.request !== undefined)
   expect(closed.map((row) => row.path)).toEqual(expectedClosed)
-  for (const path of expectedClosed) {
-    expect(existsSync(closeRequestFile(w.workdir, path))).toBe(false)
+  expect(listCloseRequests(w.workdir)).toEqual([])
+  expect(cleanupRows(w.workdir).filter((row) => row.result === "deferred")).toEqual([])
+})
+
+/** Writes `count` close requests for fresh registered environments, oldest first. */
+async function backlog(w: Awaited<ReturnType<typeof world>>, count: number): Promise<readonly string[]> {
+  const uid = process.getuid?.()
+  if (uid === undefined) throw new Error("this cleanup case needs a real unix uid")
+  const paths: string[] = []
+  for (let index = 0; index < count; index++) {
+    const path = join(w.repo, ".bays", `backlog-${index}`)
+    await w.git(["worktree", "add", "--quiet", "--detach", path, "HEAD"])
+    writeCloseRequest(w.workdir, {
+      name: `backlog-${index}`,
+      path,
+      requester: "@dev/2",
+      uid,
+      at: `2026-12-07T00:00:0${index}.000Z`,
+      intent: "close",
+      predicate: "direct-admission",
+      options: { noRehome: true },
+      head: w.head,
+    })
+    paths.push(path)
   }
-  expect(listCloseRequests(w.workdir)).toEqual(expectedStanding)
-  const deferred = cleanupRows(w.workdir).filter((row) => row.result === "deferred")
-  expect(deferred.map((row) => row.path)).toEqual(olderFirst ? newer : [...newer.slice(1), w.env])
-  expect(deferred.every((row) => row.why === "cap")).toBe(true)
-  await runRound(w, "cleanup-next-oldest-request")
-  const nextClosed = cleanupRows(w.workdir).filter(
-    (row) => row.run === "cleanup-next-oldest-request" && row.result === "closed" && row.request !== undefined,
-  )
-  expect(nextClosed.map((row) => row.path)).toEqual([olderFirst ? newer[0] : newer[1]])
+  return paths
+}
+
+/**
+ * @failure The round started one locked close per run however cheap, so 62 standing requests on the live queue (oldest
+ *   00:38 PST) never drained while every round re-deferred them as "cap" (hh #41802).
+ * @level l2
+ * @consumer Yrd post-merge environment cleanup (consumeCloseRequests)
+ */
+it("closes a backlog of five cheap requests in one round", async () => {
+  const w = await world()
+  const paths = await backlog(w, 5)
+
+  await runRound(w, "cleanup-budget-backlog")
+
+  const closed = cleanupRows(w.workdir).filter((row) => row.result === "closed" && row.request !== undefined)
+  expect(closed.map((row) => row.path)).toEqual(paths)
+  expect(listCloseRequests(w.workdir)).toEqual([])
+})
+
+it("starts no close once the round's close budget is spent, and leaves those requests standing", async () => {
+  const w = await world()
+  const paths = await backlog(w, 4)
+  const realNow = Date.now.bind(Date)
+  let offset = 0
+  const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset)
+  // Each fake close costs six minutes of wall time: the first two start inside ten minutes, the third would not.
+  vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+    offset += 6 * 60_000
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+  try {
+    await runRound(w, "cleanup-budget-spent")
+  } finally {
+    now.mockRestore()
+    vi.mocked(closeEnvironment).mockReset()
+    vi.mocked(closeEnvironment).mockImplementation(async (path, _options, callIo) => {
+      callIo.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+  }
+
+  const rows = cleanupRows(w.workdir).filter((row) => row.request !== undefined)
+  expect(rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual(paths.slice(0, 2))
+  const deferred = rows.filter((row) => row.result === "deferred")
+  expect(deferred.map((row) => row.path)).toEqual(paths.slice(2))
+  expect(deferred.every((row) => String(row.why).startsWith("budget:"))).toBe(true)
+  expect(listCloseRequests(w.workdir)).toEqual(paths.slice(2).map((path) => closeRequestFile(w.workdir, path)))
+})
+
+it("starts no close after the round is told to stop mid-close, and leaves the rest standing", async () => {
+  const w = await world()
+  const paths = await backlog(w, 3)
+  const stop = new AbortController()
+  vi.mocked(closeEnvironment).mockImplementationOnce(async (path, _options, callIo) => {
+    stop.abort()
+    callIo.stdout(JSON.stringify({ closed: path }))
+    return 0
+  })
+
+  await runRound(w, "cleanup-budget-stopped", undefined, [], stop.signal)
+
+  const rows = cleanupRows(w.workdir).filter((row) => row.request !== undefined)
+  expect(rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual(paths.slice(0, 1))
+  const deferred = rows.filter((row) => row.result === "deferred")
+  expect(deferred.map((row) => row.path)).toEqual(paths.slice(1))
+  expect(deferred.every((row) => String(row.why).startsWith("stopping:"))).toBe(true)
+  expect(listCloseRequests(w.workdir)).toEqual(paths.slice(1).map((path) => closeRequestFile(w.workdir, path)))
 })
 
 it("clears fifteen gone tail intents after the cap using no further inventory, census or attempt", async () => {
@@ -392,13 +479,19 @@ it("attempts a seat's own request before older automatic filings, at the measure
   const seat = request(w.env, "2026-10-28T18:44:58.154Z")
   await runRound(w, "cleanup-seat-request-first")
   const closed = cleanupRows(w.workdir).filter((row) => row.result === "closed" && row.request !== undefined)
-  expect(closed.map((row) => row.path)).toEqual([w.env])
+  // #41802: the round's budget now covers all three; the seat's request still goes first, then the automatic class
+  // oldest first.
+  expect(closed.map((row) => row.path)).toEqual([
+    w.env,
+    join(w.repo, ".bays", "a-ended-0"),
+    join(w.repo, ".bays", "a-ended-1"),
+  ])
   expect(existsSync(seat)).toBe(false)
-  // Within the automatic class, oldest first still holds: both stand for later rounds.
-  expect(listCloseRequests(w.workdir)).toEqual([...automatic].sort())
+  expect(listCloseRequests(w.workdir)).toEqual([])
+  expect(automatic.every((file) => !existsSync(file))).toBe(true)
 })
 
-it("drops gone and stale requests without spending the one consumer close attempt", async () => {
+it("drops gone and stale requests as cheap dispositions, then closes every valid one in order", async () => {
   const w = await world()
   const uid = process.getuid?.()
   if (uid === undefined) throw new Error("this cleanup case needs a real unix uid")
@@ -443,10 +536,10 @@ it("drops gone and stale requests without spending the one consumer close attemp
   const rows = cleanupRows(w.workdir)
   expect(rows.filter((row) => row.result === "already-removed")).toHaveLength(4)
   expect(rows.filter((row) => row.result === "stale")).toHaveLength(4)
-  expect(rows.filter((row) => row.result === "closed" && row.request !== undefined).map((row) => row.path)).toEqual([
-    valid[0],
-  ])
-  expect(listCloseRequests(w.workdir)).toEqual(valid.slice(1).map((path) => closeRequestFile(w.workdir, path)))
+  expect(rows.filter((row) => row.result === "closed" && row.request !== undefined).map((row) => row.path)).toEqual(
+    valid,
+  )
+  expect(listCloseRequests(w.workdir)).toEqual([])
 })
 
 it.each(["held", "reader-failure", "reader-undefined"] as const)(
@@ -491,24 +584,30 @@ it.each(["held", "reader-failure", "reader-undefined"] as const)(
       await runRound(w, "live-use-allowance", reader)
       const rows = cleanupRows(w.workdir).filter((row) => row.run === "live-use-allowance")
       const summary = rows.find((row) => row.consumer !== undefined)
-      const retired = rows.find((row) => row.path === held && row.request !== undefined)
-      expect(existsSync(files[0]!)).toBe(false)
+      // #41802 (@cto 76a8ecde (b)): a live-use refusal leaves the environment in place and has no suppression of
+      // its own, so the request STANDS bounded rather than retiring — the count never falls without a removal.
+      const kept = rows.find((row) => row.path === held && row.request !== undefined)
+      expect(existsSync(files[0]!)).toBe(true)
       if (evidence === "held") {
         expect(attempted).toEqual([w.env])
-        expect(stage.mock.calls.map(([file]) => file)).toEqual([files[1]])
-        expect(retired).toMatchObject({
-          result: "retired",
+        expect(stage.mock.calls.map(([file]) => file)).toEqual(files)
+        expect(kept).toMatchObject({
+          result: "kept",
           why: expect.stringContaining("live use: fixture slot lease"),
         })
-        expect(retired?.why).toContain("no locked close attempted")
+        expect(kept?.why).toContain("no locked close attempted")
+        expect(kept?.why).toContain("close refused 1 of 3")
+        // #41802 (a): the live-use row never reached the closer, so the summary counts one locked close, not two.
         expect(summary?.consumer).toEqual({ attempted: 1, closed: 1 })
-        expect(listCloseRequests(w.workdir)).toEqual([])
+        expect(listCloseRequests(w.workdir)).toEqual([files[0]])
       } else {
-        expect(attempted).toEqual([held])
-        expect(stage.mock.calls.map(([file]) => file)).toEqual([files[0]])
-        expect(retired).toMatchObject({ result: "retired", why: expect.stringContaining("reader unavailable") })
-        expect(summary?.consumer).toEqual({ attempted: 1, closed: 0 })
-        expect(listCloseRequests(w.workdir)).toEqual([files[1]])
+        // #41802: with no live-use reader neither close can be admitted; the budget lets the round try both.
+        expect(attempted).toEqual([held, w.env])
+        expect(stage.mock.calls.map(([file]) => file)).toEqual(files)
+        expect(kept).toMatchObject({ result: "kept", why: expect.stringContaining("reader unavailable") })
+        expect(kept?.why).toContain("close refused 1 of 3")
+        expect(summary?.consumer).toEqual({ attempted: 2, closed: 0 })
+        expect(listCloseRequests(w.workdir)).toEqual(files)
       }
     } finally {
       stage.mockRestore()
@@ -660,7 +759,7 @@ it("rechecks a pending request next round after its HEAD moves during the first 
   expect(rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual([w.env])
 })
 
-it("gives consumer and sweep separate attempts while pending requests and the sweep cursor progress", async () => {
+it("gives the consumer its budget and the sweep its own attempt while the sweep cursor progresses", async () => {
   const w = await world()
   await w.git(["remote", "add", "origin", w.repo])
   await w.git(["fetch", "--quiet", "origin", "main"])
@@ -747,12 +846,12 @@ it("gives consumer and sweep separate attempts while pending requests and the sw
   }
   expect(stateAfterRound1.cursorEnv).toBe("z-second-eligible")
   const round1Rows = cleanupRows(w.workdir).filter((row) => row.run === "round-1-closes-request")
-  expect(round1Rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual([w.env, eligible])
-  expect(listCloseRequests(w.workdir)).toEqual([closeRequestFile(w.workdir, pending)])
+  expect(round1Rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual([w.env, pending, eligible])
+  expect(listCloseRequests(w.workdir)).toEqual([])
 
   await runCleanupRound("round-2-closes-eligible-unrecorded")
   const round2Rows = cleanupRows(w.workdir).filter((row) => row.run === "round-2-closes-eligible-unrecorded")
-  expect(round2Rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual([pending, secondEligible])
+  expect(round2Rows.filter((row) => row.result === "closed").map((row) => row.path)).toEqual([secondEligible])
   expect(listCloseRequests(w.workdir)).toEqual([])
 })
 

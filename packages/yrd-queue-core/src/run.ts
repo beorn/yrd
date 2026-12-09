@@ -22,12 +22,13 @@ import { openLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { overrideLine, type OverrideEntry, type OverrideTable } from "./override.ts"
 import type { PauseRecord } from "./pause.ts"
 import { BEYOND_REFRESH_LIMIT, roundRemoteCallsRow, traceRemoteCalls } from "./remote-calls.ts"
-import { remoteUrl } from "./remote.ts"
+import { remoteUrl, type GitAuthCure } from "./remote.ts"
 import type { Change } from "./refs.ts"
 import type { PlumbingLog } from "./worktree.ts"
 export { readSuperMergeResult } from "./verifying.ts"
 
 export type QueueRunOptions = Readonly<{
+  reportGitAuthCure?: (event: GitAuthCure) => void
   /** The declaration resolved once by the command/service entry. */
   selection?: GitSelection
   /** The working repository the run reads and writes through. */
@@ -48,21 +49,54 @@ export type QueueRunOptions = Readonly<{
    * not cut its line; the line this round works holds only the change named.
    */
   only?: Change
+  /**
+   * #41727: what the service's previous round read when it found nothing to take. A round whose opening listing
+   * still matches it, with nothing owed by the clock or a local file, ends after that listing. Memory only: a
+   * restarted service runs its first round in full.
+   */
+  idle?: IdleRound
+  /**
+   * #41802: a close request standing in the workdir is work a round owes even when the opening listing is idle.
+   * The skip below ends a round before its cleanup, and cleanup is the only path that consumes close requests on
+   * an idle queue, so without this a standing request waits for the next unrelated merge.
+   */
+  closeRequestsStanding?: () => boolean
   /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
   train?: number
+  /** The target's `fixes-main-markers:`: who may mark a change to go first (fixes-main-mark.ts). Absent, nobody. */
+  fixesMainMarkers?: readonly string[]
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
   /** The checkout omissions declared by the target for author and compose environments. */
   environments?: QueueConfig["environments"]
   /** Target-declared paths whose publication requires a review by the host authority. */
   publicationReviewPaths?: readonly string[]
+  /** Target-declared paths that need the same verdict but may land in a batch (`verdict-paths`). */
+  verdictPaths?: readonly string[]
+  /** The target's `verdict-seat:` (@cto d22c6eab), handed to the verdict reader; absent, @cto alone. */
+  verdictSeat?: string
   readPublicationVerdict?: (
     receipt: string,
     head: string,
     proveEquivalent: (
       name: string,
     ) => Promise<{ kind: "equivalent"; head: string } | { kind: "refuse"; reason: string }>,
-  ) => Promise<{ kind: "go"; journalPath: string; approvedHead: string } | { kind: "refuse"; reason: string }>
+    /**
+     * What `proveEquivalent` closes over, as plain values (#41679, @cto 76f9dcca): a host that judges in a child
+     * process from the current revision proves equivalence there itself, read-only, with `proveCommitEquivalence`.
+     */
+    equivalence: Readonly<{ gitDir: string; submitted: string; base: string; candidate: string }>,
+    /** The target's declared verdict seat from its main tip, or undefined: @cto alone (d22c6eab). */
+    verdictSeat?: string,
+  ) => Promise<
+    | {
+        kind: "go"
+        journalPath: string
+        approvedHead: string
+        /** The revision the reader ran from (#41679). */ readerRevision?: string
+      }
+    | { kind: "refuse"; reason: string }
+  >
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
   setup?: string
   /** The target's `derive:`: run once in each composed merge before it is verified (derive.ts). */
@@ -75,6 +109,8 @@ export type QueueRunOptions = Readonly<{
   configBlob: string
   /** The queue workdir: its logs, its worktrees and its durable stores; on the root filesystem. */
   workdir: string
+  /** #41244: how a round-end sweep starts the detached notify drain; production leaves it absent. */
+  spawnDrain?: (input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }>) => void
   /**
    * The one generic temp root the round narrows every check child to (27721). Resolved ONCE by the command
    * entry from an ordinary supplied `TMPDIR`, and `<workdir>/tmp` when none was supplied; the queue core
@@ -170,7 +206,30 @@ export type QueueRunOutcome = Readonly<{
   line?: RoundLine
   /** Present and true when this round ran with --no-check. */
   noCheck?: boolean
+  /**
+   * hh #41283 phase 0(k): the changes this round itself merged, in order, without the ones it only observed already
+   * on the target (`merged` holds both). Absent on a round that ended before it read the line.
+   */
+  roundMerged?: readonly string[]
+  /**
+   * hh #41283 phase 0(k): the queued changes this round read and left waiting (not merged, failed or stuck by it),
+   * so the after-lock conflict notice reads no change chain again. Absent on a round scoped to one change
+   * (`yrd merge`), which reads only its own, and on a round that ended before it read the line.
+   */
+  waiting?: readonly WaitingChange[]
+  /** #41727: set when this round took nothing and left nothing waiting; the service hands it to its next round. */
+  idle?: IdleRound
 }>
+
+/**
+ * #41727 (@cto 29227969): an empty round's reading. `run` is the round that last read the queue in full, `fingerprint`
+ * its opening listing of the target and the queue's own refs (less the runner ref the service rewrites every round),
+ * `overrides` the override table it read, and `line` the line it reported.
+ */
+export type IdleRound = Readonly<{ run: string; fingerprint: string; overrides: OverrideTable; line: RoundLine }>
+
+/** One change a round left waiting, as the conflict notice needs it (hh #41283 phase 0(k)). */
+export type WaitingChange = Readonly<{ branch: string; head: string; submitter?: string; issue?: string }>
 
 /** True when every declared check is off (--no-check, or all checks declared run "true") (25716 row 5). When no checks are declared, returns false so any declared setup can still run. */
 export function allDeclaredChecksOff(options: QueueRunOptions): boolean {

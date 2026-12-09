@@ -17,7 +17,8 @@ export async function birthEventQueue(
   const store = createEventStore(repo, "origin", git.selection)
   await createEventQueue(store, branch, target, config, new Date())
   if (options.localStore === false) return
-  await git(["config", "yrd.workdir", join(dirname(repo), "queue")])
+  // A runner and its caller must select the same declared service root.
+  await git(["config", "yrd.workdir", process.env.YRD_WORKDIR ?? join(dirname(repo), "queue")])
   const workdir = await workdirOf(git, { cwd: repo })
   mkdirSync(workdir, { recursive: true })
   const remote = (await git(["config", "--get", "remote.origin.url"])).trim()

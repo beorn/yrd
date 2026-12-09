@@ -18,10 +18,11 @@
  */
 
 import { shellQuote } from "git-super/shell-command"
-import { superStatus } from "git-super/status"
+import { statusWithGit } from "git-super/status"
+import { runCli as runGitSuper } from "git-super/cli"
 import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { createGitWorkspace, worktreeHomeRoot, type ProvisionedBay } from "@yrd/bay"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
 import {
@@ -39,6 +40,8 @@ import {
   readConfig,
   readRemoteCommit,
   readRemoteCommits,
+  preflightQueueGitConfig,
+  preflightGitProcess,
   isAncestor,
   reconstructibleFromMain,
   refAt,
@@ -50,12 +53,13 @@ import {
   SetupFailed,
   worktreeWithoutSubmodules,
   type Git,
+  type GitAuthCure,
   type SameIssue,
   type GitRunner,
   type ReconstructedCommit,
   type Reconstruction,
 } from "@yrd/queue-core"
-import { adaptProcessGit, createProcess, type Process } from "@yrd/process"
+import { adaptProcessGit, createProcess, gitTransportEnvironment, type Process } from "@yrd/process"
 // 29073: `env close --preserve` reaches the ONE worktree preserve (bearly's preserveSlotState, the
 // choke point remove/reset flow through) across the CLI boundary — a subprocess, exactly as yrd
 // reaches git super — never a workspace dependency on bearly. A workspace dependency here stopped
@@ -68,12 +72,15 @@ import {
   assertNoPrivateStore,
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
+  createGit,
+  selectedCustodyAdapters,
   PrivateStoreRefusalError,
   type PrivateStoreRefusal,
 } from "git-super/worktree"
 import { unaddressedRepository as findRepository } from "./declaration.ts"
+import { halfRemovedAdmin, restoreHalfRemoved } from "./env-half-removed.ts"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
-import { issueComparer, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
+import { issueComparer, namesIssueInText, namesNoBead, sigilSpelling } from "./issue-sameness.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import type { IssuesEnvironmentHold } from "./issues/in-progress.ts"
 import { runIssuesVerb } from "./issues/run.ts"
@@ -96,14 +103,19 @@ import {
   custodyOwner,
   custodyStoreUniverse,
   findEnvCustodyGroup,
+  lenderCustodyRefs,
+  listRetainedCustody,
   mintEnvCustodyGroup,
+  moveToRetainedCustody,
+  RETAINED_CUSTODY_ROOT,
   readCustodyCensus,
-  resolveCustodyGroupRefs,
   resolveCustodyInputs,
+  retainedCustodyKey,
   retireEnvCustodyGroup,
   sweepCustodyStores,
   type GitAt,
   type MintedCustodyRef,
+  type RetainedCustodyRef,
 } from "./env-custody-ref.ts"
 import { readEnvIssueState } from "./env-issue-state.ts"
 import {
@@ -381,6 +393,8 @@ async function implicitIssueName(
     compareAlias?: SameIssue
     sameIssue: SameIssue
   }>,
+  /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
+  unread: string[],
 ): Promise<string> {
   const { root, git, issue, base, originUnreachable, compareAlias, sameIssue } = input
   const prefix = "refs/heads/task/"
@@ -420,7 +434,6 @@ async function implicitIssueName(
     const matchingCommits = new Set(bindings.get(sigilSpelling(issue)))
     if (matchingCommits.size === 0 && compareAlias !== undefined) {
       const keys = [...bindings.keys()]
-      const unread: string[] = []
       // Reuse the provider's opaque-key comparer. One request may see many branches sharing an old key.
       // Bound the number of provider processes while the comparer memoizes both sides for this invocation.
       const concurrency = 4
@@ -432,17 +445,24 @@ async function implicitIssueName(
         for (const { key, answer } of comparisons) {
           if (answer.same) {
             for (const commit of bindings.get(key) ?? []) matchingCommits.add(commit)
-          } else if (!answer.resolved && !namesNoBead(answer, key)) {
-            unread.push(`${key}: ${answer.why}`)
+          } else if (!answer.resolved) {
+            // #42029 (@cto 029f8059): when km itself stalls, every record answers nothing, so "skip the unread key"
+            // would switch the two-branches-one-issue guard off fleet-wide. Skip only a record that is unresolvable
+            // or ambiguous AND names this issue nowhere; a record whose own text, or whose answer's own keys, name
+            // THIS issue refuses by name — it blocks only this issue's opens, never the fleet.
+            const namesThisIssue =
+              namesIssueInText(key, issue) || (answer.names ?? []).some((named) => namesIssueInText(named, issue))
+            if (namesThisIssue) {
+              throw new Error(
+                `yrd env open: recorded key ${key} could not be resolved (${answer.why}), but it names issue ${issue}; refusing — retire that worktree's recorded key, or open the intended branch with --bay <name> --issue ${issue}`,
+              )
+            }
+            if (!namesNoBead(answer, key)) unread.push(`${key}: ${answer.why}`)
           }
         }
       }
-      if (matchingCommits.size === 0 && unread.length > 0) {
-        throw new Error(
-          `yrd env open: could not compare ${unread.length} recorded issue key(s) to ${issue}: ${unread.join("; ")}. ` +
-            `No environment was created. Retry when the provider can resolve those keys, or name the intended branch with --bay <name> --issue ${issue}.`,
-        )
-      }
+      // #42029 (@chief): one key the store cannot answer for is not a difference and must never block every open.
+      // The caller names these keys loudly and the rest were compared; a resolvable equal key still refuses below.
     }
     const matchingHeads = new Set<string>()
     for (const commit of matchingCommits) {
@@ -707,20 +727,28 @@ function warnUnknownNotifyEvents(
  * is retired, a named (bay, at) is kept, and an unreadable record — or an unreadable worktree list — preserves
  * everything and says so. Each store's groups retire under that store's own lease.
  */
-async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | undefined, where: string): Promise<void> {
+async function sweepCustodyRegistry(
+  gitAt: GitAt,
+  root: string,
+  io: YrdCliIO | undefined,
+  where: string,
+): Promise<void> {
   try {
     const census = await readCustodyCensus({ gitAt, root })
     if (census.preserveAll) {
       io?.stderr(`${where}: custody sweep preserved every group: ${census.unreadable.join("; ")}\n`)
     }
-    const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+    const rootStore = (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+    const owner = custodyOwner(rootStore)
     const universe = await custodyStoreUniverse({ gitAt, root })
     for (const skipped of universe.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.path}: ${skipped.why}\n`)
     }
-    const report = await sweepCustodyStores({ gitAt, stores: universe.stores, census, owner })
+    const report = await sweepCustodyStores({ gitAt, rootStore, stores: universe.stores, census, owner })
     for (const ref of report.retired) io?.stderr(`${where}: retired stale custody ref ${ref}\n`)
-    for (const ref of report.graced) io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
+    for (const ref of report.graced) {
+      io?.stderr(`${where}: preserved recent custody ref ${ref} (inside the grace window)\n`)
+    }
     for (const ref of report.foreign) io?.stderr(`${where}: preserved another root's custody ref ${ref}\n`)
     for (const skipped of report.skipped) {
       io?.stderr(`${where}: custody sweep skipped ${skipped.store}: ${skipped.why}\n`)
@@ -730,6 +758,310 @@ async function sweepCustodyRegistry(gitAt: GitAt, root: string, io: YrdCliIO | u
       `${where}: the custody sweep failed: ${error instanceof Error ? error.message : String(error)}; a later open or close runs it again\n`,
     )
   }
+}
+
+/** #39966 (@cto 1f329d70): what a close's pre-removal custody move left, and where. */
+type CustodyMove = Readonly<{
+  /** `<admin>/<openedAt>`, or undefined when no key could be formed (then nothing moved). */
+  key: string | undefined
+  /** Refs now under refs/yrd/retained-custody/<key>/<owner>/: moved by this close, or by an earlier one whose removal failed. */
+  held: readonly MintedCustodyRef[]
+  /**
+   * Per lender store, the old refs a refused move left under refs/yrd/env/ and why. Any refusal stops the close BEFORE
+   * removal (@dev/13 73e2b6c5): the environment stays registered, so its group stays in every sweep's census.
+   */
+  refused: readonly Readonly<{ gitDir: string; refs: readonly MintedCustodyRef[]; why: string }>[]
+  /** Every group ref the move handled, old names included: this close's own retirement skips them. */
+  handled: readonly MintedCustodyRef[]
+}>
+
+const custodyKeyOf = (entry: MintedCustodyRef): string => `${entry.gitDir}\u0000${entry.ref}`
+
+/**
+ * #39966 (@cto 1f329d70): BEFORE GitSuper removes the environment, move the group's refs in every lender its own module
+ * stores borrow from (read from their alternates while they exist) into refs/yrd/retained-custody/<admin>/<openedAt>/.
+ * One `update-ref --stdin` transaction per lender store, so a crash leaves the old refs or the new ones, never neither;
+ * and no sweep ever sees a gone environment's lender refs under refs/yrd/env/. What the removal then retains decides
+ * which stay (`releaseUnretainedCustody`).
+ */
+async function moveCustodyBeforeRemoval(
+  path: string,
+  adminDir: string,
+  openedAt: string,
+  opened: readonly MintedCustodyRef[],
+  owner: string,
+  gitAt: GitAt,
+  io: YrdCliIO,
+): Promise<CustodyMove> {
+  let lenders: readonly MintedCustodyRef[]
+  try {
+    lenders = lenderCustodyRefs({ modules: join(adminDir, "modules"), refs: opened })
+  } catch (error) {
+    // silent-fallback-allow: named on stderr below; the WHOLE group moves, so a failed read can only hold more, and the
+    // post-removal step releases every ref the retained copy does not borrow.
+    lenders = opened
+    io.stderr(
+      `environment ${path}: could not tell which custody refs its module stores borrow (${error instanceof Error ? error.message : String(error)}); ` +
+        "every one of them moves to its retained-custody namespace before removal\n",
+    )
+  }
+  if (lenders.length === 0) return { key: undefined, held: [], refused: [], handled: [] }
+  const notMoved = (refs: readonly MintedCustodyRef[]): MintedCustodyRef[] =>
+    refs.filter((entry) => !entry.ref.startsWith(`${RETAINED_CUSTODY_ROOT}/`))
+  let key: string
+  try {
+    key = retainedCustodyKey(basename(adminDir), openedAt)
+  } catch (error) {
+    const why = `no retained-custody key: ${error instanceof Error ? error.message : String(error)}`
+    const byStore = new Map<string, MintedCustodyRef[]>()
+    for (const entry of notMoved(lenders)) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
+    return {
+      key: undefined,
+      held: [],
+      refused: [...byStore].map(([gitDir, refs]) => ({ gitDir, refs, why })),
+      handled: lenders,
+    }
+  }
+  const byStore = new Map<string, MintedCustodyRef[]>()
+  for (const entry of lenders) byStore.set(entry.gitDir, [...(byStore.get(entry.gitDir) ?? []), entry])
+  const held: MintedCustodyRef[] = []
+  const refused: Array<Readonly<{ gitDir: string; refs: readonly MintedCustodyRef[]; why: string }>> = []
+  for (const [gitDir, refs] of byStore) {
+    try {
+      for (const entry of await moveToRetainedCustody({ gitAt, key, owner, refs })) {
+        held.push(entry)
+        io.stderr(
+          `environment ${path}: lender custody held as ${entry.ref} in ${gitDir} before removal; if this close does ` +
+            "not remove the environment it stays there and the next close finds it\n",
+        )
+      }
+    } catch (error) {
+      held.push(...refs.filter((entry) => entry.ref.startsWith(`${RETAINED_CUSTODY_ROOT}/`)))
+      const left = notMoved(refs)
+      if (left.length > 0) {
+        refused.push({ gitDir, refs: left, why: error instanceof Error ? error.message : String(error) })
+      }
+    }
+  }
+  return { key, held, refused, handled: lenders }
+}
+
+/**
+ * #39966 (@cto 1f329d70): after a removal, keep exactly the held refs the retained copy borrows from; delete the rest
+ * exact-value right away and say so. A removal that retained no copy, or a copy that borrows nothing, keeps none.
+ */
+async function releaseUnretainedCustody(
+  path: string,
+  move: CustodyMove,
+  proof: WorktreeRemovalProof,
+  gitAt: GitAt,
+  io: YrdCliIO,
+): Promise<void> {
+  if (move.held.length === 0) return
+  const retention = retentionOf(proof)
+  let kept: readonly MintedCustodyRef[] = []
+  let why = "the removal retained no copy"
+  if (retention?.kind === "retained" && typeof proof.retained === "string") {
+    try {
+      kept = lenderCustodyRefs({ modules: proof.retained, refs: move.held })
+      why = `the retained copy ${proof.retained} does not borrow from that store`
+    } catch (error) {
+      // silent-fallback-allow: named on stderr; every held ref stays, which only keeps more, and retire-expired deletes them
+      // with the entry.
+      io.stderr(
+        `environment ${path}: could not tell which held custody refs its retained copy borrows (${error instanceof Error ? error.message : String(error)}); every one stays\n`,
+      )
+      return
+    }
+  } else if (retention?.kind === "retained") {
+    why = "the retained copy names no modules dir"
+  }
+  const keep = new Set(kept.map(custodyKeyOf))
+  for (const entry of kept) {
+    io.stderr(
+      `environment ${path}: custody ref ${entry.ref} in ${entry.gitDir} stays: the retained copy borrows from it\n`,
+    )
+  }
+  const release = move.held.filter((entry) => !keep.has(custodyKeyOf(entry)))
+  if (release.length === 0) return
+  try {
+    for (const outcome of await retireEnvCustodyGroup({ gitAt, refs: release })) {
+      io.stderr(
+        `environment ${path}: custody ref ${outcome.ref} in ${outcome.gitDir} ${outcome.outcome}: nothing retained borrows from it (${why})\n`,
+      )
+    }
+  } catch (error) {
+    io.stderr(
+      `environment ${path}: custody refs nothing retained borrows were not all deleted: ` +
+        `${error instanceof Error ? error.message : String(error)}; env retained --retire-expired names them as ORPHAN\n`,
+    )
+  }
+}
+
+/** #39966 (@cto 1f329d70): a retained entry's custody key, read from its own manifest, or why it has none. */
+function retainedEntryKey(
+  entry: string,
+): Readonly<{ key: string; why?: undefined }> | Readonly<{ key?: undefined; why: string }> {
+  let manifest: { modules?: unknown; attribution?: { openedAt?: unknown } | null }
+  try {
+    manifest = JSON.parse(readFileSync(join(entry, "manifest.json"), "utf8")) as typeof manifest
+  } catch (error) {
+    return { why: `its manifest is unreadable (${error instanceof Error ? error.message : String(error)})` }
+  }
+  // The manifest's `modules` is GitSuper's `<admin dir>/modules`: the admin dir name is exact, never a guess from the
+  // entry's own `<admin>-XXXXXX` name.
+  const modules = manifest?.modules
+  if (typeof modules !== "string" || basename(modules) !== "modules") {
+    return { why: `its manifest names no <admin dir>/modules (modules ${JSON.stringify(modules)})` }
+  }
+  const openedAt = manifest.attribution?.openedAt
+  if (typeof openedAt !== "string" || openedAt === "") {
+    return { why: "its manifest attribution names no openedAt (closed with no recorded opening, or before #39966)" }
+  }
+  try {
+    return { key: retainedCustodyKey(basename(dirname(modules)), openedAt) }
+  } catch (error) {
+    return { why: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** #39966: every own-root refs/yrd/retained-custody ref, by key; unreadable stores and names are said. */
+async function readRetainedCustodyByKey(
+  gitAt: GitAt,
+  root: string,
+  owner: string,
+  io: YrdCliIO,
+): Promise<Map<string, RetainedCustodyRef[]>> {
+  const universe = await custodyStoreUniverse({ gitAt, root })
+  for (const skipped of universe.skipped) {
+    io.stderr(`retained custody census skipped ${skipped.path}: ${skipped.why}\n`)
+  }
+  const listed = await listRetainedCustody({ gitAt, stores: universe.stores })
+  for (const skipped of listed.skipped) {
+    io.stderr(`retained custody census could not list ${skipped.store}: ${skipped.why}\n`)
+  }
+  for (const ref of listed.unparsed) {
+    io.stderr(
+      `retained custody census: ${ref} is not a ${RETAINED_CUSTODY_ROOT}/<admin>/<openedAt>/<owner>/<sha> ref; left alone\n`,
+    )
+  }
+  const byKey = new Map<string, RetainedCustodyRef[]>()
+  let foreign = 0
+  for (const ref of listed.refs) {
+    if (ref.owner !== owner) {
+      foreign++
+      continue
+    }
+    byKey.set(ref.key, [...(byKey.get(ref.key) ?? []), ref])
+  }
+  if (foreign > 0) io.stderr(`retained custody census: ${foreign} ref(s) of another root's entries left alone\n`)
+  return byKey
+}
+
+/**
+ * Name every selected entry's custody, and every prefix no entry and no live environment holds as an ORPHAN, dry run
+ * and apply alike. A prefix is held by an entry under the retention root whose manifest maps to its key (only entries
+ * named `<admin>-*` are read), or by a live environment with that admin dir whose opening record names that openedAt
+ * (a close whose removal failed). This command never deletes an orphan.
+ */
+function reportRetainedCustody(
+  entries: readonly string[],
+  keys: ReadonlyMap<string, ReturnType<typeof retainedEntryKey>>,
+  retentionRoot: string,
+  commonDir: string,
+  byKey: ReadonlyMap<string, readonly RetainedCustodyRef[]>,
+  apply: boolean,
+  io: YrdCliIO,
+): void {
+  const mapped = new Set<string>()
+  for (const entry of entries) {
+    const keyed = keys.get(entry)
+    if (keyed === undefined || keyed.why !== undefined) {
+      io.stderr(
+        `retained entry ${entry} holds no ${RETAINED_CUSTODY_ROOT}/ refs: ${keyed?.why ?? "it was not read"}; ` +
+          `${apply ? "retiring it retires" : "retiring it would retire"} no custody ref\n`,
+      )
+      continue
+    }
+    mapped.add(keyed.key)
+    const refs = byKey.get(keyed.key) ?? []
+    io.stderr(
+      refs.length === 0
+        ? `retained entry ${entry} holds no ${RETAINED_CUSTODY_ROOT}/${keyed.key}/ refs (nothing it holds borrowed a lender); ` +
+            `${apply ? "retiring it retires" : "retiring it would retire"} no custody ref\n`
+        : `retained entry ${entry} holds ${refs.length} custody ref(s): ${refs.map((ref) => `${ref.ref} in ${ref.gitDir}`).join(", ")}; ` +
+            `${apply ? "they are deleted once the entry is retired" : "an --apply that retires the entry deletes them"}\n`,
+    )
+  }
+  let names: string[] = []
+  try {
+    names = existsSync(retentionRoot) ? readdirSync(retentionRoot) : []
+  } catch (error) {
+    io.stderr(
+      `retained custody: ${retentionRoot} cannot be listed (${error instanceof Error ? error.message : String(error)}); ` +
+        "every unselected prefix below reads as ORPHAN\n",
+    )
+  }
+  const orphans: Array<readonly [string, readonly RetainedCustodyRef[]]> = []
+  for (const [key, refs] of byKey) {
+    if (mapped.has(key)) continue
+    const { admin, openedAt } = refs[0] as RetainedCustodyRef
+    const entry = names
+      .filter((name) => name.startsWith(`${admin}-`))
+      .find((name) => retainedEntryKey(join(retentionRoot, name)).key === key)
+    if (entry !== undefined) continue
+    const opening = readEnvOpenRecord(join(commonDir, "worktrees", admin))
+    if (opening.status === "recorded" && opening.record.at === openedAt) {
+      io.stderr(
+        `retained custody ${RETAINED_CUSTODY_ROOT}/${key}/ is held by live environment ${admin} opened ${openedAt} ` +
+          "(a close whose removal failed); its next close handles it\n",
+      )
+      continue
+    }
+    orphans.push([key, refs])
+  }
+  if (orphans.length > 0) {
+    const count = orphans.reduce((sum, [, list]) => sum + list.length, 0)
+    io.stderr(
+      `ORPHAN: ${orphans.length} ${RETAINED_CUSTODY_ROOT}/ prefix(es) holding ${count} ref(s) map to no entry under ` +
+        `${retentionRoot} and no live environment; this command never deletes them: ` +
+        `${orphans.map(([key, list]) => `${RETAINED_CUSTODY_ROOT}/${key}/ (${list.map((ref) => ref.gitDir).join(", ")})`).join("; ")}\n`,
+    )
+  }
+}
+
+/** After --apply: delete the prefix of each selected entry GitSuper actually removed. False when any delete failed. */
+async function retireRetiredEntriesCustody(
+  entries: readonly string[],
+  keys: ReadonlyMap<string, ReturnType<typeof retainedEntryKey>>,
+  byKey: ReadonlyMap<string, readonly RetainedCustodyRef[]>,
+  gitAt: GitAt,
+  io: YrdCliIO,
+): Promise<boolean> {
+  let ok = true
+  for (const entry of entries) {
+    const key = keys.get(entry)?.key
+    const refs = key === undefined ? [] : (byKey.get(key) ?? [])
+    if (refs.length === 0) continue
+    if (existsSync(entry)) {
+      io.stderr(`retained entry ${entry} was kept, so its ${refs.length} custody ref(s) stay\n`)
+      continue
+    }
+    try {
+      for (const outcome of await retireEnvCustodyGroup({ gitAt, refs })) {
+        io.stderr(
+          `retained entry ${entry} retired: custody ref ${outcome.ref} in ${outcome.gitDir} ${outcome.outcome}\n`,
+        )
+      }
+    } catch (error) {
+      ok = false
+      io.stderr(
+        `retained entry ${entry} was retired but its custody refs were not all deleted: ` +
+          `${error instanceof Error ? error.message : String(error)}; the next run names them as ORPHAN\n`,
+      )
+    }
+  }
+  return ok
 }
 
 async function recordOpenedLifetime(
@@ -867,7 +1199,10 @@ async function requireResolvableIssue(
 
 /** What the one binding writer did, or (dry run) would do. `head` is always the branch's CURRENT head. */
 export type IssueBindOutcome = Readonly<{
-  /** The issue key as the binding records it: the existing spelling when the branch was already bound. */
+  /**
+   * The issue key as the binding records it: the existing spelling that names the requested issue when the branch was
+   * already bound — a stack records several, and the requested one is reported, never another's (#41245).
+   */
   issue: string
   /** The branch head after this call: the new bind commit, or the observed head when nothing was written. */
   head: string
@@ -915,13 +1250,14 @@ export async function bindBranchToIssue(
   }
   const binding = await issueOf(git, branch, head, input.target, issue, input.sameIssue)
   if (binding === undefined) throw new Error(`no issue resolved for requested binding ${issue}`)
+  const boundKey = await requestedBindingKey(binding.issues, issue, input.sameIssue)
   if (binding.source === "binding") {
     const current = (await git(["rev-parse", "HEAD"])).trim()
     if (current !== head) {
       throw new Error(`HEAD is at ${current}, not the observed head ${head} of ${ref}; nothing was written`)
     }
     return {
-      issue: binding.issue,
+      issue: boundKey,
       head,
       previousHead: head,
       wrote: false,
@@ -930,17 +1266,15 @@ export async function bindBranchToIssue(
     }
   }
   if (input.dryRun === true) {
-    return { issue: binding.issue, head, previousHead: head, wrote: false, wouldWrite: true }
+    return { issue: boundKey, head, previousHead: head, wrote: false, wouldWrite: true }
   }
   let bound: string
   try {
     const tree = (await git(["rev-parse", `${head}^{tree}`])).trim()
-    bound = (
-      await git(["commit-tree", tree, "-p", head, "-m", `Bind work to ${binding.issue}\n\nRefs: ${binding.issue}`])
-    ).trim()
+    bound = (await git(["commit-tree", tree, "-p", head, "-m", `Bind work to ${boundKey}\n\nRefs: ${boundKey}`])).trim()
   } catch (error) {
     throw new Error(
-      `could not create the bind commit for ${binding.issue}; ${ref} was not moved: ${error instanceof Error ? error.message : String(error)}`,
+      `could not create the bind commit for ${boundKey}; ${ref} was not moved: ${error instanceof Error ? error.message : String(error)}`,
       { cause: error },
     )
   }
@@ -948,7 +1282,7 @@ export async function bindBranchToIssue(
     // A self-describing reflog message: git writes it verbatim into HEAD's
     // reflog, so a reader can tell the binding commit from any other move.
     // The provenance classifier treats this prefix as creating (27723).
-    await git(["update-ref", "-m", `yrd env ${verb}: bind ${binding.issue}`, ref, bound, head])
+    await git(["update-ref", "-m", `yrd env ${verb}: bind ${boundKey}`, ref, bound, head])
   } catch (error) {
     throw new Error(
       `${ref} was not moved by this call: its expected head ${head} no longer holds or the update failed ` +
@@ -961,18 +1295,37 @@ export async function bindBranchToIssue(
     current = (await git(["rev-parse", "HEAD"])).trim()
   } catch (error) {
     throw new Error(
-      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${binding.issue}); reading HEAD afterwards failed: ` +
+      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${boundKey}); reading HEAD afterwards failed: ` +
         `${error instanceof Error ? error.message : String(error)}; the branch was not rewound`,
       { cause: error },
     )
   }
   if (current !== bound) {
     throw new Error(
-      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${binding.issue}); HEAD then read ${current}, ` +
+      `binding already written: ${ref} moved ${head} -> ${bound} (Refs: ${boundKey}); HEAD then read ${current}, ` +
         `not the bind commit; the branch was not rewound`,
     )
   }
-  return { issue: binding.issue, head: bound, previousHead: head, wrote: true, wouldWrite: false, bindingCommit: bound }
+  return { issue: boundKey, head: bound, previousHead: head, wrote: true, wouldWrite: false, bindingCommit: bound }
+}
+
+/**
+ * The key in a branch's stack that names the requested issue; an exact match wins, then the sameness judge.
+ * A requested key the stack does not carry refuses by name (#41303): the stack is what the branch is bound to, so
+ * silently binding to its first key would write a different issue than the caller asked for. Exported @testonly so the
+ * guard can be driven with a judge that cannot reach it through issuesOf.
+ */
+export async function requestedBindingKey(
+  issues: readonly string[],
+  requested: string,
+  sameIssue: SameIssue,
+): Promise<string> {
+  for (const key of issues) {
+    if (key === requested) return key
+    if ((await sameIssue(key, requested))?.same === true) return key
+  }
+  if (issues.length === 0) return requested
+  throw new Error(`requested issue ${requested} is not in the branch's stack [${issues.join(", ")}]`)
 }
 
 /**
@@ -1053,22 +1406,31 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       : { sha: commit, baseSource: "commit" as const, originUnreachable: false }
   const base = resolvedBase.sha
   const sameIssue = issueComparer({ projectRoot: root, cwd: root, stderr: (text) => io.stderr(text) })
+  const skippedIssueKeys: string[] = []
   const name = (
     options.bay ??
     (options.issue === undefined
       ? undefined
-      : await implicitIssueName({
-          root,
-          git,
-          issue: options.issue,
-          base,
-          originUnreachable: resolvedBase.originUnreachable,
-          ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
-          sameIssue,
-        })) ??
+      : await implicitIssueName(
+          {
+            root,
+            git,
+            issue: options.issue,
+            base,
+            originUnreachable: resolvedBase.originUnreachable,
+            ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
+            sameIssue,
+          },
+          skippedIssueKeys,
+        )) ??
     (commit === undefined ? `env-${Date.now().toString(36)}` : detachedEnvironmentDirectoryName(commit, runId()))
   ).trim()
   if (name === "") throw new Error("yrd: --bay needs a name")
+  if (skippedIssueKeys.length > 0) {
+    io.stderr(
+      `yrd: env open: skipped ${skippedIssueKeys.length} recorded issue key(s) the issues store could not resolve for ${String(options.issue)}: ${skippedIssueKeys.join("; ")}; every other recorded key was compared\n`,
+    )
+  }
   const branch = commit === undefined ? `task/${name}` : undefined
   if (commit !== undefined) {
     // A ^{commit} peel of a blob or tree rethrew git's own error in place of this refusal (31210, @cto 21ebb13f):
@@ -1272,7 +1634,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   // environment happens to stand at: a reused branch's head is reported as `head`, not as `base` (27165).
   if (options.json === true) {
     io.stdout(
-      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path })}\n`,
+      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path, ...(skippedIssueKeys.length === 0 ? {} : { skippedIssueKeys }) })}\n`,
     )
   } else {
     if (!reused) {
@@ -1391,13 +1753,48 @@ export type EnvRetainedOptions = Readonly<{
   chunkSize?: number
 }>
 
-// The approved batch scan measured 469-665 s; this caller alone needs room beyond gitIn's normal 300 s ceiling.
-const RETAINED_BATCH_TIMEOUT_MS = 1_200_000
+// One budget for the whole retained batch (#41781, @cto 27f7d9a5): the custody adapters' deadline, and GitSuper's proof
+// and batch deadlines below, less the rank headroom. On 12-07 the estate scan alone read 264,981 alternates files in
+// 960 s, GitSuper's own default, so every entry was kept unknown; 3,600 s leaves the proofs the rest.
+const RETAINED_BATCH_TIMEOUT_MS = 3_600_000
 /**
  * 34127 (@cto 2026-11-24): entries per chunk, small enough that one chunk's proofs fit a share of the batch budget.
  * The cursor advances inside the artifact directory, so each pass starts after the entry the last one stopped at.
  */
 const RETAINED_CHUNK_SIZE = 50
+
+/** Keep retention on GitSuper's parser and renderer with this command's supervised Git owner. */
+function retainedRunner(
+  root: string,
+  owner: Process,
+  env: NodeJS.ProcessEnv,
+  executable: string,
+  deadlineAt = Date.now() + RETAINED_BATCH_TIMEOUT_MS,
+): SuperRun {
+  const process = preflightGitProcess(owner, { cwd: root, env, executable })
+  const gitProcess = adaptProcessGit(process, { env, executable })
+  return async (args) => {
+    const adapters = selectedCustodyAdapters(gitProcess, root, env, undefined, deadlineAt)
+    let stdout = ""
+    let stderr = ""
+    const code = await runGitSuper(
+      ["--repo", root, ...args.slice(1)],
+      {
+        write: (text) => {
+          stdout += text
+        },
+      },
+      {
+        write: (text) => {
+          stderr += text
+        },
+      },
+      false,
+      { gitRun: adapters.run, gitStream: adapters.stream, env },
+    )
+    return { code, stdout, stderr }
+  }
+}
 
 /** 34787: `env retained --discard <entry>`; the batch selectors never mix with it. */
 async function discardRetained(options: EnvRetainedOptions, io: EnvironmentCommandIO): Promise<YrdCliExitCode> {
@@ -1407,27 +1804,14 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
     )
   }
   const root = requireRepository(io)
-  const selection = await resolveGitSelection(root)
-  await using process = createProcess({ cwd: root })
-  const git = gitIn(root, process, selection)
+  const env = io.commandEnv ?? globalThis.process.env
+  const selection = await resolveGitSelection(root, { env })
+  await using process = createProcess({ cwd: root, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = await workdirOf(git, { cwd: root, env: io.commandEnv })
   const retentionRoot =
     options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
-  const superGit = gitIn(root, process, selection, {
-    timeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-    rootInvocationTimeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-  })
-  const runSuper: SuperRun = async (args) => {
-    try {
-      const stdout = await superGit(args)
-      return { code: 0, stdout, stderr: superGit.lastInvocation?.result?.stderr ?? "" }
-    } catch (error) {
-      const result = superGit.lastInvocation?.result
-      // Only an ordinary nonzero exit carries GitSuper's own answer; a timeout or spawn defect stays loud.
-      if (result === undefined || result.signal !== null || result.exitCode === 0) throw error
-      return { code: result.exitCode, stdout: result.stdout, stderr: result.stderr }
-    }
-  }
+  const runSuper = retainedRunner(root, process, env, selection.executable)
   return await discardRetainedEntry(
     {
       entry: options.discard as string,
@@ -1439,7 +1823,7 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
       namespace: (options.namespace ?? []).map((path) => resolve(io.cwd, path)),
       artifactDir: options.artifactDir === undefined ? "" : resolve(io.cwd, options.artifactDir),
       logDirectory: join(resolve(root, workdir), "logs"),
-      actor: requesterOf(globalThis.process.env),
+      actor: requesterOf(env),
     },
     io,
     runSuper,
@@ -1450,6 +1834,20 @@ async function discardRetained(options: EnvRetainedOptions, io: EnvironmentComma
 // The rank walk's soft deadline sits under the transport's hard kill, so an ordinary partial ranking can still
 // serialize; a single stalled walk can outlast it and then fails through the hard timeout below (#34920).
 const RETAINED_RANK_HEADROOM_MS = 120_000
+
+/**
+ * The seconds a GitSuper call may still use of the command's one budget (#41781, @cto 27f7d9a5): what is left until
+ * `deadlineAt`, less the rank headroom. The rank walk and the batch after it draw on the same deadline, so a slow
+ * ranking leaves the batch less, and the whole command stays inside RETAINED_BATCH_TIMEOUT_MS.
+ */
+export function retainedBudgetSeconds(deadlineAt: number, now = Date.now()): number {
+  return Math.max(1, Math.floor((deadlineAt - now - RETAINED_RANK_HEADROOM_MS) / 1000))
+}
+
+/** The command's one deadline, fixed when it starts (#41781). */
+export function retainedDeadlineAt(startedAt = Date.now()): number {
+  return startedAt + RETAINED_BATCH_TIMEOUT_MS
+}
 
 interface RetainedRankingReply {
   ranked: { entry: string; bytes: number; sharedBytes: number; unreadable: number }[]
@@ -1479,17 +1877,19 @@ function isRankingReply(value: unknown): value is RetainedRankingReply {
  * plan. A rank that fails, times out or returns nothing plans nothing: there is no lexical fallback.
  */
 async function planLargestExpired(
-  batch: ReturnType<typeof gitIn>,
+  batch: SuperRun,
+  deadlineAt: number,
   scope: readonly string[],
   retentionRoot: string,
   expired: readonly string[],
   limit: number,
   io: YrdCliIO,
 ): Promise<string[] | undefined> {
-  const deadlineSeconds = (RETAINED_BATCH_TIMEOUT_MS - RETAINED_RANK_HEADROOM_MS) / 1000
+  const deadlineSeconds = retainedBudgetSeconds(deadlineAt)
   let reply: unknown
+  let result: Awaited<ReturnType<SuperRun>> | undefined
   try {
-    const stdout = await batch([
+    result = await batch([
       "super",
       "--json",
       "worktree",
@@ -1501,15 +1901,13 @@ async function planLargestExpired(
       ...scope,
       ...[...expired].sort().map((name) => join(retentionRoot, name)),
     ])
-    reply = JSON.parse(stdout)
+    if (result.code !== 0) throw new Error(`GitSuper ranking exited ${result.code}`)
+    reply = JSON.parse(result.stdout)
   } catch (error) {
-    const result = batch.lastInvocation?.result
     if (result?.stdout) io.stdout(result.stdout)
     if (result?.stderr) io.stderr(result.stderr)
     io.stderr(
-      result?.timedOut === true
-        ? `retained rank under ${retentionRoot}: ranking exceeded ${RETAINED_BATCH_TIMEOUT_MS / 1000} s; child killed; no batch planned\n`
-        : `retained rank under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}; no batch planned\n`,
+      `retained rank under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}; no batch planned\n`,
     )
     // silent-fallback-allow: the failure and the child's own output are named on stderr above, and the caller exits 2
     // with no batch planned; there is no lexical fallback.
@@ -1585,9 +1983,10 @@ export async function retainedEnvironments(
     )
   }
   const root = requireRepository(io)
-  const selection = await resolveGitSelection(root)
-  await using process = createProcess({ cwd: root })
-  const git = gitIn(root, process, selection)
+  const env = io.commandEnv ?? globalThis.process.env
+  const selection = await resolveGitSelection(root, { env })
+  await using process = createProcess({ cwd: root, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = await workdirOf(git, { cwd: root, env: io.commandEnv })
   const retentionRoot =
     options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
@@ -1621,15 +2020,15 @@ export async function retainedEnvironments(
     }
   }
   async function retireExpiredBatch(): Promise<YrdCliExitCode> {
-    const batch = gitIn(root, process, selection, {
-      timeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-      rootInvocationTimeoutMs: RETAINED_BATCH_TIMEOUT_MS,
-    })
+    // #41781: one deadline for the whole command; the custody adapters, the rank walk and the batch all draw on it.
+    const deadlineAt = retainedDeadlineAt()
+    const batch = retainedRunner(root, process, env, selection.executable, deadlineAt)
+    const commonDir = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
     const scope = [
       "--root",
       retentionRoot,
       "--common",
-      (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      commonDir,
       ...(options.namespace ?? []).flatMap((path) => ["--namespace", resolve(io.cwd, path)]),
       "--artifact-dir",
       resolve(io.cwd, options.artifactDir as string),
@@ -1639,7 +2038,15 @@ export async function retainedEnvironments(
       // An explicit list is the granted list: never reranked, truncated or measured.
       names = [...options.entry]
     } else if (census.state === "read" && census.expiredEntries.length > 0) {
-      const planned = await planLargestExpired(batch, scope, retentionRoot, census.expiredEntries, limit, io)
+      const planned = await planLargestExpired(
+        batch,
+        deadlineAt,
+        scope,
+        retentionRoot,
+        census.expiredEntries,
+        limit,
+        io,
+      )
       if (planned === undefined) return 2
       names = planned
     }
@@ -1649,6 +2056,12 @@ export async function retainedEnvironments(
       }
     }
     const entries = names.map((name) => join(retentionRoot, name))
+    // #39966 (@cto 1f329d70): map every selected entry to its custody key and read the prefixes BEFORE GitSuper may remove
+    // the entry; orphans are named even when nothing is selected.
+    const gitAt: GitAt = (cwd) => git.at(cwd)
+    const keys = new Map(entries.map((entry) => [entry, retainedEntryKey(entry)] as const))
+    const custody = await readRetainedCustodyByKey(gitAt, root, custodyOwner(commonDir), io)
+    reportRetainedCustody(entries, keys, retentionRoot, commonDir, custody, options.apply === true, io)
     if (entries.length === 0) {
       const reason = `no selected expired stores with writerLocks and notCompared under ${retentionRoot}; legacy, missing-field, malformed and manifest-less stores excluded`
       io.stdout(
@@ -1675,24 +2088,29 @@ export async function retainedEnvironments(
       // 34127: a chunked run proves and retires chunk by chunk and rotates its start through the artifact directory's
       // cursor, so the kept head of the census cannot eat every night's budget before anything is retired.
       ...(chunkSize === 0 ? [] : ["--chunk-size", String(chunkSize)]),
+      // #41781: GitSuper's 960 s default would bound the batch below this command's own budget, so what is left of it is
+      // handed down.
+      "--proof-deadline-seconds",
+      String(retainedBudgetSeconds(deadlineAt)),
+      // GitSuper's one-pass batch (chunk size 0) has no batch deadline and refuses one by name.
+      ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(retainedBudgetSeconds(deadlineAt))]),
       ...entries,
     ]
+    let result: Awaited<ReturnType<SuperRun>> | undefined
+    let exit: YrdCliExitCode
     try {
-      io.stdout(await batch(args))
-      const stderr = batch.lastInvocation?.result?.stderr
-      if (stderr) io.stderr(stderr)
-      return 0
+      result = await batch(args)
+      io.stdout(result.stdout)
+      if (result.stderr) io.stderr(result.stderr)
+      if (result.code !== 0) throw new Error(`GitSuper retained batch exited ${result.code}`)
+      exit = 0
     } catch (error) {
-      const result = batch.lastInvocation?.result
-      if (result?.stdout) io.stdout(result.stdout)
-      if (result?.stderr) io.stderr(result.stderr)
-      io.stderr(
-        result?.timedOut === true
-          ? `retained batch under ${retentionRoot}: batch exceeded 1200 s; child killed; inspect its evidence before retrying\n`
-          : `retained batch under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}\n`,
-      )
-      return 2
+      io.stderr(`retained batch under ${retentionRoot}: ${error instanceof Error ? error.message : String(error)}\n`)
+      exit = 2
     }
+    // A failed or cut batch may still have retired some entries; each entry's own absence is what decides.
+    if (options.apply === true && !(await retireRetiredEntriesCustody(entries, keys, custody, gitAt, io))) exit = 2
+    return exit
   }
   if (options.json === true) {
     io.stdout(`${JSON.stringify(census)}\n`)
@@ -1848,8 +2266,13 @@ async function inspectEnvironmentCloseState(
   detached: boolean,
   /** 34787: an owner's close (no automatic component-custody proof requested) retains instead of refusing. */
   retainComponents: boolean,
+  env: NodeJS.ProcessEnv,
 ): Promise<EnvironmentCloseState> {
-  const status = superStatus({ repo: path })
+  const status = await statusWithGit(
+    { repo: path },
+    createGit(adaptProcessGit(process, { env }), gitTransportEnvironment(env), 30_000),
+    30_000,
+  )
   const dirty: string[] = []
   let rootAheadContent = 0
   const unbornComponents: { path: string; reason: string }[] = []
@@ -1861,7 +2284,7 @@ async function inspectEnvironmentCloseState(
   const repoByPath = new Map<string, (typeof status.consultedRepositories)[number]>()
   for (const repo of status.consultedRepositories) {
     repoByPath.set(repo.path, repo)
-    const repoGit = repo.path === "." ? treeGit : gitIn(repo.root, process, selection)
+    const repoGit = repo.path === "." ? treeGit : gitIn(repo.root, process, selection, { env })
     const ownStatus = (
       await repoGit(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"])
     ).trim()
@@ -1905,7 +2328,7 @@ async function inspectEnvironmentCloseState(
     if (repo === undefined || repo.path === "." || !isSubmoduleClean(repoPath)) {
       return { clean: false }
     }
-    const subGit = gitIn(repo.root, process, selection)
+    const subGit = gitIn(repo.root, process, selection, { env })
     const remoteMain = await refAt(subGit, "refs/remotes/origin/main")
     if (remoteMain === undefined) {
       return { clean: true, discardable: false, reason: "refs/remotes/origin/main is absent", subGit, root: repo.root }
@@ -1951,7 +2374,8 @@ async function inspectEnvironmentCloseState(
         (candidate) =>
           candidate.path !== "." && candidate.path !== repo.path && repo.path.startsWith(`${candidate.path}/`),
       ) ?? status.consultedRepositories.find((candidate) => candidate.path === ".")
-    const parentGit = parent === undefined || parent.path === "." ? treeGit : gitIn(parent.root, process, selection)
+    const parentGit =
+      parent === undefined || parent.path === "." ? treeGit : gitIn(parent.root, process, selection, { env })
     const relInParent =
       parent === undefined || parent.path === "." ? repo.path : repo.path.slice(parent.path.length + 1)
     let headPin: string | undefined
@@ -1962,7 +2386,7 @@ async function inspectEnvironmentCloseState(
       headPin = undefined
     }
     if (headPin === undefined) continue
-    const subGit = gitIn(repo.root, process, selection)
+    const subGit = gitIn(repo.root, process, selection, { env })
     const subHead = (await subGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
     if (subHead === headPin) continue
     // 34787 (@cto 34787-component-retention-ruling): on an owner's close a clean component moved past its gitlink is
@@ -2077,7 +2501,7 @@ async function inspectEnvironmentCloseState(
                 allAdmissibleGitlinks = false
                 continue
               }
-              const componentGit = gitIn(repo.root, process, selection)
+              const componentGit = gitIn(repo.root, process, selection, { env })
               const componentHead = (await componentGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
               const gitDir = componentHead === newOid ? await survivingStore(componentGit) : undefined
               if (gitDir !== undefined) {
@@ -2699,17 +3123,41 @@ export async function closeEnvironment(
   context?: CloseExecutionContext,
 ): Promise<YrdCliExitCode> {
   if (context !== undefined) closeWorkRemaining(context.budget)
+  // #41802 / 41966: a close's cost must be attributable to a STAGE, not only a total, so the drain's dominant
+  // stage is measured rather than inferred. Marks accumulate per name (inspection and admission run twice around
+  // teardown), and every JSON receipt carries them. Timings never decide anything: no branch reads `stages`.
+  const stageStartedAt = Date.now()
+  const stages: Record<string, number> = {}
+  let stageAt = stageStartedAt
+  const markStage = (name: string): void => {
+    const at = Date.now()
+    stages[name] = (stages[name] ?? 0) + (at - stageAt)
+    stageAt = at
+  }
+  const stageReceipt = (): Readonly<Record<string, number>> => ({ ...stages, elapsed: Date.now() - stageStartedAt })
   const root = requireRepository(io)
-  await using owner = createProcess({ cwd: root })
+  const env: NodeJS.ProcessEnv = { ...(io.commandEnv ?? globalThis.process.env), GIT_NO_LAZY_FETCH: "1" }
+  await using owner = createProcess({ cwd: root, env })
+  let authRefusal: GitAuthCure | undefined
+  const reportGitAuthCure = (event: GitAuthCure): void => {
+    if (event.outcome === "refused") authRefusal ??= event
+    if (io.reportGitAuthCure !== undefined) io.reportGitAuthCure(event)
+    else {
+      io.stderr(
+        `queue-health: auth-config-${event.outcome} repo=${JSON.stringify(event.repo)} key=${event.key}${event.reason === undefined ? "" : ` reason=${event.reason}`}; value withheld\n`,
+      )
+    }
+  }
+  const authorProcess = preflightGitProcess(owner, { cwd: root, env, reportGitAuthCure })
   // One owner, with its existing run capability forwarding the shared lifetime to every child.
   const process: Process =
     context === undefined
-      ? owner
+      ? authorProcess
       : {
-          ...owner,
+          ...authorProcess,
           run: (request) => {
             const remaining = closeWorkRemaining(context.budget)
-            return owner.run({
+            return authorProcess.run({
               ...request,
               signal:
                 request.signal === undefined
@@ -2719,8 +3167,8 @@ export async function closeEnvironment(
             })
           },
         }
-  const selection = await resolveGitSelection(root, { process })
-  const git = gitIn(root, process, selection)
+  const selection = await resolveGitSelection(root, { process, env })
+  const git = gitIn(root, process, selection, { env })
   const workdir = io.workdir ?? resolve(root, await workdirOf(git, { cwd: root, env: io.commandEnv }))
   const roots = [baysRootOf(root), legacyBaysRoot(root), join(workdir, "environments")]
   // 28991: a relative `--retain` — a mistyped flag like `--retain --json` is the
@@ -2734,7 +3182,26 @@ export async function closeEnvironment(
     )
   }
   const { path, registered } = await resolveEnvironmentOperand(operand, io, git, root, roots, "close")
-  const treeGit = gitIn(path, process, selection)
+  // #42467: a close that lost git's delete leaves an admin dir without HEAD; restore it from that close's verified
+  // retained copy and close it normally, so every check below runs again. A dry run says so and changes nothing.
+  const halfRemoved = halfRemovedAdmin(path)
+  if (halfRemoved !== undefined) {
+    if (options.dryRun === true) {
+      throw new Error(
+        `environment ${path} is half-removed (its admin dir ${halfRemoved} has no HEAD); a dry run restores nothing. Run yrd env close ${shellQuote(path)} without --dry-run to restore it from its verified retained copy and close it`,
+      )
+    }
+    const restored = await restoreHalfRemoved({
+      path,
+      admin: halfRemoved,
+      common: (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      retentionRoot: options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain),
+    })
+    io.stderr(
+      `yrd: ${path} was half-removed by an earlier close (admin dir ${halfRemoved} had no HEAD); restored HEAD ${restored.head}${restored.stores.length === 0 ? "" : ` and module stores ${restored.stores.join(", ")}`} from verified retained copy ${restored.copy}; closing it normally\n`,
+    )
+  }
+  const treeGit = git.at(path)
   if (registered.locked !== undefined) {
     const lockPath = join((await treeGit(["rev-parse", "--absolute-git-dir"])).trim(), "locked")
     throw new Error(
@@ -2742,6 +3209,7 @@ export async function closeEnvironment(
     )
   }
   const commit = (await treeGit(["rev-parse", "HEAD"])).trim()
+  markStage("resolve")
   // #27120 AC1/AC3 (ruling ii): R1 refuses while ANY private byte the close could destroy is still
   // there — the checkout is initialized, OR it was emptied and the private store still sits in this
   // environment's own admin dir. R1 is therefore the guard at EVERY stage, and the close never reaches
@@ -2758,11 +3226,16 @@ export async function closeEnvironment(
   const adminDir = (await treeGit(["rev-parse", "--absolute-git-dir"])).trim()
   let storeRefusals: readonly PrivateStoreRefusal[] = []
   try {
-    await assertNoPrivateStore(context === undefined ? createLocalGitProcess() : adaptProcessGit(process), {
-      adminDir,
-      repository: path,
-      head: commit,
-    })
+    await assertNoPrivateStore(
+      context === undefined
+        ? createLocalGitProcess(gitTransportEnvironment(env))
+        : adaptProcessGit(process, { env, executable: selection.executable }),
+      {
+        adminDir,
+        repository: path,
+        head: commit,
+      },
+    )
   } catch (reason) {
     if (!(reason instanceof PrivateStoreRefusalError)) throw reason
     // 27120 / @cto 0516210a: a typed refusal whose store list is EMPTY is still a REFUSAL, not the answer "this
@@ -2805,6 +3278,7 @@ export async function closeEnvironment(
       { submodule: privatePath, checkout, store, command: verify },
     )
   }
+  markStage("private-check")
   // Admit the close before preserve can mutate any ref. The later admission still
   // checks again after teardown; this census does not exclude concurrent writers.
   if (io.liveEnvironmentUse === undefined) {
@@ -2812,6 +3286,7 @@ export async function closeEnvironment(
   }
   await assertNoLiveEnvironmentUse(path, io, context?.budget)
   const admission = await admitEnvironmentClose(path, io, censusSource, context?.budget)
+  markStage("admit")
   // 34777 (@cto 34777-preview-journal-go.md): a preview whose census is incomplete names that limit first, then keeps
   // running the read-only checks below, so an owner sees the next refusal without spending a queue round. It never
   // reads as admitted and still exits nonzero; it files no request and moves no ref. Any other refusal is unchanged.
@@ -2833,26 +3308,47 @@ export async function closeEnvironment(
   // 34787: the automatic sweep and a queued delivery ending ask for component custody proof at removal (21122) and keep
   // the refusal; an owner's close retains a clean component instead.
   const retainComponents = options.componentCustody === undefined
-  let closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents)
+  let closeState = await inspectEnvironmentCloseState(
+    path,
+    treeGit,
+    process,
+    selection,
+    detached,
+    retainComponents,
+    env,
+  )
+  markStage("inspect")
   // 34787 (@cto 34787-component-retention-ruling correction 3): what this retention is for, recorded opaquely in
   // git-super's manifest before git deletes the opening record with the worktree, read here while the
   // environment certainly exists (before any concurrent-removal checkpoint). The actor is the caller as yrd
   // knows it (the launched seat, else "unknown"); it is never the owner. No yrd ownership evidence exists yet, so
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
-  const opening = readEnvOpenRecord((await treeGit(["rev-parse", "--absolute-git-dir"])).trim())
+  const opening = readEnvOpenRecord(adminDir)
   // #39966 (CTO 9cfa65b4): resolve the whole group while the environment still exists — each component store resolves
   // through its checkout and its alternates. What survives the removal is retired exact-value afterwards.
   let openedCustody: readonly MintedCustodyRef[] = []
+  let custodyOwnerKey: string | undefined
   if (opening.status === "recorded") {
     try {
       const bay = opening.record.bay ?? basename(path)
-      const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
-      const owner = custodyOwner((await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+      const gitAt: GitAt = (cwd) => git.at(cwd)
+      const owner = custodyOwner(
+        (await gitAt(root)(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim(),
+      )
+      custodyOwnerKey = owner
       // The env's HEAD may have moved since the open, so the group is found by its exact (owner, bay, instant) prefix
       // in the stores the sweep would visit — never recomputed from today's commit.
       const universe = await custodyStoreUniverse({ gitAt, root })
-      const group = await findEnvCustodyGroup({ gitAt, stores: universe.stores, owner, bay, at: opening.record.at })
+      // #39966 (@cto 1f329d70): a close whose removal failed left the lender refs under the retained namespace.
+      const group = await findEnvCustodyGroup({
+        gitAt,
+        stores: universe.stores,
+        owner,
+        bay,
+        at: opening.record.at,
+        retainedKey: retainedCustodyKey(basename(adminDir), opening.record.at),
+      })
       for (const entry of group.skipped) {
         io.stderr(`environment ${path}: custody group listing skipped ${entry.store}: ${entry.why}\n`)
       }
@@ -2864,12 +3360,17 @@ export async function closeEnvironment(
       )
     }
   }
+  // #39966 (@cto 1f329d70): the lender refs the pre-removal move handled (held under the retained namespace); this
+  // close's own retirement never touches them. A refused move stops the close before removal, so none reach it.
+  let custodyMove: CustodyMove | undefined
   const retireOpenedCustody = async (): Promise<void> => {
-    if (openedCustody.length === 0) return
+    const handled = new Set((custodyMove?.handled ?? []).map(custodyKeyOf))
+    const retiring = openedCustody.filter((entry) => !handled.has(custodyKeyOf(entry)))
+    if (retiring.length === 0) return
     // After removal the environment's own path is gone: every command here runs from the surviving root.
-    const survivors: GitAt = (cwd) => gitIn(cwd, process, selection)
+    const survivors: GitAt = (cwd) => git.at(cwd)
     try {
-      const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: openedCustody })
+      const outcomes = await retireEnvCustodyGroup({ gitAt: survivors, refs: retiring })
       for (const entry of outcomes) {
         io.stderr(`environment ${path}: custody ref ${entry.ref} in ${entry.gitDir} ${entry.outcome}\n`)
       }
@@ -2945,7 +3446,7 @@ export async function closeEnvironment(
       const owner = entry.path === "" ? root : join(path, entry.path)
       let remote: string
       try {
-        remote = (await gitIn(owner, process, selection)(["remote", "get-url", "--push", "origin"])).trim()
+        remote = (await git.at(owner)(["remote", "get-url", "--push", "origin"])).trim()
       } catch (error) {
         throw new Error(
           `environment ${path} preservation ${phase} wrote ${entry.ref} but cannot capture ${owner} origin push URL; completed custody refs: ${preservedRefs.join(", ")}; environment kept: ${String(error)}`,
@@ -3131,7 +3632,7 @@ export async function closeEnvironment(
           )
           io.stdout(
             options.json === true
-              ? `${JSON.stringify({ closed: path, retirement: "incomplete" })}\n`
+              ? `${JSON.stringify({ closed: path, retirement: "incomplete", stages: stageReceipt() })}\n`
               : `closed environment ${path}; concurrent removal verified; branch retirement outcome was not observed\n`,
           )
           return 0
@@ -3160,7 +3661,7 @@ export async function closeEnvironment(
       }
       io.stdout(
         options.json === true
-          ? `${JSON.stringify({ closed: path, retention: "unverified", retirement: "incomplete" })}\n`
+          ? `${JSON.stringify({ closed: path, retention: "unverified", retirement: "incomplete", stages: stageReceipt() })}\n`
           : `closed environment ${path}; gone while another writer held the writer lock; retained copy UNVERIFIED (inspect ${retentionRoot})${keptBranch === undefined ? "" : `; branch ${branch} still resolves`}\n`,
       )
       return 1
@@ -3184,7 +3685,7 @@ export async function closeEnvironment(
         `environment teardown ${result.result} in preserved environment ${path}; completed custody refs: ${preservedRefs.length === 0 ? "none" : preservedRefs.join(", ")}: exit ${String(result.exit)}${result.why === undefined ? "" : ` (${result.why})`}\ncommand: ${config.teardown}\n${output}\nlog ${result.log}`,
       )
     }
-    closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents)
+    closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents, env)
     if (options.preserve !== true) {
       await requireCleanState(closeState, path, detached, dropped)
     } else {
@@ -3212,7 +3713,7 @@ export async function closeEnvironment(
   if (subject !== undefined && subject !== "") {
     await retirePreviewSubject({
       git,
-      gitIn: (cwd) => gitIn(cwd, process, selection),
+      gitIn: (cwd) => git.at(cwd),
       leftover: (why) => io.stderr(`yrd: env close left a preview anchor; the next submit sweeps it: ${why}\n`),
       subject,
     })
@@ -3236,6 +3737,7 @@ export async function closeEnvironment(
       context === undefined ? undefined : { json: options.json === true, io },
     )
   }
+  markStage("teardown")
   await beforeRemove?.()
   // The root composition binds every selected owning destination to its
   // authorized `origin`. Re-read that remote after teardown and final
@@ -3245,12 +3747,13 @@ export async function closeEnvironment(
     // A child may have no primary checkout; its environment store still owns
     // the fetched objects until git-super transfers or retains that store.
     const owner = entry.path === "" ? root : join(path, entry.path)
-    const ownerGit = gitIn(owner, process, selection)
+    const ownerGit = git.at(owner)
     const ref = entry.ref.startsWith("refs/heads/") ? entry.ref : `refs/heads/${entry.ref}`
     const local = await refAt(ownerGit, ref)
     if (local === undefined || !(await isAncestor(ownerGit, entry.sha, local))) {
       throw new Error(`environment ${path} kept: ${owner} ${ref} no longer contains preserved ${entry.sha} locally`)
     }
+    await preflightQueueGitConfig(owner, env, io.reportGitAuthCure, "author")
     const remote = (await readRemoteCommits(ownerGit, entry.remote, [ref])).get(ref)
     if (remote === undefined || !(await isAncestor(ownerGit, entry.sha, remote))) {
       throw new Error(
@@ -3271,6 +3774,7 @@ export async function closeEnvironment(
     options.noRehome === true ||
     options.preserve === true ||
     options.componentCustody !== undefined ||
+    env.GIT_SUPER_AUTH_POLICY !== undefined ||
     context !== undefined
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
@@ -3279,7 +3783,7 @@ export async function closeEnvironment(
     const alignedGitlinks: AdmissibleGitlink[] = []
     const restoreAlignedGitlinks = async (): Promise<void> => {
       for (const entry of [...alignedGitlinks].reverse()) {
-        const subGit = gitIn(entry.root, process, selection)
+        const subGit = git.at(entry.root)
         if (entry.previousBranch !== undefined) {
           await subGit(["checkout", "--quiet", entry.previousBranch])
         } else {
@@ -3290,22 +3794,67 @@ export async function closeEnvironment(
     }
     if (preservedRefs.length === 0) {
       for (const entry of closeState.admissibleGitlinks) {
-        const subGit = gitIn(entry.root, process, selection)
+        const subGit = git.at(entry.root)
         if ((await refAt(subGit, entry.headPin)) !== undefined) {
           await subGit(["checkout", "--quiet", "--detach", entry.headPin])
           alignedGitlinks.push(entry)
         }
       }
     }
+    if (opening.status === "recorded" && openedCustody.length > 0 && custodyOwnerKey !== undefined) {
+      custodyMove = await moveCustodyBeforeRemoval(
+        path,
+        adminDir,
+        opening.record.at,
+        openedCustody,
+        custodyOwnerKey,
+        (cwd) => git.at(cwd),
+        io,
+      )
+      // #39966 (@dev/13 73e2b6c5): a refused move STOPS the close before removal. Removing the environment would drop its
+      // bay from the census, and the next sweep would retire the old refs a retained copy still borrows through. Kept
+      // live, its group stays named; refs already moved for other stores stay under the key, where the next close finds
+      // them.
+      if (custodyMove.refused.length > 0) {
+        await restoreAlignedGitlinks()
+        const refused = custodyMove.refused
+        for (const store of refused) {
+          io.stderr(
+            `environment ${path}: LENDER CUSTODY NOT MOVED in ${store.gitDir}: ${store.why}; refused ` +
+              `${store.refs.map((entry) => entry.ref).join(", ")}; environment kept; run env close again once ` +
+              `${store.gitDir} is free\n`,
+          )
+        }
+        const kept = {
+          kept: path,
+          reason: "custody-not-moved",
+          custodyNotMoved: refused.map((store) => ({
+            store: store.gitDir,
+            refs: store.refs.map((entry) => entry.ref),
+            why: store.why,
+          })),
+          stages: stageReceipt(),
+        }
+        io.stdout(
+          options.json === true
+            ? `${JSON.stringify(kept)}\n`
+            : `kept environment ${path}: lender custody not moved in ${refused.map((store) => store.gitDir).join(", ")}; ` +
+                "run env close again once that store is free\n",
+        )
+        return 1
+      }
+    }
     try {
-      if (context !== undefined) {
-        closeWorkRemaining(context.budget)
+      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined) {
+        if (context !== undefined) closeWorkRemaining(context.budget)
         let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({
           repo: root,
-          gitProcess: adaptProcessGit(process),
-          signal: context.budget.signal,
-          remainingMs: () => context.budget.remainingMs(),
+          gitProcess: adaptProcessGit(process, { env }),
+          env: gitTransportEnvironment(env),
+          ...(context === undefined
+            ? {}
+            : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
           report: (line) => io.stderr(line),
         })
         const outcome = await native.remove(path, {
@@ -3320,6 +3869,14 @@ export async function closeEnvironment(
           ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
           preserved: preservedRefs,
           beforeRemove: async (target) => {
+            // A refused refresh may become an unknown publication verdict inside
+            // GitSuper. Retaining a copy does not authorize this caller's close.
+            if (authRefusal !== undefined) {
+              throw new Error(
+                `environment ${target.path} preserved: auth-config-refused repo=${JSON.stringify(authRefusal.repo)} key=${authRefusal.key}; value withheld`,
+              )
+            }
+            if (context === undefined) return
             closeWorkRemaining(context.budget)
             await context.beforeRemove?.(
               {
@@ -3413,7 +3970,7 @@ export async function closeEnvironment(
       const source = removed.custody.source
       const detail = removed.custody.detail
       const oid = "oid" in removed.custody && typeof removed.custody.oid === "string" ? removed.custody.oid : undefined
-      const kept = { kept: path, reason: "component-custody", custody }
+      const kept = { kept: path, reason: "component-custody", custody, stages: stageReceipt() }
       io.stdout(
         options.json === true
           ? `${JSON.stringify(kept)}\n`
@@ -3437,7 +3994,7 @@ export async function closeEnvironment(
       removed.borrowers.every((borrower): borrower is string => typeof borrower === "string" && borrower !== "")
     ) {
       await restoreAlignedGitlinks()
-      const kept = { kept: path, reason: "borrowed", borrowers: removed.borrowers }
+      const kept = { kept: path, reason: "borrowed", borrowers: removed.borrowers, stages: stageReceipt() }
       io.stdout(
         options.json === true
           ? `${JSON.stringify(kept)}\n`
@@ -3516,6 +4073,9 @@ export async function closeEnvironment(
         ? `retained environment removal proof ${retention.manifest}\n`
         : `retained environment removal kept no copy: ${retention?.kind === "not-retained" ? retention.reason : "no retention record"}\n`,
     )
+    if (custodyMove !== undefined) {
+      await releaseUnretainedCustody(path, custodyMove, removalProof, (cwd) => git.at(cwd), io)
+    }
     io.stderr(`${retainedCloseLine(retain)}\n`)
   } else {
     // No submodules recorded at this commit, so there is no gitlink for
@@ -3525,11 +4085,13 @@ export async function closeEnvironment(
     await assertNoLiveEnvironmentUse(path, io)
     await worktreeWithoutSubmodules(treeGit, git, commit, ["remove", path])
   }
+  markStage("removal")
   const retirementOutcome =
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
   if (removalProof !== undefined) removedProof?.(removalProof)
   await retireOpenedCustody()
-  await sweepCustodyRegistry((cwd) => gitIn(cwd, process, selection), root, io, `environment ${path}`)
+  await sweepCustodyRegistry((cwd) => git.at(cwd), root, io, `environment ${path}`)
+  markStage("retirement")
   const incomplete = retirementOutcome?.retirement === "incomplete"
   const failed = retirementOutcome?.failed ?? []
   const discarded = closeState.discarded
@@ -3551,6 +4113,7 @@ export async function closeEnvironment(
     options.json === true
       ? `${JSON.stringify({
           closed: path,
+          stages: stageReceipt(),
           ...(cleanupRemainder.length === 0 ? {} : { cleanup: "removed-with-remainder", remainder: cleanupRemainder }),
           ...(discarded.length === 0 ? {} : { discarded }),
           ...(retainedReceipt.length === 0 ? {} : { retained: retainedReceipt }),

@@ -9,7 +9,8 @@
  * `yrd list` as the aliases of the two used most, `yrd watch` as
  * `queue list --watch`, and `yrd bay` as `env`'s until flag day's word is
  * retired. Every
- * queue command is `@yrd/queue-core` through `coreQueueCommand`; nothing here
+ * queue command uses `@yrd/queue-core`: submit writes a local intent, while
+ * admission and other operations run through `coreQueueCommand`. Nothing here
  * holds queue state, and nothing here parses `.yrd.yml` past the one line
  * that selects the core.
  *
@@ -29,8 +30,8 @@
  */
 
 import { Command as CliCommand, CommanderError, Option, int } from "@silvery/commander"
-import { realpathSync } from "node:fs"
-import { join, resolve } from "node:path"
+import { existsSync, realpathSync, statSync } from "node:fs"
+import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
   activateRunIndex,
@@ -38,16 +39,36 @@ import {
   gitIn,
   isQueueEventShapeUnreadable,
   lookupRunIndex,
+  missingVerdictReason,
   parseDuration,
   readConfig,
   readRemoteCommits,
   resolveGitSelection,
   refAt,
+  refuseTarget,
   readRunLog,
   runIndexPath,
   runIndexRef,
   RUN_INDEX_CODES,
+  submittedPublicationPath,
+  isAncestor,
+  type LandedProbe,
   unreadableQueueHealthDocument,
+  verdictGatedPaths,
+  wakeQueue,
+  FIXES_MAIN_MARKERS_KEY,
+  fixesMainMarkLine,
+  appendFixesMainMarkJournal,
+  readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
+  settleFixesMainMark,
+  HEARTBEAT_GRACE_MS,
+  QUEUE_HEALTH_DOCUMENT,
+  ROUND_LOCK,
+  readQueueIntent,
+  settledQueueIntentFile,
+  writeFixesMainMark,
+  writeQueueIntent,
   yrdQueueRunnerDeclarations,
 } from "@yrd/queue-core"
 import type { CoreQueueCommand } from "./queue-core-commands.ts"
@@ -71,17 +92,19 @@ import {
 } from "./log-retention.ts"
 import {
   hostWorkdirHere,
+  installedServiceRoot,
   originHead,
   resolveDeclaredQueueLocations,
-  resolveQueueLocation,
+  resolveQueueLocation as resolveQueueLocationWithReport,
   resolveQueueWorkdir,
   retainedComponentStoreHere,
   type QueueLocation,
   type WorkdirResolution,
 } from "./queue-location.ts"
 import { retireRetiredRoot } from "./retire-root.ts"
-import { formatQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
+import { formatQueueAddress, parseQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
+import { registerWorkflowCommands } from "./workflow-commands.ts"
 import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
 import {
@@ -122,6 +145,7 @@ type PauseOptions = Readonly<{
   queue?: string
   reason?: string
   maintenance?: string
+  head?: string
 }>
 type MergeOptions = Readonly<{
   json?: boolean
@@ -154,42 +178,31 @@ const queueHealthCommand = async (
 }
 
 const NOTIFY_HELP = "deprecated alias for --submitter; both flags must name the same submitter"
-const SUBMITTER_HELP = `the submitter and result recipient; else ${DEFAULT_SUBMITTER_ENV}, else unknown`
+const SUBMITTER_HELP = `the submitter and result recipient; else ${DEFAULT_SUBMITTER_ENV}, else unknown (submit refuses unknown)`
 // 27262: on withdraw/drop the actor and the coordination recipient are two
 // fields. `--submitter` sets only `By:`; `--notify` sets `Recipient:` and sends
 // no notice, so this help must not reuse the "result recipient" wording.
 const WITHDRAW_SUBMITTER_HELP = `the actor who ends the change, recorded as By:; else ${DEFAULT_SUBMITTER_ENV}, else unknown`
 const ISSUE_HELP =
   "the issue; needed only when the commits carry no Refs/Resolves binding; checked against the branch's first such binding; unbound legacy name fallback is reported"
-const DRY_RUN_HELP = "preview admission and push nothing; fetches the queue tip into refs/gitomic/fetched/"
+const DRY_RUN_HELP = "check the local branch and head without writing a request or contacting the remote"
 const QUEUE_HELP = "a branch at origin or <repo>#<branch> address; defaults to origin/HEAD inside a clone"
 const REPO_HELP =
   "the authoring repository whose local branch is dropped, when it is not this checkout; the queue still comes from --queue or this checkout s own declaration"
 
 const SUBMIT_HELP: [string, string][] = [
   [
-    "Preparation",
-    "run --prepare before lock sync to retain moved child commits; then commit regenerated locks and submit normally. Refuses --dry-run and --gitlink combinations.",
-  ],
-  ["Result", "one recipient: --submitter; another seat can read yrd queue show <branch> after submission"],
-  [
-    "Pin-only",
-    "repeat --gitlink <path>=<full-sha> with --issue <id> to build an exact-target-parent carrier in the queue-owned clone; a remote-unheld pin or branch operand refuses",
+    "1. Read locally",
+    "resolve the author checkout, local branch and exact committed head; refuse the target branch; no remote is contacted",
   ],
   [
-    "1. Inspect",
-    "read this branch and fetch the configured target's advertised commit objects without pulling or integrating; refuse the target branch; a stopped line still accepts the change, and says who stopped it and what lifts it",
-  ],
-  ["2. Validate", "require shared history, then verify the submitted commit against the current target"],
-  [
-    "3. Compose",
-    "git-super merges the submitted commit onto the observed target and settles gitlinks; conflicts stop before a change opens",
+    "2. Request",
+    "record a local submit request for the queue; keep the author checkout and its commits available until the queue imports them",
   ],
   [
-    "4. Publish",
-    "keep the submitted commit unchanged; atomically push that commit as the branch head and its opened record with leases against observed remote refs",
+    "3. Return",
+    "submit requested locally; the queue later imports, validates and publishes the change and child commits",
   ],
-  ["5. Return", "the change is queued; checks and the merge run later, and the queue revalidates at merge"],
 ]
 
 const MERGE_HELP: [string, string][] = [
@@ -198,8 +211,8 @@ const MERGE_HELP: [string, string][] = [
     "the change of this checkout's branch head, or, with no such local branch, the branch's change in line; one already merged exits 0 and nothing runs",
   ],
   [
-    "2. Submit unless open",
-    "a change not in line is submitted from this checkout exactly as submit does; a change already queued, checked or stuck is not resubmitted, so a checked verdict is kept",
+    "2. Require admission",
+    "a local draft needs yrd submit first and admission by the queue; an admitted change is not resubmitted, so a checked verdict is kept",
   ],
   [
     "3. Wait for the round lock",
@@ -260,6 +273,18 @@ function buildProgram(
   log: () => ReturnType<typeof createYrdLogger> | undefined,
 ): CliCommand {
   const cwd = (): string => io.cwd
+  const resolveQueueLocation = (
+    ...[cwd, value, env, context, reportWorkdir, ownLocation]: Parameters<typeof resolveQueueLocationWithReport>
+  ) =>
+    resolveQueueLocationWithReport(
+      cwd,
+      value,
+      env,
+      context,
+      reportWorkdir,
+      ownLocation ?? io.ownLocation,
+      io.reportGitAuthCure,
+    )
   const program = new CliCommand(name)
     .description("yrd (shipyard) — agentic software delivery")
     .showSuggestionAfterError()
@@ -286,7 +311,9 @@ function buildProgram(
     "reports whether Yrd removed the remote branch. After withdrawal, resubmitting the branch re-opens it. " +
     "Withdrawing the change a stuck stop names lifts that stop, and the line behind it runs again. The " +
     "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
-    "content sticks on the same ground."
+    "content sticks on the same ground. On a queue the installed Yrd service runs, withdraw files a request " +
+    "instead (as a local submit does) and says 'withdraw requested locally': the queue's next round ends the change " +
+    "under its own credential, so the caller needs none; `yrd queue show <branch>` reads the outcome."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -294,6 +321,10 @@ function buildProgram(
       .option("--notify <seat>", "the coordination seat recorded as Recipient:; no notice is sent (27262)")
       .option("--queue <value>", QUEUE_HELP)
       .option("--reason <text>", "why the change leaves the line, written on the record")
+      .option(
+        "--head <sha>",
+        "on a queue the service runs: the full submitted commit this request ends; a newer head settles it as superseded, naming both",
+      )
   const queueEnd = async (
     branch: string | undefined,
     options: PauseOptions & {
@@ -527,22 +558,136 @@ function buildProgram(
     // resolved from it; the drop is aimed at the store itself (30094).
     const retainedStore =
       options.queue === undefined && command === "drop" ? retainedComponentStoreHere(cwd()) : undefined
-    const location = retainedStore === undefined ? await resolveQueueLocation(cwd(), options.queue, env) : undefined
-    const selection = location?.selection ?? (await resolveGitSelection(cwd(), { env }))
-    if (retainedStore !== undefined) {
-      const remotes = (await gitIn(retainedStore, undefined, selection, { env })(["remote"])).split("\n")
-      if (!remotes.includes("origin")) {
-        throw new Error(
-          `${retainedStore}: cold component store has no origin remote, so no published main can prove its branches; nothing was removed`,
+    // hh 41034 (@cto b9d987b0): a withdraw addressed to the installed service's own queue is a REQUEST, as a local
+    // submit is: the queue round ends the change under its own credential, so a seat needs none. A queue under a
+    // caller-selected root (no service there) is withdrawn directly, as before. An unwritable intake refuses by name;
+    // it never falls back to the direct path, which would need the GitHub credential this removes.
+    // Resolved offline (no clone, no remote read): a seat without a GitHub credential reaches its answer.
+    // When a service is declared but the queue cannot be named offline, the direct path runs and its failure names
+    // why the request rule did not apply (@cto 54a950bb), so a credential refusal there never reads as a mystery.
+    let unnamedOffline: string | undefined
+    if (options.head !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
+      throw new Error(`withdraw: --head ${options.head} is not a full commit id; name the submitted head in full`)
+    }
+    // hh 41081 (@cto 26ed4b36, 4286f8d5): `drop --retire` follows the same rule. Its request carries the exact tip and
+    // the reason; the service runs the one drop --retire path with the requester as By:. A dry run stays direct.
+    const requestKind =
+      retainedStore !== undefined
+        ? undefined
+        : subject.command === "withdraw" && subject.retire === undefined
+          ? ("withdraw" as const)
+          : subject.command === "drop" &&
+              subject.retire !== undefined &&
+              subject.retire.dryRun !== true &&
+              subject.retire.discard !== true
+            ? ("retire" as const)
+            : undefined
+    if (requestKind !== undefined && (subject.command === "withdraw" || subject.command === "drop")) {
+      const verb = requestKind
+      const service = await installedServiceRoot(env, io.ownLocation)
+      // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
+      // service's, so the request rule does not apply; the direct path resolves it.
+      const location =
+        service === undefined
+          ? undefined
+          : await resolveQueueWorkdir(cwd(), options.queue, env, io.ownLocation).catch((cause: unknown) => {
+              unnamedOffline = cause instanceof Error ? cause.message : String(cause)
+              return undefined
+            })
+      if (
+        service !== undefined &&
+        location !== undefined &&
+        location.workdir === queueRoot(service, location.address)
+      ) {
+        if (typeof process.getuid !== "function") {
+          throw new Error(`${verb} request cannot read the caller's uid on this platform`)
+        }
+        const queue = location.address.queue
+        if (queue === undefined) {
+          throw new Error(`${verb} ${subject.branch}: the queue has no target branch; pass --queue`)
+        }
+        const requester = resolveSubmitter(options.submitter, env)
+        const at = new Date().toISOString()
+        const retire = subject.retire
+        if (verb === "retire" && (options.reason === undefined || options.reason.trim() === "")) {
+          throw new Error(
+            `drop ${subject.branch} --retire needs --reason <why>: the request records why the branch goes`,
+          )
+        }
+        const intent =
+          verb === "retire" && retire !== undefined && options.reason !== undefined
+            ? {
+                intent: "retire" as const,
+                queue,
+                branch: subject.branch,
+                head: retire.tip,
+                requester,
+                uid: process.getuid(),
+                at,
+                reason: options.reason,
+                ...(retire.issue === undefined ? {} : { issue: retire.issue }),
+                ...(retire.supersededBy === undefined ? {} : { supersededBy: retire.supersededBy }),
+              }
+            : {
+                intent: "withdraw" as const,
+                queue,
+                branch: subject.branch,
+                ...(options.head === undefined ? {} : { head: options.head }),
+                requester,
+                uid: process.getuid(),
+                at,
+                ...(options.reason === undefined ? {} : { reason: options.reason }),
+              }
+        const done = verb === "retire" ? "retired" : "withdrawn"
+        let filed: ReturnType<typeof writeQueueIntent>
+        try {
+          filed = writeQueueIntent(location.workdir, intent)
+        } catch (cause) {
+          throw new Error(
+            `${verb} ${subject.branch}: the queue service's intake ${location.workdir} refused the request: ${cause instanceof Error ? cause.message : String(cause)}; nothing was ${done} and no direct ${verb} was tried`,
+            { cause },
+          )
+        }
+        const id = verb === "retire" ? `retire-${basename(filed.file, ".json")}` : basename(filed.file, ".json")
+        // Like a submit, the request wakes the running queue rather than waiting for its next interval (queue-30s
+        // phase 0(a), @dev/5 residual 1). It already stands, so a failed wake is said and costs one interval.
+        try {
+          wakeQueue(location.workdir)
+        } catch (cause) {
+          io.stderr(
+            `yrd: ${verb} ${subject.branch} is requested (${id}) but the queue at ${location.workdir} could not be woken: ` +
+              `${cause instanceof Error ? cause.message : String(cause)}; its next interval round runs the request\n`,
+          )
+        }
+        const show = `yrd queue show ${subject.branch}`
+        const standingAt = filed.alreadyStood ? readQueueIntent(filed.file)?.at : undefined
+        io.stdout(
+          options.json === true
+            ? `${JSON.stringify({ ...intent, state: "requested", id, file: filed.file, alreadyStood: filed.alreadyStood, show })}\n`
+            : filed.alreadyStood
+              ? `${verb} request ${id} already stands for ${subject.branch}${standingAt === undefined ? "" : ` (filed ${standingAt})`}; nothing new was written; the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`
+              : `${verb} requested locally (request ${id}); not ${done} yet: the queue's next round ${verb === "retire" ? "runs it" : "ends it"}. See: ${show}\n`,
         )
+        setExit(0)
+        return
       }
     }
-    // 38854: a named --repo is the author store, so a drop aimed at another checkout does not resolve the branch in
-    // the queue s own clone; without the flag nothing changes.
-    const dropRepo = retainedStore ?? (options.repo === undefined ? location?.repo : resolve(options.repo))
-    if (dropRepo === undefined) throw new Error(`${cwd()}: drop resolved no repository`)
-    setExit(
-      await coreQueueCommand(
+    const direct = async (): Promise<YrdCliExitCode> => {
+      const location = retainedStore === undefined ? await resolveQueueLocation(cwd(), options.queue, env) : undefined
+      const selection = location?.selection ?? (await resolveGitSelection(cwd(), { env }))
+      if (retainedStore !== undefined) {
+        const remotes = (await gitIn(retainedStore, undefined, selection, { env })(["remote"])).split("\n")
+        if (!remotes.includes("origin")) {
+          throw new Error(
+            `${retainedStore}: cold component store has no origin remote, so no published main can prove its branches; nothing was removed`,
+          )
+        }
+      }
+      // 38854: a named --repo is the author store, so a drop aimed at another checkout does not resolve the branch in
+      // the queue s own clone; without the flag nothing changes.
+      const dropRepo = retainedStore ?? (options.repo === undefined ? location?.repo : resolve(options.repo))
+      if (dropRepo === undefined) throw new Error(`${cwd()}: drop resolved no repository`)
+      return coreQueueCommand(
         dropRepo,
         io,
         {
@@ -560,8 +705,26 @@ function buildProgram(
           queue: location?.queue,
           workdir: location?.workdir,
         },
-      ),
-    )
+      )
+    }
+    if (options.head !== undefined) {
+      throw new Error(
+        `withdraw ${branch ?? ""}: --head names the commit a queued request ends, and this queue is withdrawn directly (no installed service runs it), so nothing would carry it; drop --head`,
+      )
+    }
+    const offlineHint =
+      unnamedOffline === undefined
+        ? undefined
+        : `the queue could not be named offline (${unnamedOffline}), so the service request rule did not apply; pass --queue <address>`
+    let code: YrdCliExitCode
+    try {
+      code = await direct()
+    } catch (cause) {
+      if (offlineHint === undefined) throw cause
+      throw new Error(`${cause instanceof Error ? cause.message : String(cause)}\n${offlineHint}`, { cause })
+    }
+    if (offlineHint !== undefined && code !== 0) io.stderr(`yrd: ${offlineHint}\n`)
+    setExit(code)
   }
 
   type SweepCandidatesOptions = Readonly<{
@@ -639,57 +802,171 @@ function buildProgram(
   }
 
   const queueSubmit = async (branch: string | undefined, options: SubmitOptions): Promise<void> => {
+    if (options.prepare === true || (options.gitlink?.length ?? 0) > 0) {
+      throw new Error(
+        "--prepare/--gitlink are gone: commit the gitlink locally (git super), then yrd submit <branch>; the queue publishes the child commits.",
+      )
+    }
     if (options.ctoVerdict !== undefined) {
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.ctoVerdict)) {
         throw new Error(`--cto-verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
       }
-      if (options.prepare === true) throw new Error("--cto-verdict requires an opening; omit --prepare")
     }
-    if (options.prepare === true && options.dryRun === true) {
-      throw new Error("--prepare writes permanent child refs and cannot be combined with --dry-run")
+    const { submitter } = submitterOption(options, env, io)
+    if (submitter === "unknown") {
+      throw new Error(
+        "submitter resolves to unknown; set --submitter <agent> or YRD_DEFAULT_SUBMITTER so the queue can deliver its result. The host launcher derives its default from TRIBE_SESSION_NAME.",
+      )
     }
-    if (options.prepare === true && (options.gitlink?.length ?? 0) > 0) {
-      throw new Error("--prepare cannot be combined with --gitlink; prepare an existing authored branch")
+    const localEnv = { ...env, GIT_NO_LAZY_FETCH: "1" }
+    const location = await resolveQueueLocation(cwd(), options.queue, localEnv, "submit")
+    const authorPath = realpathSync(location.repo)
+    const git = gitIn(authorPath, undefined, location.selection, { env: localEnv })
+    const queue = location.queue
+    if (queue === undefined) {
+      throw new Error(`submit at ${authorPath} has no target branch; pass --queue <branch> or <repo>@<branch>`)
     }
-    const pins = (options.gitlink ?? []).map((value) => {
-      const separator = value.indexOf("=")
-      if (separator <= 0 || separator === value.length - 1) {
-        throw new Error(`--gitlink needs <path>=<full-sha>, got ${value}`)
+    await git(["check-ref-format", `refs/heads/${queue}`])
+    let requestedBranch = branch
+    if (requestedBranch === undefined) {
+      try {
+        requestedBranch = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim()
+      } catch (cause) {
+        throw new Error(
+          `submit at ${authorPath} cannot read the local branch: ${cause instanceof Error ? cause.message : String(cause)}; pass yrd submit <branch>`,
+          { cause },
+        )
       }
-      return { path: value.slice(0, separator), sha: value.slice(separator + 1) }
-    })
-    if (pins.length > 0 && branch !== undefined) {
-      throw new Error("--gitlink builds its own carrier branch; omit the branch operand")
     }
-    if (pins.length > 0 && options.issue === undefined) {
-      throw new Error("--gitlink needs --issue <id> for the carrier's Refs binding")
+    await git(["check-ref-format", `refs/heads/${requestedBranch}`])
+    refuseTarget(requestedBranch, queue)
+    const head = await refAt(git, `refs/heads/${requestedBranch}`)
+    if (head === undefined || !/^[0-9a-f]{40}$/u.test(head)) {
+      throw new Error(
+        `local branch ${requestedBranch} in ${authorPath} has no full commit head; commit it before submitting`,
+      )
     }
-    const location = await resolveQueueLocation(cwd(), options.queue, env, pins.length > 0 ? "queue" : "submit")
-    const taken = await coreQueueCommand(
-      location.repo,
-      io,
-      {
-        command: "submit",
-        ...submitterOption(options, env, io),
-        ...(branch === undefined ? {} : { branch }),
-        ...(options.issue === undefined ? {} : { issue: options.issue }),
-        ...(options.ctoVerdict === undefined ? {} : { ctoVerdict: options.ctoVerdict }),
-        ...(options.dryRun === true ? { dryRun: true } : {}),
-        ...(options.prepare === true ? { prepare: true } : {}),
-        ...(pins.length === 0 ? {} : { pins }),
-      },
-      {
-        json: options.json,
-        env,
-        log: log(),
-        selection: location.selection,
-        populateReference: location.owned,
-        queue: location.queue,
-        workdir: location.workdir,
-        remote: location.remote,
-      },
+    if (typeof process.getuid !== "function") {
+      throw new Error("local submit cannot read the caller's uid on this platform")
+    }
+    // The gate's own list and matcher, asked before the change is queued: the merge gate still decides (41086).
+    const targets: string[] = []
+    for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
+      const at = await refAt(git, ref)
+      if (at !== undefined && !targets.includes(at)) targets.push(at)
+    }
+    const [declaredAt] = targets
+    if (options.ctoVerdict !== undefined) {
+      // #41915 (@cto 2a0af6bf, f2c0bb3b): a verdict id is checked against Tribe before anything is queued. The seat
+      // comes from the target's own declaration, never this head's.
+      const declared =
+        declaredAt === undefined ? undefined : await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+      if (declaredAt === undefined) {
+        io.stderr(
+          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so the verdict seat is read as @cto alone at submit; the merge gate reads the target's own declaration\n`,
+        )
+      }
+      await checkSubmittedVerdict(io, options.ctoVerdict, head, declared?.verdictSeat)
+    } else {
+      if (declaredAt === undefined) {
+        io.stderr(
+          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
+        )
+      } else {
+        const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+        const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
+        // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
+        // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
+        const lines: { line: string; landed: boolean }[] = []
+        const gated =
+          paths === undefined
+            ? undefined
+            : await submittedPublicationPath(git, paths, head, targets, {
+                ...landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
+                  lines.push({ line, landed: false }),
+                ),
+                report: (line, landed) => lines.push({ line, landed }),
+              })
+        for (const row of lines) {
+          if (gated !== undefined || row.landed) io.stderr(`yrd: ${row.line}\n`)
+        }
+        if (gated !== undefined) {
+          throw new Error(
+            `${missingVerdictReason(gated)}; nothing was submitted (the queue's .yrd.yml at ${declaredAt.slice(0, 12)} gates this path)`,
+          )
+        }
+      }
+    }
+    // A request is only a file the queue reads on its next round. Every round takes the round lock, and a running
+    // service also writes its health document between rounds; a queue directory holding neither has never had a
+    // round, so a request filed there is accepted and never read (beorn/ahpd, 2026-12-06; @cto 08437e94). Refuse
+    // before anything is written, the queue directory included.
+    const signs = [ROUND_LOCK, QUEUE_HEALTH_DOCUMENT].map((name) => join(location.workdir, name))
+    const lastSign = Math.max(...signs.map((path) => statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? -1))
+    if (lastSign < 0) {
+      throw new Error(
+        `${authorPath}#${queue} has no queue: no Yrd round has ever run for it (no ${signs.join(" and no ")}); ` +
+          "this repository does not land through Yrd; nothing was submitted. If it should, its owner starts a service for it",
+      )
+    }
+    const quietMs = Date.now() - lastSign
+    if (quietMs > HEARTBEAT_GRACE_MS) {
+      io.stderr(
+        `yrd: the queue in ${location.workdir} last showed a round ${String(Math.round(quietMs / 60_000))} min ago, ` +
+          "so its service may be down; the request waits for the next round\n",
+      )
+    }
+    const intent = {
+      intent: "submit" as const,
+      queue,
+      authorPath,
+      head,
+      branch: requestedBranch,
+      submitter,
+      ...(options.issue === undefined ? {} : { issue: options.issue }),
+      ...(options.ctoVerdict === undefined ? {} : { review: options.ctoVerdict }),
+      uid: process.getuid(),
+      at: new Date().toISOString(),
+    }
+    if (options.dryRun === true) {
+      io.stdout(
+        options.json === true
+          ? `${JSON.stringify({ ...intent, requested: false, dryRun: true, message: "would request locally" })}\n`
+          : `would request locally: ${requestedBranch} at ${head} from ${authorPath}\n`,
+      )
+      return
+    }
+    const { file, alreadyStood } = writeQueueIntent(location.workdir, intent)
+    const id = basename(file, ".json")
+    const standing = alreadyStood ? readQueueIntent(file) : undefined
+    // A settled receipt is the record of the last request that occupied this slot. Naming it on a fresh filing
+    // tells the caller that a refusal on file was superseded, not repeated (hh 39966-custody, 2026-12-08).
+    const earlier = alreadyStood ? undefined : readQueueIntent(settledQueueIntentFile(file))
+    const earlierOutcome = earlier?.intent === "submit" ? earlier.outcome : undefined
+    // The running queue starts its next round now, not at its next interval (queue-30s phase 0(a)). The request is
+    // already recorded, so a wake that fails costs one interval: said, never thrown and never silent.
+    try {
+      wakeQueue(location.workdir)
+    } catch (cause) {
+      io.stderr(
+        `yrd: submit ${requestedBranch} is requested (${id}) but the queue at ${location.workdir} could not be woken: ` +
+          `${cause instanceof Error ? cause.message : String(cause)}; its next interval round picks the request up\n`,
+      )
+    }
+    if (earlierOutcome !== undefined) {
+      io.stderr(
+        `yrd: request ${id} supersedes the ${earlierOutcome.kind} submit request for ${requestedBranch} settled at ` +
+          `${earlierOutcome.at}${earlierOutcome.kind === "refused" ? `: ${earlierOutcome.reason}` : ""}\n`,
+      )
+    }
+    io.stdout(
+      options.json === true
+        ? `${JSON.stringify({ ...intent, requested: true, alreadyStood, id, file, ...(earlierOutcome === undefined ? {} : { supersedes: earlierOutcome }) })}\n`
+        : alreadyStood
+          ? `submit request ${id} already stands for ${requestedBranch} at ${head}` +
+            `${standing?.at === undefined ? "" : ` (filed ${standing.at})`}; nothing new was written; the queue's next round reads it\n`
+          : `submit requested locally (request ${id})\n`,
     )
-    setExit(taken)
   }
   const queue = program.command("queue").description("the line of changes for the target branch")
   queue.helpCommand(false)
@@ -764,25 +1041,25 @@ function buildProgram(
     })
   queue
     .command("submit [branch]")
-    .description("push the branch and open its change; defaults to the branch checked out here")
-    .option("--prepare", "retain moved child commits before lock sync; leave the root branch and change unopened")
+    .description("request local submission; defaults to the branch checked out here")
+    .addOption(new Option("--prepare").hideHelp())
     .option("--json", "emit stable JSON")
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
+    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
-    .option(
-      "--gitlink <path=sha>",
-      "pin an existing component commit; repeat for multiple gitlinks",
-      (value: string, previous: string[]) => [...previous, value],
-      [],
+    .addOption(
+      new Option("--gitlink <path=sha>")
+        .argParser((value: string, previous: string[]) => [...previous, value])
+        .default([])
+        .hideHelp(),
     )
     .addHelpSection("On submit:", SUBMIT_HELP)
     .addHelpSection(
       "Before submitting:",
-      "Commit your changes on your own branch. A separate git push or git super push is optional and does not queue a change. --dry-run previews admission and pushes nothing.",
+      "Commit your changes and gitlinks locally on your own branch. The queue publishes the commits. --dry-run checks the local head and writes no request.",
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
   queue
@@ -840,6 +1117,25 @@ function buildProgram(
           },
         ),
       )
+    })
+  queue
+    .command("mark [branch]")
+    .description(
+      "mark one change fixes-main so the next round takes it first among the waiting changes (a round already " +
+        "running finishes first). Only for a change that cures a broken main: a red, a Worker that will not boot, a " +
+        "failed deploy. At most one stands at a time, bound to the exact --head: a new head clears it. Only a seat the " +
+        "target's .yrd.yml lists under fixes-main-markers may mark; absent, nobody can. The seat is self-declared " +
+        "(--submitter or the launch identity), so the journal line naming it is the audit record, not an access " +
+        "control. With no branch it shows the standing mark; --clear withdraws it",
+    )
+    .option("--json", "emit stable JSON")
+    .option("--queue <value>", QUEUE_HELP)
+    .option("--head <sha>", "the exact head the mark names, in full (yrd queue show <branch> prints it)")
+    .option("--fixes-main <cure>", "the red or outage this change cures, on one line")
+    .option("--clear", "withdraw the standing mark")
+    .option("--submitter <seat>", "who marks or clears; the mark and the journal record it")
+    .action(async (branch: string | undefined, options) => {
+      setExit(await queueMarkCommand(cwd(), branch, options as QueueMarkOptions, env, io))
     })
   queue
     .command("override")
@@ -916,6 +1212,37 @@ function buildProgram(
       )
     })
   queue
+    .command("drain-notify")
+    .description("deliver the merged notices a round queued, in journal order; the queue sweeps this itself")
+    .option("--json", "emit the drain summary as JSON")
+    .option("--queue <value>", QUEUE_HELP)
+    .option("--project-root <path>", "the project root the round used, handed to any notice that reads it")
+    .option("--requeue-failed <reason>", "put every failed notice row back in the line once, naming the system cause")
+    .action(async (options) => {
+      const declared = options as { json?: boolean; queue?: string; projectRoot?: string; requeueFailed?: string }
+      const location = await resolveQueueLocation(cwd(), declared.queue, env)
+      setExit(
+        await coreQueueCommand(
+          location.repo,
+          io,
+          {
+            command: "drain-notify",
+            ...(declared.requeueFailed === undefined ? {} : { requeueFailed: declared.requeueFailed }),
+          },
+          {
+            json: declared.json === true,
+            env,
+            log: log(),
+            selection: location.selection,
+            populateReference: location.owned,
+            queue: location.queue,
+            ...(declared.projectRoot === undefined ? {} : { projectRoot: declared.projectRoot }),
+            workdir: location.workdir,
+          },
+        ),
+      )
+    })
+  queue
     .command("archive")
     .description("move merged and cancelled histories ended at least seven days ago to cold custody")
     .option("--dry-run", "list exact eligible refs without writing")
@@ -964,7 +1291,7 @@ function buildProgram(
     .option("--json", "emit stable JSON")
     .action(async (operand: string, options: { dryRun?: boolean; json?: boolean }) => {
       const address = parseQueueAddress(operand)
-      const host = await hostWorkdirHere(cwd(), env)
+      const host = await hostWorkdirHere(cwd(), env, io.ownLocation)
       const result = await retireRetiredRoot({ host, address, dryRun: options.dryRun === true })
       if (options.json === true) {
         io.stdout(`${JSON.stringify(result)}\n`)
@@ -1093,7 +1420,7 @@ function buildProgram(
         stopAtMs = parsed
       }
       const globalOptions = program.opts() as GlobalOptions
-      const location = await resolveQueueLocation(cwd(), queue, env, "queue", (workdir, resolution) => {
+      const location = await resolveQueueLocation(cwd(), queue, env, "runner", (workdir, resolution) => {
         // The own-repository arm names the repository it read; the other arms are their own names.
         const source = resolution.kind === "own-repository" ? resolution.source : resolution.kind
         io.stderr(
@@ -1144,7 +1471,7 @@ function buildProgram(
       let upWorkdir: string | undefined
       let location: Awaited<ReturnType<typeof resolveQueueLocation>>
       try {
-        location = await resolveQueueLocation(cwd(), queue, env, "queue", (workdir) => {
+        location = await resolveQueueLocation(cwd(), queue, env, "runner", (workdir) => {
           upWorkdir = workdir
         })
       } catch (error) {
@@ -1290,14 +1617,15 @@ function buildProgram(
       (filters === undefined || filters.length === 0) &&
       status === undefined
     ) {
-      const declared = await resolveDeclaredQueueLocations(cwd(), yrdQueueRunnerDeclarations, env)
+      const declared = await resolveDeclaredQueueLocations(cwd(), yrdQueueRunnerDeclarations, env, io.reportGitAuthCure)
       if (declared.length > 0) {
         const sources: import("./watch-pane.tsx").WatchSource[] = []
         for (const entry of declared) {
           const id = `${entry.declaration.repository.name}#${entry.declaration.queue.base}`
           let reader: import("./watch-pane.tsx").WatchSource | undefined
           const initialize = async (initial?: typeof entry) => {
-            const resolved = initial ?? (await resolveDeclaredQueueLocations(cwd(), [entry.declaration], env))[0]
+            const resolved =
+              initial ?? (await resolveDeclaredQueueLocations(cwd(), [entry.declaration], env, io.reportGitAuthCure))[0]
             if (resolved === undefined) throw new Error(`declared queue ${id} did not resolve`)
             if (resolved.kind === "unreadable") throw resolved.error
             const location = resolved.location
@@ -1403,7 +1731,9 @@ function buildProgram(
         json,
         env,
         interactive: interactiveHere(),
-        ...(fresh === true || watch === true ? {} : { localStatusStore: localStatusStore(location) }),
+        // hh #40878: a watch reads the queue-owned store like every other read; the service refreshes it each round,
+        // so a 5 s watch no longer mints a write token per poll. `--fresh` stays the one remote read.
+        ...(fresh === true ? {} : { localStatusStore: localStatusStore(location) }),
         log: log(),
       },
     )
@@ -1485,8 +1815,15 @@ function buildProgram(
     .option("--by <key>", "group under the queue line by submitter (default) or branch")
     .option("--json", "emit stable JSON: one document, complete on a pipe or a file")
     .option("--queue <value>", QUEUE_HELP)
+    .option("--fresh", "ask the remote instead of the queue-owned store the service refreshes")
     .action(async (options) => {
-      const { by, json, since, queue } = options as { by?: string; json?: boolean; since?: string; queue?: string }
+      const { by, json, since, queue, fresh } = options as {
+        by?: string
+        json?: boolean
+        since?: string
+        queue?: string
+        fresh?: boolean
+      }
       const location = await resolveQueueLocation(cwd(), queue, env, "reader")
       if (by !== undefined && by !== "submitter" && by !== "branch") {
         io.stderr(`yrd: --by takes submitter or branch, not ${by}\n`)
@@ -1505,6 +1842,8 @@ function buildProgram(
           populateReference: location.owned,
           queue: location.queue,
           workdir: location.workdir,
+          // hh #40878: stats reads the same local store as ls and list; `--fresh` asks the remote.
+          ...(fresh === true ? {} : { localStatusStore: localStatusStore(location) }),
         },
       )
       setExit(taken)
@@ -1576,28 +1915,29 @@ function buildProgram(
   // than rewritten: one alias, visible in `--help`, with the same options.
   program
     .command("submit [branch]")
-    .description("push the branch and open its change")
-    .option("--prepare", "retain moved child commits before lock sync; leave the root branch and change unopened")
+    .description("request local submission of the branch")
+    .addOption(new Option("--prepare").hideHelp())
     .option("--json", "emit stable JSON")
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "record the CTO’s exact-head Tribe verdict in the opening receipt")
+    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
-    .option(
-      "--gitlink <path=sha>",
-      "pin an existing component commit; repeat for multiple gitlinks",
-      (value: string, previous: string[]) => [...previous, value],
-      [],
+    .addOption(
+      new Option("--gitlink <path=sha>")
+        .argParser((value: string, previous: string[]) => [...previous, value])
+        .default([])
+        .hideHelp(),
     )
     .addHelpSection("On submit:", SUBMIT_HELP)
     .addHelpSection(
       "Before submitting:",
-      "Commit your changes on your own branch. A separate git push or git super push is optional and does not queue a change. --dry-run previews admission and pushes nothing.",
+      "Commit your changes and gitlinks locally on your own branch. The queue publishes the commits. --dry-run checks the local head and writes no request.",
     )
     .action(async (branch, options) => queueSubmit(branch, options as SubmitOptions))
 
+  registerWorkflowCommands(program, { io, env, cwd, resolveQueueLocation, setExit, queueHelp: QUEUE_HELP })
   registerUriCommands(program, {
     io,
     env,
@@ -1665,9 +2005,8 @@ function buildProgram(
   })
 
   const queueMerge = async (branch: string, options: MergeOptions): Promise<void> => {
-    // A change not in line yet is submitted from the checkout this runs in,
-    // exactly as submit does; outside a clone only a change already in line
-    // can be merged. The round itself runs where every queue round runs.
+    // Author state identifies the exact admitted head. A local draft must
+    // enter through submit first; the round runs in the queue-owned clone.
     const author =
       repositoryHere(cwd()) === undefined ? undefined : await resolveQueueLocation(cwd(), options.queue, env, "submit")
     const location = await resolveQueueLocation(cwd(), options.queue, env)
@@ -2214,7 +2553,7 @@ function buildProgram(
       if (options.projectRoot === undefined) unaddressedRepository(cwd())
       const { parseIssuesAssignmentAudit, runIssuesVerb } = await import("./issues/run.ts")
       // @cto e72bc1a0 nit: the bound a timeout message names is the one the edge declares, never a second literal.
-      const { adoptIssueEventWriter, ISSUE_EVENT_EDGE_TIMEOUT_MS, ISSUE_EVENT_WRITER_ENV } =
+      const { adoptIssueEventWriter, ISSUE_EVENT_WRITE_TIMEOUT_MS, ISSUE_EVENT_WRITER_ENV } =
         await import("./issue-event-edge.ts")
       const writerPath = verb === "event" ? env[ISSUE_EVENT_WRITER_ENV] : undefined
       using _writer = writerPath === undefined ? undefined : adoptIssueEventWriter(writerPath)
@@ -2257,6 +2596,8 @@ function buildProgram(
         ...(options.submitter === undefined ? {} : { eventSubmitter: options.submitter }),
         ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        // hh #37333 (@cto 49d75c53): the project's declared event-timeout-ms wins over this default.
+        ...(verb === "event" ? { defaultEventTimeoutMs: ISSUE_EVENT_WRITE_TIMEOUT_MS } : {}),
       })
       if (outcome.ok && "served" in outcome) {
         // 38182: a long-lived reader wrote straight to this process's stdio; its exit is yrd's exit. yrd's own codes
@@ -2283,8 +2624,10 @@ function buildProgram(
           // @cto e72bc1a0 REVISE 2: a timeout is not a refusal. The write may have landed, so the record says so and
           // keeps the replay key: a later read settles it rather than a second, contradicting event.
           const timedOut = outcome.code === ISSUES_CODES.providerTimedOut
+          // The bound the runner used (caller, declared or default) is the one its kill message names.
+          const killedAfterMs = Number(/killed after (\d+) ms/u.exec(outcome.message)?.[1] ?? Number.NaN)
           const fallbackText = timedOut
-            ? `outcome unknown: timed out after ${Math.round((options.timeoutMs ?? ISSUE_EVENT_EDGE_TIMEOUT_MS) / 1000)} s; replay key ${options.id ?? "unkeyed"}`
+            ? `outcome unknown: timed out after ${Number.isNaN(killedAfterMs) ? "its bound" : `${Math.round(killedAfterMs / 1000)} s`}; replay key ${options.id ?? "unkeyed"}`
             : (options.onFailureText ?? (args[3] as string))
           const fallback = await runIssuesVerb({
             serve: true,
@@ -2340,7 +2683,7 @@ function addExamples(program: CliCommand, name: string): void {
     [`${name} bay`, `${name} env (today's word)`],
   ])
   program.addHelpSection("Examples:", [
-    [`$ ${name} submit fix-login`, "push the branch and open its change"],
+    [`$ ${name} submit fix-login`, "request local submission of the branch"],
     [`$ ${name} merge fix-login`, "merge the branch now, ahead of the line: its checks, then its merge"],
     [`$ ${name} queue list`, "the change under a check, the line, the ended, then the drafts"],
     [`$ ${name} queue stats --since 1d`, "merged, failed, retries, re-pushes and latency, per submitter"],
@@ -2353,7 +2696,7 @@ function addExamples(program: CliCommand, name: string): void {
 
 function addQueueExamples(queue: CliCommand, name: string): void {
   queue.addHelpSection("Examples:", [
-    [`$ ${name} queue submit fix-login`, "push the branch and open its change"],
+    [`$ ${name} queue submit fix-login`, "request local submission of the branch"],
     [`$ ${name} queue list`, "the change under a check, the line, the ended, then the drafts"],
     [`$ ${name} queue stats --since 1d`, "merged, failed, retries, re-pushes and latency, per submitter"],
     [`$ ${name} queue show fix-login`, "the branch's changes, each check's result and log"],
@@ -2388,6 +2731,205 @@ async function targetHoldsJudge(
   const argv = config?.retention?.holds
   if (argv === undefined) return undefined
   return holdsJudgeCommand({ argv, cwd: location.repo, env, roots: roots.map((root) => root.path) })
+}
+
+type QueueMarkOptions = Readonly<{
+  json?: boolean
+  queue?: string
+  head?: string
+  fixesMain?: string
+  clear?: boolean
+  submitter?: string
+}>
+
+/**
+ * `yrd queue mark` (queue-30s phase 0(e), @cto d3797538): files, shows or clears the one `fixes-main` mark in the queue
+ * workdir (fixes-main-mark.ts) and wakes the running queue. Who may mark is read from the local copy of the target
+ * branch's `.yrd.yml`, so a refusal is immediate; the round checks the declaration it runs again and settles an
+ * unlisted mark as refused, so a stale local copy can delay a refusal but never grant one.
+ */
+/**
+ * #41915: `--cto-verdict` names a real GO. The host's reader checks the message exists, comes verified from the
+ * declared verdict seat or @cto, and its summary starts "GO <40-char sha>". A GO for another sha is a carry or an
+ * equivalent head, which only the merge can prove, so it is said and left to the merge gate (@cto f2c0bb3b Q2).
+ */
+async function checkSubmittedVerdict(
+  io: Pick<YrdCliIO, "checkSubmittedVerdict" | "stderr">,
+  id: string,
+  head: string,
+  verdictSeat: string | undefined,
+): Promise<void> {
+  if (io.checkSubmittedVerdict === undefined) {
+    throw new Error(
+      `--cto-verdict ${id} cannot be checked: this host offers no Tribe verdict reader; nothing was submitted`,
+    )
+  }
+  const verdict = await io.checkSubmittedVerdict(id, head, verdictSeat)
+  if (verdict.kind === "refuse") throw new Error(`--cto-verdict ${id}: ${verdict.reason}; nothing was submitted`)
+  if (verdict.approvedHead !== head) {
+    io.stderr(
+      `yrd: head ${head} differs from the GO'd ${verdict.approvedHead} in Tribe verdict ${id} from ${verdict.sender}; the carry is judged at merge\n`,
+    )
+  }
+}
+
+async function queueMarkCommand(
+  here: string,
+  branch: string | undefined,
+  options: QueueMarkOptions,
+  env: NodeJS.ProcessEnv,
+  io: YrdCliIO,
+): Promise<YrdCliExitCode> {
+  const { workdir, address } = await resolveQueueWorkdir(here, options.queue, env, io.ownLocation)
+  const queue = address.queue
+  if (queue === undefined) throw new Error("queue mark: the queue has no target branch; pass --queue")
+  const by = resolveSubmitter(options.submitter, env)
+  const say = (json: object, line: string): void => {
+    io.stdout(options.json === true ? `${JSON.stringify(json)}\n` : `${line}\n`)
+  }
+  // The audit record of what this command did (@cto 940eedfc). The act already happened, so a failed append is said.
+  const journal = (row: Readonly<Record<string, unknown>>): void => {
+    try {
+      appendFixesMainMarkJournal(workdir, { queue, by, ...row })
+    } catch (cause) {
+      io.stderr(
+        `yrd: queue mark could not write its journal line ${JSON.stringify(row)}: ${cause instanceof Error ? cause.message : String(cause)}\n`,
+      )
+    }
+  }
+  if (options.clear === true) {
+    if (branch !== undefined || options.head !== undefined || options.fixesMain !== undefined) {
+      throw new Error("queue mark --clear takes no branch, --head or --fixes-main: it withdraws the one standing mark")
+    }
+    let standing
+    try {
+      standing = readFixesMainMark(workdir, queue)
+    } catch (cause) {
+      // A mark this Yrd cannot read still holds the queue's one mark; clearing moves it aside, named, never deleted.
+      const aside = setAsideUnreadableFixesMainMark(workdir, queue)
+      journal({
+        subject: "fixes-main-set-aside",
+        file: aside ?? null,
+        error: cause instanceof Error ? cause.message : String(cause),
+      })
+      say(
+        {
+          cleared: true,
+          queue,
+          by,
+          unreadable: cause instanceof Error ? cause.message : String(cause),
+          file: aside ?? null,
+        },
+        `moved an unreadable fixes-main mark aside to ${aside ?? "(it was already gone)"} (by ${by}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      )
+      return 0
+    }
+    if (standing === undefined) {
+      say({ cleared: false, queue }, `no fixes-main mark stands on queue ${queue}; nothing was cleared`)
+      return 0
+    }
+    const settled = settleFixesMainMark(workdir, standing, "cleared", `cleared by ${by}`)
+    if (settled === undefined) {
+      throw new Error(
+        `queue mark --clear: ${fixesMainMarkLine(standing)} was settled or replaced while this ran; read it again with yrd queue mark`,
+      )
+    }
+    journal({
+      subject: "fixes-main-cleared",
+      branch: standing.branch,
+      head: standing.head,
+      markedBy: standing.by,
+      cures: standing.cures,
+      file: settled,
+    })
+    say({ cleared: true, queue, by, mark: standing, file: settled }, `cleared by ${by}: ${fixesMainMarkLine(standing)}`)
+    return 0
+  }
+  if (branch === undefined) {
+    if (options.head !== undefined || options.fixesMain !== undefined) {
+      throw new Error(
+        "queue mark: --head and --fixes-main mark a branch; name it: yrd queue mark <branch> --head <sha> --fixes-main <cure>",
+      )
+    }
+    const standing = readFixesMainMark(workdir, queue)
+    say(
+      { queue, mark: standing ?? null },
+      standing === undefined ? `no fixes-main mark stands on queue ${queue}` : fixesMainMarkLine(standing),
+    )
+    return 0
+  }
+  if (options.head === undefined || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
+    throw new Error(
+      `queue mark ${branch}: --head <full sha> names the exact head it marks (yrd queue show ${branch} prints it); a mark never carries to another head`,
+    )
+  }
+  if (options.fixesMain === undefined || options.fixesMain.trim() === "") {
+    throw new Error(`queue mark ${branch}: --fixes-main "<the red or outage it cures>" is required; nothing was marked`)
+  }
+  const declared = await localFixesMainMarkers(here, queue, env, io)
+  if (declared !== undefined) {
+    const at = declared.at.slice(0, 12)
+    if (declared.markers === undefined) {
+      throw new Error(
+        `queue mark ${branch}: the target's .yrd.yml at ${at} declares no ${FIXES_MAIN_MARKERS_KEY}, so nobody can mark; nothing was marked`,
+      )
+    }
+    if (!declared.markers.includes(by)) {
+      throw new Error(
+        `queue mark ${branch}: ${by} is not in the target's .yrd.yml ${FIXES_MAIN_MARKERS_KEY} (${declared.markers.join(", ") || "empty"}) at ${at}; nothing was marked`,
+      )
+    }
+  }
+  const filed = writeFixesMainMark(workdir, {
+    kind: "fixes-main",
+    queue,
+    branch,
+    head: options.head,
+    cures: options.fixesMain.trim(),
+    by,
+    at: new Date().toISOString(),
+  })
+  if (!filed.alreadyStood) {
+    journal({ subject: "fixes-main-marked", branch, head: filed.mark.head, cures: filed.mark.cures, file: filed.file })
+  }
+  try {
+    wakeQueue(workdir)
+  } catch (cause) {
+    io.stderr(
+      `yrd: the mark on ${branch} stands (${filed.file}) but the queue at ${workdir} could not be woken: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}; its next interval round reads it\n`,
+    )
+  }
+  say(
+    { marked: true, alreadyStood: filed.alreadyStood, queue, mark: filed.mark, file: filed.file },
+    `${filed.alreadyStood ? "already marked" : "marked"}: ${fixesMainMarkLine(filed.mark)}; the next round takes it first among the waiting changes`,
+  )
+  return 0
+}
+
+/** The target's `fixes-main-markers` from the local copy of the target branch, or undefined (said) when there is none. */
+async function localFixesMainMarkers(
+  here: string,
+  queue: string,
+  env: NodeJS.ProcessEnv,
+  io: YrdCliIO,
+): Promise<Readonly<{ at: string; markers?: readonly string[] }> | undefined> {
+  const repo = repositoryHere(here)
+  if (repo !== undefined) {
+    const selection = await resolveGitSelection(repo, { env })
+    const git = gitIn(repo, undefined, selection, { env })
+    for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
+      const at = await refAt(git, ref)
+      if (at === undefined) continue
+      const config = await readConfig(git, at, { branch: queue, remote: "origin" })
+      return { at, ...(config?.fixesMainMarkers === undefined ? {} : { markers: config.fixesMainMarkers }) }
+    }
+  }
+  io.stderr(
+    `yrd: ${here} holds no local ${queue} (origin/${queue} or ${queue}), so who may mark was not checked here; ` +
+      `the round checks the target's ${FIXES_MAIN_MARKERS_KEY} and settles an unlisted mark as refused\n`,
+  )
+  return undefined
 }
 
 export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Promise<YrdCliExitCode> {
@@ -2456,6 +2998,8 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
+    | "checkSubmittedVerdict"
+    | "reportGitAuthCure"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)
@@ -2470,4 +3014,35 @@ export async function runYrdExecutable(
   const exitCode = await runYrdProcess(process.argv, io)
   await drainOutput()
   process.exit(exitCode)
+}
+
+/**
+ * hh 42525: whether a commit is already on `queue` per this host's queue clone (its own store: no alternates, so the
+ * author's store cannot answer for a merge minutes old). Reads only. No clone, or a clone without origin/<queue>, gives
+ * no probe and says why through `say`; a commit the clone lacks has not landed.
+ */
+function landedProbe(
+  clone: string,
+  queue: string,
+  selection: Parameters<typeof gitIn>[2],
+  env: NodeJS.ProcessEnv,
+  say: (line: string) => void,
+): { landed?: LandedProbe } {
+  if (!existsSync(clone)) {
+    say(`this host has no queue clone at ${clone}, so publication paths are read from the local target`)
+    return {}
+  }
+  const git = gitIn(clone, undefined, selection, { env })
+  const tip = `refs/remotes/origin/${queue}`
+  return {
+    landed: async (commit) => {
+      try {
+        await git(["cat-file", "-e", `${commit}^{commit}`])
+      } catch {
+        // silent-fallback-allow: a commit the queue clone has never seen has not landed; the local base is used.
+        return false
+      }
+      return isAncestor(git, commit, tip)
+    },
+  }
 }

@@ -2,10 +2,13 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } fro
 import { lstat, readdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
+import { adaptProcessGit, createProcess, gitTransportEnvironment } from "@yrd/process"
 import {
   createEventStore,
   gitIn,
   isAncestor,
+  preflightQueueGitConfig,
+  preflightGitProcess,
   readBranchHistory,
   readRemoteCommit,
   refAt,
@@ -15,6 +18,7 @@ import {
   type Git,
   type GitRunner,
   type GitSelection,
+  type GitAuthCure,
   type QueueConfig,
   type QueueRunOutcome,
 } from "@yrd/queue-core"
@@ -22,6 +26,7 @@ import { createLocalGitProcess } from "git-super/process"
 import {
   assertNoPrivateStore,
   createLocalGitWorktreeStore,
+  createGitWorktreeStore,
   PrivateStoreRefusalError,
   type ComponentCustodyFreshness,
 } from "git-super/worktree"
@@ -54,6 +59,8 @@ import {
   requesterOf,
   restoreCloseRequest,
   stageCloseRequest,
+  standCloseRequest,
+  UNKNOWN_CUSTODY_STANDING_MS,
   unstageCloseRequest,
   writeCloseRequest,
   type EnvCloseRequest,
@@ -89,7 +96,12 @@ import type { WorktreeRemovalProof } from "./branch-retirement.ts"
  * this path measured 4 per row).
  */
 const SWEEP_INSPECTION_BATCH = 8
-// Each route yields after one locked close, including a kept result or a throw.
+// #41802 (@cto a842a026): locked closes run against one wall-time budget per round, not a count. One close per round
+// (4cee485a) could never drain a backlog: closes cost 100-465 s, each round re-filed ~50 ended environments, and 62
+// requests stood from 00:38 on 2026-12-07. Cleanup runs after the round's flock is released, so the budget never holds
+// a merge; no close STARTS once it is spent or the round is stopping, and one already running finishes.
+const CLOSE_BUDGET_MS = 10 * 60_000
+// The independent registry sweep still yields after one locked close per round, including a kept result or a throw.
 const CLOSE_ATTEMPTS_PER_ROUTE = 1
 // A delegated release unblocks a seat now; it has its own budget, ahead of the close backlog (29772).
 const RELEASE_ATTEMPTS_PER_ROUND = 1
@@ -303,20 +315,30 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
 }
 
 /**
+ * A filed automatic close whose recorded ending the queue has moved past (the ending event, submitted head, or the
+ * worktree registration no longer matches). Retrying the same request can never validate it, so it retires at once
+ * with its reason — never a standing, retried refusal (#41802, @cto 76a8ecde).
+ */
+class StaleCloseEnding extends Error {}
+
+/**
  * Consume the durable close requests a caller filed because its own same-UID CWD
  * census could not certify the close (22894). This round uses its own census:
  * it runs the SAME `closeEnvironment` lifecycle the direct verb runs, under the
  * direct admission predicate (clean, unlocked, no holder, ancestry not required),
- * up to CLOSE_ATTEMPTS_PER_ROUTE locked close attempts per invocation.
+ * starting locked closes until CLOSE_BUDGET_MS of wall time is spent or the round stops (#41802).
  *
  * Retirement is loud and bounded. Existence is checked FIRST, so a path already
  * gone is an `already-removed` row and never a close attempt (23162: freshness at
  * destruction). The registry row is re-read, and a gone registration, a hold or a
  * moved HEAD retires the request as `stale`; stale and gone rows do not count as
- * an attempt. Only an incomplete census is
- * retryable — at most MAX_COVERAGE_ATTEMPTS rounds — after which the file is
- * DELETED with the whole request and the last refusal in its final journal row
- * (no archive directory). Every other refusal retires at once with its reason.
+ * an attempt. A refusal that leaves the environment in place and has no freshness suppression of its own — a
+ * dirty tree, a borrowed checkout, a native exit, malformed output, an unproven result — is retryable at most
+ * MAX_COVERAGE_ATTEMPTS rounds: the request STANDS, bounded and named, and is retried the next round, then the
+ * file is DELETED with the whole request and the last refusal in its final journal row (no archive directory).
+ * Component custody keeps its own standing form (#31206, @cto 83464c62): the refusal is suppressed until the
+ * component or its witness/HEAD changes, and appears in the same kept listing as a standing request. A refusal
+ * whose environment is already gone retires at once with its reason.
  */
 async function consumeCloseRequests(
   input: Readonly<{
@@ -331,6 +353,8 @@ async function consumeCloseRequests(
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
     releaseCheckout?: ReleaseCheckoutRound
     readTip: (repository: string, branch: string) => Promise<string | undefined>
+    /** The round's stop: once aborted, no further locked close starts (#41802). */
+    stop?: AbortSignal
   }>,
 ): Promise<
   Readonly<{ attempted: number; closed: number; handled: ReadonlySet<string>; proofs: readonly WorktreeRemovalProof[] }>
@@ -345,7 +369,7 @@ async function consumeCloseRequests(
     result: string,
     why: string,
     fingerprint?: string,
-    timing?: Readonly<{ started_at: string; elapsed_ms: number }>,
+    timing?: Readonly<{ started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> }>,
   ): void => {
     if (liveUsePrecheckFailure !== undefined) {
       why += `; live-use precheck unavailable: ${liveUsePrecheckFailure}; direct-close recheck retained`
@@ -430,7 +454,7 @@ async function consumeCloseRequests(
     )
   }
   // Read cheap intent metadata before choosing the oldest batch; filenames do not encode request age.
-  // CLOSE_ATTEMPTS_PER_ROUTE bounds locked closes. Unreadable files are named and left standing without a slot.
+  // CLOSE_BUDGET_MS bounds locked closes. Unreadable files are named and left standing without a slot.
   const readable: Array<{ file: string; request: StoredEnvRequest }> = []
   for (const file of listCloseRequests(workdir)) {
     try {
@@ -601,6 +625,14 @@ async function consumeCloseRequests(
   if (closes.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs }
   let inventory = await environmentInventory(registry, worktrees, workdir)
   let inventoryStale = false
+  const budgetStartedAt = Date.now()
+  // Why no further close may start, or undefined while one still may (#41802).
+  const budgetSpent = (): string | undefined =>
+    input.stop?.aborted === true
+      ? `stopping: the round was told to stop after ${attempted} close(s); left standing for the next round`
+      : Date.now() - budgetStartedAt >= CLOSE_BUDGET_MS
+        ? `budget: the round's ${CLOSE_BUDGET_MS / 60_000}-minute close budget is spent after ${attempted} close(s); left standing for the next round`
+        : undefined
   let attempted = 0
   let closed = 0
   const handled = new Set<string>()
@@ -615,7 +647,7 @@ async function consumeCloseRequests(
       dropCloseRequest(file)
       continue
     }
-    if (inventoryStale && attempted < CLOSE_ATTEMPTS_PER_ROUTE) {
+    if (inventoryStale && budgetSpent() === undefined) {
       inventory = await environmentInventory(registry, worktrees, workdir)
       inventoryStale = false
     }
@@ -655,37 +687,83 @@ async function consumeCloseRequests(
       dropCloseRequest(file)
       continue
     }
-    if (attempted < CLOSE_ATTEMPTS_PER_ROUTE) {
+    let liveUseRefusal: string | undefined
+    if (budgetSpent() === undefined) {
       try {
         await assertNoLiveEnvironmentUse(request.path, io)
       } catch (cause) {
         // The shared judgement wraps reader failures with an own `cause`, even when the reader throws undefined.
         // Its holder refusal has no cause; reuse that decision rather than a second matcher or message parser.
-        if (cause instanceof Error && !Object.hasOwn(cause, "cause")) {
-          input.custodyRefusals.delete(request.path)
-          journal(file, request, request.path, "retired", `${cause.message}; no locked close attempted`, fingerprint)
-          dropCloseRequest(file)
-          continue
-        }
-        liveUsePrecheckFailure = String(cause)
+        if (cause instanceof Error && !Object.hasOwn(cause, "cause")) liveUseRefusal = cause.message
+        else liveUsePrecheckFailure = String(cause)
       }
     }
-    if (attempted >= CLOSE_ATTEMPTS_PER_ROUTE) {
+    const spent = budgetSpent()
+    if (spent !== undefined) {
       handled.delete(request.path)
-      journal(file, request, request.path, "deferred", "cap")
+      journal(file, request, request.path, "deferred", spent)
       continue
     }
     // Stage before the close so two consumers cannot both act on one request and
     // a crash mid-close leaves the row in a named place.
-    attempted++
-    inventoryStale = true
     const staged = stageCloseRequest(file)
     const ending = request.ending
     let exit: YrdCliExitCode
     let output = ""
     let closedProof: WorktreeRemovalProof | undefined
     const closeStartedAt = Date.now()
-    const timing = { started_at: new Date(closeStartedAt).toISOString(), elapsed_ms: 0 }
+    const timing: { started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> } = {
+      started_at: new Date(closeStartedAt).toISOString(),
+      elapsed_ms: 0,
+    }
+    // #41802 / 41966: a refusal that leaves the environment in place and has no suppression of its own keeps its
+    // request STANDING, bounded and named, exactly like the coverage and private-store paths above — instead of
+    // retiring it, which made the standing count fall without a single environment removed. A genuinely gone
+    // environment still retires. Component custody does not come here: #31206's freshness suppression is its
+    // standing form (@cto 76a8ecde (b)), and retrying a cure only a person can do is churn.
+    const keepRefusedClose = (why: string): void => {
+      if (!existsSync(request.path)) {
+        journal(file, request, request.path, "retired", `${why}; environment is gone`, fingerprint, timing)
+        dropCloseRequest(staged)
+        return
+      }
+      const attempts = (request.coverageAttempts ?? 0) + 1
+      const refused = { ...request, coverageAttempts: attempts }
+      if (attempts >= MAX_COVERAGE_ATTEMPTS) {
+        journal(
+          file,
+          refused,
+          request.path,
+          "retired",
+          `${why}; close refused in ${attempts} rounds (bound ${MAX_COVERAGE_ATTEMPTS}); pending request retired`,
+          fingerprint,
+          timing,
+        )
+        dropCloseRequest(staged)
+      } else {
+        journal(
+          file,
+          refused,
+          request.path,
+          "kept",
+          `${why}; close refused ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; the request stands and is retried next round`,
+          fingerprint,
+          timing,
+        )
+        restoreCloseRequest(staged, file, attempts)
+      }
+    }
+    // A live-use holder leaves the environment in place and has no suppression of its own: the request stands,
+    // bounded and named, so a person's in-flight use does not erase who asked for the close (#41802, @cto 76a8ecde).
+    if (liveUseRefusal !== undefined) {
+      input.custodyRefusals.delete(request.path)
+      keepRefusedClose(`${liveUseRefusal}; no locked close attempted`)
+      continue
+    }
+    // #41802 (a): a live-use refusal never reaches the closer, so the consumer summary must count only the
+    // attempts that actually reached it — one locked close per staged request, never a kept row with no close.
+    attempted++
+    inventoryStale = true
     try {
       exit = await closeEnvironment(
         request.path,
@@ -718,7 +796,7 @@ async function consumeCloseRequests(
                 current.commit !== request.head ||
                 (current.status !== "merged" && !(current.status === "cancelled" && current.reason === "withdrawn"))
               ) {
-                throw new Error(
+                throw new StaleCloseEnding(
                   `${request.path}: automatic close expected ${ending.remote}#${ending.queue} ${ending.branch}@${ending.event}/${request.head}; read ${current?.status ?? "no history"}@${current?.tip ?? "no event"}/${current?.commit ?? "no submitted head"}; environment kept`,
                 )
               }
@@ -726,7 +804,7 @@ async function consumeCloseRequests(
                 (row) => resolve(row.path) === request.path,
               )
               if (registration?.branch !== ending.branch || registration.head !== request.head) {
-                throw new Error(
+                throw new StaleCloseEnding(
                   `${request.path}: native worktree registry expected ${ending.branch}@${request.head}; read ${registration?.branch ?? "no registration"}@${registration?.head ?? "no HEAD"}; environment kept`,
                 )
               }
@@ -737,6 +815,9 @@ async function consumeCloseRequests(
         },
       ).finally(() => {
         timing.elapsed_ms = Date.now() - closeStartedAt
+        // 41966: the closer's own stage receipt rides its JSON output; a refusal that is not JSON leaves it absent.
+        const stages = closeStages(output)
+        if (stages !== undefined) timing.stages = stages
       })
     } catch (cause) {
       if (cause instanceof IncompleteCensusError) {
@@ -807,30 +888,26 @@ async function consumeCloseRequests(
         }
         continue
       }
-      journal(file, request, request.path, "retired", String(cause), fingerprint, timing)
-      dropCloseRequest(staged)
+      if (cause instanceof StaleCloseEnding) {
+        // The ending moved: the request can never validate as recorded, so it retires now with its reason.
+        input.custodyRefusals.delete(request.path)
+        journal(file, request, request.path, "retired", reasonText(cause), fingerprint, timing)
+        dropCloseRequest(staged)
+        continue
+      }
+      keepRefusedClose(reasonText(cause))
       continue
     }
     const failed = failedRetirements(output, request.path)
     if (exit !== 0 && failed === undefined) {
-      journal(
-        file,
-        request,
-        request.path,
-        "retired",
-        `native close exited ${exit}: ${output.trim()}`,
-        fingerprint,
-        timing,
-      )
-      dropCloseRequest(staged)
+      keepRefusedClose(`native close exited ${exit}: ${output.trim()}`)
       continue
     }
     let parsed: unknown
     try {
       parsed = JSON.parse(output)
     } catch {
-      journal(file, request, request.path, "retired", `malformed close result ${output.trim()}`, fingerprint, timing)
-      dropCloseRequest(staged)
+      keepRefusedClose(`malformed close result ${output.trim()}`)
       continue
     }
     if (typeof parsed === "object" && parsed !== null && "closed" in parsed && parsed.closed === request.path) {
@@ -878,6 +955,28 @@ async function consumeCloseRequests(
       typeof parsed === "object" && parsed !== null && "kept" in parsed
         ? (custodyReason ?? keptReason)
         : `unproven close result ${output.trim()}`
+    // #42304 (@cto 79874972): a custody proof that could not be MADE is neither a held component nor a refusal round.
+    // Retiring it at the bound with no suppression record made the next census re-file it at attempt 0, so its walk and
+    // teardown repeated every startup. It stands with no attempt spent, and past UNKNOWN_CUSTODY_STANDING_MS one row
+    // names it, so a credential that never recovers is loud instead of silent.
+    if (custody?.status === "unknown" && existsSync(request.path)) {
+      input.custodyRefusals.delete(request.path)
+      const now = Date.now()
+      const since = request.custodyUnknown?.since ?? new Date(now).toISOString()
+      const age = now - Date.parse(since)
+      const page = age >= UNKNOWN_CUSTODY_STANDING_MS && request.custodyUnknown?.paged !== true
+      const cause = typeof custody.detail === "string" ? custody.detail : "no cause reported"
+      const why = page
+        ? `custody of ${request.path} unprovable for ${Math.floor(age / 60_000)} min: ${String(custody.component)}, ${cause}; ` +
+          `the request stands; ${retiredWhy}`
+        : `${retiredWhy}; custody unknown since ${since}, no attempt spent; the request stands and is retried next round`
+      journal(file, request, request.path, "kept", why, fingerprint, timing)
+      standCloseRequest(staged, file, {
+        since,
+        ...(page || request.custodyUnknown?.paged === true ? { paged: true } : {}),
+      })
+      continue
+    }
     const blockedRefusal = blockedCustodyRefusalRecord(custody, {
       head: request.head,
       branch: ending?.branch ?? current.branch,
@@ -887,11 +986,14 @@ async function consumeCloseRequests(
     })
     if (blockedRefusal !== undefined) {
       input.custodyRefusals.set(request.path, blockedRefusal)
-    } else {
-      input.custodyRefusals.delete(request.path)
+      // #31206 (@cto 83464c62, and 76a8ecde (b)): custody's standing is the suppression record, not the request
+      // file. The file retires so the filer re-asks only when the component or its witness/HEAD moves.
+      journal(file, request, request.path, "retired", retiredWhy, fingerprint, timing)
+      dropCloseRequest(staged)
+      continue
     }
-    journal(file, request, request.path, "retired", retiredWhy, fingerprint, timing)
-    dropCloseRequest(staged)
+    input.custodyRefusals.delete(request.path)
+    keepRefusedClose(retiredWhy)
   }
   return { attempted, closed, handled, proofs }
 }
@@ -927,6 +1029,20 @@ function failedRetirements(output: string, path: string): readonly string[] | un
   const row = closeResult(output)
   if (row?.closed !== path || !Array.isArray(row.failed) || row.failed.length === 0) return undefined
   return row.failed.map(String)
+}
+
+/**
+ * #41802 / 41966: the per-stage timings `env close --json` reported, or undefined when the output is not a JSON
+ * receipt carrying them (an older yrd, a plain-git refusal, a person's close). The receipt is passed through
+ * VERBATIM: instrumentation never decides a close, and a malformed stage name must reach the journal instead of
+ * turning a finished close into a thrown failure.
+ */
+function closeStages(output: string): Readonly<Record<string, unknown>> | undefined {
+  const row = closeResult(output)
+  if (row === undefined) return undefined
+  const stages = row.stages
+  if (typeof stages !== "object" || stages === null || Array.isArray(stages)) return undefined
+  return stages as Readonly<Record<string, unknown>>
 }
 
 function namedCloseRefusal(output: string): string | undefined {
@@ -1103,7 +1219,13 @@ async function fileTerminalCloseRequests(
           const freshness = await input.inspectCustodyFreshness(row.path, ending.queue, prior.component)
           if (freshness.status === "ok" && freshness.fingerprint === prior.fingerprint) {
             input.suppressed.add(row.path)
-            input.preserve(row.path, `unchanged since ${prior.recordedAt}: ${prior.why}`)
+            // #41802 (@cto 76a8ecde): the kept listing is the ONE place a reader finds what will not close, so a
+            // custody-suppressed environment is named there beside every standing request: what holds it, what
+            // lifts the hold, and the fingerprint that decides sameness.
+            input.preserve(
+              row.path,
+              `custody: ${prior.why}, suppressed until ${prior.component} or the witness/HEAD at ${row.head.slice(0, 12)} changes; fingerprint ${prior.fingerprint}`,
+            )
             continue
           }
           if (freshness.status === "ok") {
@@ -1178,7 +1300,10 @@ export function createEnvironmentCleanup() {
     reported: new Map(),
     custodyRefusals: new Map(),
   }
-  return (input: Parameters<typeof cleanupEnvironments>[0]) => cleanupEnvironments(input, progress)
+  return (input: Parameters<typeof cleanupEnvironments>[0]) => {
+    const io = { ...input.io, commandEnv: input.env ?? globalThis.process.env }
+    return cleanupEnvironments({ ...input, io }, progress)
+  }
 }
 
 /** One completed round applies the same predicate to current and backlog environments. */
@@ -1190,6 +1315,7 @@ async function proveEnvironmentRemovable(input: {
   target: string
   originBranch: string
   treeGit: ReturnType<typeof gitIn>
+  reportGitAuthCure?: (event: GitAuthCure) => void
   ancestor: (root: string, head: string, target: string) => Promise<void>
   /**
    * 33170 (disk rule 3): the one route that releases a head NOT on the target — its recorded issue closed or
@@ -1208,8 +1334,20 @@ async function proveEnvironmentRemovable(input: {
   // A private store is reported by its own class and retire route (#27120 AC2). Removal inspection refuses an empty
   // checkout whose store survives as an unknown submodule state (#30563), so the private-store question goes first.
   const adminDir = (await input.treeGit.at(input.path)(["rev-parse", "--absolute-git-dir"])).trim()
-  await assertNoPrivateStore(createLocalGitProcess(), { adminDir, repository: input.path, head: input.head })
-  const inspection = await createLocalGitWorktreeStore({ repo: input.repo, env: input.env }).inspectRemoval(input.path)
+  const env = input.env ?? globalThis.process.env
+  await assertNoPrivateStore(createLocalGitProcess(gitTransportEnvironment(env)), {
+    adminDir,
+    repository: input.path,
+    head: input.head,
+  })
+  await preflightQueueGitConfig(input.path, env, input.reportGitAuthCure, "author")
+  await using owner = createProcess({ cwd: input.path, env })
+  const process = preflightGitProcess(owner, { cwd: input.path, env, reportGitAuthCure: input.reportGitAuthCure })
+  const inspection = await createGitWorktreeStore({
+    repo: input.repo,
+    gitProcess: adaptProcessGit(process, { env }),
+    env: gitTransportEnvironment({ ...env, GIT_NO_LAZY_FETCH: "1" }),
+  }).inspectRemoval(input.path)
   if (inspection.records.length > 0) throw new Error(`dirty root/components: ${inspection.records.join("; ")}`)
   if (inspection.notCompared.length > 0) {
     throw new Error(`repository coverage unproven: ${JSON.stringify(inspection.notCompared)}`)
@@ -1223,6 +1361,7 @@ async function proveEnvironmentRemovable(input: {
     if (localTarget !== undefined && (await isAncestor(componentGit, component.to, localTarget))) continue
     const remoteRef = `refs/heads/${input.originBranch}`
     try {
+      await preflightQueueGitConfig(component.root, env, input.reportGitAuthCure, "author")
       const published = await readRemoteCommit(componentGit, "origin", remoteRef)
       if (published === undefined) throw new Error(`origin ${remoteRef} is absent`)
       await input.ancestor(component.root, component.to, published)
@@ -1276,12 +1415,20 @@ export async function environmentBytes(
  */
 async function proveRootPublished(
   git: ReturnType<typeof gitIn>,
-  input: Readonly<{ head: string; branch: string | undefined; targetBranch: string }>,
+  input: Readonly<{
+    head: string
+    branch: string | undefined
+    targetBranch: string
+    repo: string
+    env?: NodeJS.ProcessEnv
+    reportGitAuthCure?: (event: GitAuthCure) => void
+  }>,
 ): Promise<void> {
   const refs = [`refs/heads/${input.targetBranch}`]
   if (input.branch !== undefined && input.branch !== "") refs.push(`refs/heads/${input.branch}`)
   const published: string[] = []
   for (const ref of refs) {
+    await preflightQueueGitConfig(input.repo, input.env ?? globalThis.process.env, input.reportGitAuthCure, "author")
     const commit = await readRemoteCommit(git, "origin", ref)
     if (commit !== undefined) published.push(commit)
   }
@@ -1488,12 +1635,11 @@ async function cleanupEnvironments(
     const holder = environmentCwdHolder(path, snapshot)
     return holder === undefined ? undefined : `process ${holder.pid} has CWD ${holder.cwd}`
   }
-  const process = createLocalGitProcess()
+  const process = createLocalGitProcess(gitTransportEnvironment(input.env ?? globalThis.process.env))
   const ancestor = async (root: string, head: string, target: string): Promise<void> => {
     const result = await process.run({
       repo: root,
       args: ["merge-base", "--is-ancestor", head, target],
-      env: input.env,
       timeoutMs: 10_000,
     })
     if (
@@ -1691,7 +1837,10 @@ async function cleanupEnvironments(
         }
         resolvedPrimaryRoot = primary.path
       }
-      return createLocalGitWorktreeStore({ repo: registry, env: input.env }).inspectComponentCustodyFreshness(
+      return createLocalGitWorktreeStore({
+        repo: registry,
+        env: gitTransportEnvironment(input.env ?? globalThis.process.env),
+      }).inspectComponentCustodyFreshness(
         path,
         {
           primaryRoot: resolvedPrimaryRoot,
@@ -1760,6 +1909,7 @@ async function cleanupEnvironments(
   // 22894: a close no caller here could certify is consumed BEFORE the cursor
   // batch, using this round's own census; incomplete coverage preserves it.
   const requests = await consumeCloseRequests({
+    ...(input.stop === undefined ? {} : { stop: input.stop }),
     workdir,
     registry,
     primaryRoot,
@@ -1816,7 +1966,9 @@ async function cleanupEnvironments(
       stoppedAt = index
       break
     }
-    let closeTiming: Readonly<{ started_at: string; elapsed_ms: number }> | undefined
+    let closeTiming:
+      | Readonly<{ started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> }>
+      | undefined
     try {
       if (requests.handled.has(row.path) || startupSuppressed.has(row.path)) {
         // This round already ran the direct close lifecycle for this path under a
@@ -1843,7 +1995,19 @@ async function cleanupEnvironments(
       if (holder !== undefined) throw new Error(holder)
       // A corrupt change chain still refuses the close. This is a live read, not the
       // deleted custody-refusal cache: a thrown history keeps the environment.
-      if (row.branch !== undefined && row.branch !== "") await historyOf(row.branch)
+      const admitted =
+        row.branch === undefined || row.branch === "" ? undefined : (await historyOf(row.branch)).history?.state
+      const submitter = admitted?.commit === head ? admitted.submitter : undefined
+      const author =
+        submitter !== undefined && /^@[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)*$/iu.test(submitter)
+          ? submitter
+          : undefined
+      const reportGitAuthCure =
+        io.reportGitAuthCure === undefined
+          ? undefined
+          : (event: GitAuthCure): void => {
+              io.reportGitAuthCure?.({ ...event, ...(author === undefined ? {} : { author }) })
+            }
       const recordedIssue = opening.status === "recorded" ? opening.record.issue : undefined
       let released: Readonly<{ issue: string; state: "closed" | "dropped" }> | undefined
       await proveEnvironmentRemovable({
@@ -1854,6 +2018,7 @@ async function cleanupEnvironments(
         target: outcome.target,
         originBranch: config.target.branch,
         treeGit,
+        reportGitAuthCure,
         ancestor,
         closedIssue: async (offTarget) => {
           if (recordedIssue === undefined || recordedIssue === "") {
@@ -1862,6 +2027,9 @@ async function cleanupEnvironments(
           const state = await issueStateOf(recordedIssue)
           if (state.kind === "keep") throw new Error(`${reasonText(offTarget)}; ${state.reason}`)
           await proveRootPublished(treeGit.at(row.path), {
+            repo: row.path,
+            env: input.env,
+            reportGitAuthCure,
             head,
             branch: row.branch,
             targetBranch: config.target.branch,
@@ -1896,7 +2064,10 @@ async function cleanupEnvironments(
       // Read before removal; a size that cannot be read is "unknown", never 0, and never fails the close.
       const bytes = await environmentBytes(row.path)
       const closeStartedAt = Date.now()
-      const timing = { started_at: new Date(closeStartedAt).toISOString(), elapsed_ms: 0 }
+      const timing: { started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> } = {
+        started_at: new Date(closeStartedAt).toISOString(),
+        elapsed_ms: 0,
+      }
       closeTiming = timing
       sweepAttempted++
       const exit = await closeEnvironment(
@@ -1925,6 +2096,9 @@ async function cleanupEnvironments(
         },
       ).finally(() => {
         timing.elapsed_ms = Date.now() - closeStartedAt
+        // 41966: the closer's own stage receipt rides its JSON output; a refusal that is not JSON leaves it absent.
+        const stages = closeStages(output)
+        if (stages !== undefined) timing.stages = stages
       })
       const failed = failedRetirements(output, row.path)
       if (exit !== 0 && failed === undefined) {

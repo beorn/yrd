@@ -54,6 +54,7 @@ import {
   readEventQueueWithChain,
   readEventQueueWithChanges,
   readStatus,
+  type RoundChains,
   setBranchIgnored,
   writeQueueEvent,
   writeQueueOverride,
@@ -794,6 +795,76 @@ describe("ADR-0016 event fold", () => {
     expect(resubmit[0]?.props).toContainEqual(["Time", at.toISOString()])
   })
 
+  it("writes a stack's issues in history order and reads a row without them as one (41245)", () => {
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const opened = changeInput("opened", {
+      queueTip: A,
+      at,
+      commit: B,
+      issue: "41245",
+      issues: ["41245", "41246"],
+      by: "@dev/2",
+    })
+    expect(opened.props?.filter(([key]) => key === "Issues")).toEqual([
+      ["Issues", "41245"],
+      ["Issues", "41246"],
+    ])
+    const stacked = evolve(
+      initial,
+      event(
+        "opened",
+        "5".repeat(40),
+        [
+          ["Commit", B],
+          ["Issue", "41245"],
+          ["Issues", "41245"],
+          ["Issues", "41246"],
+        ],
+        [B],
+      ),
+    )
+    expect(stacked.issue).toBe("41245")
+    expect(stacked.issues).toEqual(["41245", "41246"])
+    const single = evolve(
+      initial,
+      event(
+        "opened",
+        "6".repeat(40),
+        [
+          ["Commit", A],
+          ["Issue", "25040"],
+        ],
+        [A],
+      ),
+    )
+    expect(single.issue).toBe("25040")
+    expect(single.issues).toEqual(["25040"])
+    // #41303 row 2: a hand-written row whose Issues: does not start with its Issue: is refused by name when the
+    // event is read back, not silently taken as a stack (the reader path, distinct from changeInput's writer guard).
+    expect(() =>
+      evolve(
+        initial,
+        event(
+          "opened",
+          "7".repeat(40),
+          [
+            ["Commit", B],
+            ["Issue", "a"],
+            ["Issues", "b"],
+            ["Issues", "a"],
+          ],
+          [B],
+        ),
+      ),
+    ).toThrow(/Issues: must start with its Issue:/)
+    expect(() =>
+      changeInput("opened", { queueTip: A, at, commit: B, issue: "b", issues: ["a", "b"], by: "@dev/2" }),
+    ).toThrow(/Issues: must start with/)
+    expect(() =>
+      changeInput("opened", { queueTip: A, at, commit: B, issue: "a", issues: ["a", "a"], by: "@dev/2" }),
+    ).toThrow(/Issues: repeats/)
+  })
+
   it("keeps typed check evidence on the deciding event and refuses a false passing marker", () => {
     const at = new Date("2026-09-22T14:00:00.000Z")
     const run = { name: "unit", result: "fail" as const, exit: 1, durationMs: 42, log: "/tmp/removed/unit.log" }
@@ -1486,6 +1557,83 @@ describe("ADR-0016 event fold", () => {
     const ended = landed(next, B).reduce(evolve, current.reduce(evolve, initial))
     expect(ended.status).toBe("queued")
     expect(ended.commit).toBe(B)
+  })
+
+  // @failure a queued head replaced only by a merge of main goes to the back of the line (41358, @cto 9c98d98e).
+  it("41358: an opening that replaces the queued head keeps the first opened time, in the fold and the line", () => {
+    const first = new Date("2026-09-22T14:00:00.000Z")
+    const later = new Date("2026-09-22T16:00:00.000Z")
+    const current = [
+      event(
+        "opened",
+        A,
+        [
+          ["Commit", A],
+          ["Time", first.toISOString()],
+        ],
+        [A],
+      ),
+    ]
+    const replace = changeInput("opened", { queueTip: A, at: later, commit: B, by: "@dev/2", replaces: A })
+    expect(replace.props).toContainEqual(["Replaces", A])
+    expect(() => changeInput("cancelled", { queueTip: A, at: later, replaces: A })).toThrow(/Replaces/u)
+    expect(() => changeInput("opened", { queueTip: A, at: later, commit: B, by: "@dev/2", replaces: "a1" })).toThrow(
+      /Replaces/u,
+    )
+    const kept = landed(decide(current, replace), B).reduce(evolve, current.reduce(evolve, initial))
+    expect(kept).toMatchObject({ status: "queued", commit: B, since: first, replaced: { commit: A, kept: true } })
+    // A head opened after it, at a time between the two, stays behind it: the place is the first opening's.
+    const other = evolve(
+      initial,
+      event(
+        "opened",
+        "e".repeat(40),
+        [
+          ["Commit", "f".repeat(40)],
+          ["Time", "2026-09-22T15:00:00.000Z"],
+        ],
+        ["f".repeat(40)],
+      ),
+    )
+    const rows = eventRows(
+      new Map([
+        ["task/other", other],
+        ["task/kept", kept],
+      ]),
+    )
+    expect(rows.map((row) => [row.branch, row.position, row.replaces])).toEqual([
+      ["task/kept", 1, { commit: A, kept: true }],
+      ["task/other", 2, undefined],
+    ])
+  })
+
+  // @failure a Replaces trailer that names some other head keeps a place it never had (41358, @cto 9c98d98e).
+  it("41358: a Replaces naming a head that is not the queued head is ignored, with the reason", () => {
+    const first = new Date("2026-09-22T14:00:00.000Z")
+    const later = new Date("2026-09-22T16:00:00.000Z")
+    const elsewhere = "e".repeat(40)
+    const current = [
+      event(
+        "opened",
+        A,
+        [
+          ["Commit", A],
+          ["Time", first.toISOString()],
+        ],
+        [A],
+      ),
+    ]
+    const claim = changeInput("opened", { queueTip: A, at: later, commit: B, by: "@dev/2", replaces: elsewhere })
+    const ignored = landed(decide(current, claim), B).reduce(evolve, current.reduce(evolve, initial))
+    expect(ignored).toMatchObject({
+      status: "queued",
+      commit: B,
+      since: later,
+      replaced: { commit: elsewhere, kept: false, why: "not the queued head; queued as new" },
+    })
+    // An opening with no change before it has no queued head to replace.
+    const fresh = landed([claim], B).reduce(evolve, initial)
+    expect(fresh).toMatchObject({ since: later, replaced: { commit: elsewhere, kept: false } })
   })
 
   it("refuses deciding events after an ending with its kind and sha, but allows reopen and observed merge", () => {
@@ -3236,6 +3384,462 @@ describe("the queue-format boundary", () => {
     expect((await git(["rev-parse", "refs/heads/task/same"])).trim()).toBe(sameTree)
   })
 
+  /** The fixture one round's appends start from: a queue, an opened change, and counters of the store's remote calls. */
+  async function heldRound(name: string) {
+    const { store, location, beforeNextPublish } = remoteMemStore(name)
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const targetCommit = (await target.transact(async (map) => map.set(".yrd.yml", "target: lab"), "declare")).oid
+    const queueTip = await seedEventQueue(location, "lab", targetCommit, new Date("2026-09-22T14:00:00.000Z"))
+    const work = await open({ ...store, ref: "refs/heads/task/42" })
+    const head = (await work.transact(async (map) => map.set("work.txt", "one"), "work")).oid
+    const candidate = await open({ ...store, ref: "refs/heads/candidate" })
+    const composed = (await candidate.transact(async (map) => map.set("work.txt", "composed"), "compose")).oid
+    const ref = changesRef("lab", "task/42")
+    const chain = await openEvents({ ...store, ref })
+    const opened = await chain.append(
+      [changeInput("opened", { queueTip, at: new Date("2026-09-22T14:01:00.000Z"), commit: head, by: "@dev/2" })],
+      { expect: null },
+    )
+    if (opened.head === null) throw new Error("fixture opened event has no tip")
+    const held: RoundChains = { queueTip: () => queueTip, chains: new Map() }
+    const reads = [vi.spyOn(location.backend, "listRefs"), vi.spyOn(location.backend, "fetchRefs")]
+    const pushes = vi.spyOn(location.backend, "publish")
+    return {
+      location,
+      ref,
+      chain,
+      composed,
+      queueTip,
+      held,
+      opened: opened.head,
+      pushes,
+      remoteReads: () => reads.reduce((sum, spy) => sum + spy.mock.calls.length, 0),
+      /** Every ref or prefix the store was asked to list or fetch since the last clear. */
+      readRefs: () =>
+        reads.flatMap((spy) => spy.mock.calls.flatMap((call) => [call[1]].flat().map((ref) => String(ref)))),
+      beforeNextPublish,
+      clear: () => [...reads, pushes].forEach((spy) => spy.mockClear()),
+      restore: () => [...reads, pushes].forEach((spy) => spy.mockRestore()),
+    }
+  }
+
+  /**
+   * @failure 41283 slice 2B: every append in a round read the queue ref and fetched the chain before its leased push,
+   * three remote round trips where the push alone was needed, since the round held both from its own last append.
+   * The other half is what the two dropped reads used to catch: a foreign event between two of the round's appends.
+   * @level l1 @consumer the queue round's appends (event-run.ts appendOwnedChange), 33 s of a 145 s round
+   * Every append test above passes no held chain, so none shows the one-push path or its refusal.
+   */
+  it("appends on the round's held chain in one push, and refuses a foreign event as a fresh reading does", async () => {
+    const round = await heldRound("yrd-held-chain")
+    const { location, held, chain, ref } = round
+    try {
+      // The round's first append has no held chain: it reads, and what it read and wrote becomes the held chain.
+      const verifying = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      expect(round.remoteReads()).toBeGreaterThan(0)
+      round.clear()
+      const checking = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        verifying,
+        { type: "checking", at: new Date("2026-09-22T14:03:00.000Z") },
+        undefined,
+        held,
+      )
+      expect(round.remoteReads()).toBe(0)
+      expect(round.pushes).toHaveBeenCalledTimes(1)
+      // The held chain is what a fresh reading of the remote gives, event for event.
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", checking),
+      })
+
+      // A foreign writer lands an event between two of the round's own appends.
+      const foreign = await appendChangeEvent(location, "lab", "task/42", checking, {
+        type: "merging",
+        at: new Date("2026-09-22T14:04:00.000Z"),
+        commit: round.composed,
+      })
+      round.clear()
+      const refused = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        checking,
+        { type: "failed", at: new Date("2026-09-22T14:05:00.000Z"), reason: "checks failed" },
+        undefined,
+        held,
+      ).catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(Conflict)
+      expect((refused as Conflict).message).toContain(
+        `moved after the selected reading: expected ${checking}, read ${foreign}`,
+      )
+      expect((refused as Conflict).refs).toEqual([ref])
+      // Nothing landed, and the round no longer holds the chain it was wrong about.
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking", "merging"])
+      expect(held.chains.has("task/42")).toBe(false)
+
+      // The round re-reads and goes on from the tip it now sees: one event, none lost, none doubled.
+      const current = await readStatus(location, "lab", "task/42")
+      expect(current.tip).toBe(foreign)
+      const failed = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        foreign,
+        { type: "failed", at: new Date("2026-09-22T14:06:00.000Z"), reason: "checks failed" },
+        undefined,
+        held,
+      )
+      expect((await chain.events()).map((event) => event.type)).toEqual([
+        "opened",
+        "verifying",
+        "checking",
+        "merging",
+        "failed",
+      ])
+      expect((await chain.events()).at(-1)?.id).toBe(failed)
+      expect(held.chains.get("task/42")?.events.at(-1)?.id).toBe(failed)
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41283 slice 2B (2C): a held chain is used only while it ends at the caller's selected tip. A write that
+   * lands outside the held path (a merged-batch write) moves the chain to Y while the round still holds it ending at X;
+   * the caller's fresh selected tip is Y. Deciding on the held history would decide on X, and the lease would refuse a
+   * write that a fresh reading accepts. Every test above passes the held tip or an older one, so none shows this.
+   * @level l1 @consumer the queue round's appends (event-run.ts appendOwnedChange after a merged-batch write)
+   */
+  it("reads afresh, and lands, when the caller's selected tip is newer than the held chain's last event", async () => {
+    const round = await heldRound("yrd-held-fresh-tip")
+    const { location, held, chain, ref } = round
+    try {
+      const verifying = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      expect(held.chains.get("task/42")?.events.at(-1)?.id).toBe(verifying)
+      // A write outside the held path lands; the caller now selects its tip, which the held chain does not end at.
+      const outside = await appendChangeEvent(location, "lab", "task/42", verifying, {
+        type: "checking",
+        at: new Date("2026-09-22T14:03:00.000Z"),
+      })
+      round.clear()
+      const merging = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        outside,
+        { type: "merging", at: new Date("2026-09-22T14:04:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      // It read the remote afresh rather than leasing the held chain, and landed on the tip it was given.
+      expect(round.remoteReads()).toBeGreaterThan(0)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking", "merging"])
+      expect((await chain.events()).at(-1)?.id).toBe(merging)
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", merging),
+      })
+    } finally {
+      round.restore()
+    }
+  })
+
+  const RUN = { startedAt: "2026-09-22T14:02:00.000Z", host: "fixture", actor: "yrd" } as const
+
+  /** The round's prePick reading, as event-run seeds it: the live chain ending at the given tip. */
+  async function seed(round: Awaited<ReturnType<typeof heldRound>>, tip: string): Promise<void> {
+    round.held.chains.set("task/42", {
+      ref: round.ref,
+      events: await readChangeEvents(round.location, "lab", "task/42", tip),
+    })
+  }
+
+  /**
+   * @failure 41355 (@cto 8de2c40b): the round's first append is numbered, and appendHeld dropped the held chain for
+   * it, so verifying re-read the change chain before its push: 14.2 s median on the live hh-dev queue against
+   * checking's 4.1 s on the same chain. Its queue and run-index read must stay, because a held queue ref proves
+   * nothing about the index (run-index.ts).
+   * @level l1 @consumer event-run.ts verifyingWrite, the round's numbered first append
+   * The 2B rows above append unnumbered; none shows which reads a numbered append on a held chain makes.
+   */
+  it("a numbered append on a seeded chain reads only the queue and run index, then pushes once", async () => {
+    const fresh = await heldRound("yrd-numbered-fresh")
+    const round = await heldRound("yrd-numbered-held")
+    try {
+      for (const one of [fresh, round]) await activateRunIndex(one.location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const verify = (one: typeof round, held?: RoundChains) =>
+        appendNumberedChangeEvent(
+          one.location,
+          "lab",
+          "task/42",
+          one.opened,
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: one.composed },
+          { id: "run-1", ...RUN },
+          undefined,
+          held,
+        )
+      fresh.clear()
+      expect((await verify(fresh)).number).toBe(1)
+      // Before: the change chain is read as well as the queue and the index.
+      expect(fresh.readRefs()).toContain(fresh.ref)
+
+      await seed(round, round.opened)
+      round.clear()
+      const written = await verify(round, round.held)
+      expect(written.number).toBe(1)
+      // After: the queue read with the index rides along; the change chain is never listed or fetched.
+      expect(round.readRefs()).not.toContain(round.ref)
+      expect(round.readRefs()).toEqual(expect.arrayContaining([queueRef("lab"), runIndexRef("lab")]))
+      expect(round.remoteReads()).toBeLessThan(fresh.remoteReads())
+      expect(round.pushes).toHaveBeenCalledTimes(1)
+      expect(await lookupRunIndex(round.location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-1" } })
+      expect(round.held.chains.get("task/42")).toEqual({
+        ref: round.ref,
+        events: await readChangeEvents(round.location, "lab", "task/42", written.event),
+      })
+    } finally {
+      fresh.restore()
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355: with the chain seeded, the dropped chain read is what used to catch a foreign event between the
+   * round's prePick reading and its numbered verifying. The lease on the selected tip must refuse it, allocate no
+   * run number, and drop the seed so the round re-reads and goes on: none lost, none doubled.
+   * @level l1 @consumer event-run.ts verifyingWrite on a chain another writer moved after prePick
+   */
+  it("a numbered append on a seeded chain refuses a foreign event, allocates nothing, and re-reads", async () => {
+    const round = await heldRound("yrd-numbered-foreign")
+    const { location, held, chain, ref } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seed(round, round.opened)
+      const foreign = await appendChangeEvent(location, "lab", "task/42", round.opened, {
+        type: "verifying",
+        at: new Date("2026-09-22T14:01:45.000Z"),
+        commit: round.composed,
+      })
+      const write = { type: "verifying" as const, at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed }
+      const refused = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        write,
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      ).catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(Conflict)
+      expect((refused as Conflict).message).toContain(
+        `moved after the selected reading: expected ${round.opened}, read ${foreign}`,
+      )
+      expect(held.chains.has("task/42")).toBe(false)
+      expect(await lookupRunIndex(location, "lab", 1)).toEqual({ kind: "unknown", number: 1, knownThrough: 0 })
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying"])
+
+      const again = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        (await readStatus(location, "lab", "task/42")).tip ?? "missing",
+        { type: "checking", at: new Date("2026-09-22T14:03:00.000Z") },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(again.number).toBe(1)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect(held.chains.get("task/42")?.events.at(-1)?.id).toBe(again.event)
+      expect(held.chains.get("task/42")?.ref).toBe(ref)
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355 (@cto 8fa253f0): a seed is prePick's reading, so it can be older than the caller's selected tip.
+   * Used anyway, the append would decide on the old history and stand in for a read it never made. It must read
+   * afresh and land on the tip it was given.
+   * @level l1 @consumer event-run.ts appendOwnedChange after a write outside the held path
+   */
+  it("a seeded chain that does not end at the selected tip is never used: it reads afresh and lands", async () => {
+    const round = await heldRound("yrd-numbered-stale-seed")
+    const { location, held, chain, ref } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seed(round, round.opened)
+      const outside = await appendChangeEvent(location, "lab", "task/42", round.opened, {
+        type: "verifying",
+        at: new Date("2026-09-22T14:01:45.000Z"),
+        commit: round.composed,
+      })
+      round.clear()
+      const written = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        outside,
+        { type: "checking", at: new Date("2026-09-22T14:02:00.000Z") },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(round.readRefs()).toContain(ref)
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect((await chain.events()).at(-1)?.id).toBe(written.event)
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", written.event),
+      })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41355: the seeded numbered append still allocates from the index it read. A rival allocation that lands
+   * between that read and the push must still Conflict on the index lease, and the retry takes the next number;
+   * two runs never share one.
+   * @level l1 @consumer every yrd run-number allocation on a held chain
+   */
+  it("a rival allocation between the index read and the push still conflicts, and the retry takes the next number", async () => {
+    const round = await heldRound("yrd-numbered-rival")
+    const { location, held } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const local = { repo: location.repo, backend: location.backend }
+      const rival = await open({ ...local, ref: "refs/heads/task/43" })
+      const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
+      const rivalChain = await openEvents({ ...local, ref: changesRef("lab", "task/43") })
+      const rivalOpened = await rivalChain.append(
+        [
+          changeInput("opened", {
+            queueTip: round.queueTip,
+            at: new Date("2026-09-22T14:01:00Z"),
+            commit: rivalHead,
+            by: "@dev/3",
+          }),
+        ],
+        { expect: null },
+      )
+      if (rivalOpened.head === null) throw new Error("fixture rival has no tip")
+      await seed(round, round.opened)
+      let rivalNumber: number | undefined
+      round.beforeNextPublish(async () => {
+        rivalNumber = (
+          await appendNumberedChangeEvent(
+            location,
+            "lab",
+            "task/43",
+            rivalOpened.head ?? "missing",
+            { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+            { id: "run-rival", ...RUN },
+          )
+        ).number
+      })
+      const written = await appendNumberedChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(rivalNumber).toBe(1)
+      expect(written.number).toBe(2)
+      expect(await lookupRunIndex(location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-rival" } })
+      expect(await lookupRunIndex(location, "lab", 2)).toMatchObject({ kind: "known", record: { id: "run-1" } })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 41283 slice 2B (@cto bb68d2c8): a held queue tip goes stale when the queue ref moves mid-round. On every
+   * event but `stuck` that is harmless: `Queue:` names a tip of the queue chain and no reader takes it as the newest.
+   * `stuck` is the one event whose `Queue:` is leased, so it never rides the held tip.
+   * @level l1 @consumer the queue round's appends; the resume check that reads a stuck event's `Queue:`
+   * No test above appends with a queue tip older than the queue ref.
+   */
+  it("carries a stale held queue tip harmlessly, and reads the queue afresh for a stuck event", async () => {
+    const round = await heldRound("yrd-held-queue-tip")
+    const { location, held, chain } = round
+    try {
+      const verifying = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+        undefined,
+        held,
+      )
+      const reason = "moved mid-round"
+      await seedOpsCutover(location, "lab")
+      await writeQueueEvent(location, "lab", { type: "paused", by: "operator", reason, at: new Date() })
+      const moved = await writeQueueEvent(location, "lab", { type: "resumed", by: "operator", reason, at: new Date() })
+      expect(moved).not.toBe(round.queueTip)
+      round.clear()
+      const checking = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        verifying,
+        { type: "checking", at: new Date("2026-09-22T14:03:00.000Z") },
+        undefined,
+        held,
+      )
+      // Harmless: the push lands with the tip the round read, and every reader still projects the chain.
+      expect(round.remoteReads()).toBe(0)
+      const queueOf = async (id: string) =>
+        (await chain.events()).find((event) => event.id === id)?.props.find(([key]) => key === "Queue")?.[1]
+      expect(await queueOf(checking)).toBe(round.queueTip)
+      expect((await readStatus(location, "lab", "task/42")).status).toBe("checking")
+      const all = await listChangeHistories(location, "lab", { branches: "all" })
+      expect(all.invalid.size).toBe(0)
+      expect(all.histories.get("task/42")?.state).toMatchObject({ status: "checking", tip: checking })
+
+      // `stuck` names and leases the queue's tip as it is now, never the one the round holds.
+      round.clear()
+      const stuck = await appendChangeEvent(
+        location,
+        "lab",
+        "task/42",
+        checking,
+        { type: "stuck", at: new Date("2026-09-22T14:04:00.000Z"), reason: "needs repair" },
+        undefined,
+        held,
+      )
+      expect(round.remoteReads()).toBeGreaterThan(0)
+      expect(await queueOf(stuck)).toBe(moved)
+    } finally {
+      round.restore()
+    }
+  })
+
   it("writes a runner phase at the selected tip and keeps its candidate, then refuses a stale rival", async () => {
     const { store, location } = remoteMemStore("yrd-event-run-writer")
     const target = await open({ ...store, ref: "refs/heads/lab" })
@@ -3501,7 +4105,7 @@ describe("the queue-format boundary", () => {
     const old = evolve(opened, oldRecord)
     expect(old.diagnostic).toBe(`admission could not judge ${A.slice(0, 12)}: ${legacyReason}`)
     expect(JSON.stringify(oldRecord)).toBe(before)
-    for (const encoded of ["{", "null", '"\"']) {
+    for (const encoded of ["{", "null", '""']) {
       expect(() =>
         evolve(
           opened,
@@ -5030,6 +5634,46 @@ describe("the queue-format boundary", () => {
         "cohort acquisition unavailable",
       )
     } finally {
+      fetch.mockRestore()
+    }
+  })
+
+  /** @failure queue-30s phase 0(g) slice 2: the round's pre-pick read listed every ref of the remote a second time,
+   * moments after the round's own opening listing, because a shared listing was refused on a remote store.
+   * @level l1 @consumer the queue round's pre-pick read (event-run.ts) and its 22 s of remote calls
+   * The listing tests above pass no listing on a remote store, and the stale arm exists nowhere.
+   */
+  it("selects a remote store's chains from the caller's listing, and lists afresh when that listing is stale", async () => {
+    const { store, location } = remoteMemStore("yrd-shared-listing")
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const head = (await target.transact(async (map) => map.set("base", "one"), "base")).oid
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const queueTip = await seedEventQueue(location, "lab", head, at)
+    const knownQueue = await readEventQueue(location, "lab")
+    const ref = changesRef("lab", "task/listed")
+    const chain = await openEvents({ ...store, ref })
+    await chain.append([changeInput("opened", { queueTip, at, commit: head, by: "fixture" })], { expect: null })
+    const stale = await location.backend.listRefs!(location.repo, "refs/")
+    const list = vi.spyOn(location.backend, "listRefs")
+    const fetch = vi.spyOn(location.backend, "fetchRefs")
+    try {
+      const fresh = await listChangeHistories(location, "lab", { branches: "all", knownQueue, listed: stale })
+      expect(fresh.histories.get("task/listed")?.state).toMatchObject({ status: "queued", commit: head })
+      // The listing was the advertisement: no listing of the remote, one fetch of the selected chains.
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toEqual([])
+      expect(fetch).toHaveBeenCalledTimes(1)
+
+      // Another writer moves the chain after the caller listed. The fetch sees a tip the listing did not name, and
+      // the read lists afresh instead of returning the older selection.
+      await chain.append([changeInput("merged", { queueTip, at, commit: head })], { expect: stale.get(ref)! })
+      list.mockClear()
+      fetch.mockClear()
+      const moved = await listChangeHistories(location, "lab", { branches: "all", knownQueue, listed: stale })
+      expect(moved.histories.get("task/listed")?.state).toMatchObject({ status: "merged", commit: head })
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toHaveLength(1)
+      expect(fetch).toHaveBeenCalledTimes(2)
+    } finally {
+      list.mockRestore()
       fetch.mockRestore()
     }
   })

@@ -1,5 +1,31 @@
 /** Remote identity and branch advertisement checks shared by event queues. */
 import type { Git } from "./git.ts"
+import { gitAuthenticationTransportUrl, inspectGitAuthentication, type GitAuthCure } from "git-super/process"
+import { gitTransportEnvironment } from "@yrd/process"
+
+export type { GitAuthCure } from "git-super/process"
+
+/** Remove URL credentials using the same policy as the native Git boundary. */
+export function queueTransportUrl(url: string, env: NodeJS.ProcessEnv): string {
+  return gitAuthenticationTransportUrl(url, gitTransportEnvironment(env))
+}
+
+/** Cure queue-owned config; author custody delegates to the shared read-only check. */
+export function preflightQueueGitConfig(
+  repo: string,
+  source: NodeJS.ProcessEnv,
+  report?: (event: GitAuthCure) => void,
+  custody: "owned" | "author" = "owned",
+  executable = "git",
+): Promise<void> {
+  return Promise.resolve().then(() =>
+    inspectGitAuthentication(repo, gitTransportEnvironment(source), {
+      custody,
+      executable,
+      ...(report === undefined ? {} : { report }),
+    }),
+  )
+}
 
 /**
  * The default branch as `remote` itself answers it: a remote name, a path or a URL. It needs no

@@ -1,6 +1,6 @@
 /** Event queue notifications and their bounded delivery transport. */
 import { randomUUID } from "node:crypto"
-import { readdirSync, readFileSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
@@ -10,6 +10,7 @@ import type { ObservationNotice, Git, GitSelection } from "./git.ts"
 import type { Ending, Notifier } from "./config.ts"
 import type { OverrideEntry } from "./override.ts"
 import { queueHooksPath, short } from "./run.ts"
+import type { GitAuthCure } from "./remote.ts"
 
 const NOBODY = "none"
 
@@ -74,10 +75,19 @@ export type NotifyRecord =
   | EnvRetiredNotice
   | PostMergeAbandonedNotice
   | OutboxNotice
+  | ConflictNotice
+  | WorkflowPageNotice
   | Readonly<{
       record: Exclude<
         Ending,
-        "observed" | "override" | "retired-root-written" | "env-retired" | "post-merge-abandoned" | "outbox"
+        | "observed"
+        | "override"
+        | "retired-root-written"
+        | "env-retired"
+        | "post-merge-abandoned"
+        | "outbox"
+        | "conflict"
+        | "workflow-page"
       >
       change: string
       endingId: string
@@ -182,6 +192,33 @@ export type OutboxNotice = Readonly<{
   outbox: string
   endingId: string
   endedAt: string
+}>
+
+/**
+ * The conflict occasion (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b): a round moved main, and
+ * Git's standard merge of a change still waiting in line into the new main conflicts. The change keeps its place;
+ * its submitter is told once per main move, with the files, so the re-merge happens before its turn and not after
+ * a failed round. `endingId` is `conflict-<head>-<main>`: one notice per head per main, which is what the
+ * entry's delivery identity keys on.
+ */
+export type ConflictNotice = Readonly<{
+  record: "conflict"
+  change: string
+  endingId: string
+  endedAt: string
+  submitter?: string
+  issue?: string
+  /** The main the round published, which the waiting head no longer merges into cleanly. */
+  main: string
+  /** The changes this round merged, which moved main to it, in merge order. */
+  mergedBy: readonly string[]
+  /** The real (non-gitlink) paths Git's merge left conflicted, sorted. */
+  files: readonly string[]
+  /**
+   * The ending of this head's first conflict notice, when one already reached its submitter: this notice then updates
+   * that ball instead of opening another (@cto 50db367b). Absent on a head's first notice.
+   */
+  firstEndingId?: string
 }>
 
 /** The least time between two `outbox` notices to one entry: a page inside two minutes, never a flood. */
@@ -371,6 +408,8 @@ const REFUSED_EXIT = 4
 
 /** How long one notify entry may run before the queue stops waiting for its answer. */
 const NOTIFY_TIMEOUT_MS = 60_000
+/** The bound on the one probe that decides the no-tree cwd stands outside every repository. */
+const NO_TREE_PROBE_MS = 10_000
 
 /**
  * The pool key for notifications outside a round. A workdir already belongs to one repository and one
@@ -449,6 +488,7 @@ export type OutsideRound = Readonly<{
   setup?: string
   env?: NodeJS.ProcessEnv
   populateReference?: boolean
+  reportGitAuthCure?: (event: GitAuthCure) => void
   process?: Process
 }>
 
@@ -460,6 +500,12 @@ export type NotifyDelivery = Readonly<{
   failure?: string
   refused?: string
   stderr?: string
+  /** #41244: ms spent preparing the one shared environment before the first entry ran (a checkout, or nothing). */
+  prepareMs?: number
+  /** #41244: ms this entry's own process ran. */
+  entryMs?: number
+  /** #41244: ms spent returning the shared environment after the last entry ran. */
+  returnMs?: number
 }>
 
 /**
@@ -502,6 +548,14 @@ export async function notifyEnvRetired(
   return dispatchNotifications(context, "env-retired", notices)
 }
 
+/** Hand conflict notices to every `notify:` entry that hears `conflict`. Never gates: the change keeps its place. */
+export async function notifyConflict(
+  context: OutsideRound,
+  notices: readonly ConflictNotice[],
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications(context, "conflict", notices)
+}
+
 /**
  * Hand post-merge-abandoned notices to every `notify:` entry that wants them,
  * outside any round, as env-retired notices are. Never gates: the merges stand.
@@ -521,21 +575,82 @@ export async function notifyPostMergeAbandoned(
  * its notice), and one failed delivery never stops the rest. No notices is
  * no dispatch: nothing is prepared and nobody is owed a `none`.
  */
+/**
+ * Whether an entry subscribed to `on` hears `ending`. submit-refused is delivered to entries on failed or
+ * submit-refused (hh #41036, @cto 2c18e11f): a refusal at admission is a failure that happened before the queue
+ * held the change, and the submitter is the one who can act on it, so whoever hears `failed` hears it. An entry
+ * on both hears it once.
+ */
+export function hears(on: readonly string[], ending: Ending): boolean {
+  return on.includes(ending) || (ending === "submit-refused" && on.includes("failed"))
+}
+
+/**
+ * #41244: the queue's own repository, handed to every notify entry. A `merged-direct` receipt is resolved against the
+ * queue's history, and an entry without `tree: true` runs in an empty directory outside every repository, so its cwd
+ * can never answer that read. The name is the entrypoint's (`tools/yrd-notify.ts` DIRECT_REPO_ENV).
+ */
+export const NOTIFY_REPO_ENV = "YRD_NOTIFY_REPO"
+
+/**
+ * #41244: the cwd of an entry that does not declare `tree: true`. A fresh, empty directory outside every
+ * repository, so an undeclared git or file read fails loudly instead of answering the queue's own tree. The base is
+ * `YRD_NOTIFY_NO_TREE_DIR` when set, else the system temp root; a base that git finds inside a repository is refused
+ * by name, because the "loudly" this exists for would otherwise be a silent read of that repository.
+ */
+async function nonRepositoryDirectory(runner: Process): Promise<string> {
+  const base = process.env.YRD_NOTIFY_NO_TREE_DIR ?? "/tmp"
+  const directory = mkdtempSync(join(base, "yrd-notify-no-tree-"))
+  const probe = await runner.run({
+    argv: ["git", "rev-parse", "--show-toplevel"],
+    cwd: directory,
+    timeoutMs: NO_TREE_PROBE_MS,
+  })
+  if (probe.exitCode === 0) {
+    // raw-delete-allow: the probe directory this function made one line above, outside every repository, is
+    // discarded because its base is refused.
+    rmSync(directory, { recursive: true, force: true })
+    throw new Error(
+      `yrd notify: ${base} is inside repository ${probe.stdout.trim()}, so an entry without tree: true would read that ` +
+        `repository instead of failing; point YRD_NOTIFY_NO_TREE_DIR outside every repository, or declare tree: true`,
+    )
+  }
+  return directory
+}
+
 export async function dispatchNotifications(
   context: OutsideRound,
   ending: Ending,
   notices: readonly NotifyRecord[],
 ): Promise<readonly NotifyDelivery[]> {
   if (notices.length === 0) return []
-  const wanted = context.notify.filter((entry) => entry.on.includes(ending))
+  const wanted = context.notify.filter((entry) => hears(entry.on, ending))
   if (wanted.length === 0) return notices.map((notice) => ({ notice, delivery: "none" as const, name: NOBODY }))
   await using resources = new AsyncDisposableStack()
   const runner = context.process ?? resources.use(createProcess({ cwd: context.repo }))
+  // #41244: a checkout is prepared only when an entry declares it reads one. Preparing it for an entry that cd's to
+  // its own absolute path was ~20 s of the ~57 s notify step per merge, in a step no change's report named.
+  const wantsTree = wanted.some((entry) => entry.tree === true)
   // The checkout is shared between dispatches; the setup's log and temp are not.
   const stamp = `notify-${String(Date.now())}-${String(process.pid)}-${randomUUID().slice(0, 8)}`
+  let prepareMs = 0
+  let returnMs = 0
+  let releaseTree: (() => Promise<void>) | undefined
   let prepared: Promise<Readonly<{ cwd: string; runner: Process }>> | undefined
   const environment = (): Promise<Readonly<{ cwd: string; runner: Process }>> => {
     prepared ??= (async () => {
+      const preparing = performance.now()
+      if (!wantsTree) {
+        // The entry gets no target checkout: an EMPTY directory outside every repository, so an undeclared git or
+        // file read fails loudly instead of answering the queue's own tree.
+        const directory = await nonRepositoryDirectory(runner)
+        resources.defer(() => {
+          // raw-delete-allow: the empty no-tree directory this dispatch created, and nothing else.
+          rmSync(directory, { recursive: true, force: true })
+        })
+        prepareMs = performance.now() - preparing
+        return { cwd: directory, runner }
+      }
       // 34755: one warm tree per workdir, borrowed and given back, instead of a fresh full checkout per
       // dispatch (each one wrote ~3 GB, ~400 a day). The exclusive hold spans the borrow, every entry and
       // the return, because the round lock does not: a round releases it before its post-merge
@@ -544,6 +659,7 @@ export async function dispatchNotifications(
       resources.defer(() => hold.release())
       const selection = selectionOf(context.git)
       const pool = new WorktreePool({
+        reportGitAuthCure: context.reportGitAuthCure,
         workdir: context.workdir,
         ref: OUTSIDE_ROUND_REF,
         repo: context.repo,
@@ -570,10 +686,13 @@ export async function dispatchNotifications(
                 tmpdir: join(context.tempRoot, "notify", stamp),
               },
             }),
+        // Said where this dispatch says everything else, so a setup it did not run is never a silent one.
+        reused: ({ since }) =>
+          process.stderr.write(`yrd notify: setup not re-run: its last pass at ${since.slice(0, 12)} still holds\n`),
       })
       // Registered after the hold, so it runs before the release. A failed return never undoes a
       // delivery already made; the next borrow resets and cleans again, so it is reported, not thrown.
-      resources.defer(async () => {
+      const give = async (): Promise<void> => {
         try {
           await pool.give(tree)
         } catch (error) {
@@ -581,22 +700,38 @@ export async function dispatchNotifications(
             `yrd notify: returning the notify tree ${tree.path} failed after its deliveries were made; the next borrow resets it: ${error instanceof Error ? error.message : String(error)}\n`,
           )
         }
+        hold.release()
+      }
+      releaseTree = give
+      resources.defer(async () => {
+        if (releaseTree === give) await give()
       })
+      prepareMs = performance.now() - preparing
       return { cwd: tree.path, runner }
     })()
     return prepared
   }
   const handed: NotifyDelivery[] = []
+  // #41244: every entry gets the queue's own repository, so a merged-direct receipt's parent is read from the queue's
+  // history even when the entry runs in the no-tree directory.
+  const entryEnv = { ...(context.env ?? process.env), [NOTIFY_REPO_ENV]: context.repo }
   for (const notice of notices) {
     for (const entry of wanted) {
       handed.push({
-        ...(await deliverWith(environment, context.targetSha, context.env, entry, notice)),
+        ...(await deliverWith(environment, context.targetSha, entryEnv, entry, notice)),
         notice,
         name: entry.name,
       })
     }
   }
-  return handed
+  if (releaseTree !== undefined) {
+    const returning = performance.now()
+    const give = releaseTree
+    releaseTree = undefined
+    await give()
+    returnMs = performance.now() - returning
+  }
+  return handed.map((delivery) => ({ ...delivery, prepareMs, returnMs }))
 }
 
 async function deliverWith(
@@ -605,9 +740,10 @@ async function deliverWith(
   env: NodeJS.ProcessEnv | undefined,
   entry: Notifier,
   record: NotifyRecord,
-): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string; stderr?: string }>> {
+): Promise<Readonly<{ delivery: Delivery; failure?: string; refused?: string; stderr?: string; entryMs?: number }>> {
   try {
     const { cwd, runner } = await environment()
+    const started = performance.now()
     const result = await runner.run({
       argv: shellCommand(entry.run),
       cwd,
@@ -615,8 +751,11 @@ async function deliverWith(
       stdin: `${JSON.stringify(record)}\n`,
       timeoutMs: NOTIFY_TIMEOUT_MS,
     })
+    const entryMs = performance.now() - started
     if (result.exitCode === 0) {
-      return result.stderr.length > 0 ? { delivery: "sent", stderr: result.stderr } : { delivery: "sent" }
+      return result.stderr.length > 0
+        ? { delivery: "sent", stderr: result.stderr, entryMs }
+        : { delivery: "sent", entryMs }
     }
     const bound = result.timedOut ? ` ran past its ${String(NOTIFY_TIMEOUT_MS)}ms bound and` : ""
     const failure =
@@ -625,7 +764,7 @@ async function deliverWith(
         " ",
       )
     // An entry the bound killed gave no answer, whatever it printed first.
-    if (result.exitCode !== REFUSED_EXIT || result.timedOut) return { delivery: "failed", failure }
+    if (result.exitCode !== REFUSED_EXIT || result.timedOut) return { delivery: "failed", failure, entryMs }
     const reason = result.stdout
       .split(/\r\n|\n|\r/u)
       .map((line) => line.trim())
@@ -634,6 +773,7 @@ async function deliverWith(
       delivery: "failed",
       failure,
       refused: reason ?? `exited ${String(REFUSED_EXIT)}, the refusal exit, and printed no reason on stdout`,
+      entryMs,
     }
   } catch (error) {
     return {
@@ -641,4 +781,32 @@ async function deliverWith(
       failure: `the notify entry ${entry.name} at queue commit ${targetSha} could not run: ${error instanceof Error ? error.message : String(error)}`,
     }
   }
+}
+
+/**
+ * The workflow-page occasion (hh #42032, @cto 7e1b8acc): a workflow run asked for a page (exit 4) or set a hold (exit 5,
+ * any other exit, a timeout, or a run the service ended). A hold pages once, when it is set. `endingId` is
+ * `workflow-page:<workflow>:<mergeSha>:<outcome>`, so a redelivery of one page is one notice.
+ */
+export type WorkflowPageNotice = Readonly<{
+  record: "workflow-page"
+  workflow: string
+  repo: string
+  mergeSha: string
+  mergedAt: string
+  /** `page` carries on; `hold` stops every later run of this workflow until `yrd workflow clear-hold`. */
+  outcome: "page" | "hold"
+  reason: string
+  exit?: number
+  timedOut?: boolean
+  endingId: string
+  endedAt: string
+}>
+
+/** Hand a workflow page to every `notify:` entry that names `workflow-page`, outside any round. */
+export async function notifyWorkflowPage(
+  context: OutsideRound,
+  notices: readonly WorkflowPageNotice[],
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications(context, "workflow-page", notices)
 }

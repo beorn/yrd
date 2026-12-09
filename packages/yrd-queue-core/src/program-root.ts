@@ -40,7 +40,10 @@ export type ProgramRootCheck = Readonly<{
   /** Manual check receipt, captured while each prepared checkout still exists. */
   observeWorktree?: (path: string, role: "program" | "subject") => Promise<void>
 }> &
-  Pick<PrepareWorktree, "env" | "process" | "selection" | "gitOptions" | "populateReference" | "plumbing">
+  Pick<
+    PrepareWorktree,
+    "env" | "process" | "selection" | "gitOptions" | "populateReference" | "plumbing" | "reportGitAuthCure"
+  >
 
 type SelectedProgramRootCheck = ProgramRootCheck & Readonly<{ selection: GitSelection }>
 
@@ -282,6 +285,7 @@ async function prepareProgramRoot(
     purpose: "program-root-setup" as const,
   }
   return prepareWorktree(run.git, run.repo, commit, join(run.root, stage === "target" ? "P" : "C"), {
+    reportGitAuthCure: run.reportGitAuthCure,
     env: run.env,
     queueRun: run.queueRun,
     process: run.process,

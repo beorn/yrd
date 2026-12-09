@@ -177,6 +177,10 @@ export const LOG_KINDS = [
   // `threw` when it ended by throwing. Before these rows, a compose was one
   // 20 to 28 s silence between the queue read and the first `settle` row.
   "step",
+  // A setup the round did not run because the pooled tree's last passing one still holds (queue-30s phase 0(c)):
+  // same `setup:` line, nothing written outside node_modules, no install input moved since `since`. Never a
+  // setup `result` row: nothing ran, and a reused setup that left no row would read as one that was skipped.
+  "setup-reused",
   // A merge check an override held off for one change's merge (25296): one row
   // per skipped check, naming the override record, its actor and its window.
   // Never a `result` row: a skip is not a check that ran, and a skip counted
@@ -206,6 +210,9 @@ export const LOG_KINDS = [
   // A notice delivered for an ending after a resubmission opened a new change above it (26989): the `opened`
   // clears the ending's notices, so its `notified` cannot be recorded. Names the delivery and the `opened` event.
   "notice-unrecorded",
+  // A merged notice the round queued instead of delivering (#41244): the journal key, the ending, the entry and the
+  // head. The detached drain journals its outcome; the merge step no longer waits for the entry.
+  "notice-queued",
   // The round's remote calls, counted from git's trace2 log when the round ends (25570 row 3): processes,
   // ssh_children (an upper bound on logins), remote_ms, unreadable lines and one field per remote verb. The
   // capture_* / beyond_refresh_* fields reconcile those raw totals by ownership (34390): owned children count
@@ -213,6 +220,20 @@ export const LOG_KINDS = [
   // beyond_refresh_verdict `unproven`, and the raw beyond_refresh_ssh_children stays as observed. Readers match
   // kinds by equality, so this closing row breaks none of them.
   "remote-calls",
+  // One remote call the round made outside a timed step (queue-30s phase 0(d)): its calling site, `start`, `ms`,
+  // and `threw` when it ended by throwing. One row per call, written as it ends. Timed at Yrd's own call, so it
+  // holds on every transport; `remote-calls` above counts ssh children and reads 0 on an HTTPS remote.
+  "remote",
+  // A workflow run (hh #42032, @cto 7e1b8acc), under <workdir>/logs/workflows: a merge queued for a workflow and the
+  // pending one it replaced, a run started (by merge or hand, with its wait on the repository lock), its exit with the
+  // outcome the exit chose, a hold set and cleared (with who and how long), and a page that could not be delivered.
+  "workflow-queued",
+  "workflow-superseded",
+  "workflow-started",
+  "workflow-exit",
+  "workflow-held",
+  "workflow-hold-cleared",
+  "workflow-page-failed",
 ] as const
 
 export type LogKind = (typeof LOG_KINDS)[number]
@@ -619,8 +640,9 @@ function openGitOutput(stdout: string, stderr: string, onClosed: (path: string) 
             errors.push(error)
           }
         }
-        if (errors.length > 0)
+        if (errors.length > 0) {
           throw new AggregateError(errors, `could not remove unkept raw Git output ${stdout}, ${stderr}`)
+        }
       }
       return settled()
     },

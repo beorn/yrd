@@ -51,6 +51,12 @@ export type LocalBranchProtectionResult = Readonly<{
 export type YrdCliIO = {
   stdout(text: string): void
   stderr(text: string): void
+  /** Safe queue-store auth diagnostics; the host routes these to its existing health rail. */
+  reportGitAuthCure?: (event: import("@yrd/queue-core").GitAuthCure) => void
+  /** In-process only (hh 41009, @cto fe104d14): the directory Yrd ships from, which names the installed service
+   * repository whose `yrd.workdir` local intake and the runner must match. Unset, it is this module's own location.
+   * No flag, environment variable or config key reaches it, so a shell caller can never select another service. */
+  ownLocation?: string
   /** The directory the command stands in. The declaration found there, or at
    * the nearest directory above it in the same repository, is the repository:
    * no command takes a repository operand and none resolves an alias. */
@@ -73,6 +79,15 @@ export type YrdCliIO = {
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
   /** Read the host review authority for an exact submitted head, only on matching publication paths. */
   readPublicationVerdict?: import("@yrd/queue-core").QueueRunOptions["readPublicationVerdict"]
+  /**
+   * #41915: check a submitted `--cto-verdict` id against the host's Tribe journal before anything is queued: the
+   * message exists, is a verified verdict from `verdictSeat` or @cto, and its summary starts "GO <40-char sha>".
+   */
+  checkSubmittedVerdict?: (
+    id: string,
+    head: string,
+    verdictSeat: string | undefined,
+  ) => Promise<{ kind: "real"; approvedHead: string; sender: string } | { kind: "refuse"; reason: string }>
   /** The host's existing staged-removal executor, called after an admitted retention pass. */
   recoverStagedWorktrees?: (
     input: Readonly<{

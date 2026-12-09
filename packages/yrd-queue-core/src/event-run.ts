@@ -19,11 +19,12 @@ import {
   type TransientPush5xx,
   type TransientPushAttempt,
 } from "./transient-push.ts"
-import { readEventChain, readRetainedEvent } from "./event-read.ts"
+import { readEventChain, readEventsAbove, readRetainedEvent } from "./event-read.ts"
 
 import {
   appendChangeEvent,
   appendNumberedChangeEvent,
+  type RoundChains,
   changesRef,
   enumerateChangeSegments,
   expireQueueOverrides,
@@ -37,6 +38,7 @@ import {
   queueRef,
   readEventOps,
   readEventQueueWithChain,
+  project,
   readStatus,
   QUEUE_RUN_WRITER,
   singleLineTrailer,
@@ -47,6 +49,20 @@ import {
   type NotifyFloor,
 } from "./events.ts"
 import { eventRows } from "./event-table.ts"
+import { NothingToWithdraw, withdraw } from "./withdraw.ts"
+import {
+  listStagedWithdrawIntents,
+  listWithdrawIntents,
+  readWithdrawIntent,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  unstageWithdrawIntent,
+  withdrawIntentFile,
+  type WithdrawIntent,
+  withdrawIntentFor,
+  unreadableWithdrawFor,
+  type WithdrawOutcome,
+} from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
 import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
@@ -89,13 +105,14 @@ import {
   recordProgramVerdict,
   recordSynthesizedPassResults,
 } from "./program-root.ts"
-import { queueRefPrefix, runIndexRef } from "./refs.ts"
+import { archivedChangesPrefix, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
-import { withRemoteSeam, withRemoteSeamGap } from "./remote-calls.ts"
+import { remoteSeam, withRemoteSeam as labelRemoteSeam } from "./remote-calls.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
+import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
 import { WorktreePool } from "./pool.ts"
 import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
@@ -104,6 +121,7 @@ import {
   restoreScripts,
   short,
   timedStep,
+  type IdleRound,
   type QueueRunOptions,
   type QueueRunOutcome,
   type RoundLine,
@@ -117,6 +135,8 @@ import {
   sameFailureDetail,
   sameFailureReason,
 } from "./with-notify.ts"
+import type { NotifyRecord } from "./with-notify.ts"
+import { appendPendingNotify, pendingStates } from "./notify-pending.ts"
 import { changeName } from "./refs.ts"
 import { setupStuckCode, setupStuckNext, transportFaultIn } from "./setup-transport.ts"
 import { incidentTrailers, type Incident } from "./incident.ts"
@@ -125,6 +145,10 @@ import { reviewPublication } from "./publication-review.ts"
 import { mergedBy } from "./git.ts"
 import { settledBaseCommit } from "./settled-base.ts"
 import { narrowingOf } from "./narrowing.ts"
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
 
 function endingTime(event: Event, context: string): string {
   const time = event.props.find(([key]) => key === EVENT_TRAILERS.time)?.[1]
@@ -181,13 +205,15 @@ function stampedEndingIds(
   return ids
 }
 import { repairMissingBranchHeads } from "./remote.ts"
-import { isActive } from "./override.ts"
+import { decideOverrideClock, isActive, type OverrideTable } from "./override.ts"
 import { QueuePaused, stuckCures } from "./pause.ts"
 
 const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
 // A merge republishes over queue-ref movers that are only `notified` rows at most this many times per publish.
 const NOTIFIED_PUBLISH_RETRIES = 3
 const COMPONENT_RECOMPOSE_LIMIT = 3
+/** #41727 (@cto c87c2223): how far the skip check walks a moved change ref looking for receipts only. */
+const RECEIPT_WALK_LIMIT = 20
 const COMPONENT_FORWARD_MOVE_REASON = "component main moved forward after judgment: "
 // If all journals are live service rounds at its 120s interval, 128 cover
 // 4h16m, over 42 times the three-refusal page threshold. Manual runs and check
@@ -364,8 +390,13 @@ export function observedEntryHeld(
 
 type SettledNotice = Readonly<{ result: "delivered" | "refused" | "failed"; reason?: string }>
 
-/** One retry budget and one journal shape for branch and direct event notices. */
-async function settleEventNotice(
+/**
+ * One retry budget and one journal shape for branch and direct event notices, and #41244's one dispatch per ending:
+ * every owed entry travels in a single dispatch, so the one environment (a checkout only when an entry declares
+ * `tree: true`) is prepared and returned once, entries still run in declaration order, and a failed entry is retried
+ * alone without re-preparing it. The timing fields name what the notify step cost, which the round journal never did.
+ */
+async function settleEventNotices(
   context: Readonly<{
     options: QueueRunOptions
     git: Git
@@ -374,55 +405,70 @@ async function settleEventNotice(
     url: string
     queue: string
   }>,
-  entry: NonNullable<QueueRunOptions["notify"]>[number],
+  entries: NonNullable<QueueRunOptions["notify"]>,
   kind: Parameters<typeof dispatchNotifications>[1],
   record: Parameters<typeof dispatchNotifications>[2][number],
   message: Readonly<{ about: string; branch: string; head: string; id: string; text: string }>,
-): Promise<SettledNotice> {
+): Promise<Map<string, SettledNotice>> {
   const { options, git, target, log, url, queue } = context
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const delivered = (
-      await dispatchNotifications(
-        {
-          git,
-          repo: options.repo,
-          targetSha: target,
-          workdir: options.workdir,
-          tempRoot: options.tempRoot,
-          notify: [entry],
-          setup: options.setup,
-          env: options.env,
-          populateReference: options.populateReference,
-          process: options.process,
-        },
-        kind,
-        [record],
-      )
-    )[0]
-    if (delivered === undefined || delivered.delivery === "none") {
-      throw new Error(
-        `event queue ${url}#${queue}: ${message.branch} expected notify recipient ${entry.name}, got none`,
-      )
-    }
-    log.write({
-      kind: "message",
-      ...message,
-      says: kind,
-      to: entry.name,
-      delivered: delivered.delivery === "sent",
-      ...(delivered.failure === undefined ? {} : { error: delivered.failure }),
-      ...(delivered.refused === undefined ? {} : { refused: delivered.refused }),
-    })
-    if (delivered.delivery === "sent") return { result: "delivered" }
-    if (delivered.refused !== undefined) return { result: "refused", reason: trailerReason(delivered.refused) }
-    if (attempt === 2) {
-      return {
-        result: "failed",
-        reason: trailerReason(delivered.failure ?? `notify ${entry.name} gave no delivery receipt`),
+  const settled = new Map<string, SettledNotice>()
+  let pending = entries.map((entry) => entry.name)
+  for (let attempt = 1; attempt <= 2 && pending.length > 0; attempt++) {
+    const delivering = entries.filter((entry) => pending.includes(entry.name))
+    const deliveries = await dispatchNotifications(
+      {
+        git,
+        repo: options.repo,
+        targetSha: target,
+        workdir: options.workdir,
+        tempRoot: options.tempRoot,
+        notify: delivering,
+        setup: options.setup,
+        env: options.env,
+        populateReference: options.populateReference,
+        reportGitAuthCure: options.reportGitAuthCure,
+        process: options.process,
+      },
+      kind,
+      [record],
+    )
+    const answered = new Set<string>()
+    for (const delivered of deliveries) {
+      answered.add(delivered.name)
+      log.write({
+        kind: "message",
+        ...message,
+        says: kind,
+        to: delivered.name,
+        delivered: delivered.delivery === "sent",
+        ...(delivered.failure === undefined ? {} : { error: delivered.failure }),
+        ...(delivered.refused === undefined ? {} : { refused: delivered.refused }),
+        ...(delivered.prepareMs === undefined ? {} : { prepareMs: Math.round(delivered.prepareMs) }),
+        ...(delivered.entryMs === undefined ? {} : { entryMs: Math.round(delivered.entryMs) }),
+        ...(delivered.returnMs === undefined ? {} : { returnMs: Math.round(delivered.returnMs) }),
+      })
+      if (delivered.delivery === "sent") {
+        settled.set(delivered.name, { result: "delivered" })
+      } else if (delivered.refused !== undefined) {
+        settled.set(delivered.name, { result: "refused", reason: trailerReason(delivered.refused) })
+      } else if (attempt === 2) {
+        settled.set(delivered.name, {
+          result: "failed",
+          reason: trailerReason(delivered.failure ?? `notify ${delivered.name} gave no delivery receipt`),
+        })
+      } else {
+        continue
       }
+      pending = pending.filter((name) => name !== delivered.name)
+    }
+    const silent = pending.filter((name) => !answered.has(name))
+    if (silent.length > 0) {
+      throw new Error(
+        `event queue ${url}#${queue}: ${message.branch} expected notify recipient ${silent.join(", ")}, got none`,
+      )
     }
   }
-  throw new Error(`event queue ${url}#${queue}: ${message.branch} notice ${entry.name} has no final result`)
+  return settled
 }
 
 /**
@@ -463,16 +509,65 @@ function roundHeaderPid(
   return { kind: "pid", ...(typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}) }
 }
 
-export async function eventQueueRun(
+type PreparedEventRound = Readonly<{
+  git: Git
+  gitOptions: GitInvocationOptions
+  hooksPath: string
+  log: QueueRunLog
+  selected: GitRunner
+  url: string
+}>
+
+/**
+ * #41727 (@cto 8da0b29e): set by a round that merged and left nothing waiting. It lists the queue afresh after the
+ * round, and hands on an idle reading only when that listing shows nothing this round did not know.
+ */
+type AfterWork = { check?: () => Promise<IdleRound | undefined> }
+
+export async function eventQueueRun(options: QueueRunOptions, prepared: PreparedEventRound): Promise<QueueRunOutcome> {
+  const afterWork: AfterWork = {}
+  const outcome = await eventQueueRound(options, prepared, afterWork)
+  if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
+  const idle = await afterWork.check()
+  return idle === undefined ? outcome : { ...outcome, idle }
+}
+
+/** The changes ref of a listed ref, or undefined for every other ref. */
+function listedChangeBranch(ref: string, changesPrefix: string): string | undefined {
+  return ref.startsWith(changesPrefix) ? ref.slice(changesPrefix.length) : undefined
+}
+
+/**
+ * #41727 (@cto 8da0b29e, (c)): what moved between two idle fingerprints, one `<ref> added|removed|moved` per ref, so
+ * a round that runs because "the opening listing moved" names what moved.
+ */
+export function fingerprintMoves(before: string, after: string): string[] {
+  const parse = (text: string): Map<string, string> =>
+    new Map(
+      text
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          const at = line.lastIndexOf(" ")
+          return [line.slice(0, at), line.slice(at + 1)] as const
+        }),
+    )
+  const was = parse(before)
+  const now = parse(after)
+  const moves: string[] = []
+  for (const [ref, oid] of now) {
+    const prior = was.get(ref)
+    if (prior === undefined) moves.push(`${ref} added`)
+    else if (prior !== oid) moves.push(`${ref} moved`)
+  }
+  for (const ref of was.keys()) if (!now.has(ref)) moves.push(`${ref} removed`)
+  return moves.sort()
+}
+
+async function eventQueueRound(
   options: QueueRunOptions,
-  prepared: Readonly<{
-    git: Git
-    gitOptions: GitInvocationOptions
-    hooksPath: string
-    log: QueueRunLog
-    selected: GitRunner
-    url: string
-  }>,
+  prepared: PreparedEventRound,
+  afterWork: AfterWork,
 ): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
   const store = {
@@ -486,6 +581,40 @@ export async function eventQueueRun(
   }
   const queue = options.target.branch
   const { git, gitOptions, hooksPath, log, selected, url } = prepared
+  /**
+   * One `remote` row for a remote call the round makes outside a timed step (queue-30s phase 0(d)): the calling
+   * line's site, when it began and how long it took, `threw` when it ended by throwing. Timed here, at Yrd's own
+   * call, so it holds for every transport: the closing `remote-calls` row counts ssh children from git's trace
+   * and reads 0 on an HTTPS remote, where each call waits seconds on a credential helper that no row named.
+   */
+  const timedRemote = async <T>(
+    site: string,
+    work: () => T | Promise<T>,
+    about: Readonly<{ branch?: string }> = {},
+  ): Promise<T> => {
+    const start = new Date().toISOString()
+    const began = performance.now()
+    const ended = (threw: boolean): void => {
+      const ms = Math.round(performance.now() - began)
+      log.write({ kind: "remote", site, ...about, start, ms, ...(threw ? { threw: true } : {}) })
+    }
+    try {
+      const value = await work()
+      ended(false)
+      return value
+    } catch (error) {
+      ended(true)
+      throw error
+    }
+  }
+  /** Label a remote call with its site and time it, unless a step already names and times it. */
+  const withRemoteSeam = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
+    remoteSeam() === undefined
+      ? timedRemote(site, () => labelRemoteSeam(site, work))
+      : Promise.resolve(labelRemoteSeam(site, work))
+  /** The gap filler of remote-calls.ts, timed: a step's own name and timing win wherever one is current. */
+  const withRemoteSeamGap = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
+    remoteSeam() === undefined ? timedRemote(site, () => labelRemoteSeam(site, work)) : Promise.resolve(work())
   const plumbing = {
     ...options.plumbing,
     journal: (record: Parameters<QueueRunLog["write"]>[0]) => {
@@ -496,6 +625,7 @@ export async function eventQueueRun(
   // #28503 slice 2: one warm check tree per (repository, ref, role) for the whole
   // queue, instead of one made and torn down per phase and per change.
   const pool = new WorktreePool({
+    reportGitAuthCure: options.reportGitAuthCure,
     workdir: options.workdir,
     ref: queue,
     repo: options.repo,
@@ -621,12 +751,12 @@ export async function eventQueueRun(
     if (runNumber !== undefined) {
       return {
         oid: await withRemoteSeamGap(site, () =>
-          appendChangeEvent(args[0], args[1], args[2], args[3], write, onPrepared),
+          appendChangeEvent(args[0], args[1], args[2], args[3], write, onPrepared, roundChains),
         ),
       }
     }
     const written = await withRemoteSeamGap(site, () =>
-      appendNumberedChangeEvent(args[0], args[1], args[2], args[3], write, runIdentity, onPrepared),
+      appendNumberedChangeEvent(args[0], args[1], args[2], args[3], write, runIdentity, onPrepared, roundChains),
     )
     recordRunNumber(written.number)
     return { oid: written.event, number: written.number }
@@ -644,6 +774,7 @@ export async function eventQueueRun(
   // staged event, so the retry neither fails the lease nor appends a second event.
   // Exhaustion is a HOLD, mapped once in the change loop's catch, never exit 2.
   const appendOwnedChange = async (site: string, ...args: Parameters<typeof appendChangeEvent>): Promise<string> => {
+    changeRefWrittenThisRound = true
     const [, evQueue, evBranch, evMarker] = args
     const ref = changesRef(evQueue, evBranch)
     let staged: StagedEvent
@@ -707,6 +838,8 @@ export async function eventQueueRun(
       runNumber === undefined ? runIdentity : undefined,
     )
     if (written.number !== undefined) recordRunNumber(written.number)
+    // The merged event is this round's own append too: the notice's status read finds the chain still held (2C).
+    roundChains.chains.set(branch, written.chain)
     return { oid: written.event, number: written.number, queueTip: written.queueTip }
   }
   const rivalOrThrow = async (
@@ -761,19 +894,58 @@ export async function eventQueueRun(
   // Defined before its first use, below. It carries no name (29697, @cto R2): the name belongs on the caller's
   // line, because a name written here would attribute every caller of it at once.
   const refsList = (ref: string) => listRefs(ref, store)
-  // Each read below is named on its own line, never inside the helper (29697, @cto R2).
-  const advertised = await withRemoteSeamGap("lineAdvertise", () => refsList(prefix))
+  // ONE listing opens the round (queue-30s phase 0(g), @cto 2cba9878). It was three: the queue's refs, the target,
+  // and later every branch head, each its own remote call and its own wait on the credential helper. The three
+  // answers are slices of this one advertisement. Every read that guards a write, confirms a deletion or follows
+  // a lost lease stays live below; only inventory reads take the listing.
+  const listedAtOpen = await withRemoteSeamGap("roundListing", () => refsList("refs/"))
+  // Set by the round's first append to a change chain: from then on the opening listing no longer describes them.
+  let changeRefWrittenThisRound = false
+  // 41283 slice 2B: what this round holds of the chains it writes, so an append is one leased push (see RoundChains).
+  const roundHeld: { queueTip: string | undefined } = { queueTip: undefined }
+  const roundChains: RoundChains = { queueTip: () => roundHeld.queueTip, chains: new Map() }
+  const listedUnder = (under: string): Map<string, string> =>
+    new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
+  const advertised = listedUnder(prefix)
   const legacyRef = `${prefix}/override`
   const legacyOid = advertised.get(legacyRef)
   if (legacyOid !== undefined) throw new LegacyOverridePresent(legacyRef, legacyOid)
   const targetRef = `refs/heads/${queue}`
-  const target = (await withRemoteSeamGap("targetRead", () => refsList(targetRef))).get(targetRef)
+  const target = listedAtOpen.get(targetRef)
   if (target === undefined) throw new Error(`event queue ${url}#${queue}: missing target ${targetRef}`)
   if (target !== options.targetSha) {
     throw new Error(
       `event queue ${url}#${queue}: target moved from ${options.targetSha} to ${target}; start a new round`,
     )
   }
+  // #41727: what a listing says about the queue: the target and every ref the queue owns, live or archived, less
+  // the runner ref, which the service rewrites around every round, and the run index, which moves only with a change.
+  const fingerprintOf = (listing: ReadonlyMap<string, string>, targetOid: string): string =>
+    [
+      `${targetRef} ${targetOid}`,
+      ...[...listing]
+        .filter(
+          ([ref]) =>
+            (ref.startsWith(`${prefix}/`) || ref.startsWith(archivedChangesPrefix(queue))) &&
+            ref !== runnerRef(queue) &&
+            ref !== runIndexRef(queue),
+        )
+        .map(([ref, oid]) => `${ref} ${oid}`)
+        .sort(),
+    ].join("\n")
+  const idleFingerprint = fingerprintOf(listedAtOpen, target)
+  /** THE LINE's journal row (25669): one writer for the full round and the round #41727 ends after its listing. */
+  const journalLine = (line: RoundLine): void => {
+    log.write({
+      kind: "observation",
+      subject: "line",
+      waiting: line.waiting,
+      ...(line.oldest === undefined ? {} : { oldestBranch: line.oldest.branch, oldestOpenedAt: line.oldest.openedAt }),
+      ...(line.lastJudgedAt === undefined ? {} : { lastJudgedAt: line.lastJudgedAt }),
+    })
+  }
+  /** #41727: the override table and the full-read round an empty outcome hands on; set where the round reads them. */
+  const idleRead: { overrides?: OverrideTable; run?: string } = {}
   const observation = await selected.observe({
     version: 1,
     root: { remote: url, targetRef, targetOid: target },
@@ -801,7 +973,7 @@ export async function eventQueueRun(
       { name: string; phase: string } & ({ branch: string; head: string } | { target: string; base: string })
     >,
     work: () => Promise<T>,
-  ): Promise<T> => timedStep(log, about, () => withRemoteSeam(about.name, work))
+  ): Promise<T> => timedStep(log, about, () => labelRemoteSeam(about.name, work))
   /**
    * The round's own store reads (29697, @cto R2), each taking the site name of the line that asks for it, like
    * runTransaction's site. The name is never written here: a name on this line would cover every caller at once,
@@ -812,6 +984,59 @@ export async function eventQueueRun(
     site === undefined
       ? readStatus(store, queue, branch)
       : withRemoteSeamGap(site, () => readStatus(store, queue, branch))
+  // queue-30s slice 2C (41283): the status read before a publication and before a notice was the queue read and a
+  // fetch of the whole chain, 4 to 16 s each on the live queue, for a chain this round wrote last and still holds.
+  // One listing of the chain's ref answers the only question the read is there for, "is the chain still where this
+  // round left it". Equal tips: the held chain IS the remote chain, and its projection is the status. Any other
+  // answer drops the held chain and reads afresh, exactly as before.
+  const readHeldChange = async (branch: string, site: string): Promise<EventChange> => {
+    const chain = roundChains.chains.get(branch)
+    const tip = chain?.events.at(-1)?.id
+    if (chain !== undefined && tip !== undefined && chain.ref === changesRef(queue, branch)) {
+      const remote = (await withRemoteSeamGap(site, () => refsList(chain.ref))).get(chain.ref)
+      if (remote === tip) return project(chain.events, chain.ref, store.repo)
+      roundChains.chains.delete(branch)
+    }
+    return readChange(branch, site)
+  }
+  /**
+   * #41727 (@cto c87c2223): the notify drain appends a `notified` receipt to a merged change's chain after the round
+   * that merged it, and a submit moves that same ref, so the listing alone cannot tell them apart. The chain's own
+   * history can: walk each moved change ref back from its listed tip, at most RECEIPT_WALK_LIMIT events, and accept
+   * the move only when every event above the idle reading's tip is a receipt. Anything else, an added or removed ref,
+   * a ref outside the change chains, an old tip the walk does not reach, or a tip that moved again, runs the round.
+   */
+  const onlyReceiptsMoved = async (
+    before: string,
+    moves: readonly string[],
+  ): Promise<Readonly<{ refs: readonly string[] }> | Readonly<{ why: string }>> => {
+    const was = new Map(
+      before
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => [line.slice(0, line.lastIndexOf(" ")), line.slice(line.lastIndexOf(" ") + 1)] as const),
+    )
+    const changesPrefix = `${prefix}/changes/`
+    const refs: string[] = []
+    for (const move of moves) {
+      const ref = move.slice(0, move.lastIndexOf(" "))
+      const listed = listedAtOpen.get(ref)
+      const from = was.get(ref)
+      if (!move.endsWith(" moved") || !ref.startsWith(changesPrefix) || listed === undefined || from === undefined) {
+        return { why: move }
+      }
+      const chain = await openEvents({ ...store, ref })
+      const events = await withRemoteSeamGap("roundReceiptWalk", () => readEventsAbove(chain, from, RECEIPT_WALK_LIMIT))
+      if (events[0]?.id !== listed) return { why: `${ref} moved again while it was read` }
+      if (events.at(-1)?.parent !== from) {
+        return { why: `${ref}: ${from} is not within ${String(RECEIPT_WALK_LIMIT)} events below ${listed}` }
+      }
+      const other = events.find((event) => event.type !== "notified")
+      if (other !== undefined) return { why: `${ref}: a ${other.type} event moved it` }
+      refs.push(ref)
+    }
+    return { refs }
+  }
   const readHistory = (branch: string, tip: string, site: string) =>
     withRemoteSeamGap(site, () => readChangeEvents(store, queue, branch, tip))
   const readOps = (site?: string) =>
@@ -960,6 +1185,18 @@ export async function eventQueueRun(
       log.write({ kind: "change", branch, head: change.commit, decision: want, reason })
     }
   }
+  // hh #41283 phase 0(k): what this round merged itself, and the line it read, for the outcome's `roundMerged` and
+  // `waiting`. The line is set once it is read; a round that ends before that carries neither.
+  const roundMerges: string[] = []
+  let roundRead:
+    | readonly Readonly<{
+        branch: string
+        status: string
+        commit?: string
+        submitter?: string
+        issue?: string
+      }>[]
+    | undefined = undefined
   const result = (
     exitCode: 0 | 1 | 2,
     merged: string[] = [],
@@ -968,6 +1205,34 @@ export async function eventQueueRun(
     deferred: string[] = [],
     stopped?: QueueRunOutcome["stopped"],
     targetAfter = target,
+  ): QueueRunOutcome => {
+    // #41727 (@cto 8da0b29e): a round that merged, failed nothing and left nothing it read waiting hands on an idle
+    // reading too, taken from a listing made after it, never from its opening one (keepIdleAfterWork).
+    const lineNow = read.line
+    afterWork.check =
+      exitCode === 0 &&
+      options.only === undefined &&
+      stopped === undefined &&
+      merged.length > 0 &&
+      failed.length + stuck.length === 0 &&
+      roundRead !== undefined &&
+      lineNow !== undefined &&
+      idleRead.overrides !== undefined &&
+      !roundRead.some(
+        (change) => change.status === "queued" && change.commit !== undefined && !merged.includes(change.branch),
+      )
+        ? () => keepIdleAfterWork(targetAfter, lineNow)
+        : undefined
+    return resultOf(exitCode, merged, failed, stuck, deferred, stopped, targetAfter)
+  }
+  const resultOf = (
+    exitCode: 0 | 1 | 2,
+    merged: string[],
+    failed: string[],
+    stuck: string[],
+    deferred: string[],
+    stopped: QueueRunOutcome["stopped"],
+    targetAfter: string,
   ): QueueRunOutcome => ({
     observation,
     base: options.targetSha,
@@ -982,9 +1247,82 @@ export async function eventQueueRun(
     deferred: [...new Set([...deferredChanges, ...deferred])],
     directMerges,
     ...(read.line === undefined ? {} : { line: read.line }),
+    ...(roundRead === undefined ? {} : { roundMerged: [...roundMerges] }),
+    ...(roundRead === undefined || options.only !== undefined
+      ? {}
+      : {
+          waiting: roundRead
+            .filter(
+              (change) =>
+                change.status === "queued" &&
+                change.commit !== undefined &&
+                !merged.includes(change.branch) &&
+                !failed.includes(change.branch) &&
+                !stuck.includes(change.branch),
+            )
+            .map((change) => ({
+              branch: change.branch,
+              head: change.commit ?? "",
+              ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+              ...(change.issue === undefined ? {} : { issue: change.issue }),
+            })),
+        }),
     ...(branches.length === 0 ? {} : { branches: [...branches] }),
     ...(stopped === undefined ? {} : { stopped }),
+    ...(exitCode === 0 &&
+    options.only === undefined &&
+    stopped === undefined &&
+    read.line?.waiting === 0 &&
+    merged.length + failed.length + stuck.length === 0 &&
+    idleRead.overrides !== undefined
+      ? {
+          idle: {
+            run: idleRead.run ?? log.id,
+            fingerprint: idleFingerprint,
+            overrides: idleRead.overrides,
+            line: read.line,
+          } satisfies IdleRound,
+        }
+      : {}),
   })
+  /**
+   * #41727 (@cto 8da0b29e): after a round that merged with nothing left waiting, list the queue again. Every live
+   * change ref must be where the round opened it or where the round itself left it; a submit that landed during the
+   * round moved a ref the round never saw, so no reading is handed on and the next poll reads in full. The override
+   * table is read after that listing, so a table written before it cannot be older than the fingerprint.
+   */
+  const keepIdleAfterWork = async (targetAfter: string, line: RoundLine): Promise<IdleRound | undefined> => {
+    const closing = await withRemoteSeamGap("roundCloseListing", () => refsList("refs/"))
+    const notKept = (reason: string): undefined => {
+      log.write({ kind: "observation", subject: "idle-not-kept", reason })
+      return undefined
+    }
+    const closingTarget = closing.get(targetRef)
+    if (closingTarget !== targetAfter) {
+      return notKept(`the target reads ${closingTarget ?? "absent"} after the round, not ${targetAfter}`)
+    }
+    const changesPrefix = `${prefix}/changes/`
+    const unknown = [...closing]
+      .filter(([ref, oid]) => {
+        const branch = listedChangeBranch(ref, changesPrefix)
+        if (branch === undefined) return false
+        const held = roundChains.chains.get(branch)
+        const heldTip = held?.ref === ref ? held.events.at(-1)?.id : undefined
+        return oid !== heldTip && oid !== listedAtOpen.get(ref)
+      })
+      .map(([ref]) => ref)
+    if (unknown.length > 0) {
+      return notKept(`a change ref moved during the round that it did not write: ${unknown.slice(0, 5).join(", ")}`)
+    }
+    const overrides = (await readOps("roundCloseOps")).overrides
+    log.write({ kind: "observation", subject: "idle-kept-after-work", target: targetAfter })
+    return {
+      run: log.id,
+      fingerprint: fingerprintOf(closing, closingTarget),
+      overrides,
+      line: { waiting: 0, ...(line.lastJudgedAt === undefined ? {} : { lastJudgedAt: line.lastJudgedAt }) },
+    }
+  }
   // The run records one `notify-floors` snapshot before any delivery; every name it
   // declares then has a floor. A missing floor is a loud error, never a silent skip.
   let notifyFloors: EventQueue["notifyFloors"]
@@ -997,7 +1335,22 @@ export async function eventQueueRun(
     }
     return floor
   }
-  const tell = async (
+  /**
+   * Tell an ending's notify entries. A merged notice is timed by its own `notify` step; every other ending's notice
+   * was untimed (queue-30s phase 0(d)) and is one `remote` row, site `notify.<kind>`.
+   */
+  const tell = (
+    branch: string,
+    kind: "merged" | "failed" | "stuck" | "deferred" | "cancelled",
+    eventId: string,
+    existingEnding?: Event,
+    freshMergedEnding = false,
+  ): Promise<void> => {
+    if ((options.notify?.length ?? 0) === 0) return Promise.resolve()
+    const work = (): Promise<void> => tellNow(branch, kind, eventId, existingEnding, freshMergedEnding)
+    return kind === "merged" ? work() : timedRemote(`notify.${kind}`, work, { branch })
+  }
+  const tellNow = async (
     branch: string,
     kind: "merged" | "failed" | "stuck" | "deferred" | "cancelled",
     eventId: string,
@@ -1005,7 +1358,7 @@ export async function eventQueueRun(
     freshMergedEnding = false,
   ): Promise<void> => {
     if ((options.notify?.length ?? 0) === 0) return
-    const change = await readChange(branch, "noticeStatus")
+    const change = await readHeldChange(branch, "noticeStatus")
     if (change.commit === undefined) {
       throw new Error(`event queue ${url}#${queue}: ${branch} notice has no submitted commit`)
     }
@@ -1067,40 +1420,88 @@ export async function eventQueueRun(
     // Its `opened` clears the ending's notices, so no `notified` can be recorded above it any more: the notice is
     // delivered and logged as unrecorded, and the new submission stays queued for its own round.
     let resubmitted: string | undefined
+    // #41244: a merged notice leaves the merge loop. One journal row per (ending, entry) is written before the
+    // step returns and a detached drain delivers it under the pooled notify tree, so a merge no longer pays ~50 s
+    // of delivery. The journal's `endingId:entry` key is read here, before writing, so a later round that re-reads
+    // the same ending (no `notified` row exists for it) queues nothing twice. failed/stuck/submit-refused stay
+    // inline: rare, small, and the submitter wants them at once.
+    const queuedStates = kind === "merged" ? pendingStates(options.workdir) : undefined
+    const mergedRecord =
+      kind === "merged"
+        ? ({
+            record: "merged",
+            change: changeName({ branch, head }),
+            endingId: eventId,
+            endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
+            ...(change.issue === undefined ? {} : { issue: change.issue }),
+            ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+            ...(merge === undefined ? {} : { merge }),
+          } as NotifyRecord)
+        : undefined
     // Non-merged endings written by this round cannot carry migration provenance.
     // Existing endings and merged notices use the actual event.
-    for (const entry of options.notify ?? []) {
-      if (!entry.on.includes(kind)) continue
-      if (!eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name))) continue
+    const owed = (options.notify ?? []).filter(
+      (entry) => entry.on.includes(kind) && eventNoticeOwed(ending, change.notices, entry.name, floorFor(entry.name)),
+    )
+    // #41244: every owed entry of this ending travels in ONE dispatch, in declaration order, so the environment is
+    // prepared and returned once.
+    const finals =
+      owed.length === 0 || queuedStates !== undefined
+        ? new Map<string, SettledNotice>()
+        : await settleEventNotices(
+            { options, git, target, log, url, queue },
+            owed,
+            kind,
+            {
+              record: kind,
+              change: changeName({ branch, head }),
+              endingId: eventId,
+              endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
+              ...(change.issue === undefined ? {} : { issue: change.issue }),
+              ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
+              ...(kind === "merged"
+                ? { merge }
+                : {
+                    reason: kind === "cancelled" ? "branch absent from remote" : (change.reason ?? kind),
+                    log: log.path,
+                  }),
+              ...(kind === "failed"
+                ? {
+                    failures,
+                    ...(priorReason === undefined ? {} : { priorReason }),
+                    ...(detail === undefined ? {} : { detail }),
+                    ...(priorDetail === undefined ? {} : { priorDetail }),
+                  }
+                : {}),
+              ...(kind === "deferred"
+                ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs }
+                : {}),
+            },
+            { about: branch, branch, head, id: eventId, text },
+          )
+    for (const entry of owed) {
       const key = `${eventId}:${entry.name}`
-      const final = await settleEventNotice(
-        { options, git, target, log, url, queue },
-        entry,
-        kind,
-        {
-          record: kind,
-          change: changeName({ branch, head }),
-          endingId: eventId,
-          endedAt: endingTime(ending, `event queue ${url}#${queue}: ${branch}`),
-          ...(change.issue === undefined ? {} : { issue: change.issue }),
-          ...(change.submitter === undefined ? {} : { submitter: change.submitter }),
-          ...(kind === "merged"
-            ? { merge }
-            : { reason: kind === "cancelled" ? "branch absent from remote" : (change.reason ?? kind), log: log.path }),
-          ...(kind === "failed"
-            ? {
-                failures,
-                ...(priorReason === undefined ? {} : { priorReason }),
-                ...(detail === undefined ? {} : { detail }),
-                ...(priorDetail === undefined ? {} : { priorDetail }),
-              }
-            : {}),
-          ...(kind === "deferred"
-            ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs }
-            : {}),
-        },
-        { about: branch, branch, head, id: eventId, text },
-      )
+      // A merged ending pays no dispatch here: every owed entry is one journal row, written before the step returns.
+      if (queuedStates !== undefined && mergedRecord !== undefined) {
+        if (!queuedStates.has(key)) {
+          appendPendingNotify(options.workdir, {
+            key,
+            state: "queued",
+            branch,
+            targetSha: target,
+            eventId,
+            entry: entry.name,
+            notice: mergedRecord,
+            queuedAt: new Date().toISOString(),
+          })
+          log.write({ kind: "notice-queued", branch, head, for: eventId, to: entry.name, key })
+        }
+        continue
+      }
+      const final = finals.get(entry.name)
+      if (final === undefined) {
+        throw new Error(`event queue ${url}#${queue}: ${branch} notice ${entry.name} has no final result`)
+      }
       if (resubmitted === undefined) {
         try {
           tip = await appendOwnedChange("noticeWrite", store, queue, branch, tip, {
@@ -1154,9 +1555,6 @@ export async function eventQueueRun(
   }>): Promise<void> => {
     const change = { branch: mergedBranch, head }
     const ref = changesRef(queue, mergedBranch)
-    await timedStep(log, { ...change, name: "notify", phase: "merge" }, () =>
-      tell(mergedBranch, "merged", ending, undefined, freshNotice),
-    )
     if (clearTransientHold === true) {
       log.write({
         kind: "observation",
@@ -1170,7 +1568,11 @@ export async function eventQueueRun(
     const detail = recovered === true ? { reason: "landed after unknown publication response" } : {}
     log.write({ kind: "merge", ...change, commit: candidate, ref, marker, ...detail })
     log.write({ kind: "change", ...change, decision: "merged", ...detail })
+    roundMerges.push(mergedBranch)
     await deleteMergedBranch(mergedBranch, head)
+    // The merge's own record and its branch come first; the notice is never on the way to them. #41244: for a merged
+    // ending tell() appends one journal row per owed entry before returning — no `notify` step, no delivery, no hold.
+    await tell(mergedBranch, "merged", ending, undefined, freshNotice)
   }
   /**
    * The `opened` event directly above `expected` on this change's chain, when a new submission is what moved it;
@@ -1214,18 +1616,29 @@ export async function eventQueueRun(
         )
       }
       if (!eventNoticeOwed(observed, knownQueue.notices, entry.name, floorFor(entry.name))) continue
-      const final = await settleEventNotice(
-        { options, git, target, log, url, queue },
-        entry,
-        "merged-direct",
-        {
-          record: "merged-direct",
-          change: commit,
-          endingId: eventId,
-          endedAt: endingTime(observed, `event queue ${url}#${queue}`),
-        },
-        { about: queue, branch: queue, head: commit, id: eventId, text: `direct merge ${commit} observed on ${queue}` },
-      )
+      const final = (
+        await settleEventNotices(
+          { options, git, target, log, url, queue },
+          [entry],
+          "merged-direct",
+          {
+            record: "merged-direct",
+            change: commit,
+            endingId: eventId,
+            endedAt: endingTime(observed, `event queue ${url}#${queue}`),
+          },
+          {
+            about: queue,
+            branch: queue,
+            head: commit,
+            id: eventId,
+            text: `direct merge ${commit} observed on ${queue}`,
+          },
+        )
+      ).get(entry.name)
+      if (final === undefined) {
+        throw new Error(`event queue ${url}#${queue}: direct notice for ${entry.name} has no final result`)
+      }
       // The write's own result is the tip the round believes it is writing on next: on an append it is the
       // new tip; on a no-op a rival wrote that exact key first, and the round keeps what the write returned.
       const written = await runTransaction("notified", knownQueue.tip, () =>
@@ -1256,6 +1669,54 @@ export async function eventQueueRun(
     return result(observation.outcome === "invalid" ? 2 : 0)
   }
 
+  // #41727 (@cto 29227969): the previous round found nothing to take, and this listing says nothing it read has moved,
+  // so readOps, the override clock and the chain fetch would read only what it read. Time and local files can still
+  // owe a round with no ref moving (the census on #41727): an override coming due, a standing fixes-main mark (its
+  // 2 h expiry), a withdraw intent, filed or left staged, or a standing env-close request (#41802: cleanup runs only
+  // from a round, so a skip would strand the request until an unrelated merge). Each runs the round in full. An
+  // orphaned check group is local and is stopped here exactly as every round stops it.
+  const idle = options.idle
+  if (idle !== undefined && options.only === undefined) {
+    const clock = decideOverrideClock(idle.overrides, options.now?.() ?? Date.now())
+    const moved = idle.fingerprint === idleFingerprint ? [] : fingerprintMoves(idle.fingerprint, idleFingerprint)
+    const receipts = moved.length === 0 ? { refs: [] } : await onlyReceiptsMoved(idle.fingerprint, moved)
+    const owed =
+      "why" in receipts
+        ? "the opening listing moved since the last empty round"
+        : clock.expired.length + clock.reminded.length > 0
+          ? "an override is due to expire or be reminded"
+          : readFixesMainMark(options.workdir, queue) !== undefined
+            ? "a fixes-main mark stands"
+            : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
+              ? "a withdraw intent is filed"
+              : options.closeRequestsStanding?.() === true
+                ? "a standing env-close request"
+                : undefined
+    if (owed === undefined) {
+      await stopOrphanedCheckGroups()
+      log.write({
+        kind: "observation",
+        subject: "round-skipped",
+        matched: idle.run,
+        reason: "the opening listing matches the last empty round's, and nothing is due",
+        ...("why" in receipts || receipts.refs.length === 0 ? {} : { receiptsOnly: receipts.refs.slice(0, 12) }),
+      })
+      journalLine(idle.line)
+      read.line = idle.line
+      idleRead.overrides = idle.overrides
+      idleRead.run = idle.run
+      return result(0)
+    }
+    // (c) (@cto 8da0b29e): name what moved, so a ref that moves without changing what can be taken shows itself.
+    log.write({
+      kind: "observation",
+      subject: "round-not-skipped",
+      matched: idle.run,
+      reason: owed,
+      ...(moved.length === 0 ? {} : { moved: moved.slice(0, 12), movedCount: moved.length }),
+      ...("why" in receipts ? { movedBy: receipts.why } : {}),
+    })
+  }
   let operational = await withRemoteSeam("roundOpen", () => readOps())
   // No override can expire or need a reminder when the table is empty. Keep
   // the round's injected clock for its stop window until a clock act is due.
@@ -1284,6 +1745,7 @@ export async function eventQueueRun(
             ...(options.setup === undefined ? {} : { setup: options.setup }),
             ...(options.env === undefined ? {} : { env: options.env }),
             ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
+            reportGitAuthCure: options.reportGitAuthCure,
             ...(options.process === undefined ? {} : { process: options.process }),
           },
           notice,
@@ -1313,11 +1775,34 @@ export async function eventQueueRun(
       }
     }
   }
-  operational = await withRemoteSeam("prePick", () => readOps())
+  // The pre-pick read was four to five remote calls, 22 s of the first measured round (queue-30s phase 0(g) slice 2,
+  // @cto 279ce54c): the operational state read again, the queue format and the queue read once more with the answer
+  // thrown away, a second listing of every ref, then the one fetch of the change chains. Only that fetch is left.
+  // The operational state is read again only when the override clock ran, which is the one thing between the two
+  // reads that writes the queue. The chains are selected from the round's opening listing while this round has
+  // written none of them; the fetch compares every selected tip with that listing and lists afresh on a difference.
+  if (operational.overrides.entries.length > 0) operational = await withRemoteSeam("prePick", () => readOps())
   let queueState = operational.queue
+  idleRead.overrides = operational.overrides
+  roundHeld.queueTip = operational.queue.tip
   const { histories, invalid } = await withRemoteSeam("prePick", () =>
-    listChangeHistories(store, queue, { branches: "all" }),
+    listChangeHistories(store, queue, {
+      branches: "all",
+      knownQueue: operational.queue,
+      ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
+    }),
   )
+  // #41355 (@cto 8de2c40b, 8fa253f0): the round holds what prePick just read, so a branch's first append (the
+  // numbered verifying among them, 14 s against checking's 4 s) leases that chain instead of reading it again. Only a
+  // live changes/ chain whose tip is the opening listing's is seeded, never an archived one; appendHeld still uses a
+  // chain only while it ends at the caller's selected tip, and a refused lease drops it and re-reads.
+  for (const [branch, history] of histories) {
+    const ref = changesRef(queue, branch)
+    const tip = history.events.at(-1)?.id
+    if (tip !== undefined && listedAtOpen.get(ref) === tip && !roundChains.chains.has(branch)) {
+      roundChains.chains.set(branch, { ref, events: history.events })
+    }
+  }
   // 27198: ONE queue-level `notify-floors` snapshot per run, before any ending
   // delivery. The first snapshot is a migration: it mints every declared name at
   // the queue's created instant, and refuses loudly unless the declared name set
@@ -1408,11 +1893,223 @@ export async function eventQueueRun(
   }
   const changes = new Map([...histories].map(([branch, history]) => [branch, history.state]))
 
+  /**
+   * Consume the durable withdraw intents (@cto ad1865f6).
+   *
+   * A caller that could not hold the round's credential files its INTENT under
+   * the queue workdir; this is the only consumer. It runs the EXISTING withdraw
+   * lifecycle — the same one a credentialed `yrd queue withdraw` runs — so a
+   * withdrawn change is cancelled, its refs retired, by one code path. It reads
+   * at round start and again immediately before a merge is published, so a
+   * change that was about to land is stopped instead.
+   *
+   * A file a dead round left in `.processing` is restored and retried. When the
+   * lifecycle cannot reach the remote, the intent STAYS and the journal names
+   * the ref it could not retire, so the next round retries. A change already
+   * merged settles "too late" with its merge commit; an incomplete origin-branch
+   * retirement settles the leftover ref. Nothing is ever dropped silently.
+   */
+  const settleWithdrawIntents = async (only?: string): Promise<void> => {
+    for (const staged of listStagedWithdrawIntents(options.workdir)) {
+      let intent
+      try {
+        intent = readWithdrawIntent(staged)
+      } catch (error) {
+        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file: staged, error: messageOf(error) })
+        continue
+      }
+      if (intent === undefined || intent.queue !== queue) continue
+      if (only !== undefined && only !== intent.branch) continue
+      unstageWithdrawIntent(staged, withdrawIntentFile(options.workdir, intent.queue, intent.branch))
+      log.write({ kind: "observation", subject: "withdraw-intent-restored", branch: intent.branch, file: staged })
+    }
+    for (const file of listWithdrawIntents(options.workdir)) {
+      let intent
+      try {
+        intent = readWithdrawIntent(file)
+      } catch (error) {
+        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file, error: messageOf(error) })
+        continue
+      }
+      if (intent === undefined || intent.queue !== queue) continue
+      const branch = intent.branch
+      if (only !== undefined && only !== branch) continue
+      const ref = changesRef(queue, branch)
+      const staged = stageWithdrawIntent(file)
+      const settle = (outcome: WithdrawOutcome): void => {
+        settleWithdrawIntent(staged, outcome)
+        log.write({
+          kind: "observation",
+          subject: "withdraw-intent",
+          branch,
+          head: intent.head,
+          outcome: outcome.kind,
+          ...(outcome.kind === "too-late" ? { mergedAs: outcome.mergedAs } : {}),
+          ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
+          ...(outcome.kind === "refused" ? { reason: outcome.reason } : {}),
+        })
+        // A withdrawn head gives up its fixes-main mark (@dev/fixer 528a64ad): the queue holds one mark, and a mark
+        // left on a head its author took back refused every other cure until the 2 h expiry. "too-late" (it merged)
+        // and "superseded" (a new head) are left to the round's own mark decision, which names them.
+        if (outcome.kind !== "too-late" && outcome.kind !== "superseded") releaseWithdrawnMark(intent)
+      }
+      // P0 @chief 86e06524: a branch with no change chain is no change to withdraw. Reading its status throws
+      // "missing event chain", which aborted the round with the intent staged, and the next round restored and
+      // retried it forever: one mistaken request stopped the whole line. It settles as refused, by name.
+      let chain: string | undefined
+      try {
+        chain = (await refsList(ref)).get(ref)
+      } catch (error) {
+        unstageWithdrawIntent(staged, file)
+        log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
+        continue
+      }
+      if (chain === undefined) {
+        settle({ kind: "refused", reason: `no such change ${branch}`, at: new Date().toISOString() })
+        continue
+      }
+      if (intent.head !== undefined) {
+        // A NEW head is a NEW submission (@cto 9cab4601): the intent named one head, and
+        // leaving it standing would refuse the replacement every round — a wedge.
+        const seen = await readChange(branch, "withdrawIntentHead")
+        if (seen.commit !== intent.head) {
+          settle({
+            kind: "superseded",
+            intentHead: intent.head,
+            queueHead: seen.commit ?? "(no submitted commit)",
+            at: new Date().toISOString(),
+          })
+          changes.set(branch, seen)
+          continue
+        }
+      }
+      try {
+        const taken = await withdraw(git, options.target.remote, {
+          branch,
+          by: intent.requester,
+          target: { remote: options.target.remote, branch: queue },
+          ...(intent.reason === undefined ? {} : { reason: intent.reason }),
+        })
+        const one = taken.withdrawn[0]
+        if (one === undefined) throw new Error(`withdrawal of ${branch} reported no withdrawn change`)
+        const at = new Date().toISOString()
+        if (one.remoteRemoved) {
+          settle({ kind: "withdrawn", head: one.head, remoteRemoved: true, at })
+        } else {
+          settle({
+            kind: "leftover-ref",
+            ref: `refs/heads/${branch}`,
+            reason: one.retirementError ?? "origin branch not proven removed",
+            at,
+          })
+        }
+      } catch (error) {
+        if (!(error instanceof NothingToWithdraw)) {
+          // Unreachable or refusing remote: the change was not touched, so the intent stays
+          // open and the journal names what the round could not reach.
+          unstageWithdrawIntent(staged, file)
+          log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
+          continue
+        }
+        const current = await readChange(branch, "withdrawIntentStatus")
+        const at = new Date().toISOString()
+        if (current.status === "merged" && current.merge !== undefined) {
+          settle({ kind: "too-late", mergedAs: current.merge, at })
+        } else if (current.status === "merged") {
+          unstageWithdrawIntent(staged, file)
+          log.write({
+            kind: "observation",
+            subject: "withdraw-intent-held",
+            branch,
+            ref,
+            reason: "the change reads merged but records no merge commit; the intent is kept",
+          })
+          continue
+        } else {
+          settle({ kind: "already-ended", status: current.status, at })
+        }
+      }
+      changes.set(branch, await readChange(branch, "withdrawIntentStatus"))
+    }
+  }
+
+  /** Settles the standing fixes-main mark as cleared when the withdrawal names its branch and head; never stalls a round. */
+  function releaseWithdrawnMark(intent: WithdrawIntent): void {
+    try {
+      const mark = readFixesMainMark(options.workdir, queue)
+      if (mark === undefined || mark.branch !== intent.branch) return
+      if (intent.head !== undefined && intent.head !== mark.head) return
+      const detail = `${mark.branch} was withdrawn by ${intent.requester}${intent.reason === undefined ? "" : `: ${intent.reason}`}`
+      const file = settleFixesMainMark(options.workdir, mark, "cleared", detail)
+      if (file === undefined) return
+      log.write({
+        kind: "observation",
+        subject: "fixes-main-settled",
+        branch: mark.branch,
+        head: mark.head,
+        by: mark.by,
+        cures: mark.cures,
+        markedAt: mark.at,
+        outcome: "cleared",
+        detail,
+        file,
+      })
+    } catch (error) {
+      log.write({
+        kind: "warning",
+        subject: "fixes-main-settle-failed",
+        branch: intent.branch,
+        outcome: "cleared",
+        error: messageOf(error),
+        next: "the mark stands; `yrd queue mark --clear` withdraws it",
+      })
+    }
+  }
+
+  /**
+   * The one pre-landing gate (@cto 9cab4601): an intent standing against this branch stops
+   * the landing of a NEW head until the lifecycle settles it, and blocks the landing
+   * outright when the lifecycle could not complete.
+   */
+  const stopIfWithdrawn = async (
+    branch: string,
+    head: string,
+    subject: string,
+  ): Promise<QueueRunOutcome | undefined> => {
+    const unreadable = unreadableWithdrawFor(options.workdir, queue, branch)
+    if (unreadable !== undefined) {
+      // A change already in flight when its withdraw was set aside: it stops here, as a standing withdraw would.
+      log.write({
+        kind: "warning",
+        subject,
+        branch,
+        head,
+        file: unreadable.file,
+        reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
+      })
+      return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+    }
+    if (withdrawIntentFor(options.workdir, queue, branch) === undefined) return undefined
+    await settleWithdrawIntents(branch)
+    const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
+    changes.set(branch, after)
+    // An intent the lifecycle could not complete still blocks the merge: an unreachable
+    // remote must never be a reason to land the change the caller withdrew.
+    const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
+    log.write({ kind: "observation", subject, branch, head, status: after.status, stillStanding })
+    return after.status === "cancelled" || stillStanding
+      ? result(failed.length > 0 ? 1 : 0, observedMerged, failed)
+      : undefined
+  }
+
   // #38855: settle a change whose merging round died BEFORE this round picks
   // anything. The lock is already held here (every round-runner takes it), and
   // the test is the runner's own; a foreground `yrd merge` names one change and
   // picks nothing, so it leaves the rest of the line alone.
   if (options.only === undefined) await settleOrphanedMerging(changes)
+  // @cto ad1865f6: an intent filed before the round starts is acted on BEFORE this round
+  // picks anything, so a withdrawn change is never judged. Single-change runs leave the rest alone.
+  if (options.only === undefined) await settleWithdrawIntents()
   // #24052: stop a check group a SIGKILLed runner left behind BEFORE this round starts checks of its own. Only a
   // group whose writer is gone and whose identity still proves it is signalled; a live runner's checks are kept.
   await stopOrphanedCheckGroups()
@@ -1729,7 +2426,9 @@ export async function eventQueueRun(
     }
   }
   const repaired = await repairMissingBranchHeads(
-    await withRemoteSeamGap("branchHeadsRepair", () => refsList("refs/heads/")),
+    // The round's opening listing. A branch it lacks is confirmed by the exact live probe below before the change
+    // is treated as deleted, exactly as an omission from the old broad listing was.
+    listedUnder("refs/heads/"),
     open.map(({ branch, since }) => ({ branch, openedAt: since.getTime() })),
     store.remote,
     (exact) => withRemoteSeamGap("headRepairProbe", () => refsList(exact)),
@@ -1771,15 +2470,7 @@ export async function eventQueueRun(
     ...(oldest === undefined ? {} : { oldest: { branch: oldest.branch, openedAt: oldest.since.toISOString() } }),
     ...(lastJudgedMs === undefined ? {} : { lastJudgedAt: new Date(lastJudgedMs).toISOString() }),
   }
-  log.write({
-    kind: "observation",
-    subject: "line",
-    waiting: roundLine.waiting,
-    ...(roundLine.oldest === undefined
-      ? {}
-      : { oldestBranch: roundLine.oldest.branch, oldestOpenedAt: roundLine.oldest.openedAt }),
-    ...(roundLine.lastJudgedAt === undefined ? {} : { lastJudgedAt: roundLine.lastJudgedAt }),
-  })
+  journalLine(roundLine)
   read.line = roundLine
   const writeStuckStop = async (
     branch: string,
@@ -1868,8 +2559,100 @@ export async function eventQueueRun(
       })
     }
   }
+  // queue-30s phase 0(e), @cto design section 9: a change marked `fixes-main` goes next among the waiting changes,
+  // after a standing stuck change and after the round already running (this round reads the mark at its start). The
+  // mark binds to the head it names; every round that reads it says what it did in the journal, which is the audit
+  // record of the self-declared marker. A one-change `yrd merge` round leaves the mark for the line.
+  let markedFirst = remaining
+  if (options.only === undefined) {
+    let mark: FixesMainMark | undefined
+    try {
+      mark = readFixesMainMark(options.workdir, queue)
+    } catch (error) {
+      log.write({
+        kind: "warning",
+        subject: "fixes-main-unreadable",
+        error: messageOf(error),
+        next: "the round goes on unmarked; `yrd queue mark --clear` moves the unreadable mark aside",
+      })
+    }
+    if (mark !== undefined) {
+      const marked = mark
+      const waiting = remaining.find((change) => change.branch === marked.branch)
+      const decision = decideFixesMainMark(
+        marked,
+        options.fixesMainMarkers,
+        changes.get(marked.branch),
+        waiting !== undefined,
+      )
+      const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
+      if (decision.kind === "apply" && waiting !== undefined) {
+        // A change already merging (left in the line by the orphan check) keeps its place ahead of the mark.
+        const merging = remaining.filter((change) => change.status === "merging" && change !== waiting)
+        markedFirst = [
+          ...merging,
+          waiting,
+          ...remaining.filter((change) => change !== waiting && !merging.includes(change)),
+        ]
+        log.write({ kind: "observation", subject: "fixes-main-first", ...said })
+      } else if (decision.kind === "wait") {
+        log.write({ kind: "observation", subject: "fixes-main-waiting", ...said, detail: decision.detail })
+      } else if (decision.kind === "settle") {
+        // A string is the settled file; undefined, another hand got there first; null, the settle failed (warned above).
+        let settled: string | undefined | null
+        try {
+          settled = settleFixesMainMark(options.workdir, marked, decision.outcome, decision.detail)
+        } catch (error) {
+          // A mark never stalls a round (@cto d3797538, @dev/5 0b70278f): the failed settle is said and retried next round.
+          log.write({
+            kind: "warning",
+            subject: "fixes-main-settle-failed",
+            ...said,
+            outcome: decision.outcome,
+            error: messageOf(error),
+            next: "the next round decides again; `yrd queue mark` shows what stands",
+          })
+          settled = null
+        }
+        if (typeof settled === "string") {
+          log.write({
+            kind: "observation",
+            subject: "fixes-main-settled",
+            ...said,
+            outcome: decision.outcome,
+            detail: decision.detail,
+            file: settled,
+          })
+        } else if (settled === undefined) {
+          log.write({
+            kind: "observation",
+            subject: "fixes-main-unsettled",
+            ...said,
+            detail: "another hand settled or replaced the mark first",
+          })
+        }
+      }
+    }
+  }
+  // hh 42589 (@cto a44f5c7d): a withdraw request set aside unread may have withdrawn this branch, so its merge waits
+  // until someone removes or repairs it; the rest of the line goes on. Said every round it holds.
+  markedFirst = markedFirst.filter((change) => {
+    const unreadable = unreadableWithdrawFor(options.workdir, queue, change.branch)
+    if (unreadable === undefined) return true
+    log.write({
+      kind: "warning",
+      subject: "merge-held-unreadable-withdraw",
+      branch: change.branch,
+      file: unreadable.file,
+      reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
+    })
+    return false
+  })
   const line =
-    standing === undefined ? remaining : [standing, ...remaining.filter((change) => change.branch !== standing.branch)]
+    standing === undefined
+      ? markedFirst
+      : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
+  roundRead = line
   const failed: string[] = []
   const holdTransientPublication = async (
     branch: string,
@@ -2064,6 +2847,25 @@ export async function eventQueueRun(
     })
     return stopRejectedMerge(branch, head, marker, parent, { reason: error.message, remoteReasons: error.reasons })
   }
+  const noteVerifiedVerdict = (
+    branch: string,
+    head: string,
+    review: Extract<NonNullable<Awaited<ReturnType<typeof reviewPublication>>>, { kind: "go" }>,
+  ): void => {
+    const equivalence =
+      review.approvedHead === head
+        ? ""
+        : `; approved ${review.approvedHead} ≡ submitted ${head} (same files; target, review class and evidence unchanged)`
+    log.write({
+      kind: "observation",
+      subject: "publication-cto-verdict",
+      branch,
+      head,
+      approvedHead: review.approvedHead,
+      verdictId: review.receipt,
+      reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
+    })
+  }
   const publish = async (
     branch: string,
     head: string,
@@ -2072,7 +2874,7 @@ export async function eventQueueRun(
     reason?: string,
     freshInRound = false,
   ): Promise<QueueRunOutcome | undefined> => {
-    const current = await readChange(branch, "publishStatus")
+    const current = await readHeldChange(branch, "publishStatus")
     if (current.tip !== marker) {
       log.write({
         kind: "discarded",
@@ -2082,6 +2884,10 @@ export async function eventQueueRun(
       })
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
     }
+    // @cto ad1865f6: the intent is read AGAIN here, immediately before this merge would be
+    // published, so a change withdrawn while its checks ran is stopped instead of landing.
+    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-publish")
+    if (stopped !== undefined) return stopped
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
@@ -2103,19 +2909,7 @@ export async function eventQueueRun(
       failed.push(branch)
       return result(1, observedMerged, failed)
     }
-    if (review?.kind === "go") {
-      const equivalence =
-        review.approvedHead === head ? "" : `; approved ${review.approvedHead} ≡ submitted ${head} (tree, parents)`
-      log.write({
-        kind: "observation",
-        subject: "publication-cto-verdict",
-        branch,
-        head,
-        approvedHead: review.approvedHead,
-        verdictId: review.receipt,
-        reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}`,
-      })
-    }
+    if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
     const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
@@ -2145,6 +2939,7 @@ export async function eventQueueRun(
         () =>
           seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
             publishCheckedChildren({
+              reportGitAuthCure: options.reportGitAuthCure,
               git,
               cwd: options.repo,
               candidate,
@@ -2594,8 +3389,11 @@ export async function eventQueueRun(
       return result(0, observedMerged, [], [], [branch])
     }
     const branchRef = `refs/heads/${branch}`
+    // The round already holds this branch's head (its opening listing, or the exact probe that repaired it), so a
+    // branch it saw is not listed again per member (queue-30s phase 0(g)). One it did not see is probed live.
     if (
       selectedChange.status !== "merging" &&
+      !branchHeads.has(branchRef) &&
       !(await withRemoteSeamGap("branchPresence", () => refsList(branchRef))).has(branchRef)
     ) {
       await endDeletedChange({ ...selectedChange, tip })
@@ -2663,6 +3461,7 @@ export async function eventQueueRun(
           timed: (name, work) => timedStep(log, { branch, head, phase: "submit", name }, work),
           worktree: {
             ...(checkout === undefined ? {} : { omitCheckoutDirectories: checkout.directories }),
+            reportGitAuthCure: options.reportGitAuthCure,
             plumbing,
             env: options.env,
             gitOptions,
@@ -2726,7 +3525,9 @@ export async function eventQueueRun(
             base,
             reason: verified.verifying.detail.message,
           })
-          return result(0, observedMerged, failed, [], [branch])
+          // Only this member waits for the next round; the train goes on without it (queue phase 0 (h)).
+          deferredChanges.push(branch)
+          return undefined
         }
         const ended = await appendOwnedChange("verificationFailedWrite", store, queue, branch, tip, {
           type: "failed",
@@ -2858,6 +3659,7 @@ export async function eventQueueRun(
         let baseFailure: SetupFailed | undefined
         try {
           const baseCommit = await settledBaseCommit({
+            reportGitAuthCure: options.reportGitAuthCure,
             git,
             repo: options.repo,
             targetSha: base,
@@ -3027,6 +3829,7 @@ export async function eventQueueRun(
                 starting: ({ log: path, start }) => recordProgramStart({ log }, { ...setupAbout, start, log: path }),
                 record: ({ result: setupResult, start, end }) =>
                   recordProgramResult({ log }, { ...setupAbout, start, end }, setupResult),
+                reused: ({ since }) => log.write({ kind: "setup-reused", branch, head, phase, since }),
               }),
             )
           } catch (error) {
@@ -3060,6 +3863,7 @@ export async function eventQueueRun(
               if (check.programRoot === true) {
                 try {
                   checked = await programRootCheck({
+                    reportGitAuthCure: options.reportGitAuthCure,
                     plumbing,
                     queueRun: true,
                     git,
@@ -3288,6 +4092,7 @@ export async function eventQueueRun(
           let baseWorktree
           try {
             const baseCommit = await settledBaseCommit({
+              reportGitAuthCure: options.reportGitAuthCure,
               git,
               repo: options.repo,
               targetSha: base,
@@ -3335,6 +4140,7 @@ export async function eventQueueRun(
               let checked: CheckResult
               if (check.programRoot === true) {
                 checked = await programRootCheck({
+                  reportGitAuthCure: options.reportGitAuthCure,
                   plumbing,
                   queueRun: true,
                   git,
@@ -3584,6 +4390,10 @@ export async function eventQueueRun(
     reason,
   }: PassingChange): Promise<QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
+    // @cto ad1865f6: the intent is read before the merging marker is written, so a change
+    // withdrawn while its checks ran is cancelled instead of being left mid-landing.
+    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-merge")
+    if (stopped !== undefined) return stopped
     let tip = checkedTip
     try {
       tip = await appendOwnedChange("mergingWrite", store, queue, branch, tip, {
@@ -3698,12 +4508,28 @@ export async function eventQueueRun(
     const submissions = new Map<string, EventCheck[]>()
     let base = target
     let installInputsMoved = false
+    // A member that ends in preparation (failed, gone, or not composing on its predecessor) leaves the train and the
+    // members behind it go on (queue phase 0 (h)), so "first" means the first member still in the train.
+    let alone = false
     for (const [index, slot] of slots.entries()) {
       const { branch, commit: head } = slot
+      const leading = prepared.length === 0
       const verdict = changes.get(branch)?.ctoVerdict
-      if (slot.status === "merging" || verdict !== undefined) {
-        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), "candidate needs a singleton round")
-        if (index === 0) slots = slots.slice(0, 1)
+      // A change that carries a verdict lands alone, unless the target declares `verdict-paths`: there every
+      // change carries one, and the batch reads each member's verdict itself before it lands (below).
+      if (slot.status === "merging" || (verdict !== undefined && options.verdictPaths === undefined)) {
+        // hh #41357 (@cto a43ebe23): the reason names which of the two causes it is, so a measurement can count them.
+        deferSuffix(
+          branch,
+          slots.slice(leading ? index + 1 : index),
+          slot.status === "merging"
+            ? "candidate is mid-merge and finishes alone"
+            : "verdict-carrying change, target declares no verdict-paths",
+        )
+        if (leading) {
+          slots = [slot]
+          alone = true
+        }
         break
       }
       if (base !== target && (await isAncestor(git, head, base))) {
@@ -3711,14 +4537,18 @@ export async function eventQueueRun(
         break
       }
       const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
-      if (current === undefined || "exitCode" in current) {
+      if (current === undefined) {
+        log.write({ kind: "observation", subject: "train-member-dropped", branch, head, base })
+        continue
+      }
+      if ("exitCode" in current) {
         deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
         return finishBeforeBatchStop(prepared, submissions, current)
       }
       if (current.singletonReason !== undefined) {
         log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
-        deferSuffix(branch, slots.slice(index === 0 ? 1 : index), current.singletonReason)
-        if (index === 0) return judgeSerialPrefix([current], new Map())
+        deferSuffix(branch, slots.slice(leading ? index + 1 : index), current.singletonReason)
+        if (leading) return judgeSerialPrefix([current], new Map())
         break
       }
       // Preparing the next slot writes its checking marker. Settle this submit phase first so a stop leaves the suffix untouched.
@@ -3736,6 +4566,8 @@ export async function eventQueueRun(
       if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
       base = current.candidate
     }
+    // Every member left the train: none is judged again by the serial loop below this round.
+    if (prepared.length === 0 && !alone) return finishBeforeBatchStop(prepared, submissions, undefined)
     const first = prepared[0]
     const last = prepared.at(-1)
     if (first !== undefined && last !== undefined) {
@@ -3751,7 +4583,7 @@ export async function eventQueueRun(
         return (
           combined ??
           result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -3771,6 +4603,21 @@ export async function eventQueueRun(
         })
         return judgeSerialPrefix(prepared, submissions)
       }
+      // `verdict-paths` (41357, @cto 0948aa44): the one verdict read of the batch path, after every check and just
+      // before anything is published, so a missing verdict and a NO-GO that arrived while the checks ran both stop
+      // the batch. The serial path then lands the members before the refused one and fails that one by name.
+      if (options.verdictPaths !== undefined) {
+        for (const { selectedChange, candidate, base: targetParent } of prepared) {
+          const { branch, commit: head } = selectedChange
+          const receipt = changes.get(branch)?.ctoVerdict
+          const review = await reviewPublication(git, options, { head, candidate, targetParent, receipt })
+          if (review?.kind === "refuse") {
+            log.write({ kind: "observation", subject: "batch-verdict-refused", branch, head, reason: review.reason })
+            return judgeSerialPrefix(prepared, submissions)
+          }
+          if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
+        }
+      }
       for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
         const { branch, commit: head } = selectedChange
         const ref = changesRef(queue, branch)
@@ -3780,6 +4627,7 @@ export async function eventQueueRun(
             () =>
               seamStep({ branch, head, name: "publish", phase: "merge" }, () =>
                 publishCheckedChildren({
+                  reportGitAuthCure: options.reportGitAuthCure,
                   git,
                   cwd: options.repo,
                   candidate,
@@ -3799,7 +4647,7 @@ export async function eventQueueRun(
           if (current.tip === tip) throw error
           log.write({ kind: "discarded", branch, head, reason: discardedJudgementReason(current, error) })
           return result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -3911,7 +4759,7 @@ export async function eventQueueRun(
             const current = await readChange(firstBranch, "batchRejectedStatus")
             if (current.tip !== first.tip) {
               log.write({ kind: "discarded", branch: firstBranch, head: firstHead, reason: error.message })
-              return result(0, observedMerged, failed, [], [firstBranch])
+              return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [firstBranch])
             }
             return holdTransientPublication(firstBranch, firstHead, first.tip, transient, "merge publication", current)
           }
@@ -3927,7 +4775,7 @@ export async function eventQueueRun(
           const stop = fresh.stop
           if (stop !== undefined) log.write({ kind: "pause", reason: stop.reason, by: stop.by, sha: stop.sha })
           return result(
-            0,
+            failed.length > 0 ? 1 : 0,
             observedMerged,
             failed,
             [],
@@ -3946,7 +4794,8 @@ export async function eventQueueRun(
         await finishPublishedMerge({ branch, head, candidate, marker, ending, freshNotice: true })
         observedMerged.push(branch)
       }
-      return result(0, observedMerged, failed, [], [], undefined, last.candidate)
+      // A member dropped earlier in the train as failed keeps the round's exit 1 (@cto 21284e14).
+      return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, last.candidate)
     }
   }
   let terminal: QueueRunOutcome | undefined

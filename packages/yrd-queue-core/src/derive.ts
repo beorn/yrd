@@ -34,8 +34,9 @@
  */
 import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { composeGitlinkCarrier } from "git-super/gitlink-carrier"
+import { createLocalGitProcess } from "git-super/process"
 import { checkLogPath, DEFAULT_CHECK_BOUND_MS, runCheck, type CheckResult } from "./check.ts"
 import { ComponentMainStale, readComponentMain } from "./reference.ts"
 import { gitIn, resolveGitSelection, type Git, type GitInvocationOptions, type GitSelection } from "./git.ts"
@@ -263,6 +264,10 @@ export async function deriveInWorktree(options: DeriveInWorktree): Promise<Deriv
   // bytes the carrier's tree will replace — and nothing the derive wrote is lost.
   for (const file of files) await root(["checkout", candidate, "--", file.path])
   const carrier = await composeGitlinkCarrier({
+    git: createLocalGitProcess(
+      gitTransportEnvironment(options.gitOptions?.env ?? options.env ?? globalThis.process.env),
+      { objects: options.gitOptions?.objects },
+    ),
     repo: cwd,
     base: options.train ? candidate : options.targetHead,
     pins: submodules.map(({ path, to }) => ({ path, commit: to })),

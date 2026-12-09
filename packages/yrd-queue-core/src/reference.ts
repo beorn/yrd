@@ -33,6 +33,7 @@ import { localMainsAtPin } from "git-super/local-main"
 import { ensureCommitObject } from "git-super/objects"
 import { GitExit, gitlinkRows, refAt, runnerFor, seamProcess, type Git } from "./git.ts"
 import { DERIVE_COMPONENT_MAIN_SEAM, withRemoteSeam } from "./remote-calls.ts"
+import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "./remote.ts"
 
 /** One store this run created, as the caller records it. */
 export type ReferenceStore = Readonly<{
@@ -56,6 +57,9 @@ export type PopulateReference = Readonly<{
    * queue makes.
    */
   gitIn: (cwd: string) => Git
+  /** Launcher environment when populating queue-owned stores; never supplied for an author's checkout. */
+  env?: NodeJS.ProcessEnv
+  reportGitAuthCure?: (event: GitAuthCure) => void
   /**
    * Whose gitlinks. The commit the reference is being made self-contained FOR,
    * which is the commit about to be composed — not the reference's own HEAD.
@@ -264,17 +268,21 @@ export async function readComponentMain(
 
 export async function populateReferenceStores(options: PopulateReference): Promise<readonly ReferenceStore[]> {
   const root = resolve(options.repo)
+  const env = options.env ?? process.env
+  await preflightQueueGitConfig(root, env, options.reportGitAuthCure)
   const created: ReferenceStore[] = []
   await walkRecordedClosure(
     { commit: options.commit ?? "HEAD", excluded: options.excludedSubmodules ?? [], gitIn: options.gitIn, root },
-    async ({ dir, named, recordedIn, sha, store, url }) => {
+    async ({ dir, named, recordedIn, sha, store, url: declaredUrl }) => {
       const git = options.gitIn(dir)
+      const url = declaredUrl === undefined ? undefined : queueTransportUrl(declaredUrl, env)
       if (url === undefined) {
         // The tree carries a gitlink its own `.gitmodules` does not declare, so
         // there is no remote to clone from and no guess worth making.
         throw new ReferenceUnpopulated(root, named, `${recordedIn}:.gitmodules declares no url for it`)
       }
       const existing = await isRepositoryAt(options.gitIn, store)
+      if (existing) await preflightQueueGitConfig(store, env, options.reportGitAuthCure)
       const present = existing && (await holdsCommit(options.gitIn(store), sha))
       const localSource = options.source === undefined ? undefined : resolve(options.source, named)
       const miss =
@@ -307,6 +315,7 @@ export async function populateReferenceStores(options: PopulateReference): Promi
             cloneFrom,
             store,
           ])
+          await preflightQueueGitConfig(store, env, options.reportGitAuthCure)
           if (local) await options.gitIn(store)(["remote", "set-url", "origin", url])
         } catch (error) {
           const why = error instanceof Error ? error.message : String(error)

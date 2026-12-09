@@ -39,25 +39,25 @@
     "fix": "oxlint --fix . && oxfmt --write ."
   },
   "dependencies": {
-    "@silvery/ansi": "0.27.0",
-    "@silvery/commander": "0.27.0",
-    "@silvery/scope": "0.27.0",
+    "@silvery/ansi": "0.30.0",
+    "@silvery/commander": "0.30.0",
+    "@silvery/scope": "0.30.0",
     "loggily": "github:beorn/loggily#f17cf656142e575bcc81eb19a496bae15439d9aa",
     "react": "19.3.1",
-    "silvery": "0.27.0",
-    "zod": "4.6.5"
+    "silvery": "0.30.0",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/bun": "1.4.3",
-    "@types/react": "19.3.0",
+    "@types/bun": "1.4.5",
+    "@types/react": "19.3.3",
     "@yrd/queue-core": "workspace:*",
-    "git-super": "0.9.0",
+    "git-super": "0.10.0",
     "typescript": "6.0.3",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   },
   "overrides": {
-    "git-super": "github:beorn/git-super#27fa14153f4a43b62f839a471d5f72f31d3cb4d9",
-    "gitomic": "github:beorn/gitomic#4c0ae0c85b95edbdfcc640074ca1173485ea0c93",
-    "loggily": "github:beorn/loggily#71d3010d76036d5f6694895b91e841ee65a77318"
+    "git-super": "github:beorn/git-super#a3b9f8e10ffde3f80c1872c8cd39fb341835fe04",
+    "gitomic": "github:beorn/gitomic#87b14c90239d48285363a4738620c19ae04de1a2",
+    "loggily": "github:beorn/loggily#dcd22a3d660b2980ed5de038d98955ca4116953c"
   }
 }

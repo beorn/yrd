@@ -18,6 +18,7 @@ import { parseDuration } from "./duration.ts"
 import { DEFAULT_STALL_AFTER_MS, STALL_AFTER_FLOOR_MS } from "./service-health.ts"
 import { formatQueueKey } from "./queue-key.ts"
 import type { CheckSpec } from "./check.ts"
+import { inNixDevEnv, readDevEnv, type DevEnv } from "./dev-env.ts"
 
 /**
  * A queue's target: the branch it merges on, and the remote that holds it,
@@ -95,8 +96,11 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // service's own live identity, so a page a detached worker could not send
 // (its inherited identity retired) is delivered within minutes, merge or no
 // merge. Only an entry that names it hears it.
+// `submit-refused` is delivered to entries on failed or submit-refused (hh #41036, @cto
+// 2c18e11f): a refusal at admission is a failure before the queue held the change.
 export const ENDINGS = [
   "admission-warning",
+  "submit-refused",
   "merged",
   "failed",
   "stuck",
@@ -109,6 +113,12 @@ export const ENDINGS = [
   "post-merge-abandoned",
   "cancelled",
   "outbox",
+  // hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b: a waiting head that no longer merges cleanly
+  // into the main a round just moved. Not a change ending: the change stays in line.
+  "conflict",
+  // hh #42032 (@cto 7e1b8acc): a workflow run paged: exit 4, or a hold (exit 5, any other exit, a timeout, a run cut
+  // off). Not a change ending: the merge stands. Only an entry that names it hears it.
+  "workflow-page",
 ] as const
 const DEFAULT_ENDINGS = ["merged", "failed", "stuck", "merged-direct", "cancelled"] as const
 
@@ -137,6 +147,31 @@ export type Notifier = Readonly<{
    * this entry an `outbox` record while the directory holds an entry.
    */
   outbox?: string
+  /**
+   * #41244: this entry reads the target's checkout, so the queue prepares one and runs the entry there. Absent,
+   * the entry gets no checkout and runs in an empty directory outside every repository, so an undeclared git or
+   * file read fails loudly instead of answering the queue's own tree. Declare it only for an entry that reads the
+   * merged tree; preparing a checkout costs seconds per dispatch.
+   */
+  tree?: boolean
+}>
+
+/** The triggers a workflow may name. Only `merged` exists until a second real one is needed (@cto 76b51267). */
+export const WORKFLOW_TRIGGERS = ["merged"] as const
+
+/**
+ * One entry of `workflows:` (hh #42032, @cto e31b58f6 / 76b51267 / 7e1b8acc): a command Yrd runs on a merge, as its
+ * own supervised child, outside every round. Our GitHub Actions, not a .github/workflows file. The run gets the
+ * merge on stdin, is journaled as a workflow run, and is latest-wins per workflow: a newer merge replaces a pending
+ * run and a running one finishes. Its exit decides what follows (fail closed): 0 done, 4 page and carry on, 5 hold
+ * with a reason, anything else or the timeout page and hold.
+ */
+export type Workflow = Readonly<{
+  name: string
+  on: readonly (typeof WORKFLOW_TRIGGERS)[number][]
+  run: string
+  /** How long one run may take before it is killed, which pages and holds. Declared, never defaulted. */
+  timeoutMs: number
 }>
 
 export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boolean }>
@@ -186,9 +221,29 @@ export type QueueConfig = Readonly<{
   admission?: Readonly<{ run: string; timeoutMs: number }>
   /** Root-relative Bun glob patterns protected by a review at publication. */
   publicationReviewPaths?: readonly string[]
+  /** Root-relative Bun glob patterns that need the same review but may land in a batch. */
+  verdictPaths?: readonly string[]
+  /** Host authentication command read from the installed landing's committed declaration. */
+  githubCredentialHelper?: readonly string[]
+  /**
+   * `fixes-main-markers:` the seats that may mark a change `fixes-main` (fixes-main-mark.ts). Absent, nobody can.
+   * The seat is self-declared, so this is an ordering rule whose journal line is the audit record, not access control.
+   */
+  fixesMainMarkers?: readonly string[]
+  /**
+   * `verdict-seat:` the one seat whose verified GO also approves a verdict-gated publication (@cto d22c6eab), read
+   * like every key from the target's main tip, so a head cannot name its own approver. @cto stays the fallback and
+   * a NO-GO from either seat blocks. Absent, @cto alone.
+   */
+  verdictSeat?: string
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
+  /**
+   * `dev-env: nix`: setup and every check run inside one cached Nix dev environment (dev-env.ts). The parsed
+   * `setup` and check `run` lines are already wrapped; this field only says that they are.
+   */
+  devEnv?: DevEnv
   /**
    * One shell command the queue's compose runs in the merged worktree, after the gitlinks are settled and before
    * anything is verified, to regenerate files whose inputs are the merged gitlinks (see derive.ts). Only the queue
@@ -206,6 +261,8 @@ export type QueueConfig = Readonly<{
   teardown?: string
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
+  /** hh #42032: the commands the queue runs on a merge, outside every round; absent when the declaration names none. */
+  workflows?: readonly Workflow[]
   /**
    * The identity the queue's OWN work writes km events under (hh #39506). Absent, the queue writes as whatever git
    * author its launcher gave it — under ahpd's process-compose that is the supervising unit, so every merged event
@@ -312,32 +369,71 @@ export function parseConfig(
   const deriveRootPaths = readDeriveRootPaths(declared["derive-root-paths"])
   const teardown = optionalString(declared, "teardown")
   const admission = readAdmission(declared.admission)
-  const publicationReviewPaths = readPublicationReviewPaths(declared["publication-review-paths"])
+  const publicationReviewPaths = readReviewPaths("publication-review-paths", declared["publication-review-paths"])
+  const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
+  const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
+  const fixesMainMarkers = readFixesMainMarkers(declared["fixes-main-markers"])
+  const verdictSeat = readVerdictSeat(declared["verdict-seat"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const queueRoot = readQueueRoot(declared["queue-root"])
   const eventActor = readEventActor(declared["event-actor"])
+  // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
+  const devEnv = readDevEnv(declared["dev-env"])
+  const inDevEnv = (run: string): string => (devEnv === "nix" ? inNixDevEnv(run) : run)
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
     ...(queueRoot === undefined ? {} : { queueRoot }),
     ...(eventActor === undefined ? {} : { eventActor }),
     blob,
-    checks: readChecks(declared.checks),
+    // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
+    // widest reader of it matches, so no spelling of it is wrapped into a line that reader no longer knows.
+    checks: readChecks(declared.checks).map((check) =>
+      devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
+    ),
+    ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
+    ...(verdictPaths === undefined ? {} : { verdictPaths }),
+    ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
+    ...(fixesMainMarkers === undefined ? {} : { fixesMainMarkers }),
+    ...(verdictSeat === undefined ? {} : { verdictSeat }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     notify,
-    setup,
+    ...(declared.workflows === undefined ? {} : { workflows: readWorkflows(declared.workflows) }),
+    setup: setup === undefined ? undefined : inDevEnv(setup),
     ...(derive === undefined ? {} : { derive }),
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
     teardown,
     target,
     train: readTrainWidth(declared.train),
   }
+}
+
+function readFixesMainMarkers(value: unknown): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (
+    !Array.isArray(value) ||
+    value.some((seat) => typeof seat !== "string" || seat.trim() === "" || /[\s\0]/u.test(seat))
+  ) {
+    throw new Error(`.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`)
+  }
+  return value as readonly string[]
+}
+
+/** One Tribe seat name ("@cto/hightea"); a list, an empty string or a name without its @ is refused by name. */
+function readVerdictSeat(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "string" || !/^@[^\s\0@]+$/u.test(value)) {
+    throw new Error(
+      `.yrd.yml verdict-seat: expected one seat name such as "@cto/hightea", received ${JSON.stringify(value)}`,
+    )
+  }
+  return value
 }
 
 function readTrainWidth(value: unknown): number {
@@ -516,7 +612,7 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     value,
     "notify",
     ENDINGS,
-    ["outbox"],
+    ["outbox", "tree"],
     unknownEvents === undefined
       ? undefined
       : (_where, name, unknown) => {
@@ -529,18 +625,70 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     const on = (entry.on ?? DEFAULT_ENDINGS) as readonly Ending[]
     const outbox = entry.body.outbox
     const where = `.yrd.yml notify ${entry.name}`
+    if (entry.body.tree !== undefined && typeof entry.body.tree !== "boolean") {
+      throw new Error(`${where}: tree: must be true or false`)
+    }
+    const tree = entry.body.tree === true ? { tree: true as const } : {}
     // hh #40243: the directory and the event come together or not at all, so an
     // entry can neither wait on an outbox nobody reads nor hear an event with no
     // directory to deliver from.
     if (outbox === undefined) {
       if (on.includes("outbox")) throw new Error(`${where}: on: outbox needs outbox: <absolute directory>`)
-      return { name: entry.name, on, run: entry.run }
+      return { name: entry.name, on, run: entry.run, ...tree }
     }
     if (typeof outbox !== "string" || !isAbsolute(outbox)) {
       throw new Error(`${where}: outbox: must be an absolute directory`)
     }
     if (!on.includes("outbox")) throw new Error(`${where}: outbox: is declared only with outbox in on:`)
-    return { name: entry.name, on, run: entry.run, outbox }
+    return { name: entry.name, on, run: entry.run, outbox, ...tree }
+  })
+}
+
+/**
+ * A workflow's name is a file name: its pending merge, running record and hold live at
+ * `<workdir>/workflows/<name>.json` (hh #42032, @cto cd5f9efe). So it is a slug, never a path: a `/` or `..` in it
+ * would read and write a .json outside that directory, from `.yrd.yml` or from `yrd workflow clear-hold <name>`.
+ */
+export const WORKFLOW_NAME = /^[a-z0-9][a-z0-9-]*$/
+
+/** Refuse a workflow name that is not a slug, naming it and where it came from. */
+export function assertWorkflowName(name: string, where: string): void {
+  if (WORKFLOW_NAME.test(name)) return
+  throw new Error(
+    `${where}: workflow name ${JSON.stringify(name)} is not a slug; a workflow name is lowercase letters, digits and ` +
+      `dashes, starting with a letter or digit (${WORKFLOW_NAME.source}), because it names <workdir>/workflows/<name>.json`,
+  )
+}
+
+/**
+ * `workflows:` (hh #42032), the same named list as `notify:`. `on:` and `timeout:` are both required: a workflow
+ * that names no trigger never runs, and one with no bound is the 60 s kill this replaces in another form.
+ */
+function readWorkflows(value: unknown): readonly Workflow[] {
+  const seen = new Set<string>()
+  return namedCommands(value, "workflows", WORKFLOW_TRIGGERS, ["timeout"]).map((entry) => {
+    const where = `.yrd.yml workflows ${entry.name}`
+    assertWorkflowName(entry.name, ".yrd.yml workflows")
+    // A workflow keeps its pending merge, hold and journal under its name, so two entries of one name would share them.
+    if (seen.has(entry.name)) throw new Error(`${where}: is declared twice; each workflow needs its own name`)
+    seen.add(entry.name)
+    if (entry.on === undefined || entry.on.length === 0) {
+      throw new Error(`${where}: needs on: ${WORKFLOW_TRIGGERS.join(" or ")}`)
+    }
+    const raw = entry.body.timeout
+    const timeoutMs = typeof raw === "string" ? parseDuration(raw) : undefined
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      throw new Error(
+        `${where}: timeout: ${raw === undefined ? "is required" : `${JSON.stringify(raw)} is not a duration`}; ` +
+          "write one such as 30m or 1h",
+      )
+    }
+    return {
+      name: entry.name,
+      on: entry.on as readonly (typeof WORKFLOW_TRIGGERS)[number][],
+      run: entry.run,
+      timeoutMs,
+    }
   })
 }
 
@@ -615,7 +763,7 @@ function readChecks(value: unknown): readonly CheckSpec[] {
 function isLiteralCheckoutDirectory(path: unknown): path is string {
   return (
     typeof path === "string" &&
-    !/[\u0000-\u001f\\*?\[\]]/u.test(path) &&
+    !/[\u0000-\u001f\\*?[\]]/u.test(path) &&
     !/^[a-z]:/iu.test(path) &&
     path.split("/").every((part) => part !== "" && part !== "." && part !== "..")
   )
@@ -628,12 +776,17 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
 const TOP_KEYS = [
   "admission",
   "publication-review-paths",
+  "verdict-paths",
+  "verdict-seat",
   "archive-after",
   "checks",
   "derive",
   "derive-root-paths",
+  "dev-env",
   "environments",
   "event-actor",
+  "fixes-main-markers",
+  "github-credential-helper",
   "health",
   "ignore",
   "setup",
@@ -643,9 +796,29 @@ const TOP_KEYS = [
   "retention",
   "revert-guard",
   "train",
+  "workflows",
 ] as const
 
-function readPublicationReviewPaths(value: unknown): QueueConfig["publicationReviewPaths"] {
+function readGithubCredentialHelper(value: unknown): QueueConfig["githubCredentialHelper"] {
+  if (value === undefined) return undefined
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.some((part) => typeof part !== "string" || part === "" || /[\r\n\0]/u.test(part)) ||
+    typeof value[0] !== "string" ||
+    !isAbsolute(value[0])
+  ) {
+    throw new Error(
+      ".yrd.yml github-credential-helper: must be a non-empty argv of single-line strings with an absolute executable; value withheld",
+    )
+  }
+  return value as string[]
+}
+
+function readReviewPaths(
+  key: "publication-review-paths" | "verdict-paths",
+  value: unknown,
+): readonly string[] | undefined {
   if (value === undefined) return undefined
   if (
     !Array.isArray(value) ||
@@ -662,7 +835,7 @@ function readPublicationReviewPaths(value: unknown): QueueConfig["publicationRev
         path.split("/").every((part) => part !== "" && part !== "." && part !== ".."),
     )
   ) {
-    throw new Error(".yrd.yml publication-review-paths: expected a non-empty list of root-relative glob patterns")
+    throw new Error(`.yrd.yml ${key}: expected a non-empty list of root-relative glob patterns`)
   }
   return [...new Set(value)]
 }

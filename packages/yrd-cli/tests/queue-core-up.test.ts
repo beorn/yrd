@@ -71,10 +71,15 @@ import {
   runIndexRef,
   setBranchIgnored,
   submit,
+  selectionFor,
   trailer,
   watchRows,
   writeQueueEvent,
   writeQueueOverride,
+  writeQueueIntent,
+  stageQueueIntent,
+  readQueueIntent,
+  listQueueIntents,
   type Git,
   type QueueHealthDocument,
   type QueueRunOutcome,
@@ -84,7 +89,7 @@ import * as queueCore from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { createLogger, type ConditionalLogger, type Event } from "loggily"
 import { runYrdProcess } from "../src/cli.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
+import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
 import { coreQueueCommand, endingCode } from "../src/queue-core-commands.ts"
 import { environmentInventory } from "../src/env-commands.ts"
 import {
@@ -120,6 +125,11 @@ vi.mock("@yrd/queue-core", async (original) => ({ ...(await original<typeof impo
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
 process.env.GIT_CONFIG_VALUE_0 = "always"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+useFixtureService()
 
 const roots: string[] = []
 
@@ -385,7 +395,7 @@ type World = Readonly<{
 }>
 
 /** A bare remote whose `main` declares the queue, and a clone of it. */
-async function world(eventQueue = true): Promise<World> {
+async function world(eventQueue = true, declaration = DECLARATION): Promise<World> {
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-up-"))
   roots.push(root)
   const seed = gitIn(root)
@@ -398,7 +408,7 @@ async function world(eventQueue = true): Promise<World> {
   // Kept environments must not collide across independent fixture worlds.
   await git(["config", "worktree.poolRoot", join(root, "worktrees")])
   await git(["checkout", "--quiet", "-b", "main"])
-  writeFileSync(join(work, ".yrd.yml"), DECLARATION)
+  writeFileSync(join(work, ".yrd.yml"), declaration)
   await git(["add", ".yrd.yml"])
   await git(["commit", "--quiet", "-m", "main declares the queue"])
   await git(["push", "--quiet", "origin", "main"])
@@ -412,6 +422,110 @@ async function world(eventQueue = true): Promise<World> {
   mkdirSync(workdir, { recursive: true })
   return { git, work, workdir }
 }
+
+/** @failure A local request needs a queue consumer; the old synchronous submit tests cannot prove intake.
+ * hh #41036 (@cto 2c18e11f): the refusal reaches an entry on failed alone, once an entry on both, and never one on neither.
+ * @level l2 @consumer queue-run local intake and crash recovery
+ */
+it("consumes a staged local submit before picking and archives a named source refusal", async () => {
+  const entry = (name: string, on: string) =>
+    `  - ${name}:\n      on: [${on}]\n      run: cat >> "$YRD_TEST_NOTICES.${name}"\n`
+  const w = await world(
+    true,
+    `notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}`,
+  )
+  const notices = join(dirname(w.work), "notifications.jsonl")
+  const authorPath = join(dirname(w.work), "author")
+  await w.git(["clone", "--quiet", w.work, authorPath])
+  const author = gitIn(authorPath)
+  await identity(author)
+  await author(["checkout", "--quiet", "-b", "task/local-request"])
+  writeFileSync(join(authorPath, "local.txt"), "authored locally\n")
+  await author(["add", "local.txt"])
+  await author(["commit", "--quiet", "-m", "local submission"])
+  const head = (await author(["rev-parse", "HEAD"])).trim()
+  const input = {
+    intent: "submit" as const,
+    queue: "main",
+    branch: "task/local-request",
+    head,
+    authorPath,
+    submitter: "@dev/2",
+    uid: process.getuid!(),
+    at: new Date().toISOString(),
+  }
+  const filed = writeQueueIntent(w.workdir, input)
+  stageQueueIntent(filed.file)
+  const missing = writeQueueIntent(w.workdir, { ...input, branch: "task/gone", authorPath: join(authorPath, "gone") })
+  const run = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      run.io,
+      { command: "run" },
+      { workdir: w.workdir, populateReference: true, env: { ...process.env, YRD_TEST_NOTICES: notices } },
+    ),
+    run.stderr(),
+  ).toBe(0)
+  expect(listQueueIntents(w.workdir)).toEqual([])
+  expect(readQueueIntent(join(dirname(filed.file), ".settled", basename(filed.file)))).toMatchObject({
+    intent: "submit",
+    outcome: { kind: "submitted", head },
+  })
+  expect(readQueueIntent(join(dirname(missing.file), ".settled", basename(missing.file)))).toMatchObject({
+    intent: "submit",
+    outcome: { kind: "refused", reason: expect.stringContaining("not found at") },
+  })
+  expect(run.stderr()).toContain("task/gone")
+  const heard = (name: string) =>
+    (existsSync(`${notices}.${name}`) ? readFileSync(`${notices}.${name}`, "utf8").trim().split("\n") : [])
+      .filter((line) => line !== "")
+      .map((line) => JSON.parse(line) as { record: string })
+      .filter((notice) => notice.record === "submit-refused")
+  expect(heard("neither")).toEqual([])
+  expect(heard("failedonly")).toHaveLength(1)
+  const notifications = heard("both")
+  expect(notifications).toEqual([
+    expect.objectContaining({
+      record: "submit-refused",
+      change: `task/gone@${head}`,
+      submitter: input.submitter,
+      endingId: expect.stringContaining(basename(missing.file, ".json")),
+      reason: expect.stringContaining("not found at"),
+    }),
+  ])
+  expect((await w.git(["for-each-ref", "--format=%(refname)", changesRef("main", "task/gone")])).trim()).toBe("")
+  const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
+  expect(state.status).toBe("merged")
+  expect((await author(["rev-parse", `refs/heads/${input.branch}`])).trim()).toBe(head)
+})
+
+/** @failure A local submit left in a non-owned queue workdir aborts every ordinary round.
+ * @level l2 @consumer queue-run request intake
+ * The owned-clone intake journey never exercises the refusal before the per-request handler.
+ */
+it("settles a local submit refused by a non-owned checkout and completes the queue round", async () => {
+  const w = await world()
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  const filed = writeQueueIntent(w.workdir, {
+    intent: "submit",
+    queue: "main",
+    branch: "task/foreign-request",
+    head,
+    authorPath: w.work,
+    submitter: "@dev/2",
+    uid: process.getuid!(),
+    at: new Date().toISOString(),
+  })
+  const run = capture(w.work)
+  expect(await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir }), run.stderr()).toBe(0)
+  expect(listQueueIntents(w.workdir)).toEqual([])
+  expect(readQueueIntent(join(dirname(filed.file), ".settled", basename(filed.file)))).toMatchObject({
+    outcome: { kind: "refused", reason: expect.stringContaining("needs the queue-owned clone") },
+  })
+  expect(run.stderr()).toContain("task/foreign-request")
+  expect((await w.git(["rev-parse", "HEAD"])).trim()).toBe(head)
+})
 
 /** The target's declaration taken away at the remote: a queue that is no longer there. */
 async function undeclare(w: World): Promise<void> {
@@ -1534,9 +1648,9 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
+    const native = gitSuperWorktree.createGitWorktreeStore
     let inspections = 0
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -1780,9 +1894,11 @@ describe("yrd queue up, the service", () => {
           run.stderr(),
         ).toBe(0)
         expect(existsSync(environment.path), run.stderr()).toBe(held)
-        expect(existsSync(file), run.stderr()).toBe(false)
+        // #41802 (a)+(b) c2 (@cto 76a8ecde (b)): a host-held environment's close request is not retired — it stays
+        // STANDING, bounded and named, so the seat's in-flight use does not erase who asked for the close.
+        expect(existsSync(file), run.stderr()).toBe(held)
         const outcome = allCleanupRows(workdir).find(
-          (row) => row.result === (held ? "retired" : "closed") && typeof row.request === "object",
+          (row) => row.result === (held ? "kept" : "closed") && typeof row.request === "object",
         )
         expect(outcome, JSON.stringify(allCleanupRows(workdir))).toBeDefined()
         expect(outcome?.path).toBe(environment.path)
@@ -1792,7 +1908,11 @@ describe("yrd queue up, the service", () => {
           head: selected,
           options: { noRehome: true },
         })
-        if (held) expect(JSON.stringify(outcome)).toContain("live use: active owner acquired after filing")
+        if (held) {
+          expect(JSON.stringify(outcome)).toContain("live use: active owner acquired after filing")
+          expect(String(outcome?.why)).toContain("close refused 1 of 3; the request stands and is retried next round")
+          expect((outcome?.request as { coverageAttempts?: number }).coverageAttempts).toBe(1)
+        }
       } finally {
         stop.abort()
         census.mockRestore()
@@ -1884,7 +2004,15 @@ describe("yrd queue up, the service", () => {
         ),
         run.stderr(),
       ).toBe(0)
-      const rows = allCleanupRows(workdir).filter((row) => typeof row.request === "object")
+      const requestRows = allCleanupRows(workdir).filter((row) => typeof row.request === "object")
+      // #41802 (@cto a842a026): once the round is told to stop, no close starts; the request it then meets is
+      // left standing by name as deferred, never attempted and never dropped.
+      const stopping = requestRows.filter((row) => row.result === "deferred")
+      expect(
+        stopping.every((row) => String(row.why).startsWith("stopping: ")),
+        JSON.stringify(stopping),
+      ).toBe(true)
+      const rows = requestRows.filter((row) => row.result !== "deferred")
       // #37455-A (@cto 66909a0f): the bound keeps the request standing instead of retiring it, so the
       // environment is removed on the first round whose census certifies coverage — never forgotten
       // while the pid that blocked it is unreadable.
@@ -2424,8 +2552,8 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const native = gitSuperWorktree.createGitWorktreeStore
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -2715,15 +2843,15 @@ describe("yrd queue up, the service", () => {
       await gitIn(environment.path)(["checkout", "--quiet", branch])
       const environmentHead = (await gitIn(environment.path)(["rev-parse", "HEAD"])).trim()
       const inspections: Awaited<
-        ReturnType<ReturnType<typeof gitSuperWorktree.createLocalGitWorktreeStore>["inspectRemoval"]>
+        ReturnType<ReturnType<typeof gitSuperWorktree.createGitWorktreeStore>["inspectRemoval"]>
       >[] = []
-      const native = gitSuperWorktree.createLocalGitWorktreeStore
-      const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+      const native = gitSuperWorktree.createGitWorktreeStore
+      const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
         const store = native(options)
         return {
           ...store,
           async inspectRemoval(
-            ...args: Parameters<ReturnType<typeof gitSuperWorktree.createLocalGitWorktreeStore>["inspectRemoval"]>
+            ...args: Parameters<ReturnType<typeof gitSuperWorktree.createGitWorktreeStore>["inspectRemoval"]>
           ) {
             const inspection = await store.inspectRemoval(...args)
             if (args[0] === environment.path) inspections.push(inspection)
@@ -3004,8 +3132,8 @@ describe("yrd queue up, the service", () => {
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
-    const native = gitSuperWorktree.createLocalGitWorktreeStore
-    const factory = vi.spyOn(gitSuperWorktree, "createLocalGitWorktreeStore").mockImplementation((options) => {
+    const native = gitSuperWorktree.createGitWorktreeStore
+    const factory = vi.spyOn(gitSuperWorktree, "createGitWorktreeStore").mockImplementation((options) => {
       const store = native(options)
       return {
         ...store,
@@ -5160,6 +5288,85 @@ describe("yrd queue up, the service", () => {
     // The target really moved the gitlink: the exit reports the world, not the request.
     expect((await w.git(["ls-tree", "origin/main", "--", "submodule"])).trim()).toBe(`160000 commit ${w.b}\tsubmodule`)
   })
+
+  /**
+   * @failure  hh 42545 (2026-12-08 15:10 and 18:29 PST): the Hightea runner exited for a gitlink move 22 s into a
+   *           notify drain it had started. The drain shares the runner's process group (41937), so it died
+   *           mid-journal, and its notices waited for the next runner's first round, about 70 s later. A drain
+   *           delivers in about ten seconds and then writes receipts for minutes, so the wait covers delivery only.
+   * @level    l2 (a real remote, the real CLI; the drain is its real lock and journal row, held here)
+   * @consumer every merged-notice recipient of a queue whose runner relaunches
+   */
+  it("waits for a running notify drain to deliver before it exits for a gitlink move, never for its receipts (42545)", async () => {
+    const owedRow = (state: "queued" | "delivered") =>
+      ({
+        key: "e".repeat(40) + ":recorder",
+        state,
+        branch: "task/owed",
+        targetSha: "d".repeat(40),
+        eventId: "e".repeat(40),
+        entry: "recorder",
+        notice: { record: "merged" },
+        queuedAt: new Date().toISOString(),
+        ...(state === "delivered" ? { result: "delivered", receipt: "pending" } : {}),
+      }) as unknown as Parameters<typeof queueCore.appendPendingNotify>[1]
+    const relaunchUnder = async (owed: boolean, deliverAfterMs: number | undefined, capMs: number) => {
+      const w = await gitlinkWorld()
+      await submitGitlink(w, "task/gitlink", w.b)
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+      const run = capture(w.work)
+      const lock: { held: ReturnType<typeof tryAcquireFlock> } = { held: null }
+      let deliveredAt: number | undefined
+      const exit = await w.command(
+        w.work,
+        run.io,
+        {
+          command: "up",
+          intervalSeconds: 0,
+          relaunchDrainWaitCapMs: capMs,
+          afterRound: async () => {
+            await w.git(["merge", "--ff-only", "origin/main"])
+            await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
+            // A drain the round's sweep started, still running when the gitlink moves.
+            lock.held = tryAcquireFlock(queueCore.notifyDrainLock(w.workdir), { createParent: true, body: "" })
+            expect(lock.held).not.toBeNull()
+            queueCore.appendPendingNotify(w.workdir, owedRow(owed ? "queued" : "delivered"))
+            if (owed && deliverAfterMs !== undefined) {
+              // The drain delivers, then keeps running (and holding its lock) to write receipts.
+              setTimeout(() => {
+                deliveredAt = Date.now()
+                queueCore.appendPendingNotify(w.workdir, owedRow("delivered"))
+              }, deliverAfterMs)
+            }
+          },
+        },
+        { json: true, workdir: w.workdir },
+      )
+      const exitedAt = Date.now()
+      const drainStillRuns = queueCore.notifyDrainRunning(w.workdir)
+      lock.held?.release()
+      expect(exit, run.stderr()).toBe(0)
+      expect(records(run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
+      return { exitedAt, deliveredAt, drainStillRuns, stderr: run.stderr() }
+    }
+
+    // Still delivering: the exit comes after the delivery, while the drain still runs for its receipts.
+    const delivering = await relaunchUnder(true, 6_000, 30_000)
+    expect(delivering.deliveredAt).toBeDefined()
+    expect(delivering.exitedAt).toBeGreaterThanOrEqual(delivering.deliveredAt ?? Number.POSITIVE_INFINITY)
+    expect(delivering.drainStillRuns).toBe(true)
+    expect(delivering.stderr).not.toContain("still owes deliveries")
+
+    // Only receipts left: nothing is waited for.
+    const receiptsOnly = await relaunchUnder(false, undefined, 30_000)
+    expect(receiptsOnly.drainStillRuns).toBe(true)
+    expect(receiptsOnly.stderr).not.toContain("still owes deliveries")
+
+    // A delivery that outlives the cap: the runner still relaunches, and says that it ended the drain.
+    const stuck = await relaunchUnder(true, undefined, 1_000)
+    expect(stuck.drainStillRuns).toBe(true)
+    expect(stuck.stderr).toContain("the notify drain still owes deliveries after 1 s; relaunching ends it")
+  }, 180_000)
 
   /**
    * @failure  A DEPENDENCY-ONLY promotion was invisible to the relaunch exit.
@@ -8603,12 +8810,14 @@ esac
     expect(exit, `${run.stderr()}\n${run.stdout()}`).toBe(0)
     expect(records(run)).toHaveLength(1)
     expect(records(run)[0]).toMatchObject({ exitCode: 0, merged: [], stuck: [] })
-    expect(readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))).toContainEqual(
-      expect.objectContaining({ kind: "warning", subject: "change-ref-moved-during-history-read", branch, ref }),
-    )
-    expect(readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))).toContainEqual(
+    // Since 57d0645e8 (41355) the round leases the change chain from prePick and does not re-read its history
+    // before the push, so the rival is caught by that lease, never by a history-read warning: the round discards
+    // the change at the rival's tip and up stays alive.
+    const log = readRunLog(join(w.workdir, "logs"), String(records(run)[0]?.run))
+    expect(log).toContainEqual(
       expect.objectContaining({ kind: "discarded", branch, reason: expect.stringContaining(`at ${resumedTip} while`) }),
     )
+    expect(log.filter((row) => row.kind === "discarded" && row.branch === branch)).toHaveLength(1)
   }, 60_000)
 
   // 25669 row 2: an event round held open is named on each beat with the phase
@@ -9586,6 +9795,8 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
   async function verbWorld(eventQueue = true): Promise<World> {
     const w = await world(eventQueue)
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
+    await w.git(["remote", "set-head", "origin", "main"])
     return w
   }
 
@@ -9600,7 +9811,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     return head
   }
 
-  it("merges an unsubmitted branch with the same explicit opaque issue binding", async () => {
+  it("merges a submitted branch with the same explicit opaque issue binding", async () => {
     const w = await verbWorld()
     await branchWith(w, "task/26050", "change.txt")
     await w.git(["checkout", "--quiet", "task/26050"])
@@ -9608,6 +9819,11 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     await w.git(["commit", "--quiet", "--allow-empty", "-m", "repeat binding\n\nRefs: @km/storage/26050-full"])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", {
+      branch: "task/26050",
+      submitter: "fixture",
+      target: { branch: "main", remote: "origin" },
+    })
     const merged = await yrd(w, "merge", "task/26050")
     expect(merged.exitCode, merged.report).toBe(0)
     expect(await onMain(w, head)).toBe(true)
@@ -9706,9 +9922,9 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
       w,
       `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n      long: {timeoutMs: 5400000}\n`,
     )
-    const head = await branchWith(w, "task/judged", file)
+    const head = await submitted(w, "task/judged", file)
 
-    // Never submitted: merge opens the change itself, then judges it.
+    // The queue has admitted the head; merge judges that existing change.
     const merged = await yrd(w, "merge", "task/judged")
 
     const judged = await readStatus(createEventStore(w.work, "origin", gitIn(w.work).selection), "main", "task/judged")
@@ -9746,7 +9962,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
           { workdir: w.workdir },
         ),
       ).toBe(2)
-      expect.soft(unavailable.stderr()).toContain("a clone that contains task/not-submitted")
+      expect.soft(unavailable.stderr()).toContain("run yrd submit 'task/not-submitted' --queue")
       expect.soft(unavailable.stderr()).not.toContain("run yrd merge")
     }
   })
@@ -9765,6 +9981,11 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     expect(await stopOf(w)).toMatchObject({ by: "yrd", cause: "stuck", change: `task/stuck@${stuckHead}` })
     expect(check.judgements("stuck"), readFileSync(join(dirname(w.workdir), "gate-judgements.log"), "utf8")).toBe(1)
 
+    await submit(w.git, "origin", {
+      branch: "task/fix",
+      submitter: "fixture",
+      target: { branch: "main", remote: "origin" },
+    })
     const merged = await yrd(w, "merge", "task/fix")
 
     expect(await onMain(w, fixHead), merged.report).toBe(true)
@@ -9849,7 +10070,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     )
     chmodSync(script, 0o755)
     await redeclare(w, `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n`)
-    const head = await branchWith(w, "task/event-stuck", "cannot-judge.txt")
+    const head = await submitted(w, "task/event-stuck", "cannot-judge.txt")
     const merged = await yrd(w, "merge", "--json", "task/event-stuck")
 
     expect(merged.exitCode, merged.report).toBe(2)
@@ -10012,6 +10233,7 @@ describe("one round at a time in a queue workdir (andon phase 2, the queue lock)
   it("a yrd merge beside the service waits out the service's round, and lands before the service's next one", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
     const root = dirname(w.workdir)
     const holding = join(root, "the-service-round-holds")
     const entered = join(root, "the-slow-check-entered")
@@ -10091,10 +10313,17 @@ describe("one round at a time in a queue workdir (andon phase 2, the queue lock)
 
     // The service's round is inside its slow merge check, holding the lock.
     await vi.waitFor(() => expect(existsSync(entered), service.stderr()).toBe(true), { timeout: 20_000 })
-    let settled = false
-    merging = runYrdProcess([process.execPath, YRD_ENTRY, "merge", "task/second"], merge.io).finally(() => {
-      settled = true
+    await submit(w.git, "origin", {
+      branch: "task/second",
+      submitter: "@dev/4",
+      target: { branch: "main", remote: "origin" },
     })
+    let settled = false
+    merging = runYrdProcess([process.execPath, YRD_ENTRY, "merge", "task/second", "--queue", "main"], merge.io).finally(
+      () => {
+        settled = true
+      },
+    )
     await vi.waitFor(
       () => expect(settled || merge.stderr().includes("waiting for the round lock"), merge.stderr()).toBe(true),
       { timeout: 20_000 },
@@ -10783,6 +11012,7 @@ describe("a service that cannot read its own queue clone pages instead of leavin
   it("writes an unhealthy document naming the Git failure, and the declared probe answers 2", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
+    vi.stubEnv("YRD_WORKDIR", w.workdir)
     // The CLI's own resolution creates the queue-owned clone the service serves;
     // the corruption is applied to the clone, never to the remote.
     const location = await resolveQueueLocation(w.work, "main", process.env)
@@ -10805,5 +11035,98 @@ describe("a service that cannot read its own queue clone pages instead of leavin
     expect(queueHealthExitCode(document?.state ?? "unknown")).toBe(2)
     // Nothing is held: no round ran, so this is not the line's stop.
     expect(document?.facts?.stopped).toBeUndefined()
+  }, 120_000)
+})
+
+/**
+ * @failure #41727 (@dev/5 re-measure of #41357, 2026-12-07 01:30–04:59 PST): 121 of 163 Hightea rounds took nothing,
+ *          3,249 s and 39% of round wall at a median 25 s each. An empty round still read the queue's operational state,
+ *          ran the override clock and fetched every change chain (roundOpen 11 s, expire-overrides 2 s, prePick 15 s)
+ *          after its opening listing had already said nothing moved since the last empty round.
+ * @level l2 (the real `queue up` loop, a real remote and a real event queue)
+ * @consumer the Hightea and hh-dev queue services, whose idle polls cost a full round each
+ */
+describe("#41727 an idle round with nothing changed since the last empty round ends after its listing", () => {
+  /** The remote sites each round's journal records, in order. */
+  function remoteSites(workdir: string, run: string): string[] {
+    return readRunLog(join(workdir, "logs"), run)
+      .filter((row) => row.kind === "remote")
+      .map((row) => String((row as { site?: unknown }).site))
+  }
+
+  async function waitingChange(w: World, branch: string): Promise<void> {
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, `${branch.replace("/", "-")}.txt`), "work\n")
+    await w.git(["add", "-A"])
+    await w.git(["commit", "--quiet", "-m", branch])
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
+  }
+
+  it("once an empty round reads in full, later idle rounds list and stop, naming the round they match", async () => {
+    const w = await world()
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const runs: string[] = []
+    const exit = await queueCommand(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          runs.push(outcome.run)
+          if (runs.length === 4) stop.abort()
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    expect(runs, run.stderr()).toHaveLength(4)
+    const rowsOf = (id: string) => readRunLog(join(w.workdir, "logs"), id)
+    // The instrument first: the opening round pays the full open, so its sites are recorded at all.
+    expect(remoteSites(w.workdir, runs[0]!)).toContain("roundOpen")
+    // A new queue's first round mints its notify floors, which moves the queue ref, so the next round reads in full
+    // and says why: a write by an empty round is never mistaken for nothing having moved.
+    expect(remoteSites(w.workdir, runs[1]!)).toContain("roundOpen")
+    expect(
+      rowsOf(runs[1]!).find((row) => row.kind === "observation" && row.subject === "round-not-skipped"),
+    ).toMatchObject({ matched: runs[0], reason: "the opening listing moved since the last empty round" })
+    for (const later of runs.slice(2)) {
+      expect(remoteSites(w.workdir, later), later).toEqual(["roundListing"])
+      const rows = rowsOf(later)
+      expect(rows.find((row) => row.kind === "observation" && row.subject === "round-skipped")).toMatchObject({
+        matched: runs[1],
+      })
+      expect(rows.find((row) => row.kind === "observation" && row.subject === "line")).toMatchObject({ waiting: 0 })
+    }
+  }, 120_000)
+
+  it("a change submitted after an empty round runs the next round in full and merges", async () => {
+    const w = await world()
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const runs: { run: string; merged: readonly string[] }[] = []
+    const exit = await queueCommand(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async (outcome) => {
+          runs.push({ run: outcome.run, merged: outcome.merged })
+          if (runs.length === 1) await waitingChange(w, "task/41727-arrives")
+          if (outcome.merged.length > 0 || runs.length === 4) stop.abort()
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    const merging = runs.find((round) => round.merged.length > 0)
+    expect(merging, run.stderr()).toBeDefined()
+    expect(runs.indexOf(merging!)).toBe(1)
+    expect(remoteSites(w.workdir, merging!.run)).toContain("roundOpen")
   }, 120_000)
 })

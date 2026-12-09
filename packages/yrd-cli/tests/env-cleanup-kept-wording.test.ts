@@ -39,7 +39,7 @@ import { remoteUrl } from "@yrd/queue-core"
 import { createLocalGitWorktreeStore } from "git-super/worktree"
 import { createEnvironmentCleanup } from "../src/env-cleanup.ts"
 import { closeEnvironment } from "../src/env-commands.ts"
-import { stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
+import { listCloseRequests, stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
 import { writeEnvOpenRecord } from "../src/env-open-record.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
@@ -372,6 +372,45 @@ it("re-censuses before a removal and records each close decision's snapshot age"
   ).toBeGreaterThanOrEqual(0)
 })
 
+it("journals the closer's own per-stage timings with the close decision, and never fails a close over them", async () => {
+  const stale = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString()
+  const w = await world(stale)
+  const close = vi.mocked(closeEnvironment)
+  const receipt = {
+    resolve: 12,
+    "private-check": 3,
+    admit: 4801,
+    inspect: 190_000,
+    removal: 476_000,
+    retirement: 2_100,
+    elapsed: 672_916,
+  }
+  close.mockImplementationOnce(async (path: string, _options: unknown, callIo: { stdout: (text: string) => void }) => {
+    callIo.stdout(JSON.stringify({ closed: path, stages: receipt }))
+    return 0
+  })
+  const rows = await runRound(w, createEnvironmentCleanup(), "stage-receipt", [])
+  const closed = rows.filter((row) => row.result === "closed")
+  expect(
+    closed.map((row) => row.path),
+    JSON.stringify(rows),
+  ).toEqual([w.env])
+  // 41966: the drain names its dominant stage from THIS row, never from a guess about the total.
+  expect(closed[0]?.stages, "the closer's stage receipt rides the same journal row as the decision").toEqual(receipt)
+
+  // Instrumentation never decides a close: a receipt this reader cannot read leaves the outcome untouched.
+  // The mocked close leaves its environment standing, so the next round charges the same eligible row.
+  close.mockImplementationOnce(async (path: string, _options: unknown, callIo: { stdout: (text: string) => void }) => {
+    callIo.stdout(JSON.stringify({ closed: path, stages: "slow" }))
+    return 0
+  })
+  const odd = await runRound(w, createEnvironmentCleanup(), "stage-receipt-odd", [])
+  const oddClosed = odd.filter((row) => row.result === "closed")
+  expect(oddClosed.length, JSON.stringify(odd)).toBeGreaterThan(0)
+  expect(oddClosed[0]?.stages, "an unreadable receipt is absent, never a thrown close").toBeUndefined()
+  expect(typeof oddClosed[0]?.elapsed_ms, "the total the round measured itself still lands").toBe("number")
+})
+
 it("reports a close request that already stands as a no-op naming it, never file-failed", async () => {
   const at = new Date().toISOString()
   const w = await world(at)
@@ -519,10 +558,11 @@ it("persists a refused registry even when the retained cursor points past a shru
   }
 })
 
-// #31360: consuming an intent is not a completed close. Exercise the existing request consumer,
-// with the direct verb results observed in production and its other unsuccessful terminal shapes.
+// #31360 / #41802: consuming an intent is not a completed close, and a refusal that leaves the environment in
+// place no longer discards the request — it keeps it STANDING, bounded and named, mirroring the coverage and
+// private-store paths. Exercise the consumer with the direct verb results observed in production.
 it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)(
-  "reports a terminal %s close request as not performed while the environment stays registered",
+  "keeps a refused %s close request standing, bounded and named, while the environment stays registered",
   async (kind) => {
     const w = await world(new Date().toISOString())
     const uid = process.getuid?.()
@@ -559,15 +599,21 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     })
 
     const rows = await runRound(w, createEnvironmentCleanup(), "terminal-" + kind, [])
-    const retired = rows.find((row) => row.result === "retired" && row.path === w.env)
-    expect(retired, JSON.stringify(rows)).toBeDefined()
-    const why = String(retired?.why)
-    expect(why).toMatch(/^close not performed:/)
+    const kept = rows.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(rows)).toBeDefined()
+    const why = String(kept?.why)
     expect(rows.filter((row) => row.result === "closed")).toEqual([])
-    expect(existsSync(file), "terminal intent is consumed once, never retried").toBe(false)
+    expect(rows.filter((row) => row.result === "retired")).toEqual([])
+    expect(existsSync(file), "the refused request stands and is retried next round").toBe(true)
     expect(existsSync(w.env), "no removal was certified").toBe(true)
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain("worktree " + w.env)
-    expect((retired?.request as { coverageAttempts?: number }).coverageAttempts).toBeUndefined()
+    // #42304: an unprovable custody check (unknown) is not a refusal round and spends no attempt; the others do.
+    expect((kept?.request as { coverageAttempts?: number }).coverageAttempts).toBe(kind === "unknown" ? undefined : 1)
+    expect(why).toContain(
+      kind === "unknown"
+        ? "no attempt spent; the request stands and is retried next round"
+        : "close refused 1 of 3; the request stands and is retried next round",
+    )
     if (kind === "unknown" || kind === "blocked") {
       expect(why).toContain(custody.detail)
       expect(why).toContain(custody.source)
@@ -581,6 +627,115 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     }
   },
 )
+
+// #42304 / #42288: a custody proof that could not be MADE (`status: "unknown"`) is neither a held component nor a
+// refusal round. Retiring the request at the bound without a suppression record makes the next census re-file the
+// same environment at attempt 0, so the walk, its teardown and its ~78 s refusal repeat every startup (live row:
+// q-20261208T151200492Z, /hh/var/wt/41726). The request must stand with NO attempt spent, so the next round retries
+// as soon as the witness store can answer.
+it("keeps a custody-unknown close request standing past the bound, counting no attempt", async () => {
+  const w = await world(new Date().toISOString())
+  const uid = process.getuid?.()
+  if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+  const file = writeCloseRequest(w.workdir, {
+    name: "env-fresh",
+    path: w.env,
+    requester: "requester",
+    uid,
+    at: new Date().toISOString(),
+    intent: "close",
+    predicate: "direct-admission",
+    options: { noRehome: true },
+    head: w.head,
+  }).file
+  const output = JSON.stringify({
+    kept: w.env,
+    reason: "component-custody",
+    custody: {
+      component: "km",
+      source: "surviving primary Git graph",
+      status: "unknown",
+      detail:
+        "witness store /hh/dev/.git/modules/km: its remote origin did not answer ls-remote (push credential: cached, expires 16:20Z)",
+    },
+  })
+  for (const round of [1, 2, 3]) {
+    vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
+      io.stdout(output)
+      return 0
+    })
+    const rows = await runRound(w, createEnvironmentCleanup(), `custody-unknown-${round}`, [])
+    expect(
+      rows.filter((row) => row.result === "retired"),
+      JSON.stringify(rows),
+    ).toEqual([])
+    const kept = rows.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(rows)).toBeDefined()
+    const request = (kept as { request?: { coverageAttempts?: number } }).request
+    expect(
+      request?.coverageAttempts,
+      "an unprovable custody check must not spend one of the bound's attempts",
+    ).toBeUndefined()
+    expect(String(kept?.why)).toContain("did not answer ls-remote")
+    expect(existsSync(file), "the request stands for the round the store answers").toBe(true)
+    expect(existsSync(w.env), "no removal was certified").toBe(true)
+  }
+})
+
+// @cto 79874972 addition 1: unknown is not forever. A request kept standing for an unprovable custody check gets its
+// own named time bound (UNKNOWN_CUSTODY_STANDING_MS); past it the request STAYS and a single page names the
+// environment, its component and the cause, so a credential that never recovers is loud instead of a silent 78 s
+// walk on every startup. Only the journal row is pinned here; the loud part must reach an operator parent.
+it("pages once, by name, when a custody-unknown close stays unprovable past its bound", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] })
+  try {
+    const start = Date.now()
+    const w = await world(new Date(start).toISOString())
+    const uid = process.getuid?.()
+    if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+    const file = writeCloseRequest(w.workdir, {
+      name: "env-fresh",
+      path: w.env,
+      requester: "requester",
+      uid,
+      at: new Date().toISOString(),
+      intent: "close",
+      predicate: "direct-admission",
+      options: { noRehome: true },
+      head: w.head,
+    }).file
+    const detail =
+      "witness store /hh/dev/.git/modules/km: its remote origin did not answer ls-remote (push credential: cached, expires 16:20Z)"
+    const output = JSON.stringify({
+      kept: w.env,
+      reason: "component-custody",
+      custody: {
+        component: "km",
+        source: "surviving primary Git graph",
+        status: "unknown",
+        detail,
+      },
+    })
+    const rows: Record<string, unknown>[] = []
+    const hour = 60 * 60 * 1000
+    for (const hours of [0, 2, 4, 7]) {
+      vi.setSystemTime(new Date(start + hours * hour))
+      vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
+        io.stdout(output)
+        return 0
+      })
+      rows.push(...(await runRound(w, createEnvironmentCleanup(), `custody-bound-${hours}h`, [])))
+      expect(existsSync(file), "past the bound the request still stands; the page is the loud part").toBe(true)
+      expect(existsSync(w.env), "no removal was certified").toBe(true)
+    }
+    const named = rows.filter((row) => String(row.why).includes(`custody of ${w.env} unprovable for`))
+    expect(named.length, JSON.stringify(rows)).toBe(1)
+    expect(String(named[0]?.why)).toContain("km")
+    expect(String(named[0]?.why)).toContain("did not answer ls-remote")
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 /**
  * Add a real submodule `packages/alpha` to `w.repo` and `w.env` so `inspectComponentCustodyFreshness`
@@ -690,8 +845,7 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
     fingerprint: initialFreshness.fingerprint,
     why: expect.stringContaining("cure: land or push packages/alpha, then re-request"),
   })
-  const recordedAt1 = state1.custodyRefusals?.[w.env]?.recordedAt
-  expect(typeof recordedAt1).toBe("string")
+  expect(typeof state1.custodyRefusals?.[w.env]?.recordedAt).toBe("string")
 
   // Noise case (Test a): unrelated commit and unrelated ref updates in primaryRoot and primary submodule.
   const rootTree = (await w.git(["rev-parse", "HEAD^{tree}"])).trim()
@@ -707,7 +861,8 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
 
   // Start 2: same terminal head, unchanged custody freshness despite unrelated noise in primaryRoot.
   // No close request is refiled, closeEnvironment is NOT called again (count stays 1), and the replayed
-  // kept row names itself: "unchanged since <recordedAt>: <why>".
+  // kept row names itself in the same one listing as a standing request (@cto 76a8ecde): what holds it, what
+  // lifts the hold, and the fingerprint that decides sameness.
   const start2 = await runRound(w, createEnvironmentCleanup(), "custody-start-2", [w.branch])
   expect(
     closeMock.mock.calls.length - baseCalls,
@@ -716,7 +871,9 @@ it("suppresses startup refiling of an unchanged blocked component-custody refusa
   expect(start2.filter((row) => row.result === "filed" && row.path === w.env)).toEqual([])
   const kept2 = start2.filter((row) => row.result === "kept" && row.path === w.env)
   expect(kept2, JSON.stringify(start2)).toHaveLength(1)
-  expect(String(kept2[0]?.why)).toBe(`unchanged since ${recordedAt1}: ${state1.custodyRefusals?.[w.env]?.why}`)
+  expect(String(kept2[0]?.why)).toBe(
+    `custody: ${state1.custodyRefusals?.[w.env]?.why}, suppressed until packages/alpha or the witness/HEAD at ${w.head.slice(0, 12)} changes; fingerprint ${state1.custodyRefusals?.[w.env]?.fingerprint}`,
+  )
 
   // Start 2b: advancing W(C') ("vendor/beta" primary refs/heads/main, refs/remotes/origin/main, refs/yrd/pins/*,
   // simulating a vendor/* service reload merge on origin/main while w.env is blocked on "packages/alpha")
@@ -1021,9 +1178,13 @@ it("files a close request and consumes it through the full proof when startup co
       "unknown freshness files a close request and consumeCloseRequests runs the full proof",
     ).toBe(2)
     expect(start2.some((row) => row.result === "filed" && row.path === w.env)).toBe(true)
-    const retired = start2.find((row) => row.result === "retired" && row.path === w.env)
-    expect(retired, JSON.stringify(start2)).toBeDefined()
-    expect(String(retired?.why)).toContain("GitSuper custody proof budget or input could not be verified")
+    // The full proof ran and refused without a provable custody witness: an unproven result has no suppression of
+    // its own, so the request STANDS and is retried (@cto 76a8ecde (b)); an unknown spends no attempt (#42304).
+    const kept = start2.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(start2)).toBeDefined()
+    expect(String(kept?.why)).toContain("GitSuper custody proof budget or input could not be verified")
+    expect(String(kept?.why)).toContain("no attempt spent")
+    expect(listCloseRequests(w.workdir)).toHaveLength(1)
   } finally {
     unlinkSync(alternatesPath)
     unlinkSync(alternatesTarget)

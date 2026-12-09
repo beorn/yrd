@@ -8,11 +8,31 @@
 
 import { describe, expect, it, vi } from "vitest"
 import { onceEachHistoricalKey, parseConfig, queueName } from "../src/config.ts"
+import { assertPlainEventQueueConfig } from "../src/event-config.ts"
 
 const TARGET = { branch: "release/1.x", remote: "yrd" } as const
 const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: TARGET } as const
 
 describe("the queue declaration grammar", () => {
+  // CTO 85121c16: one committed argv supplies the host helper; the existing
+  // grammar tests did not exercise this authentication declaration.
+  it("reads a declared GitHub helper argv without interpreting it as shell", () => {
+    const helper = ["/bin/bun", "--no-env-file", "/owned/app/run.ts", "github-queue-credential"]
+    const config = parseConfig(`github-credential-helper: ${JSON.stringify(helper)}\n`, SOURCE)
+    expect(config.githubCredentialHelper).toEqual(helper)
+    expect(() => assertPlainEventQueueConfig(config, "run")).not.toThrow()
+    expect(parseConfig("{}\n", SOURCE).githubCredentialHelper).toBeUndefined()
+  })
+
+  it.each(["[]", "null", "'!gh auth git-credential'", "['bun']", "['/bin/bun', 1]", "['/bin/bun', '']"])(
+    "refuses malformed GitHub helper argv %s without echoing it",
+    (value) => {
+      expect(() => parseConfig(`github-credential-helper: ${value}\n`, SOURCE)).toThrow(
+        ".yrd.yml github-credential-helper: must be a non-empty argv of single-line strings with an absolute executable; value withheld",
+      )
+    },
+  )
+
   it("defaults a merge train to four places and accepts an explicit width of one", () => {
     expect(parseConfig("{}\n", SOURCE).train).toBe(4)
     expect(parseConfig("train: 1\n", SOURCE).train).toBe(1)
@@ -29,6 +49,27 @@ describe("the queue declaration grammar", () => {
   it("reads the identity its own events carry, and leaves it absent when the declaration names none", () => {
     expect(parseConfig("event-actor: yrd\n", SOURCE).eventActor).toBe("yrd")
     expect(parseConfig("{}\n", SOURCE).eventActor).toBeUndefined()
+  })
+
+  it("reads verdict-paths beside publication-review-paths, and refuses a value that is no path list (hh 41357)", () => {
+    const config = parseConfig("publication-review-paths: ['db/migrations/**']\nverdict-paths: ['**']\n", SOURCE)
+    expect(config.publicationReviewPaths).toEqual(["db/migrations/**"])
+    expect(config.verdictPaths).toEqual(["**"])
+    expect(parseConfig("checks: []\n", SOURCE).verdictPaths).toBeUndefined()
+    expect(() => parseConfig("verdict-paths: []\n", SOURCE)).toThrow(
+      ".yrd.yml verdict-paths: expected a non-empty list of root-relative glob patterns",
+    )
+    expect(() => parseConfig("verdict-paths: ['/abs']\n", SOURCE)).toThrow(".yrd.yml verdict-paths:")
+  })
+
+  it("reads verdict-seat as one seat name and refuses anything else by name (@cto d22c6eab)", () => {
+    expect(parseConfig('verdict-seat: "@cto/hightea"\n', SOURCE).verdictSeat).toBe("@cto/hightea")
+    expect(parseConfig("checks: []\n", SOURCE).verdictSeat).toBeUndefined()
+    for (const value of ['"cto"', '""', '["@cto/hightea"]', '"@cto hightea"', "7"]) {
+      expect(() => parseConfig(`verdict-seat: ${value}\n`, SOURCE)).toThrow(
+        '.yrd.yml verdict-seat: expected one seat name such as "@cto/hightea"',
+      )
+    }
   })
 
   it("reads a bounded pre-submit admission command", () => {
@@ -239,6 +280,23 @@ describe("the queue declaration grammar", () => {
     expect(config.notify).toEqual([{ name: "sweeper", on: ["retired-root-written"], run: "bun tools/yrd-notify.ts" }])
   })
 
+  // #41244: an entry declares that it reads the target checkout; absent, it runs outside every repository.
+  it("reads tree: true on a notify entry and refuses a non-boolean", () => {
+    const config = parseConfig(
+      "notify:\n  - release:\n      on: [merged]\n      tree: true\n      run: bash deploy/release.sh\n" +
+        "  - plain:\n      run: bun tools/yrd-notify.ts\n",
+      SOURCE,
+    )
+    expect(config.notify).toEqual([
+      { name: "release", on: ["merged"], run: "bash deploy/release.sh", tree: true },
+      { name: "plain", on: expect.any(Array), run: "bun tools/yrd-notify.ts" },
+    ])
+    expect(config.notify[1]).not.toHaveProperty("tree")
+    expect(() =>
+      parseConfig("notify:\n  - bad:\n      tree: yes\n      run: bun tools/yrd-notify.ts\n", SOURCE),
+    ).toThrow(/tree: must be true or false/)
+  })
+
   it.each([
     [
       "positive retention is halted",
@@ -383,7 +441,7 @@ describe("the queue declaration grammar", () => {
 
     it("refuses in a strict read, as the queue's round reads it", () => {
       expect(() => parseConfig(mixed, SOURCE)).toThrow(
-        /on: must be admission-warning or merged or failed or stuck or merged-direct/u,
+        /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
       )
     })
 
@@ -481,7 +539,7 @@ describe("the queue declaration grammar", () => {
     [
       "unknown ending",
       "notify:\n  - everyone:\n      on: landed\n      run: bun x\n",
-      /on: must be admission-warning or merged or failed or stuck or merged-direct/u,
+      /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
     ],
     [
       "check-only notify key",

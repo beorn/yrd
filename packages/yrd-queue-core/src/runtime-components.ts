@@ -45,9 +45,11 @@ export const yrdEntryRevisionArgs = (ref: string, entry: string): readonly strin
  *
  * Measured 2026-10-19 from `bin/yrd.ts` (bun-closure metafile): vendor/yrd's own
  * imports reach bearly (`@bearly/flock`, `@bearly/durable-file`), git-super,
- * gitomic, loggily; silvery reaches flexily and termless, whose backend loaders
- * reach vterm. npm packages (react, commander, zod) are hoisted install-scope,
- * not gitlinks, and are not listed.
+ * gitomic, loggily; silvery reaches flexily and termless. npm packages (react,
+ * commander, zod) are hoisted install-scope, not gitlinks, and are not listed.
+ * Re-measured 2026-12-07: vterm is no longer reached. #41726 (5cf866df) took
+ * termless's vt100/vt220/vterm backends out of the closure the runtime loads, so
+ * a vterm move no longer changes the code this runtime runs.
  */
 export const YRD_RUNTIME_COMPONENTS = [
   YRD_RUNTIME_OWN_COMPONENT,
@@ -58,5 +60,4 @@ export const YRD_RUNTIME_COMPONENTS = [
   "vendor/loggily",
   "vendor/silvery",
   "vendor/termless",
-  "vendor/vterm",
 ] as const

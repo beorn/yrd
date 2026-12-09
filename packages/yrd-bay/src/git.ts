@@ -1,6 +1,6 @@
 import { lstat } from "node:fs/promises"
 import { resolve } from "node:path"
-import { adaptProcessGit, type Process } from "@yrd/process"
+import { adaptProcessGit, gitTransportEnvironment, type Process } from "@yrd/process"
 import { worktreeHomeRoot } from "git-super"
 import { createGitWorktreeStore, type Git } from "git-super/worktree"
 import type { BayWorkspace, ProvisionBayInput, ProvisionedBay, WorkspaceResult } from "./workspace.ts"
@@ -131,7 +131,11 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
   const repo = resolve(options.repo)
   const baysRoot = resolve(options.baysRoot ?? worktreeHomeRoot({ repo }))
   const transport = adaptProcessGit(options.process, { timeoutMs: GIT_TIMEOUT_MS })
-  const worktrees = createGitWorktreeStore({ ...options, gitProcess: transport })
+  const worktrees = createGitWorktreeStore({
+    ...options,
+    gitProcess: transport,
+    env: gitTransportEnvironment(globalThis.process.env),
+  })
   const { git } = worktrees
   await worktrees.ready()
   return {

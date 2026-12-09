@@ -52,7 +52,7 @@ import {
   type SameIssue,
 } from "@yrd/queue-core"
 import { samenessDetail } from "./issue-sameness.ts"
-import type { Process } from "@yrd/process"
+import { gitTransportEnvironment, type Process } from "@yrd/process"
 import type { CloseExecutionBudget, LocalBranchProtectionResult, YrdCliIO } from "./types.ts"
 import { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
@@ -470,8 +470,15 @@ export async function retireIssueBranches(
         const invalid = path === "" ? reading.invalid.get(branch) : undefined
         const diagnostic =
           invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`
-        const readTipIssue = async () =>
-          (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))?.issue
+        // A stack binds several keys (#41245): the candidate names ONE of them, and the reporter must route it by the
+        // key the candidate names, never by whichever key happens to be first.
+        const readTipIssue = async () => {
+          const keys =
+            (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))
+              ?.issues ?? []
+          for (const key of keys) if ((await compareIssue(key)).same) return key
+          return keys[0]
+        }
         if (diagnostic !== undefined) {
           // Read a binding only to route a corrupt chain's diagnostic. The chain
           // cannot establish custody, even if the pinned Git history names this issue.
@@ -498,7 +505,13 @@ export async function retireIssueBranches(
               // A descendant of a merged head is admitted only by its verified retention
               // link (30432); an archive or a name cannot admit it.
               descendantOfMerged = true
-              if (await keptLinkAdmits(childGit, head, segment.events.flatMap((event) => event.links))) {
+              if (
+                await keptLinkAdmits(
+                  childGit,
+                  head,
+                  segment.events.flatMap((event) => event.links),
+                )
+              ) {
                 bindings.add(recorded)
               }
             }
@@ -2153,7 +2166,11 @@ export async function releaseRetainedCheckouts(
             local: { tip: request.tip },
           })
         }
-        const store = createGitWorktreeStore({ repo: row.repo, gitProcess: seamProcess(candidate.git, row.repo) })
+        const store = createGitWorktreeStore({
+          repo: row.repo,
+          gitProcess: seamProcess(candidate.git, row.repo),
+          env: gitTransportEnvironment(input.env ?? globalThis.process.env),
+        })
         const retainedCheckout = input.componentStore === true && !candidate.detached ? candidate.checkout : undefined
         if (!candidate.detached && retainedCheckout === undefined) {
           original = await store.detachAt(candidate.checkout, row.head, `refs/heads/${row.branch}`)

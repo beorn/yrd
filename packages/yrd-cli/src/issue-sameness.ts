@@ -5,6 +5,10 @@ import { runIssuesVerb } from "./issues/run.ts"
 
 type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
+const ISSUE_NOT_FOUND = "issue not found in saved state"
+const KM_STORE_REVISION_NOTICE =
+  /^km: answered from store revision [0-9a-f]{7,64}(?:, [1-9]\d* commits? behind refs\/\S+ \(at [0-9a-f]{7,64}\)|; refs\/\S+ is at [0-9a-f]{7,64}), so this answer may predate it\.$/u
+
 export type IssueComparerInput = Readonly<{
   /** The project whose `issues.yml` declares `resolve`. */
   projectRoot: string
@@ -56,7 +60,16 @@ export function issueComparer(input: IssueComparerInput): SameIssue & { forBranc
     }
     const why = [left, right].flatMap((resolution) => ("why" in resolution ? [resolution.why] : []))
     const absent = [a, b].filter((raw, index) => "absent" in (index === 0 ? left : right)).map((raw) => raw.trim())
-    return { same: false, resolved: false, why: why.join("; "), ...(absent.length === 0 ? {} : { absent }) }
+    const names = [left, right].flatMap((resolution) =>
+      "why" in resolution && resolution.relatedKeys !== undefined ? [...resolution.relatedKeys] : [],
+    )
+    return {
+      same: false,
+      resolved: false,
+      why: why.join("; "),
+      ...(absent.length === 0 ? {} : { absent }),
+      ...(names.length === 0 ? {} : { names }),
+    }
   }
   const sameIssue: SameIssue = (a, b) => compare(a, b, false)
   return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true) })
@@ -65,6 +78,24 @@ export function issueComparer(input: IssueComparerInput): SameIssue & { forBranc
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
 export function sigilSpelling(raw: string): string {
   return raw.length > 1 && raw.startsWith("#") ? raw.slice(1) : raw
+}
+
+/**
+ * #42029 (@cto 029f8059): whether a recorded key NAMES the requested issue in its own text — the same issue number
+ * written with or without one leading `#`, read from the key's last `/` segment, or the same bead path or slug.
+ * Text never resolves a reference: this only keeps a record that names this issue refusing by name when the store
+ * cannot answer for it, instead of being skipped, so a stalled provider cannot switch the duplicate guard off
+ * fleet-wide. A prose key with no leading number ("approve-run G4 8f2c…") names no issue and stays skippable.
+ */
+export function namesIssueInText(raw: string, requested: string): boolean {
+  const recorded = sigilSpelling(raw.trim())
+  const wanted = sigilSpelling(requested.trim())
+  if (recorded === wanted) return true
+  const recordedLeaf = recorded.split("/").pop() ?? ""
+  const wantedLeaf = wanted.split("/").pop() ?? ""
+  if (recordedLeaf === wantedLeaf) return true
+  const recordedNumber = /^\d+/u.exec(recordedLeaf)?.[0]
+  return recordedNumber !== undefined && recordedNumber === /^\d+/u.exec(wantedLeaf)?.[0]
 }
 
 /** Appended to a mismatch receipt: what the comparer said beyond the two spellings it names. */
@@ -105,16 +136,28 @@ async function resolveRaw(
         why: `${raw} was not checked against an issues store, because ${input.projectRoot} declares none for it: ${outcome.message}`,
       }
     }
-    const line = said
+    const lines = said
       .split(/\r?\n/u)
       .map((text) => text.trim())
       .filter((text) => text !== "")
-      .at(-1)
-    if (
-      outcome.code === ISSUES_CODES.providerFailed &&
-      line !== undefined &&
-      line.includes("issue not found in saved state")
-    ) {
+    const last = lines.at(-1)
+    const preceding = lines.at(-2)
+    // KM prints its freshness advisory after the result. Skip only that footer,
+    // and only when the immediately preceding result names this exact locator.
+    // The saved-index diagnostic omits KM's vault prefix and file extension.
+    const locator = raw.replace(/^pm\//u, "").replace(/\.md$/u, "")
+    // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
+    // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
+    // already read as not found; behind the footer it was dropped, and one such trailer refused every open.
+    const lastWord = locator.split(/\s+/u).at(-1)
+    const notFound = (name: string): string => `${JSON.stringify(name)}: ${ISSUE_NOT_FOUND}`
+    const line =
+      last !== undefined &&
+      KM_STORE_REVISION_NOTICE.test(last) &&
+      (preceding === notFound(locator) || (lastWord !== undefined && preceding === notFound(lastWord)))
+        ? preceding
+        : last
+    if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
       const leaf = raw
         .split("/")
         .filter((part) => part !== "")
@@ -123,10 +166,13 @@ async function resolveRaw(
       const hint = found === undefined ? "" : "key" in found ? `; the current issue is ${found.key}` : `; ${found.why}`
       // The raw itself names no issue: it is not a stale path whose leaf still resolves.
       const absent = found === undefined || "absent" in found
+      // Whatever the leaf's own answer named stays named here: an answer of several concrete keys is the
+      // difference between "this record may be the requested issue" and silence (#42029).
+      const relatedKeys = found === undefined ? undefined : "key" in found ? [found.key] : found.relatedKeys
       return {
         why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
         ...(absent ? { absent: true as const } : {}),
-        ...(found !== undefined && "key" in found ? { relatedKeys: [found.key] } : {}),
+        ...(relatedKeys === undefined ? {} : { relatedKeys }),
       }
     }
     return { why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}` }

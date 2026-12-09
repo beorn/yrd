@@ -5,7 +5,7 @@ import { shellQuote } from "git-super/shell-command"
 import { Conflict, RetriesExhausted } from "./git.ts"
 import { dropTrackingRefs, retireOriginBranch } from "./origin-branch-retirement.ts"
 import { readCommitSubmodules, type CommitGitlink } from "git-super/commit-graph"
-import { listRefs, openEvents } from "./git.ts"
+import { listRefs, openEvents, trailers } from "./git.ts"
 import { publishWithTransientRetry } from "./transient-push.ts"
 import { readEventChain, readEventChains, readRetainedEvent, type RecentEventReadOptions } from "./event-read.ts"
 import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid, RefUpdate } from "./git.ts"
@@ -79,6 +79,7 @@ export const EVENT_TRAILERS = {
   recipient: "Recipient",
   commit: "Commit",
   issue: "Issue",
+  issues: "Issues",
   queue: "Queue",
   reason: "Reason",
   admissionOutput: "Admission-Output",
@@ -108,6 +109,7 @@ export const EVENT_TRAILERS = {
   tip: "Tip",
   uniqueCommits: "Unique-Commits",
   target: "Target",
+  replaces: "Replaces",
 } as const
 const COMMIT_OID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/u
 /** Only the run path that atomically publishes the target may write merged with this producer. */
@@ -197,9 +199,16 @@ export type EventChange = Readonly<{
   /** The last verified composition, kept by its verifying event. */
   candidate?: string
   issue?: string
+  /** Every issue the opening row binds, in history order (#41245); rows written before it read as `[issue]`. */
+  issues?: readonly string[]
   submitter?: string
   /** Exact Tribe message ID offered by the author when opening this head. */
   ctoVerdict?: string
+  /**
+   * The queued head this opening replaced, from its Replaces trailer (41358, @cto 9c98d98e): kept when it was the
+   * head the opening ended, so `since` is still that head's place in line; otherwise why the place was not kept.
+   */
+  replaced?: ReplacedHead
   since?: Date
   at?: Date
   endedAt?: Date
@@ -321,6 +330,8 @@ type ChangeInputDetails = Readonly<{
   at: Date
   commit?: string
   issue?: string
+  /** Every issue a row binds, in history order; `issue` stays the first so single-key readers keep working (#41245). */
+  issues?: readonly string[]
   by?: string
   recipient?: string
   reason?: string
@@ -339,8 +350,14 @@ type ChangeInputDetails = Readonly<{
   componentAuthors?: readonly ComponentAuthor[]
   submitterProvenance?: SubmitterProvenance
   ctoVerdict?: string
+  /** On opened only: the full sha of the queued head it replaces, written once the submit checked with Git that the
+   * new head merges main onto it (41358). */
+  replaces?: string
   advanced?: AdvancedDrop
 }>
+
+/** What an opening's Replaces trailer did to the place in line (41358). */
+export type ReplacedHead = Readonly<{ commit: string; kept: true } | { commit: string; kept: false; why: string }>
 
 /**
  * The owner's drop of a head that advanced past its recorded commit (30683): that head, how many of its commits
@@ -591,6 +608,20 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
     throw new TypeError(`Commit: must name a commit oid, got ${details.commit}`)
   }
   if (details.issue !== undefined && details.issue.trim() === "") throw new TypeError("Issue: cannot be empty")
+  if (details.issues !== undefined) {
+    if (details.issues.length === 0) throw new TypeError("Issues: must name at least one issue")
+    if (details.issue !== details.issues[0]) {
+      throw new TypeError(`Issues: must start with the row's Issue: ${String(details.issue)}`)
+    }
+    const seen = new Set<string>()
+    for (const issue of details.issues) {
+      if (issue.trim() === "" || issue !== issue.trim() || /[\u0000-\u001f\u007f]/u.test(issue)) {
+        throw new TypeError("Issues: needs nonempty single-line values without surrounding whitespace")
+      }
+      if (seen.has(issue)) throw new TypeError(`Issues: repeats ${issue}`)
+      seen.add(issue)
+    }
+  }
   const policyOutput = type === "admission-warning" && details.warningKind !== "reverted-paths"
   if (details.reason !== undefined && (policyOutput ? details.reason.length === 0 : details.reason.trim() === "")) {
     throw new TypeError("Reason: cannot be empty")
@@ -625,6 +656,7 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
   ]
   if (details.commit !== undefined) props.push([EVENT_TRAILERS.commit, details.commit])
   if (details.issue !== undefined) props.push([EVENT_TRAILERS.issue, details.issue])
+  for (const issue of details.issues ?? []) props.push([EVENT_TRAILERS.issues, issue])
   if (details.by !== undefined) props.push([EVENT_TRAILERS.by, details.by])
   if (details.recipient !== undefined) props.push([EVENT_TRAILERS.recipient, details.recipient])
   if (details.reason !== undefined) {
@@ -664,6 +696,13 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
       throw new TypeError("Submitter-Provenance belongs on opened and must name its By value")
     }
     props.push([EVENT_TRAILERS.submitterProvenance, JSON.stringify(details.submitterProvenance)])
+  }
+  if (details.replaces !== undefined) {
+    if (type !== "opened") throw new TypeError("Replaces: belongs on opened")
+    if (!COMMIT_OID.test(details.replaces)) {
+      throw new TypeError(`Replaces: must name the replaced head's full commit oid, got ${details.replaces}`)
+    }
+    props.push([EVENT_TRAILERS.replaces, details.replaces])
   }
   if (details.ctoVerdict !== undefined) {
     if (type !== "opened") throw new TypeError("Cto-Verdict: belongs on opened")
@@ -728,6 +767,17 @@ function requiredProp(event: EventShape, key: string): string {
   const value = prop(event, key)
   if (value === undefined || value.trim() === "") throw new Error(`event ${event.id} (${event.type}) needs ${key}:`)
   return value
+}
+
+/** The flattened ordered issue stack a row records; rows written before #41245 carry only `Issue:`. */
+function stackedIssuesOf(event: EventShape): readonly string[] | undefined {
+  const stacked = trailers(event, EVENT_TRAILERS.issues)
+  const single = prop(event, EVENT_TRAILERS.issue)
+  if (stacked.length === 0) return single === undefined ? undefined : [single]
+  if (single === undefined || stacked[0] !== single) {
+    throw new Error(`event ${event.id} ${EVENT_TRAILERS.issues}: must start with its ${EVENT_TRAILERS.issue}:`)
+  }
+  return stacked
 }
 
 /** The supplied policy text; old records retain their original Reason semantics. */
@@ -1114,6 +1164,19 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
       if (isOpen(state.status)) throw new Error(`event ${event.id} opens a second change before the first ends`)
       const submitter = prop(event, EVENT_TRAILERS.by)
       if (submitter === undefined || submitter.trim() === "") throw new Error(`event ${event.id} opened needs By:`)
+      // 41358 (@cto 9c98d98e): an opening that replaces the queued head keeps that head's place in line. Its submit
+      // wrote Replaces only after Git showed the new head is a merge of main onto that head; the fold checks the
+      // queue's half, that the head it names is the one this opening ended.
+      const replaces = prop(event, EVENT_TRAILERS.replaces)
+      const replaced: ReplacedHead | undefined =
+        replaces === undefined
+          ? undefined
+          : state.status === "cancelled" &&
+              state.reason === "resubmitted" &&
+              state.commit === replaces &&
+              state.since !== undefined
+            ? { commit: replaces, kept: true }
+            : { commit: replaces, kept: false, why: "not the queued head; queued as new" }
       const {
         ignored: _previousIgnore,
         deferred: _previousDeferred,
@@ -1125,6 +1188,7 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         landedGitlinks: _previousGitlinks,
         componentAuthors: _previousComponentAuthors,
         ctoVerdict: _previousCtoVerdict,
+        replaced: _previousReplaced,
         advancedDrop: _previousAdvancedDrop,
         ...fresh
       } = next
@@ -1134,14 +1198,16 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         commit: keptCommit(event),
         candidate: undefined,
         issue: prop(event, EVENT_TRAILERS.issue),
+        issues: stackedIssuesOf(event),
         submitter,
-        since: at,
+        since: replaced?.kept === true ? state.since : at,
         endedAt: undefined,
         ending: undefined,
         reason: undefined,
         run: undefined,
         ...(componentAuthors === undefined ? {} : { componentAuthors }),
         ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
+        ...(replaced === undefined ? {} : { replaced }),
       }
     }
     case "admission-warning": {
@@ -1379,6 +1445,11 @@ export function isOpen(status: ChangeStatus): boolean {
 
 function pending(input: EventInput): EventShape {
   return { id: "pending", type: input.type, props: input.props ?? [], links: input.keeps ?? [] }
+}
+
+/** The state `inputs` leave once appended to a chain whose state is `state`: what every reader will fold. */
+export function decidedState(state: EventChange, inputs: readonly EventInput[]): EventChange {
+  return inputs.reduce((folded, input) => evolve(folded, pending(input)), state)
 }
 
 /** Decide an append from the current chain; a second submit cancels then opens. */
@@ -2577,9 +2648,19 @@ export async function queueFormat(
   )
 }
 
-/** Read one existing branch chain; a missing selected chain is a data error. */
-export async function readStatus(store: QueueLocation, queue: string, branch: string): Promise<EventChange> {
-  await readEventQueue(store, queue)
+/**
+ * Read one existing branch chain; a missing selected chain is a data error. A caller that already read the
+ * queue once for a whole pass passes it as `knownQueue`, so the full queue-chain read does not run once per
+ * branch: a post-merge cleanup pass over 197 merged branches spent 11 minutes projecting the queue before its
+ * first environment close (hh 41966).
+ */
+export async function readStatus(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  options: Readonly<{ knownQueue?: EventQueue }> = {},
+): Promise<EventChange> {
+  if (options.knownQueue === undefined) await readEventQueue(store, queue)
   const ref = changesRef(queue, branch)
   const { history } = await readBranchHistory(store, queue, branch)
   if (history === undefined) throw new Error(`missing event chain ${ref} in ${store.repo}`)
@@ -2701,9 +2782,65 @@ export async function appendChangeEvent(
   selectedTip: string,
   write: ChangeWrite,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
+  held?: RoundChains,
 ): Promise<string> {
   assertChangeWriter(queue, write)
-  return (await appendDecision(store, queue, branch, selectedTip, write, onPrepared)).event
+  return (await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared)).event
+}
+
+/**
+ * What one round already holds of the chains it writes (41283 slice 2B): the queue tip it read, and each change chain
+ * as its own last append left it. An append whose selected tip is the held chain's last event stages on that
+ * reading and goes out as its one leased push, with no queue read and no chain fetch before it. The lease is the
+ * fence: a foreign event on the chain refuses the push, the held chain is dropped, and the refusal is the same
+ * `Conflict` a fresh reading gives. `Queue:` on these events names a tip of the queue chain and nothing reads it
+ * as the newest one; a `stuck` event, whose `Queue:` IS leased, always reads the queue afresh.
+ */
+export type RoundChains = Readonly<{
+  queueTip: () => Oid | undefined
+  chains: Map<string, HeldChain>
+}>
+export type HeldChain = Readonly<{ ref: string; events: readonly Event[] }>
+
+async function appendHeld(
+  held: RoundChains | undefined,
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  write: ChangeWrite,
+  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  numbered?: RunIndexIdentity,
+): Promise<Readonly<{ event: string; number?: number }>> {
+  if (held === undefined) return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered)
+  const chain = held.chains.get(branch)
+  const queueTip = held.queueTip()
+  // `stuck` leases the queue ref itself, so it reads it. A numbered append keeps the held chain and still reads the
+  // queue with the run index (appendDecision); only the chain read goes (#41355, @cto 8de2c40b).
+  const kept =
+    chain !== undefined && queueTip !== undefined && chain.events.at(-1)?.id === selectedTip && write.type !== "stuck"
+      ? { ...chain, queueTip }
+      : undefined
+  try {
+    const written = await appendDecision(
+      store,
+      queue,
+      branch,
+      selectedTip,
+      write,
+      onPrepared,
+      numbered,
+      undefined,
+      kept,
+    )
+    held.chains.set(branch, written.chain)
+    return written
+  } catch (error) {
+    held.chains.delete(branch)
+    // The lease refused a held reading: say it as the fresh reading does, naming the ref and the tip it moved to.
+    if (kept !== undefined && error instanceof Conflict) await readSelectedHistory(store, queue, branch, selectedTip)
+    throw error
+  }
 }
 
 function assertChangeWriter(queue: string, write: ChangeWrite): void {
@@ -2726,9 +2863,10 @@ export async function appendNumberedChangeEvent(
   write: ChangeWrite,
   identity: RunIndexIdentity,
   onPrepared?: (oid: Oid, runNumber?: number) => void,
+  held?: RoundChains,
 ): Promise<Readonly<{ event: string; number: number }>> {
   assertChangeWriter(queue, write)
-  const result = await appendDecision(store, queue, branch, selectedTip, write, onPrepared, identity)
+  const result = await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared, identity)
   if (result.number === undefined) throw new Error(`${runIndexRef(queue)}: numbered publication returned no run number`)
   return { event: result.event, number: result.number }
 }
@@ -2795,7 +2933,7 @@ export async function publishedMergeDecision(
   request: Parameters<typeof appendPublishedMerge>[4],
   onPrepared?: (oid: Oid, runNumber: number | undefined, queueTip: Oid) => void,
   numbered?: RunIndexIdentity,
-): Promise<Readonly<{ event: string; number?: number; queueTip: Oid }>> {
+): Promise<Readonly<{ event: string; number?: number; queueTip: Oid; chain: HeldChain }>> {
   if (request.commit === request.targetExpect) {
     throw new TypeError(`published merge needs the target to move from ${request.targetExpect}`)
   }
@@ -3012,10 +3150,16 @@ async function appendDecision(
   onPrepared?: (oid: Oid, runNumber?: number) => void,
   numbered?: RunIndexIdentity,
   retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
-): Promise<Readonly<{ event: string; number?: number }>> {
+  kept?: HeldChain & Readonly<{ queueTip: Oid }>,
+): Promise<Readonly<{ event: string; number?: number; chain: HeldChain }>> {
   const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  const queueTip = (await readEventQueue(indexRead?.store ?? store, queue)).tip
-  const { ref, events: history } = await readSelectedHistory(store, queue, branch, selectedTip)
+  // A numbered append keeps its own queue read even on a held chain: that read is what fetches the run index beside
+  // the queue tip (run-index.ts), and the index entry records the queue tip it read (#41355, @cto 8de2c40b).
+  const queueTip =
+    kept !== undefined && indexRead === undefined
+      ? kept.queueTip
+      : (await readEventQueue(indexRead?.store ?? store, queue)).tip
+  const { ref, events: history } = kept ?? (await readSelectedHistory(store, queue, branch, selectedTip))
   const planned = decide(history, changeWriteInput(queueTip, write))
   if (planned.length !== 1) {
     throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${planned.length} events`)
@@ -3063,7 +3207,7 @@ async function appendDecision(
       }
       throw error
     }
-    return { event: staged.head, number: index.number }
+    return { event: staged.head, number: index.number, chain: { ref, events: [...history, ...staged.events] } }
   }
   // A transport error can arrive after the atomic push landed. The merge
   // publisher needs the exact event OID before that call so its remote read can
@@ -3080,7 +3224,7 @@ async function appendDecision(
         })()
   const written = result.events.findLast((event) => event.type === write.type)?.id
   if (written === undefined) throw new Error(`${ref} in ${store.repo}: ${write.type} event was not written`)
-  return { event: written }
+  return { event: written, chain: { ref, events: [...history, ...result.events] } }
 }
 
 /** End a branch and publish its disposition atomically: remote deletion, or the event that keeps a local tip. */
@@ -3820,7 +3964,12 @@ export async function readEventQueueWithChanges(
 export async function listChangeHistories(
   store: QueueLocation,
   queue: string,
-  options: Readonly<{ branches: "all" | readonly string[]; knownQueue?: EventQueue }>,
+  options: Readonly<{
+    branches: "all" | readonly string[]
+    knownQueue?: EventQueue
+    /** The caller's own `refs/` listing of this store, for an "all" read: it selects the chains instead of a second listing. */
+    listed?: ReadonlyMap<string, Oid>
+  }>,
 ): Promise<ChangeHistories & Readonly<{ branches: "all" | readonly string[]; errors: ReadonlyMap<string, Error> }>> {
   if (options?.branches !== "all" && !Array.isArray(options?.branches)) {
     throw new TypeError('listChangeHistories requires explicit branches: "all" or a branch array')
@@ -3836,7 +3985,7 @@ export async function listChangeHistories(
   const prefixes = [`${queueRefPrefix(queue)}/changes/`, archivedChangesPrefix(queue)]
   const errors = new Map<string, Error>()
   if (options.branches === "all") {
-    const chains = await readEventChains(prefixes, store)
+    const chains = await readEventChains(prefixes, store, undefined, undefined, options.listed)
     return { branches: "all", ...projectChangeHistories(chains, prefixes, store.repo), errors }
   }
   const branches = [...new Set<string>(options.branches)]

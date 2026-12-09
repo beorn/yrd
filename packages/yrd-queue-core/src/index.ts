@@ -145,6 +145,7 @@ export type {
   ChangeStatus,
   EventChange,
   EventQueue,
+  ReplacedHead,
   QueueLocation,
   LocalQueueReadStore,
   QueueReadStore,
@@ -253,7 +254,7 @@ export {
 export type { PopulateReference, RecordedGitlink, ReferenceStore } from "./reference.ts"
 export { queueRun, QueueAuthorityUnreadable, QueueRunAfterRunFailed } from "./run.ts"
 export { LegacyOverridePresent, QueueRunEventRetryExhausted } from "./event-run.ts"
-export type { QueueRunOptions, QueueRunOutcome, RoundLine } from "./run.ts"
+export type { IdleRound, QueueRunOptions, QueueRunOutcome, RoundLine, WaitingChange } from "./run.ts"
 export {
   ENDINGS,
   normalizedRemote,
@@ -264,7 +265,8 @@ export {
   targetName,
 } from "./config.ts"
 export { parseDuration } from "./duration.ts"
-export type { Ending, Notifier, QueueConfig, QueueHealthConfig, Target } from "./config.ts"
+export type { Ending, Notifier, QueueConfig, QueueHealthConfig, Target, Workflow } from "./config.ts"
+export { assertWorkflowName, WORKFLOW_NAME } from "./config.ts"
 export { clocks, endingInstants, subjects, watchRows, watchRowKey } from "./table.ts"
 export type { Clocks, NextOwner, Row, WatchRow, WatchRowOptions } from "./table.ts"
 export { resolveRemote } from "./remote.ts"
@@ -274,16 +276,19 @@ export { directMergeLine, eventDirectMergeCommits } from "./direct.ts"
 export {
   refuseTarget,
   collectMovedGitlinks,
+  importSubmitIntent,
   inspectSubmit,
   prepareSubmit,
   inspectSubmitAtHead,
   freshnessLine,
   submit,
+  // oxlint-disable-next-line typescript/no-deprecated -- #41245 keeps this alias for env-commands and branch-retirement until they move to issuesOf; the index is its one export route
   issueOf,
   issueCandidatesOf,
   issueBindingsOf,
   auditIssueReferencesOf,
   closingReferencesOf,
+  refuseBodyClosingLines,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"
@@ -296,12 +301,102 @@ export type {
   IssueSameness,
   SameIssue,
   Submitted,
+  SubmitPlace,
   Prepared,
   SubmitGitlink,
   SubmitVerification,
 } from "./submit.ts"
 export { withdraw, NothingToWithdraw } from "./withdraw.ts"
 export type { WithdrawRequest, Withdrawn, WithdrawnChange } from "./withdraw.ts"
+export {
+  listQueueIntents,
+  listQueueIntentsInRequestOrder,
+  listStagedQueueIntents,
+  queueIntentFile,
+  QueueIntentConflictError,
+  readQueueIntent,
+  settleQueueIntent,
+  settledQueueIntentFile,
+  stageQueueIntent,
+  unstageQueueIntent,
+  writeQueueIntent,
+  listStagedWithdrawIntents,
+  listWithdrawIntents,
+  pendingWithdrawBranches,
+  readWithdrawIntent,
+  settleWithdrawIntent,
+  stageWithdrawIntent,
+  supersededWithdrawals,
+  unstageWithdrawIntent,
+  WITHDRAW_INTENT_DIRNAME,
+  WithdrawIntentConflictError,
+  withdrawIntentDirectory,
+  withdrawIntentFile,
+  withdrawIntentFor,
+  withdrawRequestFor,
+  listRetireIntents,
+  listStagedRetireIntents,
+  retireIntentFile,
+  retireRequestFor,
+  retireRequestLine,
+  standingSubmitRequests,
+  quarantineUnreadableIntents,
+  listQuarantinedRequests,
+  UNREADABLE_INTENT_DIRNAME,
+  unreadableWithdrawFor,
+  quarantinedRequestEffect,
+  type QuarantinedRequest,
+  submitIntentFile,
+  submitRequestFor,
+  submitRequestLine,
+  type SubmitRequestReading,
+  type RetireIntent,
+  type RetireOutcome,
+  type RetireRequestReading,
+  withdrawRequestLine,
+  type WithdrawRequestReading,
+  QUEUE_WAKE_FILENAME,
+  queueWakeMark,
+  wakeQueue,
+} from "./withdraw-intents.ts"
+export type {
+  QueueIntent,
+  StoredQueueIntent,
+  SubmitIntent,
+  SubmitOutcome,
+  StoredWithdrawIntent,
+  WithdrawIntent,
+  WithdrawOutcome,
+} from "./withdraw-intents.ts"
+export {
+  appendFixesMainMarkJournal,
+  fixesMainMarkJournal,
+  decideFixesMainMark,
+  FIXES_MAIN_MARK_DIRNAME,
+  FIXES_MAIN_MARK_EXPIRY_MS,
+  FIXES_MAIN_MARKERS_KEY,
+  fixesMainMarkDirectory,
+  fixesMainMarkFile,
+  fixesMainMarkLine,
+  readFixesMainMark,
+  setAsideUnreadableFixesMainMark,
+  settleFixesMainMark,
+  writeFixesMainMark,
+} from "./fixes-main-mark.ts"
+export type {
+  FixesMainMark,
+  FixesMainMarkDecision,
+  FixesMainMarkOutcome,
+  FixesMainMarkSettled,
+} from "./fixes-main-mark.ts"
+export {
+  missingVerdictReason,
+  proveCommitEquivalence,
+  submittedPublicationPath,
+  LANDED_WALK_CAP,
+  type LandedProbe,
+  verdictGatedPaths,
+} from "./publication-review.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"
 export type { PauseCause, PauseRecord, PauseKind, StopFact } from "./pause.ts"
 export {
@@ -324,6 +419,7 @@ export type {
 } from "./override.ts"
 export {
   dispatchNotifications,
+  hears,
   holdQueueNotifyTree,
   notifyEnvRetired,
   notifyOutbox,
@@ -331,11 +427,14 @@ export {
   outboxesDue,
   outboxHolds,
   OUTBOX_EVERY_MS,
+  notifyConflict,
   notifyPostMergeAbandoned,
+  notifyWorkflowPage,
   notifyRetiredRoot,
   overrideNotice,
 } from "./with-notify.ts"
 export type {
+  ConflictNotice,
   EnvRetiredNotice,
   OutboxNotice,
   OutboxUnreadable,
@@ -344,10 +443,13 @@ export type {
   OutsideRound,
   OverrideNotice,
   PostMergeAbandonedNotice,
+  WorkflowPageNotice,
   RetiredRootNotice,
 } from "./with-notify.ts"
 
-export { remoteHead, remoteUrl } from "./remote.ts"
+export { conflictingFiles, conflictPassLine, findConflicts, noticeConflicts, readTold } from "./conflict-notice.ts"
+export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
+export { preflightGitProcess } from "./preflight-git-process.ts"
 
 export {
   absentHealthDocument,
@@ -368,6 +470,15 @@ export {
   lineStall,
   roundHealthDocument,
   serviceStoppedLine,
+  HELD_ISSUE_EVENTS_CODE,
+  HELD_ISSUE_EVENTS_PENDING_MAX_MS,
+  withHeldIssueEvents,
+  OPEN_CLOSE_CODE,
+  OPEN_CLOSE_PAGES_AFTER_MS,
+  withOpenCloses,
+  MISSING_ISSUE_VERBS_CODE,
+  ISSUES_DECLARATION_GAP_VERB,
+  withMissingIssueVerbs,
   STALL_AFTER_FLOOR_MS,
   STALLED_LINE_CODE,
   STUCK_RECORD_CODE,
@@ -381,6 +492,12 @@ export type {
   HealthWriter,
   LineFlow,
   LineStall,
+  HeldIssueEvents,
+  HeldIssueEventsFact,
+  MissingIssueVerb,
+  OpenClose,
+  OpenCloses,
+  MissingIssueVerbs,
   QueueHealthDocument,
   QueueHealthFailure,
   QueueHealthState,
@@ -428,6 +545,8 @@ export {
   refreshDeclaredMirrors,
   refreshMirror,
 } from "./mirror.ts"
+export { applyQueueIdentity, declaredQueueIdentity, UNDECLARED_QUEUE_IDENTITY } from "./queue-identity.ts"
+export type { QueueIdentity } from "./queue-identity.ts"
 export type {
   MirrorLocation,
   MirrorRefresh,
@@ -472,3 +591,46 @@ export { isLocal, localAbsent, localCollectionAnswer, localSourceState, localVal
 export type { Local, LocalSource, LocalSourceState } from "./local.ts"
 export { executionAnswer, executionOf, publishedChange, SCHEMA_VERSION } from "./read-model.ts"
 export type { Execution, PublishedChange } from "./read-model.ts"
+
+export {
+  notifyDrainDue,
+  notifyDrainLock,
+  notifyDrainLogPath,
+  notifyDrainRunning,
+  drainPendingNotifies,
+  requeueFailedNotifies,
+  recordNotifyReceipt,
+  sweepNotifyDrain,
+} from "./notify-drain.ts"
+export type { DrainLaunch, DrainLogRow, DrainSummary } from "./notify-drain.ts"
+export { selfInvocation } from "./self-invocation.ts"
+export {
+  appendPendingNotify,
+  notifiesAwaitingDrain,
+  notifyPendingBytes,
+  notifyPendingPath,
+  pendingStates,
+  readPendingNotifies,
+} from "./notify-pending.ts"
+export type { PendingNotifyReceipt, PendingNotifyRow, PendingNotifyState } from "./notify-pending.ts"
+export {
+  clearWorkflowHold,
+  createWorkflows,
+  queueWorkflowMerge,
+  readWorkflowState,
+  runWorkflowByHand,
+  WORKFLOW_EXIT,
+  workflowLockPath,
+  workflowStateNames,
+  workflowsDirectory,
+} from "./workflows.ts"
+export type {
+  WorkflowHold,
+  WorkflowJournalRow,
+  WorkflowMerge,
+  WorkflowOutcome,
+  WorkflowPage,
+  WorkflowStarter,
+  WorkflowState,
+  WorkflowsOptions,
+} from "./workflows.ts"
