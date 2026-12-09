@@ -57,6 +57,40 @@ export function queueReadWithRunIndex(
   store: QueueLocation & Readonly<{ fetch: readonly string[] }>
   tip(): Oid
 }> {
+  const read = runIndexBesideQueue(store, queue, true)
+  const indexRef = runIndexRef(queue)
+  return {
+    store: { ...read.store, fetch: [indexRef] },
+    tip: () => {
+      const tip = read.tip()
+      if (tip === undefined) throw new Error(`${indexRef}: queue read did not fetch the run index`)
+      return tip
+    },
+  }
+}
+
+/**
+ * #42942 (8de2c40b part 2, @cto 728bafae): the round's OPENING queue read brings the run index along, so the round's
+ * one numbered append stages on the index tip and queue tip the round read at open instead of reading both again
+ * seconds later. Unlike queueReadWithRunIndex it never refuses: a read that did not reach the queue ref, or an absent
+ * index, leaves no tip, and the numbered append then reads both afresh exactly as before. The objects arrive with the
+ * fetch, so staging on the held tip needs nothing more; the push leases both refs at these tips.
+ */
+export function heldRunIndexRead(
+  store: QueueLocation,
+  queue: string,
+): Readonly<{ store: QueueLocation; tip(): Oid | undefined }> {
+  return runIndexBesideQueue(store, queue, false)
+}
+
+function runIndexBesideQueue(
+  store: QueueLocation,
+  queue: string,
+  required: boolean,
+): Readonly<{
+  store: QueueLocation & Readonly<{ fetch?: readonly string[] }>
+  tip(): Oid | undefined
+}> {
   const indexRef = runIndexRef(queue)
   const eventsRef = queueRef(queue)
   const fetchRefs = store.backend.fetchRefs
@@ -65,7 +99,9 @@ export function queueReadWithRunIndex(
   return {
     store: {
       ...store,
-      fetch: [indexRef],
+      // The held form rides a read that fetches the queue ref by name already; a `fetch:` extra would also make
+      // every chain it opens fetch again, a remote call the opening read never made before.
+      ...(required ? { fetch: [indexRef] } : {}),
       backend: {
         ...store.backend,
         fetchRefs: async (repo, refs, remote, options) => {
@@ -74,7 +110,7 @@ export function queueReadWithRunIndex(
           const tips = await fetchRefs(repo, requested, remote, queueRead ? { ...options, absent: "omit" } : options)
           if (queueRead) {
             const tip = tips.get(indexRef)
-            if (tip === undefined) {
+            if (tip === undefined && required) {
               throw new Error(
                 `${RUN_INDEX_CODES.missing}: ${indexRef} at ${remote} is absent for existing ${eventsRef}; activate the queue run index from its recovery bundle before allocating or looking up a number`,
               )
@@ -85,10 +121,7 @@ export function queueReadWithRunIndex(
         },
       },
     },
-    tip: () => {
-      if (captured === undefined) throw new Error(`${indexRef}: queue read did not fetch the run index`)
-      return captured
-    },
+    tip: () => captured,
   }
 }
 

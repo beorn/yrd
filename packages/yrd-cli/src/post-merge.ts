@@ -2012,6 +2012,9 @@ async function recoverSubmittedEvent(
  */
 const STOP_ABORTED_PROVIDER_DIAGNOSTIC = /(?:^|: )stopped: AbortError\b/u
 
+/** What a cleanup says when it ends: `yielded` only when a startup catch-up stopped early on `yieldTo` (#42288). */
+export type PostMergeCleanupEnd = Readonly<{ yielded: boolean }>
+
 /** Serial provider writes and serial cleanup have independent lifetimes; attempt evidence is never replay authority. */
 export function createPostMerge<C extends Context>(
   options: Readonly<{
@@ -2025,7 +2028,7 @@ export function createPostMerge<C extends Context>(
      * Run one cleanup. `yieldTo` is set only for a startup catch-up: it aborts when a round's cleanup is queued, and
      * the cleanup stops at its next row or branch boundary so the round goes first (#42288, @cto 5a0b784d).
      */
-    cleanup: (context: C, yieldTo?: AbortSignal) => Promise<void>
+    cleanup: (context: C, yieldTo?: AbortSignal) => Promise<PostMergeCleanupEnd | void>
     report: (message: string) => void
     git?: GitRunner
     store?: QueueLocation
@@ -2274,8 +2277,9 @@ export function createPostMerge<C extends Context>(
       if (next === undefined) break
       const yielding = isCatchup(next) ? new AbortController() : undefined
       catchupYield = yielding
+      let end: PostMergeCleanupEnd | void = undefined
       try {
-        await options.cleanup(next, yielding?.signal)
+        end = await options.cleanup(next, yielding?.signal)
       } catch (error) {
         options.report(
           "post-merge cleanup failed for " + next.target + "; retained for the next catch-up: " + String(error),
@@ -2283,8 +2287,10 @@ export function createPostMerge<C extends Context>(
       } finally {
         catchupYield = undefined
       }
-      // A catch-up that yielded is not finished: it waits behind the round that took its turn, never dropped.
-      if (yielding?.signal.aborted === true && !options.stop?.aborted) {
+      // A catch-up that yielded is not finished: it waits behind the round that took its turn, never dropped. One that
+      // was told to yield but ran every pass to its end is finished: only the cleanup knows whether it stopped early
+      // (post-merge review 10f9038c), so a signal that fired is not read as a yield.
+      if (yielding !== undefined && end?.yielded === true && !options.stop?.aborted) {
         options.report(
           JSON.stringify(next.merged) + ": startup catch-up yielded to a round's cleanup; it resumes after that round",
         )
@@ -2642,11 +2648,14 @@ export function createPostMerge<C extends Context>(
     }
   }
   const waiting = (): typeof pending => pending
+  // The pump loop's own admission: under a stop only a round that merged branches gets its evidence-only attempt.
+  const admits = (round: typeof pending): round is NonNullable<typeof pending> =>
+    round !== undefined && (!options.stop?.aborted || round.context.merged.length > 0)
   const pump = async (): Promise<void> => {
     // A stop that arrives before an attempt starts still leaves the evidence recovery reads (hh 41228): one attempt
     // records a planned close row per merged branch and settles each not-attempted, so a merged branch is never
     // dropped without a trace. That attempt writes evidence only; the event and close phases return on the stop.
-    while (pending !== undefined && (!options.stop?.aborted || pending.context.merged.length > 0)) {
+    while (admits(pending)) {
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
@@ -2674,7 +2683,9 @@ export function createPostMerge<C extends Context>(
       .catch((error) => options.report("post-merge attempt failed: " + String(error)))
       .finally(() => {
         active = undefined
-        if (pending !== undefined && !options.stop?.aborted) start()
+        // hh 42865 (@cto 77e475e8): a round nudged after the pump resolved but before this ran saw it still active, so
+        // it started none; restart on the loop's own admission, or a merged round under a stop gets neither attempt nor line.
+        if (admits(pending)) start()
       })
   }
   const nudge = (context: C): void => {
@@ -2724,6 +2735,8 @@ export function createPostMerge<C extends Context>(
       dropCleanupPending()
     }
     await drain()
+    // hh 42865: whatever is still pending once every attempt has drained is named, never left unsaid.
+    if (options.stop !== undefined) dropPending()
     while (cleanupActive !== undefined) await cleanupActive
   }
   return { nudge, recover, [Symbol.asyncDispose]: close }

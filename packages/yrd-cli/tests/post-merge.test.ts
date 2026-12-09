@@ -160,6 +160,7 @@ it("runs a round's cleanup ahead of a running startup catch-up, which yields and
         ])
         call.yielded = yieldTo?.aborted === true
       }
+      return { yielded: call.yielded }
     },
     report: (message) => errors.push(message),
   })
@@ -178,6 +179,39 @@ it("runs a round's cleanup ahead of a running startup catch-up, which yields and
   expect(calls[0]?.yielded, "the running catch-up was told to yield").toBe(true)
   expect(errors.filter((message) => message.includes("dropped"))).toEqual([])
   expect(errors).toContainEqual(expect.stringContaining("startup catch-up yielded to a round's cleanup"))
+})
+/** @failure A startup catch-up that ran to its end is queued and run again in full, with a false "yielded" line, whenever a merging round was queued during it (#42288 post-merge review 10f9038c). @level l2 @consumer Yrd post-merge cleanup pump @testonly none */
+it("runs a startup catch-up that finished despite a queued round only once, and says nothing about yielding", async () => {
+  const root = world()
+  const roundQueued = Promise.withResolvers<void>()
+  const calls: string[] = []
+  const errors: string[] = []
+  const runner = createPostMerge({
+    workdir: root,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    cwd: root,
+    cleanup: async (c, yieldTo) => {
+      calls.push(c.target)
+      if (c.target !== "catchup" || calls.filter((target) => target === "catchup").length > 1) return
+      // The catch-up is told to yield, but its close pass had nothing standing: it finishes every pass it has.
+      await new Promise<void>((resolve) => yieldTo?.addEventListener("abort", () => resolve(), { once: true }))
+      roundQueued.resolve()
+      return { yielded: false }
+    },
+    report: (message) => errors.push(message),
+  })
+  try {
+    runner.nudge({ ...context, target: "catchup", merged: ["task/old-env"], catchup: true })
+    await vi.waitFor(() => expect(calls).toEqual(["catchup"]), { timeout: 10000 })
+    runner.nudge({ ...context, target: "round", merged: ["task/just-merged"] })
+    await roundQueued.promise
+    await vi.waitFor(() => expect(calls).toEqual(["catchup", "round"]), { timeout: 10000 })
+  } finally {
+    await runner[Symbol.asyncDispose]()
+  }
+  expect(calls, "the finished catch-up is not run again").toEqual(["catchup", "round"])
+  expect(errors.filter((message) => message.includes("yielded"))).toEqual([])
 })
 /**
  * `git` whose calls naming `held` mark `ready`, wait for `released`, then answer empty (no issues.yml there, so
@@ -255,7 +289,10 @@ it.each(["drain", "stop", "close", "abort"] as const)(
       } else {
         // hh 42685: under a stop the merged round is never dropped without a trace; its record carries both branches.
         // Its checkout cleanup still hands off to the next start by name; its issue updates are never dropped.
-        expect(dropped.filter((line) => line.includes("attempt dropped")), "no merged round is dropped by a log line alone").toEqual([])
+        expect(
+          dropped.filter((line) => line.includes("attempt dropped")),
+          "no merged round is dropped by a log line alone",
+        ).toEqual([])
         expect(records().find((r) => r.target === "third")?.merged).toEqual(["task/two", "task/three"])
       }
       if (ending === "abort") {
@@ -272,6 +309,55 @@ it.each(["drain", "stop", "close", "abort"] as const)(
       expect.objectContaining({ target: "merge-oid", merged: ["task/one"], cwd: root, status: "succeeded" }),
       expect.objectContaining({ target: "third", merged: ["task/two", "task/three"], status: "succeeded" }),
     ])
+  },
+)
+/** @failure A round nudged as the pump ends under a stop, after its loop but before its cleanup restarts it, gets no attempt and no dropped-during-shutdown line, so its Closes never runs and nothing says so (hh 42865, @cto 77e475e8). @level l2 @consumer Yrd service handoff @testonly none */
+it.each([1, 2, 3, 4, 5, 6, 7, 8])(
+  "a merged round nudged %i promise steps after the pump drops its last round under a stop is attempted or named",
+  async (steps) => {
+    const root = world()
+    const ready = join(root, "ready")
+    const release = Promise.withResolvers<void>()
+    const fixtureGit = gitIn(root)
+    const errors: string[] = []
+    const stop = new AbortController()
+    let late = false
+    await using runner = createPostMerge({
+      workdir: root,
+      launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
+      cwd: root,
+      git: holdingGit(fixtureGit, context.target, ready, release.promise),
+      store: createEventStore(root, "origin", fixtureGit.selection),
+      stop: stop.signal,
+      cleanup: async () => {},
+      report: (line) => {
+        errors.push(line)
+        // The pump names a round with no merged branch as it ends under the stop (post-merge.ts, after its loop): the
+        // fixed point just before the pump resolves. The late round arrives a few promise steps later.
+        if (late || !line.includes("pending post-merge attempt dropped")) return
+        late = true
+        let chain = Promise.resolve()
+        for (let step = 1; step < steps; step++) chain = chain.then(() => undefined)
+        void chain.then(() => runner.nudge({ ...context, target: "late", merged: ["task/late"] }))
+      },
+    })
+    runner.nudge({ ...context, base: "first-base", queueBranch: "main", remote: "origin" })
+    await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 10000 })
+    stop.abort()
+    runner.nudge({ ...context, target: "unmerged", merged: [] })
+    release.resolve()
+    await vi.waitFor(() => expect(late).toBe(true), { timeout: 10000 })
+    await runner[Symbol.asyncDispose]()
+    const attempted = readdirSync(join(root, "post-merge"))
+      .filter((n) => n.endsWith(".json"))
+      .map((n) => JSON.parse(readFileSync(join(root, "post-merge", n), "utf8")) as Attempt & { merged: string[] })
+      .some((record) => record.merged.includes("task/late"))
+    const named = errors.some((line) => line.includes("task/late") && line.includes("dropped during shutdown"))
+    expect({ attempted, named }, "the late round is attempted or named, never neither").not.toEqual({
+      attempted: false,
+      named: false,
+    })
   },
 )
 it("labels interrupted evidence and starts a fresh catch-up without consulting old output", async () => {

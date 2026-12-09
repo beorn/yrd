@@ -274,6 +274,13 @@ async function openAttachedEnvironment(
 
 type World = Readonly<{ git: ReturnType<typeof gitIn>; work: string }>
 
+/** #42853: git-super refuses a retain root that does not exist; a caller-named root is the caller's to create. */
+function retainedRoot(parent: string, name = "retained-modules"): string {
+  const root = join(parent, name)
+  mkdirSync(root, { recursive: true })
+  return root
+}
+
 // Accepted #33010 requirement: the existing CLI selects expired stores, defaults to dry run, and diagnoses an
 // incomplete estate declaration before invoking retirement. Census-only tests cannot exercise its flags.
 it("retained drain uses the production CLI in dry-run mode and requires its namespace", async () => {
@@ -281,7 +288,7 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
   // Retirement opens an existing common writer lease; creating one is the writer's job, even in this fixture.
   mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
   writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
-  const retain = join(dirname(w.work), "retained-modules")
+  const retain = retainedRoot(dirname(w.work))
   mkdirSync(join(retain, "old"), { recursive: true })
   writeFileSync(
     join(retain, "old", "manifest.json"),
@@ -377,7 +384,7 @@ it("retained drain forwards a cold-proof stop as exit 2 with its report", async 
   const w = await world(":")
   mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
   writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
-  const retain = join(dirname(w.work), "retained-modules")
+  const retain = retainedRoot(dirname(w.work))
   mkdirSync(join(retain, "old"), { recursive: true })
   writeFileSync(
     join(retain, "old", "manifest.json"),
@@ -432,7 +439,7 @@ it.each([
   const w = await world(":")
   mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
   writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
-  const retain = join(dirname(w.work), "retained-modules")
+  const retain = retainedRoot(dirname(w.work))
   for (const [name, size] of [
     ["a-mid", 200_000],
     ["b-small", 10],
@@ -503,7 +510,7 @@ it.each([
         "--retire-expired",
         "--apply",
         "--retain",
-        join(dirname(w.work), "retained-modules"),
+        retainedRoot(dirname(w.work)),
         "--namespace",
         dirname(w.work),
         "--artifact-dir",
@@ -669,7 +676,7 @@ it.each([
     const w = await world(":")
     if (proof !== "no-modules") await addMaterializedDependency(w)
     const { path } = await openUnpublishedEnvironment(w.work, "concurrent-retirement")
-    const retain = join(dirname(w.work), "retained-modules")
+    const retain = retainedRoot(dirname(w.work))
     const original = capture(w.work)
     const competing = capture(w.work)
     // The native verifier reports deliberate copy damage through console.warn as well as its result.
@@ -2646,7 +2653,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], proof: { 
     const closed = capture(w.work)
     expect(
       await runYrdProcess(
-        ["bun", "yrd", "env", "close", path, "--retain", join(dirname(path), "retained-modules"), "--json"],
+        ["bun", "yrd", "env", "close", path, "--retain", retainedRoot(dirname(path)), "--json"],
         closed.io,
       ),
       closed.stderr(),
@@ -2699,7 +2706,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     const closed = capture(w.work)
     expect(
       await runYrdProcess(
-        ["bun", "yrd", "env", "close", path, "--retain", join(dirname(path), "retained-modules"), "--json"],
+        ["bun", "yrd", "env", "close", path, "--retain", retainedRoot(dirname(path)), "--json"],
         closed.io,
       ),
       closed.stderr(),
@@ -3651,7 +3658,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     await addMaterializedDependency(w)
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     const { path } = await openAttachedEnvironment(w.work, head, "compaction-remainder")
-    const retain = join(dirname(w.work), "compaction-remainder")
+    const retain = retainedRoot(dirname(w.work), "compaction-remainder")
     let calls = 0
     let retained: string | undefined
     const run = capture(w.work)
@@ -5573,7 +5580,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     const sha = (opened[0] as string).split(" ")[1] as string
     const key = await keyOf(path)
     const held = `refs/yrd/retained-custody/${key}/${await ownerOf(w)}/${sha} ${sha}`
-    const retain = join(dirname(w.work), "retained-modules")
+    const retain = retainedRoot(dirname(w.work))
     return { w, path, lender, sha, key, held, opened: opened[0] as string, retain }
   }
 
@@ -5719,6 +5726,18 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(`worktree ${path}\n`)
   }, 120_000)
 
+  // #42853: git-super refuses a retain root that does not exist, so the queue creates its own declared root, and
+  // only that one, before the first close that retains into it.
+  it("a close with no --retain creates the queue's own retained-modules root and retains into it (#42853)", async () => {
+    const { w, path } = await openBorrowing("fresh-root", true)
+    const declared = join(await workdirOf(w.git, { cwd: w.work }), "retained-modules")
+    expect(existsSync(declared), "the fixture's queue has retained nothing yet").toBe(false)
+    const run = capture(w.work)
+    expect(await closeEnvironment(path, { json: true }, run.io), run.stderr()).toBe(0)
+    expect(existsSync(path)).toBe(false)
+    expect(readdirSync(declared), "the close retained one entry into the root it created").toHaveLength(1)
+  }, 120_000)
+
   // #39966 (@cto ec29710a follow-up): a close whose move succeeds in one lender store and is refused in another. The
   // moved store's refs stay under the retained key, the refused store's old refs stay put, the environment stays, and
   // the next close finishes the refused store without disturbing (or refusing over) the store it already moved.
@@ -5744,7 +5763,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     const run = capture(w.work)
     const exit = await closeEnvironment(
       path,
-      { json: true, retain: join(dirname(w.work), "retained-modules") },
+      { json: true, retain: retainedRoot(dirname(w.work)) },
       run.io,
       undefined,
       "delegate",
@@ -5777,7 +5796,7 @@ describe("a close moves lender custody into refs/yrd/retained-custody/<admin>/<o
     const again = capture(w.work)
     // (6) it exits 0 and removes the environment.
     expect(
-      await closeEnvironment(path, { json: true, retain: join(dirname(w.work), "retained-modules") }, again.io),
+      await closeEnvironment(path, { json: true, retain: retainedRoot(dirname(w.work)) }, again.io),
       again.stderr(),
     ).toBe(0)
     expect(existsSync(path)).toBe(false)
@@ -5838,7 +5857,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     try {
       expect(
         await runYrdProcess(
-          ["bun", "yrd", "env", "close", path, "--retain", join(dirname(w.work), "retained-modules"), "--json"],
+          ["bun", "yrd", "env", "close", path, "--retain", retainedRoot(dirname(w.work)), "--json"],
           run.io,
         ),
         run.stderr(),
@@ -5928,7 +5947,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     const w = await world(":")
     mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
     writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
-    const retain = join(dirname(w.work), "retained-modules")
+    const retain = retainedRoot(dirname(w.work))
     mkdirSync(join(retain, "legacy"), { recursive: true })
     writeFileSync(
       join(retain, "legacy", "manifest.json"),

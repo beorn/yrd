@@ -33,10 +33,15 @@ import { fileURLToPath } from "node:url"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import type { ConditionalLogger } from "loggily"
 import { adaptProcessGit, createProcess, gitFailure, pidPresence, processStartIdentity } from "@yrd/process"
-import { readIssueDisplay } from "./issue-resolver.ts"
+import { closingOpenPartsReader, readIssueDisplay } from "./issue-resolver.ts"
 import { issueComparer, namesNoBead, samenessDetail } from "./issue-sameness.ts"
 import { formatYrdCommand } from "./command-format.ts"
-import { type AbandonedPostMerge, createPostMerge, readPostMergeIssueDiagnostics } from "./post-merge.ts"
+import {
+  type AbandonedPostMerge,
+  createPostMerge,
+  type PostMergeCleanupEnd,
+  readPostMergeIssueDiagnostics,
+} from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
 import { createEnvironmentCleanup, environmentBytes, type ClosedEnvironment } from "./env-cleanup.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
@@ -1622,8 +1627,10 @@ export async function coreQueueCommand(
     render: (record: LogRecord) => void,
     // #42288: set only for the startup catch-up; it aborts when a round's cleanup is queued. Only the close-request pass
     // honours it, between closes, and its standing requests stay filed: that pass is the one that runs to a ten-minute
-    // budget. The bounded branch loops, cursor batch and stage recovery finish as they always did.
+    // budget. The bounded branch loops, cursor batch and stage recovery finish as they always did. `onYielded` hears
+    // whether that pass actually stopped on it, so a catch-up that ran to its end is never queued again.
     yieldTo?: AbortSignal,
+    onYielded?: () => void,
   ): Promise<void> => {
     const config = declared.config
     const authorRepo = repositoryHere(io.cwd) ?? repo
@@ -1732,6 +1739,7 @@ export async function coreQueueCommand(
           selection,
           ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
           ...(yieldTo === undefined ? {} : { yieldTo }),
+          ...(onYielded === undefined ? {} : { onYielded }),
           onEnvironmentClosed: teller,
           // 29772: the round reruns a delegated release itself, --apply, under the same admission.
           releaseCheckout: async (filed) => {
@@ -1981,7 +1989,7 @@ export async function coreQueueCommand(
               remote: string
               /** hh #39534: the round's declaration value, `null` when it names none; absent when none was read. */
               eventActor?: string | null
-              cleanup: (merged: readonly string[], yieldTo?: AbortSignal) => Promise<void>
+              cleanup: (merged: readonly string[], yieldTo?: AbortSignal) => Promise<PostMergeCleanupEnd | void>
             },
             yieldTo?: AbortSignal,
           ) => context.cleanup(context.merged, yieldTo),
@@ -2401,6 +2409,12 @@ export async function coreQueueCommand(
               stderr: (text) => io.stderr(text),
             }),
             admit: admissionFor(declared),
+            closingOpenParts: closingOpenPartsReader({
+              projectRoot: repo,
+              cwd: repo,
+              env: env ?? process.env,
+              stderr: (text) => io.stderr(text),
+            }),
           },
           imported,
         )
@@ -3061,11 +3075,43 @@ export async function coreQueueCommand(
           // Like a kept branch (30266): nothing was removed, so the receipt does not report success.
           return 1
         }
+        // #42849: a host wrapper ran Yrd in authorRepo while the caller stood in another checkout that holds the
+        // branch (@in main from /hh/hightea). That is a drop aimed at the wrong repository, not a retry: name the
+        // checkout read and the one holding the branch, and fail.
+        const callerRepo = named === undefined && io.callerCwd !== undefined ? repositoryHere(io.callerCwd) : undefined
+        if (callerRepo !== undefined && callerRepo !== authorRepo) {
+          const callerHeads = await listRefs("refs/heads/", createLocalEventStore(callerRepo, selection))
+          if (callerHeads.has(`refs/heads/${request.branch}`)) {
+            const detail =
+              `not found in ${authorRepo}: refs/heads/${request.branch} is absent in the checkout this drop read, but ` +
+              `${callerRepo}, where you ran it, holds it; nothing was removed; drop it there with ` +
+              `yrd drop ${request.branch} --local --repo ${callerRepo} --tip ${request.tip}`
+            emit(
+              io,
+              options.json,
+              {
+                branch: request.branch,
+                repo: authorRepo,
+                apply: true,
+                mode,
+                examined: heads.size,
+                excluded: 0,
+                eligible: [],
+                removed: [],
+                kept: [],
+                failed: [],
+                detail,
+              },
+              `branch ${request.branch}: ${detail}`,
+            )
+            return 1
+          }
+        }
         // Ruled 2026-10-19 (28385 area 11): when the branch is already absent the requested
         // post-condition holds, so an idempotent retry reports a no-op instead of failing. The
         // exact-tip guard above still runs whenever the ref exists, so a live branch is never
-        // dropped on a stale or mistyped expectation.
-        const detail = `already gone: refs/heads/${request.branch} is absent in ${authorRepo}; nothing was removed`
+        // dropped on a stale or mistyped expectation. #42849: the line leads with the checkout it read.
+        const detail = `not found in ${authorRepo}: refs/heads/${request.branch} is absent there, already gone from that checkout; nothing was removed`
         const report = {
           branch: request.branch,
           repo: authorRepo,
@@ -3873,6 +3919,12 @@ export async function coreQueueCommand(
         ...(env === undefined ? {} : { env }),
         stderr: (text) => io.stderr(text),
       })
+      const closingOpenParts = closingOpenPartsReader({
+        projectRoot: repo,
+        cwd: repo,
+        ...(env === undefined ? {} : { env }),
+        stderr: (text) => io.stderr(text),
+      })
       if (request.pins !== undefined) {
         if (request.branch !== undefined) throw new Error("--gitlink does not take a branch operand")
         if (request.issue === undefined) throw new Error("--gitlink needs --issue <id>")
@@ -3917,6 +3969,7 @@ export async function coreQueueCommand(
           issue: canonicalIssue,
           sameIssue,
           admit,
+          closingOpenParts,
         }
         if (request.dryRun === true) {
           const inspected = await withRemoteSeam("inspectSubmitAtHead", () =>
@@ -4017,6 +4070,7 @@ export async function coreQueueCommand(
         ...(request.issue === undefined ? {} : { issue: request.issue }),
         sameIssue,
         admit,
+        closingOpenParts,
       }
       // Operator and stuck stops accept submits (the andon, operator 2026-09-16).
       // A maintenance stop refuses in the shared inspection before this echo.
@@ -5638,6 +5692,7 @@ export async function coreQueueCommand(
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
                 cleanup: async (acted, yieldTo) => {
+                  let yielded = false
                   await cleanupAfterRound(
                     {
                       run: startupLog.id,
@@ -5649,7 +5704,11 @@ export async function coreQueueCommand(
                     declared,
                     () => {},
                     yieldTo,
+                    () => {
+                      yielded = true
+                    },
                   )
+                  return { yielded }
                 },
               })
               startupCatchup = false

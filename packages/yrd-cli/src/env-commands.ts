@@ -3783,6 +3783,9 @@ export async function closeEnvironment(
     context !== undefined
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
+    // #42853: git-super refuses a retain root that does not exist, so only its owner creates one. The queue's own
+    // declared root is ours to create; a --retain the caller named must already exist.
+    if (options.retain === undefined) mkdirSync(retain, { recursive: true })
     let removed: unknown
     await assertNoLiveEnvironmentUse(path, io, context?.budget)
     const alignedGitlinks: AdmissibleGitlink[] = []

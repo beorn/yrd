@@ -46,3 +46,47 @@ export async function readIssueDisplay(
     }
   }
 }
+
+/**
+ * hh #42867 (@cto 2be25537): the submit check's read of what a closing issue still has open, through the same `view`.
+ * A provider whose answer carries no `openRows`/`openChildren` arrays, or that cannot answer, is skipped and said on
+ * stderr; the issue's own close still refuses open parts.
+ */
+export function closingOpenPartsReader(
+  input: Readonly<{ projectRoot: string; cwd: string; env?: NodeJS.ProcessEnv; stderr: (text: string) => void }>,
+): (issue: string) => Promise<import("@yrd/queue-core").ClosingOpenParts> {
+  return async (issue) => closingOpenPartsFrom(issue, await readIssueDisplay({ key: issue, ...input }), input.stderr)
+}
+
+/** The open parts in one `view` answer, or a skip said on stderr (#42867). Pure over the answer, for its tests. */
+export function closingOpenPartsFrom(
+  issue: string,
+  shown: Awaited<ReturnType<typeof readIssueDisplay>>,
+  stderr: (text: string) => void,
+): import("@yrd/queue-core").ClosingOpenParts {
+  const skip = (reason: string) => {
+    stderr(`yrd: a closing trailer on ${issue} was not checked for open task rows or children (#42867): ${reason}\n`)
+    return { kind: "unknown", reason } as const
+  }
+  if (!shown.available) return skip(shown.reason)
+  const row = (Array.isArray(shown.data) ? shown.data[0] : shown.data) as
+    | { openRows?: unknown; openChildren?: unknown }
+    | undefined
+  const rows = row?.openRows
+  const children = row?.openChildren
+  if (
+    !Array.isArray(rows) ||
+    !rows.every((entry) => typeof entry === "string") ||
+    !Array.isArray(children) ||
+    !children.every(
+      (entry) =>
+        typeof entry === "object" &&
+        entry !== null &&
+        typeof (entry as { id?: unknown }).id === "string" &&
+        typeof (entry as { title?: unknown }).title === "string",
+    )
+  ) {
+    return skip("its issues provider's view carries no openRows and openChildren")
+  }
+  return { kind: "read", rows, children: children as { id: string; title: string }[] }
+}

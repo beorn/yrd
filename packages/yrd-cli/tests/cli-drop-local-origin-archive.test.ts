@@ -664,6 +664,58 @@ it("--repo names the author store, so a drop aimed at another checkout retires t
   expect(history).toBeUndefined()
 })
 
+it("#42849: a drop run in another checkout than the caller's names the checkout it read and fails, never 'already gone'", async () => {
+  const root = mkdtempSync(join(tmpdir(), "yrd-drop-caller-cwd-"))
+  roots.push(root)
+  const remote = join(root, "remote.git")
+  const repo = join(root, "repo")
+  const caller = join(root, "caller")
+  const seed = gitIn(root)
+  await seed(["init", "--quiet", "--bare", "--initial-branch=main", remote])
+  await seed(["clone", "--quiet", remote, repo])
+  const git = gitIn(repo)
+  await git(["config", "user.name", "yrd test"])
+  await git(["config", "user.email", "yrd@test.invalid"])
+  writeFileSync(join(repo, ".yrd.yml"), 'checks:\n  - verify: {run: "true"}\n')
+  await git(["add", "."])
+  await git(["commit", "--quiet", "-m", "queue"])
+  await git(["push", "--quiet", "origin", "main"])
+  const target = (await git(["rev-parse", "HEAD"])).trim()
+  const config = await readConfig(git, target, { branch: "main", remote: "origin" })
+  if (config === undefined) throw new Error("fixture lost .yrd.yml")
+  await createEventQueue(createEventStore(repo, "origin", git.selection), "main", target, config, new Date(0))
+  // The branch lives only in the caller's own checkout, as b-backup lived in /hh/hightea.
+  await seed(["init", "--quiet", "--initial-branch=main", caller])
+  const there = gitIn(caller)
+  await there(["config", "user.name", "yrd test"])
+  await there(["config", "user.email", "yrd@test.invalid"])
+  writeFileSync(join(caller, "held.txt"), "held\n")
+  await there(["add", "."])
+  await there(["commit", "--quiet", "-m", "held"])
+  await there(["branch", "b-backup"])
+  const tip = (await there(["rev-parse", "HEAD"])).trim()
+  const argv = ["bun", "yrd", "drop", "b-backup", "--local", "--tip", tip, "--submitter", "fixture", "--json"]
+
+  // A host wrapper ran Yrd in repo while the caller stood in caller: the drop must not answer "already gone".
+  const observed = capture(repo)
+  const code = await runYrdProcess(argv, { ...observed.io, callerCwd: caller })
+  expect(code, observed.stderr()).toBe(1)
+  const detail = (JSON.parse(observed.stdout()) as { detail: string }).detail
+  expect(detail).toContain(`not found in ${realpathSync(repo)}`)
+  expect(detail).toContain(`--repo ${realpathSync(caller)}`)
+  expect(detail).not.toContain("already gone")
+  expect((await there(["rev-parse", "refs/heads/b-backup"])).trim()).toBe(tip)
+
+  // The same caller with no such branch anywhere keeps the ruled idempotent no-op, naming the checkout it read.
+  const absent = capture(repo)
+  const absentCode = await runYrdProcess(
+    ["bun", "yrd", "drop", "task/nowhere", "--local", "--tip", tip, "--submitter", "fixture", "--json"],
+    { ...absent.io, callerCwd: caller },
+  )
+  expect(absentCode, absent.stderr()).toBe(0)
+  expect((JSON.parse(absent.stdout()) as { detail: string }).detail).toContain(`not found in ${realpathSync(repo)}`)
+})
+
 it("--repo refuses a path that is not a git repository instead of reporting the branch already gone", async () => {
   const root = mkdtempSync(join(tmpdir(), "yrd-drop-repo-invalid-"))
   roots.push(root)
