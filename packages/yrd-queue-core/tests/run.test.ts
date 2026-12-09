@@ -3900,6 +3900,95 @@ it("fetches the queue ref beside the change chains in one call at round open (42
   expect(sites).not.toContain("prePick")
 })
 
+/** @failure 42230 (@cto 29b0cf3a): every round walked every change chain ever submitted, hot and archived: 16,976 on
+ * hh-dev, 16,867 of them ended, the walk alone 4.8 s and 287 MB. The archive that would shrink it ran by hand only.
+ * @level l3 @consumer the queue operator's round time
+ * The events tests prove the selection and the move; only a round shows it archives what it read and reads no archive.
+ */
+it("archives the ended chains it read once they are a week old, and never reads the archive (42230)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const origin = gitIn(w.remote)
+  await submitCommit(w, "task/old-ending", "old-ending.txt")
+  expect(await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })).toMatchObject({
+    exitCode: 0,
+    merged: ["task/old-ending"],
+  })
+  // Eight days on, the next round archives that ending while it merges a new change.
+  await submitCommit(w, "task/week-on", "week-on.txt")
+  const later = Date.now() + 8 * 86_400_000
+  // @cto 239efcf4: the archive runs last, so the merge's writes never wait on it.
+  const published: string[][] = []
+  let archiving: Awaited<ReturnType<typeof queueRun>>
+  {
+    using _order = beforeGitomicPublish(async (_repo, updates) => {
+      published.push(updates.map(({ ref }) => ref))
+    })
+    archiving = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later })
+  }
+  expect(archiving).toMatchObject({ exitCode: 0, merged: ["task/week-on"] })
+  const archivePublish = published.findIndex((refs) => refs.some((ref) => ref.startsWith("refs/yrd-archive/")))
+  expect(archivePublish, JSON.stringify(published)).toBe(published.length - 1)
+  const mergeWrites = published.flatMap((refs, index) =>
+    refs.includes(changesRef("main", "task/week-on")) ? [index] : [],
+  )
+  expect(mergeWrites.length, JSON.stringify(published)).toBeGreaterThan(0)
+  expect(Math.max(...mergeWrites)).toBeLessThan(archivePublish)
+  expect(logRecords(archiving).find((row) => row.subject === "round-archived")).toMatchObject({ moved: 1, eligible: 1 })
+  expect(await refAt(origin, changesRef("main", "task/old-ending"))).toBeUndefined()
+  expect(await refAt(origin, "refs/yrd-archive/main/task/old-ending")).toEqual(expect.any(String))
+  // The next round reads only live chains: the archive is never read as a prefix, and an archived chain never at all.
+  // A branch the round works still reads its own cold ref by name, as a resubmit after archiving needs.
+  await submitCommit(w, "task/after-archive", "after-archive.txt")
+  const calls: string[][] = []
+  using _backend = beforeGitomicPublish(
+    async () => {},
+    async (_repo, refs) => {
+      calls.push(typeof refs === "string" ? [refs] : [...refs])
+    },
+  )
+  const reading = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(reading).toMatchObject({ exitCode: 0, merged: ["task/after-archive"] })
+  const archiveReads = calls.flat().filter((ref) => ref.startsWith("refs/yrd-archive/"))
+  expect(archiveReads, JSON.stringify(calls)).toEqual(
+    archiveReads.map(() => "refs/yrd-archive/main/task/after-archive"),
+  )
+  expect(logRecords(reading).some((row) => row.subject === "round-archived")).toBe(false)
+})
+
+/** @failure 42230 (@cto 29b0cf3a): the archive must never cost the round its merge. A move refused because the queue
+ * moved under its lease is said once in the round's record, moves nothing, and the round goes on.
+ * @level l3 @consumer the queue operator; a round whose housekeeping failed still merges
+ */
+it("goes on with its merge when its archive move is refused, and says so once (42230)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const origin = gitIn(w.remote)
+  await submitCommit(w, "task/old-refused", "old-refused.txt")
+  await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  await submitCommit(w, "task/still-merges", "still-merges.txt")
+  let refused = 0
+  using _backend = beforeGitomicPublish(async (_repo, updates) => {
+    if (updates.some(({ ref }) => ref.startsWith("refs/yrd-archive/"))) {
+      refused++
+      throw new Error("fixture refuses the archive publish")
+    }
+  })
+  const later = Date.now() + 8 * 86_400_000
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/still-merges"] })
+  expect(refused).toBe(1)
+  const failures = logRecords(outcome).filter((row) => row.subject === "round-archive-failed")
+  expect(failures).toHaveLength(1)
+  expect(failures[0]).toMatchObject({
+    kind: "warning",
+    eligible: 1,
+    reason: expect.stringContaining("fixture refuses"),
+  })
+  expect(await refAt(origin, changesRef("main", "task/old-refused"))).toEqual(expect.any(String))
+  expect(await refAt(origin, "refs/yrd-archive/main/task/old-refused")).toBeUndefined()
+})
+
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
  * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
  * three times at its start and once more per train member.

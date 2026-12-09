@@ -3690,6 +3690,188 @@ type ArchiveCandidate = Readonly<{
   coldRef: string
 }>
 
+/** #42230 (@cto 29b0cf3a): the most chains one queue round moves to the archive. */
+export const ROUND_ARCHIVE_CAP = 50
+
+type ArchiveReadback = Readonly<{
+  branch: string
+  ref: string
+  previousTip: string
+  coldRef: string
+  coldTip: string
+  hotTip: null
+  readAt: string
+}>
+
+/** The safe endings among hot histories at least `retentionMs` old, oldest first: what an archive pass may move. */
+function selectArchiveCandidates(
+  hot: Iterable<readonly [string, ChangeHistory | undefined]>,
+  queue: string,
+  policy: Readonly<{ at: Date; retentionMs: number; states: readonly ("merged" | "cancelled")[] }>,
+): { candidates: ArchiveCandidate[]; examined: number; protected: number; recent: number } {
+  const hotPrefix = `${queueRefPrefix(queue)}/changes/`
+  const coldPrefix = archivedChangesPrefix(queue)
+  const candidates: ArchiveCandidate[] = []
+  let examined = 0,
+    protectedCount = 0,
+    recent = 0
+  for (const [branch, history] of hot) {
+    examined++
+    const ref = `${hotPrefix}${branch}`
+    if (history === undefined || history.state.tip === undefined) throw new Error(`${ref}: archive history has no tip`)
+    const state = history.state
+    if ((state.status !== "merged" && state.status !== "cancelled") || state.ignored !== undefined) {
+      protectedCount++
+      continue
+    }
+    if (!policy.states.includes(state.status)) continue
+    if (state.endedAt === undefined) throw new Error(`${ref}: ended ${state.status} has no ending time`)
+    const ageMs = policy.at.getTime() - state.endedAt.getTime()
+    if (ageMs < policy.retentionMs) {
+      recent++
+      continue
+    }
+    candidates.push({
+      branch,
+      ref,
+      tip: history.state.tip,
+      state: state.status,
+      ageMs,
+      endedAt: state.endedAt.toISOString(),
+      coldRef: `${coldPrefix}${branch}`,
+    })
+  }
+  candidates.sort((a, b) => a.endedAt.localeCompare(b.endedAt) || a.ref.localeCompare(b.ref))
+  return { candidates, examined, protected: protectedCount, recent }
+}
+
+/**
+ * Move ended chains to the archive in ONE atomic publish: each cold chain created with its archived event, each hot
+ * ref deleted at its read tip, and the queue ref leased at `queueTip`. Any moved ref refuses the whole batch.
+ * Returns the cold heads published, in order.
+ */
+async function publishArchiveMoves(
+  store: QueueLocation,
+  queue: string,
+  queueTip: string,
+  moves: readonly Readonly<{ candidate: ArchiveCandidate; events: readonly Event[] }>[],
+  request: Readonly<{ at: Date; by: string }>,
+): Promise<string[]> {
+  const publish = store.backend.publish
+  if (publish === undefined) throw new TypeError(`${queue}: backend cannot publish atomic archive custody`)
+  const heads: string[] = []
+  const updates: RefUpdate[] = []
+  for (const { candidate, events } of moves) {
+    const input: EventInput = {
+      type: "archived",
+      props: [
+        ["Queue", queueTip],
+        ["Time", request.at.toISOString()],
+        ["By", request.by],
+        ["Archive-Ref", candidate.ref],
+        ["Archive-Tip", candidate.tip],
+        ["Archive-State", candidate.state],
+        ["Archive-EndedAt", candidate.endedAt],
+        ["Archive-AgeMs", String(candidate.ageMs)],
+      ],
+    }
+    const chain = await openEvents({ ...store, ref: candidate.coldRef, writer: request.by })
+    const staged = await chain.stage(decide(events, input), { expect: candidate.tip })
+    heads.push(staged.head)
+    updates.push(
+      { ref: candidate.coldRef, expect: "0".repeat(staged.head.length), oid: staged.head },
+      { ref: candidate.ref, expect: candidate.tip, oid: null },
+    )
+  }
+  updates.push({ ref: queueRef(queue), expect: queueTip, oid: queueTip })
+  await publish(store.repo, updates, store.remote)
+  return heads
+}
+
+/** One listing proves every move of a batch: each cold ref at its published head, each hot ref gone. */
+async function readBackArchiveMoves(
+  store: QueueLocation,
+  moves: readonly Readonly<{ candidate: ArchiveCandidate }>[],
+  heads: readonly string[],
+): Promise<ArchiveReadback[]> {
+  const readRefs = store.backend.listRefs
+  if (readRefs === undefined) throw new TypeError(`${store.repo}: backend cannot read back archive custody`)
+  const named = moves.map(({ candidate }) => `${candidate.coldRef} and ${candidate.ref}`).join(", ")
+  let observed: ReadonlyMap<string, string>
+  try {
+    observed = await readRefs(store.repo, "refs/", store.remote)
+  } catch (cause) {
+    throw new Error(
+      `archive-custody-readback: ${named} at ${store.remote} could not be read (${String(cause)}); published ${heads.join(", ")}, previous ${moves.map(({ candidate }) => candidate.tip).join(", ")}; stop and page the queue owner`,
+      { cause },
+    )
+  }
+  const readAt = new Date().toISOString()
+  return moves.map(({ candidate }, index) => {
+    const head = heads[index]
+    const coldTip = observed.get(candidate.coldRef)
+    const hotTip = observed.get(candidate.ref)
+    if (head === undefined || coldTip !== head || hotTip !== undefined) {
+      throw new Error(
+        `archive-custody-readback: ${candidate.coldRef} expected ${head}, read ${coldTip ?? "absent"}; ${candidate.ref} expected absent, read ${hotTip ?? "absent"}; previous ${candidate.tip}; stop and page the queue owner`,
+      )
+    }
+    return {
+      branch: candidate.branch,
+      ref: candidate.ref,
+      previousTip: candidate.tip,
+      coldRef: candidate.coldRef,
+      coldTip,
+      hotTip: null,
+      readAt,
+    }
+  })
+}
+
+/** What one queue round would archive: see {@link archiveRoundChains}. Pure: it reads nothing. */
+export type RoundArchive = Readonly<{
+  eligible: number
+  moves: readonly Readonly<{ candidate: ArchiveCandidate; events: readonly Event[] }>[]
+}>
+
+/**
+ * #42230 (@cto 29b0cf3a): the ended live chains a round already read whose ending is ARCHIVE_MIN_AGE_DAYS old, oldest
+ * first, at most `cap`. The round reads only live chains, so these are what keep that read from growing.
+ */
+export function roundArchiveCandidates(
+  histories: ReadonlyMap<string, ChangeHistory>,
+  queue: string,
+  at: Date,
+  cap = ROUND_ARCHIVE_CAP,
+): RoundArchive {
+  const { candidates } = selectArchiveCandidates(histories, queue, {
+    at,
+    retentionMs: ARCHIVE_MIN_AGE_DAYS * 86_400_000,
+    states: ["merged", "cancelled"],
+  })
+  const moves = candidates.slice(0, cap).map((candidate) => {
+    const history = histories.get(candidate.branch)
+    if (history === undefined) throw new Error(`${candidate.ref}: selected archive history disappeared`)
+    return { candidate, events: history.events }
+  })
+  return { eligible: candidates.length, moves }
+}
+
+/**
+ * #42230: move a round's selection to the archive with no read of its own: one atomic publish that leases the queue
+ * tip the round holds, then one readback. A refusal moves nothing, and the next round selects again.
+ */
+export async function archiveRoundChains(
+  store: QueueLocation,
+  queue: string,
+  selection: RoundArchive,
+  request: Readonly<{ queueTip: string; at: Date; by: string }>,
+): Promise<readonly ArchiveReadback[]> {
+  if (selection.moves.length === 0) return []
+  const heads = await publishArchiveMoves(store, queue, request.queueTip, selection.moves, request)
+  return readBackArchiveMoves(store, selection.moves, heads)
+}
+
 /** Manual custody transfer: one state-neutral audit and one exact atomic publish per ended chain. */
 export async function archiveQueue(
   store: QueueLocation,
@@ -3753,110 +3935,35 @@ export async function archiveQueue(
   for (const defect of invalid.values()) {
     throw new Error(`${defect.ref}@${defect.tip}: ${defect.error}; archive refused`)
   }
-  const candidates: ArchiveCandidate[] = []
-  let examined = 0,
-    protectedCount = 0,
-    recent = 0
+  const hot: [string, ChangeHistory | undefined][] = []
   for (const ref of chains.keys()) {
-    if (!ref.startsWith(hotPrefix)) continue
-    examined++
-    const branch = ref.slice(hotPrefix.length)
-    const history = histories.get(branch)
-    if (history === undefined || history.state.tip === undefined) throw new Error(`${ref}: archive history has no tip`)
-    const state = history.state
-    if ((state.status !== "merged" && state.status !== "cancelled") || state.ignored !== undefined) {
-      protectedCount++
-      continue
-    }
-    if (!states.includes(state.status)) continue
-    if (state.endedAt === undefined) throw new Error(`${ref}: ended ${state.status} has no ending time`)
-    const ageMs = request.at.getTime() - state.endedAt.getTime()
-    if (ageMs < retentionMs) {
-      recent++
-      continue
-    }
-    candidates.push({
-      branch,
-      ref,
-      tip: history.state.tip,
-      state: state.status,
-      ageMs,
-      endedAt: state.endedAt.toISOString(),
-      coldRef: `${coldPrefix}${branch}`,
-    })
+    if (ref.startsWith(hotPrefix)) hot.push([ref.slice(hotPrefix.length), histories.get(ref.slice(hotPrefix.length))])
   }
-  candidates.sort((a, b) => a.endedAt.localeCompare(b.endedAt) || a.ref.localeCompare(b.ref))
+  const {
+    candidates,
+    examined,
+    protected: protectedCount,
+    recent,
+  } = selectArchiveCandidates(hot, queue, {
+    at: request.at,
+    retentionMs,
+    states,
+  })
   const eligible = candidates.length
   if (limit !== null) candidates.splice(limit)
   const archived: string[] = []
-  const readbacks: {
-    branch: string
-    ref: string
-    previousTip: string
-    coldRef: string
-    coldTip: string
-    hotTip: null
-    readAt: string
-  }[] = []
+  const readbacks: ArchiveReadback[] = []
   if (!request.dryRun) {
-    const publish = store.backend.publish
-    const readRefs = store.backend.listRefs
-    if (readRefs === undefined) throw new TypeError(`${queue}: backend cannot read back archive custody`)
-    if (publish === undefined) throw new TypeError(`${queue}: backend cannot publish atomic archive custody`)
+    if (store.backend.listRefs === undefined) throw new TypeError(`${queue}: backend cannot read back archive custody`)
+    if (store.backend.publish === undefined)
+      throw new TypeError(`${queue}: backend cannot publish atomic archive custody`)
     for (const candidate of candidates) {
       const history = histories.get(candidate.branch)
       if (history === undefined) throw new Error(`${candidate.ref}: selected archive history disappeared`)
-      const input: EventInput = {
-        type: "archived",
-        props: [
-          ["Queue", authority.tip],
-          ["Time", request.at.toISOString()],
-          ["By", request.by],
-          ["Archive-Ref", candidate.ref],
-          ["Archive-Tip", candidate.tip],
-          ["Archive-State", candidate.state],
-          ["Archive-EndedAt", candidate.endedAt],
-          ["Archive-AgeMs", String(candidate.ageMs)],
-        ],
-      }
-      const chain = await openEvents({ ...store, ref: candidate.coldRef, writer: request.by })
-      const staged = await chain.stage(decide(history.events, input), { expect: candidate.tip })
+      const move = [{ candidate, events: history.events }]
       try {
-        await publish(
-          store.repo,
-          [
-            { ref: candidate.coldRef, expect: "0".repeat(staged.head.length), oid: staged.head },
-            { ref: candidate.ref, expect: candidate.tip, oid: null },
-            { ref: queueRef(queue), expect: authority.tip, oid: authority.tip },
-          ],
-          store.remote,
-        )
-        archived.push(staged.head)
-        let observed: ReadonlyMap<string, string>
-        try {
-          observed = await readRefs(store.repo, "refs/", store.remote)
-        } catch (cause) {
-          throw new Error(
-            `archive-custody-readback: ${candidate.coldRef} and ${candidate.ref} at ${store.remote} could not be read (${String(cause)}); published ${staged.head}, previous ${candidate.tip}; stop and page the queue owner`,
-            { cause },
-          )
-        }
-        const coldTip = observed.get(candidate.coldRef)
-        const hotTip = observed.get(candidate.ref)
-        if (coldTip !== staged.head || hotTip !== undefined) {
-          throw new Error(
-            `archive-custody-readback: ${candidate.coldRef} expected ${staged.head}, read ${coldTip ?? "absent"}; ${candidate.ref} expected absent, read ${hotTip ?? "absent"}; previous ${candidate.tip}; stop and page the queue owner`,
-          )
-        }
-        readbacks.push({
-          branch: candidate.branch,
-          ref: candidate.ref,
-          previousTip: candidate.tip,
-          coldRef: candidate.coldRef,
-          coldTip,
-          hotTip: null,
-          readAt: new Date().toISOString(),
-        })
+        archived.push(...(await publishArchiveMoves(store, queue, authority.tip, move, request)))
+        readbacks.push(...(await readBackArchiveMoves(store, move, archived.slice(-1))))
       } catch (cause) {
         const message = `${queue}: archive stopped at ${candidate.ref} after ${archived.length}/${candidates.length} transfers: ${String(cause)}; custody-readbacks=${JSON.stringify(readbacks)}`
         if (cause instanceof Conflict) throw new Conflict(message, { refs: cause.refs, cause })
@@ -3981,6 +4088,12 @@ export async function listChangeHistories(
      * readEventOpsWithRefs, which validates the queue chain, so this read skips its own queue check.
      */
     also?: AlsoRead
+    /**
+     * #42230 (@cto 29b0cf3a): read only the live `changes/` prefix of an "all" read, never the archive. A queue round
+     * reads this way: 16,867 of the 16,976 chains it walked were ended, most long ago, and nothing a round does needs
+     * an ending older than the archive's age. Status and detail reads keep both prefixes.
+     */
+    hotOnly?: boolean
   }>,
 ): Promise<ChangeHistories & Readonly<{ branches: "all" | readonly string[]; errors: ReadonlyMap<string, Error> }>> {
   if (options?.branches !== "all" && !Array.isArray(options?.branches)) {
@@ -4000,9 +4113,12 @@ export async function listChangeHistories(
   const prefixes = [`${queueRefPrefix(queue)}/changes/`, archivedChangesPrefix(queue)]
   const errors = new Map<string, Error>()
   if (options.branches === "all") {
-    const chains = await readEventChains(prefixes, store, undefined, options.also, options.listed)
-    return { branches: "all", ...projectChangeHistories(chains, prefixes, store.repo), errors }
+    const read = options.hotOnly === true ? prefixes.slice(0, 1) : prefixes
+    const chains = await readEventChains(read, store, undefined, options.also, options.listed)
+    return { branches: "all", ...projectChangeHistories(chains, read, store.repo), errors }
   }
+  if (options.hotOnly === true)
+    throw new TypeError('listChangeHistories reads the live prefix alone only for an "all" read')
   const branches = [...new Set<string>(options.branches)]
   const refs = branches.flatMap((branch) => [changesRef(queue, branch), `${archivedChangesPrefix(queue)}${branch}`])
   // An empty exact cohort must never turn into a prefix read. Acquire once, before isolating projections.
