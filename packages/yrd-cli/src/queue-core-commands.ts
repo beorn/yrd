@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import type { ConditionalLogger } from "loggily"
 import { adaptProcessGit, createProcess, gitFailure, pidPresence, processStartIdentity } from "@yrd/process"
-import { readIssueDisplay } from "./issue-resolver.ts"
+import { closingOpenPartsReader, readIssueDisplay } from "./issue-resolver.ts"
 import { issueComparer, namesNoBead, samenessDetail } from "./issue-sameness.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import { type AbandonedPostMerge, createPostMerge, readPostMergeIssueDiagnostics } from "./post-merge.ts"
@@ -2395,6 +2395,12 @@ export async function coreQueueCommand(
               stderr: (text) => io.stderr(text),
             }),
             admit: admissionFor(declared),
+            closingOpenParts: closingOpenPartsReader({
+              projectRoot: repo,
+              cwd: repo,
+              env: env ?? process.env,
+              stderr: (text) => io.stderr(text),
+            }),
           },
           imported,
         )
@@ -3887,6 +3893,12 @@ export async function coreQueueCommand(
         ...(env === undefined ? {} : { env }),
         stderr: (text) => io.stderr(text),
       })
+      const closingOpenParts = closingOpenPartsReader({
+        projectRoot: repo,
+        cwd: repo,
+        ...(env === undefined ? {} : { env }),
+        stderr: (text) => io.stderr(text),
+      })
       if (request.pins !== undefined) {
         if (request.branch !== undefined) throw new Error("--gitlink does not take a branch operand")
         if (request.issue === undefined) throw new Error("--gitlink needs --issue <id>")
@@ -3931,6 +3943,7 @@ export async function coreQueueCommand(
           issue: canonicalIssue,
           sameIssue,
           admit,
+          closingOpenParts,
         }
         if (request.dryRun === true) {
           const inspected = await withRemoteSeam("inspectSubmitAtHead", () =>
@@ -4031,6 +4044,7 @@ export async function coreQueueCommand(
         ...(request.issue === undefined ? {} : { issue: request.issue }),
         sameIssue,
         admit,
+        closingOpenParts,
       }
       // Operator and stuck stops accept submits (the andon, operator 2026-09-16).
       // A maintenance stop refuses in the shared inspection before this echo.

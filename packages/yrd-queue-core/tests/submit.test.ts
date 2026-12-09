@@ -2253,6 +2253,63 @@ describe("event submit", () => {
   })
 })
 
+describe("a closing trailer on an issue with open parts (hh #42867, @cto 2be25537)", () => {
+  /**
+   * @failure Yrd's post-merge closer completed epic #42595 from `Closes: 42595` while its steps a-e were open.
+   * @level l2 @consumer yrd submit admission, before composition or any publication.
+   */
+  async function branchWith(w: World, branch: string, trailer: string): Promise<void> {
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, `${branch.replaceAll("/", "-")}.txt`), "step\n")
+    await w.git(["add", "."])
+    await w.git(["commit", "--quiet", "-m", `fix: one step\n\n${trailer}\nCo-Authored-By: Fixture <fixture@yrd.test>`])
+    await w.git(["checkout", "--quiet", "main"])
+  }
+  const target = { branch: "main", remote: "origin" } as const
+  const open = async () =>
+    ({ kind: "read", rows: ["b. fix the grouping"], children: [{ id: "42601", title: "prove it live" }] }) as const
+
+  it("refuses Closes on an issue with open rows or children, naming each, before anything is published", async () => {
+    const w = await world()
+    await branchWith(w, "task/closes-open-epic", "Closes: 42595")
+    const asked: string[] = []
+    await expect(
+      submit(w.git, "origin", {
+        branch: "task/closes-open-epic",
+        submitter: "author",
+        target,
+        closingOpenParts: async (issue) => (asked.push(issue), open()),
+      }),
+    ).rejects.toThrow(
+      /Closes: 42595 at [0-9a-f]{40} would complete an issue that still has open row "b\. fix the grouping", open child 42601 "prove it live"; write Refs: 42595/u,
+    )
+    expect(asked).toEqual(["42595"])
+    expect(await remoteRefs(w), "nothing was published").not.toContain("task/closes-open-epic")
+  })
+
+  it("passes Refs on the same issue, and a Closes whose parts the host could not read", async () => {
+    const w = await world()
+    await branchWith(w, "task/refs-open-epic", "Refs: 42595")
+    const asked: string[] = []
+    const refs = await submit(w.git, "origin", {
+      branch: "task/refs-open-epic",
+      submitter: "author",
+      target,
+      closingOpenParts: async (issue) => (asked.push(issue), open()),
+    })
+    expect(refs.head).toMatch(/^[0-9a-f]{40}$/u)
+    expect(asked, "a Refs trailer completes nothing, so nothing is read").toEqual([])
+    await branchWith(w, "task/closes-unreadable", "Closes: 42595")
+    const unknown = await submit(w.git, "origin", {
+      branch: "task/closes-unreadable",
+      submitter: "author",
+      target,
+      closingOpenParts: async () => ({ kind: "unknown", reason: "its issues provider's view carries no openRows" }),
+    })
+    expect(unknown.head).toMatch(/^[0-9a-f]{40}$/u)
+  })
+})
+
 describe("closing lines outside the trailer block (hh 41103, @cto 2026-12-06)", () => {
   /**
    * @failure The three real shapes from hightea #41065, #40601 and #40426 submit clean, the merge says succeeded,

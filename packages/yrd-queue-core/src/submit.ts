@@ -21,7 +21,6 @@
 
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
-import { localMainsAtPin } from "git-super/local-main"
 import { pushRefUpdates } from "git-super/push"
 import { publishWithTransientRetry, retryTransientPush, transientPush5xxOf } from "./transient-push.ts"
 import { discardWorktree, removeWorktreeRunScaffold } from "./worktree.ts"
@@ -76,15 +75,7 @@ import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueR
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
 import { conflictingFiles } from "./conflict-notice.ts"
-import {
-  declaredSubmoduleConfig,
-  declaredSubmodules,
-  gitlinksAt,
-  holdsCommit,
-  populateReferenceStores,
-  unmovedGitlinks,
-  type UnmovedGitlinks,
-} from "./reference.ts"
+import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
 import type { SubmitIntent } from "./withdraw-intents.ts"
 
@@ -296,7 +287,14 @@ export type SubmitRequest = Readonly<{
   sameIssue?: SameIssue
   /** Target-owned process policy. The host runs it; core only interprets its verdict. */
   admit?: (issue: string, branch: string, head: string, targetHead: string) => Promise<AdmissionVerdict>
+  /** hh #42867: what an issue a closing trailer names still has open, read by the host. Absent, nothing is checked. */
+  closingOpenParts?: (issue: string) => Promise<ClosingOpenParts>
 }>
+
+/** An issue's open parts as the host's issues provider answers them, or why they could not be read (#42867). */
+export type ClosingOpenParts =
+  | Readonly<{ kind: "read"; rows: readonly string[]; children: readonly Readonly<{ id: string; title: string }>[] }>
+  | Readonly<{ kind: "unknown"; reason: string }>
 
 export type AdmissionVerdict = Readonly<
   | { kind: "admit" }
@@ -968,6 +966,8 @@ async function admitSubmitAtHead(
   // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
   // at submit, where the author is present, instead of letting the merge land and close nothing.
   await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
+  // hh #42867 (@cto 2be25537): a closing trailer must not complete an issue whose task rows or children are open.
+  await refuseClosingOpenParts(git, [`${base}..${head}`], request.branch, request.closingOpenParts)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1926,6 +1926,38 @@ export async function refuseBodyClosingLines(
       `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
       rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
   )
+}
+
+/**
+ * hh #42867 (@cto 2be25537): Yrd's post-merge closer completed epic #42595 from `Closes: 42595` while its steps a-e
+ * were open. A Closes/Fixes/Resolves trailer naming an issue with open task rows or open children is refused here, by
+ * name, while the author is present. An issue whose parts the host could not read is skipped (the host says why); the
+ * issue's own close still refuses it.
+ */
+export async function refuseClosingOpenParts(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+  read: ((issue: string) => Promise<ClosingOpenParts>) | undefined,
+): Promise<void> {
+  if (read === undefined) return
+  const checked = new Set<string>()
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "trailer" || reference.trailer.toLowerCase() === "refs") continue
+    const issue = reference.value.split("\n", 1)[0]?.trim() ?? ""
+    if (issue === "" || checked.has(issue)) continue
+    checked.add(issue)
+    const parts = await read(issue)
+    if (parts.kind === "unknown" || (parts.rows.length === 0 && parts.children.length === 0)) continue
+    const named = [
+      ...parts.rows.map((row) => `open row "${row}"`),
+      ...parts.children.map((child) => `open child ${child.id} "${child.title}"`),
+    ]
+    throw new Error(
+      `${reference.trailer}: ${issue} at ${reference.commit} would complete an issue that still has ${named.join(", ")}; ` +
+        `write Refs: ${issue} for one step of it, or close the step's own child issue, then resubmit`,
+    )
+  }
 }
 
 /**
