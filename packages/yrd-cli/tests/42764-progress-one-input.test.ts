@@ -81,3 +81,59 @@ describe("#42764: the one-shot and the resident reader read one activity input",
     )
   })
 })
+
+/**
+ * @failure @cto 134107e4: readServedActivity awaited each answer with no deadline and no stop signal, so a provider
+ *          that never answered (a loaded km daemon) held list-page --progress past its --timeout-ms, and a stop never
+ *          killed the km child.
+ * @level   l2 (a real child process that reads its request and never prints)
+ */
+describe("#42764 (@cto 134107e4): the served activity read runs under the caller's limits", () => {
+  function silentProvider(): string[] {
+    const file = join(mkdtempSync(join(tmpdir(), "yrd-42764-silent-")), "silent.ts")
+    writeFileSync(file, "process.stdin.resume()\nsetInterval(() => {}, 1_000)\n")
+    return [process.execPath, file]
+  }
+
+  test("a provider that never answers ends the read at the caller's timeout, by name, and is killed", async () => {
+    const started = performance.now()
+    const read = readServedActivity({
+      argv: silentProvider(),
+      cwd: process.cwd(),
+      env: process.env,
+      now: NOW,
+      timeoutMs: 300,
+    })
+    await expect(read).rejects.toThrow(
+      /page-serve-timeout: journal request yrd-journal-1: no answer within the read's 300 ms/,
+    )
+    // Killed at once: a provider let go gracefully would have held the read 2 s more.
+    expect(performance.now() - started).toBeLessThan(1_800)
+  })
+
+  test("no answer within the per-answer bound ends the read by name", async () => {
+    const read = readServedActivity({
+      argv: silentProvider(),
+      cwd: process.cwd(),
+      env: process.env,
+      now: NOW,
+      noProgressTimeoutMs: 200,
+    })
+    await expect(read).rejects.toThrow(/page-serve-no-progress: journal request yrd-journal-1: no answer for 200 ms/)
+  })
+
+  test("a stop ends the read by name and kills the provider", async () => {
+    const stop = new AbortController()
+    const started = performance.now()
+    const read = readServedActivity({
+      argv: silentProvider(),
+      cwd: process.cwd(),
+      env: process.env,
+      now: NOW,
+      signal: stop.signal,
+    })
+    setTimeout(() => stop.abort("operator stop"), 150)
+    await expect(read).rejects.toThrow(/page-serve-stopped: journal request yrd-journal-1: stopped: operator stop/)
+    expect(performance.now() - started).toBeLessThan(1_800)
+  })
+})
