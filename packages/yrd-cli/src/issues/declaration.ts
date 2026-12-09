@@ -63,6 +63,15 @@ export function isCreateField(field: string): field is CreateField {
 /** hh #37333 (@cto 49d75c53): the one declared setting beside the verbs: how long the provider may take to answer an event write. */
 export const EVENT_TIMEOUT_KEY = "event-timeout-ms"
 
+/**
+ * hh #42764: keys a verb once had and no longer has. Recovery re-reads issues.yml at each held event's own commit, so a
+ * declaration from before the verb was retired must still read. Such a key is accepted and ignored, and named here with
+ * the issue that retired it; any other unknown key is refused.
+ */
+export const RETIRED_ISSUES_KEYS: Readonly<Record<string, string>> = {
+  activity: "hh #42764: both in-progress routes read km journal frames, never a provider activity command",
+}
+
 export type IssuesDeclaration = Readonly<
   Partial<Record<IssuesVerb, readonly string[]>> & {
     createOptional?: readonly CreateField[]
@@ -111,6 +120,7 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
       declaration.eventTimeoutMs = value
       continue
     }
+    if (Object.hasOwn(RETIRED_ISSUES_KEYS, key)) continue
     if (!isIssuesVerb(key)) {
       throw refuse(`key ${JSON.stringify(key)} is not a verb; the verbs are ${ISSUES_VERB_NAMES.join(", ")}`)
     }
