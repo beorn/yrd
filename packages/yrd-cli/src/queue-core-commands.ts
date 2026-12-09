@@ -2353,7 +2353,9 @@ export async function coreQueueCommand(
         }
         const withdrawn = withdrawIntentFor(workdir, queue, intent.branch)
         if (withdrawn !== undefined) {
-          throw new Error(withdrawnSubmitRefusal(intent.branch, intent.head, readWithdrawIntent(withdrawn)?.head))
+          throw new Error(
+            withdrawnSubmitRefusal(intent.branch, intent.head, readWithdrawIntent(withdrawn)?.head, intent.submitter),
+          )
         }
         const imported = await importSubmitIntent(git, repo, intent, declared.oid, {
           env: env ?? process.env,
@@ -10109,18 +10111,24 @@ function quarantinedRequestsFact(workdir: string): Readonly<Record<string, unkno
 
 /**
  * hh 42518: a standing withdrawal holds the branch NAME, so a submit on it is refused whatever its head. The refusal
- * says which head was withdrawn, which was submitted, and the one way forward: the head under a new branch name.
+ * says which head was withdrawn, which was submitted, and the one way forward: the head under a new branch name,
+ * as a command that runs as printed, submitter included (@cto b888797e).
  * Seen twice on 2026-12-08, each costing about 15 minutes to find that cure.
  */
-export function withdrawnSubmitRefusal(branch: string, submitted: string, withdrawnHead: string | undefined): string {
+export function withdrawnSubmitRefusal(
+  branch: string,
+  submitted: string,
+  withdrawnHead: string | undefined,
+  submitter: string | undefined,
+): string {
   const withdrawal = withdrawnHead === undefined ? "a withdrawal" : `a withdrawal of ${withdrawnHead.slice(0, 12)}`
   const which =
     withdrawnHead === submitted
       ? `${submitted.slice(0, 12)} is the head that was withdrawn`
-      : `${submitted.slice(0, 12)} is ${withdrawnHead === undefined ? "a head" : "a newer head"} on the withdrawn name`
+      : `${submitted.slice(0, 12)} is ${withdrawnHead === undefined ? "a head" : "another head"} on the withdrawn name`
   return (
     `${branch}: ${withdrawal} already stands; this local submit will not reopen it. ${which}; ` +
     `the withdrawal holds the branch name, so submit it under a new one: ` +
-    `git branch ${branch}-2 ${submitted} && yrd submit ${branch}-2`
+    `git branch ${branch}-2 ${submitted} && yrd submit ${branch}-2 --submitter ${submitter === undefined || submitter === "" ? "<your seat>" : submitter}`
   )
 }

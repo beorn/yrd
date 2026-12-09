@@ -14,23 +14,25 @@ const OLD = "25d1cd63".padEnd(40, "0")
 const NEW = "6d886a55".padEnd(40, "0")
 
 it("refuses the withdrawn head itself and names the new-branch cure", () => {
-  const refusal = withdrawnSubmitRefusal("task/41517-feed-time-stop", OLD, OLD)
+  const refusal = withdrawnSubmitRefusal("task/41517-feed-time-stop", OLD, OLD, "@dev/3")
   expect(refusal).toContain("task/41517-feed-time-stop: a withdrawal of 25d1cd630000 already stands")
   expect(refusal).toContain("25d1cd630000 is the head that was withdrawn")
   expect(refusal).toContain(
-    `submit it under a new one: git branch task/41517-feed-time-stop-2 ${OLD} && yrd submit task/41517-feed-time-stop-2`,
+    `submit it under a new one: git branch task/41517-feed-time-stop-2 ${OLD} && yrd submit task/41517-feed-time-stop-2 --submitter @dev/3`,
   )
 })
 
-it("refuses a newer head on the withdrawn name and names the same cure for that head", () => {
-  const refusal = withdrawnSubmitRefusal("task/41517-feed-time-stop", NEW, OLD)
+it("refuses another head on the withdrawn name and names the same cure for that head", () => {
+  const refusal = withdrawnSubmitRefusal("task/41517-feed-time-stop", NEW, OLD, "@design/builder2")
   expect(refusal).toContain("a withdrawal of 25d1cd630000 already stands; this local submit will not reopen it")
-  expect(refusal).toContain("6d886a550000 is a newer head on the withdrawn name")
-  expect(refusal).toContain(`git branch task/41517-feed-time-stop-2 ${NEW} && yrd submit task/41517-feed-time-stop-2`)
+  expect(refusal).toContain("6d886a550000 is another head on the withdrawn name")
+  expect(refusal).toContain(
+    `git branch task/41517-feed-time-stop-2 ${NEW} && yrd submit task/41517-feed-time-stop-2 --submitter @design/builder2`,
+  )
 })
 
-it("a withdrawal that recorded no head still names the cure", () => {
-  const refusal = withdrawnSubmitRefusal("task/page-ask-not-a-room", NEW, undefined)
+it("a withdrawal with no recorded head, and a request with no submitter, still print a runnable cure", () => {
+  const refusal = withdrawnSubmitRefusal("task/page-ask-not-a-room", NEW, undefined, undefined)
   expect(refusal).toContain("task/page-ask-not-a-room: a withdrawal already stands")
-  expect(refusal).toContain("yrd submit task/page-ask-not-a-room-2")
+  expect(refusal).toContain("yrd submit task/page-ask-not-a-room-2 --submitter <your seat>")
 })
