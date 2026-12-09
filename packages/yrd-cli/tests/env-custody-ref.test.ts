@@ -413,6 +413,50 @@ describe("env custody refs (#39966)", () => {
     expect(allRefs(gitDir)).toContain(residue)
   })
 
+  // #42703 (live 2026-12-08, /hh/dev): three locked /hh/dev-rev landing worktrees were deleted around 2026-12-06
+  // without `git worktree remove`. `rev-parse` inside each path failed, the census preserved EVERYTHING, and no sweep
+  // retired a custody ref for days. Git still holds the registration's admin dir, so its record is read from there.
+  // The same week, /hh/var/wt/41355's admin dir lost HEAD and commondir (its yrd-open.json stayed): git refuses the
+  // gitfile from inside the directory, while the record is still readable from the common dir.
+  it.each(["directory gone", "admin dir lost HEAD"] as const)(
+    "reads a worktree git cannot locate (%s) from its admin dir, and still sweeps (#42703)",
+    async (mode) => {
+      const root = repo(`vanished-worktree-${mode.replaceAll(" ", "-")}`)
+      const env = join(tmp("vanished-worktree-env"), "gone")
+      addWorktree(root, env)
+      writeRecord(env, { version: 1, lifetime: "job", at: "2026-12-01T02:00:00.000Z", bay: "gone" })
+      git(root, ["worktree", "lock", "--reason", "landing (test)", env])
+      if (mode === "directory gone") rmSync(env, { recursive: true, force: true })
+      else rmSync(join(git(env, ["rev-parse", "--absolute-git-dir"]).trim(), "HEAD"))
+      const gitDir = commonDir(root)
+      const commit = git(root, ["rev-parse", "HEAD"]).trim()
+      const kept = ref("gone", "2026-12-01T02:00:00.000Z", commit)
+      const residue = ref("residue", "2026-12-01T01:00:00.000Z", commit)
+      for (const [bay, at] of [
+        ["gone", "2026-12-01T02:00:00.000Z"],
+        ["residue", "2026-12-01T01:00:00.000Z"],
+      ] as const) {
+        await mintEnvCustodyRef({ git: run(gitDir), gitDir, owner: OWNER, bay, at, sha: commit })
+      }
+
+      const census = await readCustodyCensus({ gitAt: at, root })
+      expect(census.unreadable).toEqual([])
+      expect(census.preserveAll).toBe(false)
+      expect([...(census.liveAt.get("gone") ?? [])]).toEqual(["2026-12-01T02:00:00.000Z"])
+      const universe = await custodyStoreUniverse({ gitAt: at, root })
+      const report = await sweepCustodyStores({
+        gitAt: at,
+        rootStore: gitDir,
+        stores: universe.stores,
+        census,
+        owner: OWNER,
+      })
+      expect(report.retired).toContain(`${gitDir}: ${residue}`)
+      expect(allRefs(gitDir)).toContain(kept)
+      expect(allRefs(gitDir)).not.toContain(residue)
+    },
+  )
+
   it("keeps each root's group when a lender store is shared by two roots", async () => {
     const lender = store("lender")
     const commit = sha(lender)
