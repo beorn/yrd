@@ -5781,6 +5781,62 @@ describe("the queue-format boundary", () => {
     }
   })
 
+  /** @failure 42230 (queue-30s phase 0(g4)): the round open fetched the queue refs in one call and the change chains in a
+   * second, each paying its own listings. Folded into one fetch, a queue write between the round's listing and that
+   * fetch must move the read to a fresh listing: a queue tip from after the listing beside chains selected before it
+   * is a state that never existed.
+   * @level l1 @consumer the queue round's open (event-run.ts) reading the ops from the tips this read fetched
+   * The listed-read test above moves a chain, never a ref read alongside it.
+   */
+  it("fetches named refs in the chains' one call, and lists afresh when the queue moved after the listing", async () => {
+    const { store, location } = remoteMemStore("yrd-opening-fetch")
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const head = (await target.transact(async (map) => map.set("base", "one"), "base")).oid
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const queueTip = await seedEventQueue(location, "lab", head, at)
+    const ref = changesRef("lab", "task/opening")
+    const chain = await openEvents({ ...store, ref })
+    await chain.append([changeInput("opened", { queueTip, at, commit: head, by: "fixture" })], { expect: null })
+    const listed = await location.backend.listRefs!(location.repo, "refs/")
+    const opening = () => ({ refs: [queueRef("lab"), pauseRef("lab")], seen: new Map<string, string | null>() })
+    const list = vi.spyOn(location.backend, "listRefs")
+    const fetch = vi.spyOn(location.backend, "fetchRefs")
+    try {
+      const also = opening()
+      const read = await listChangeHistories(location, "lab", { branches: "all", also, listed })
+      expect(read.histories.get("task/opening")?.state).toMatchObject({ status: "queued", commit: head })
+      expect(also.seen).toEqual(
+        new Map([
+          [queueRef("lab"), queueTip],
+          [pauseRef("lab"), null],
+        ]),
+      )
+      // One call: the chain and both named refs, and no listing of the remote.
+      expect(fetch).toHaveBeenCalledTimes(1)
+      expect(fetch.mock.calls[0]?.[1]).toEqual([ref, queueRef("lab"), pauseRef("lab")])
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toEqual([])
+
+      // The queue ref moves after the listing: the fetched queue tip is not the listed one, so the read lists afresh
+      // and returns the queue tip of that new listing. This read compares ids only; the ops reader validates the chain.
+      const moved = head
+      await location.backend.publish!(
+        location.repo,
+        [{ ref: queueRef("lab"), expect: queueTip, oid: moved }],
+        location.remote,
+      )
+      list.mockClear()
+      fetch.mockClear()
+      const fenced = opening()
+      await listChangeHistories(location, "lab", { branches: "all", also: fenced, listed })
+      expect(fenced.seen.get(queueRef("lab"))).toBe(moved)
+      expect(list.mock.calls.filter(([, prefix]) => prefix === "refs/")).toHaveLength(1)
+      expect(fetch).toHaveBeenCalledTimes(2)
+    } finally {
+      list.mockRestore()
+      fetch.mockRestore()
+    }
+  })
+
   it("reuses only a validated queue read from the same location", async () => {
     const first = remoteMemStore("yrd-event-first")
     const second = remoteMemStore("yrd-event-second")
