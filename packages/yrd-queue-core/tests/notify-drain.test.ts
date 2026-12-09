@@ -127,6 +127,36 @@ describe("the notify drain", () => {
     expect(notifyDrainDue(f.workdir)).toBe(false)
   })
 
+  it("delivers every queued row before it records any receipt, so a slow receipt delays no notice (42517)", async () => {
+    const f = await fixture(["recorder", "release"])
+    appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
+    appendPendingNotify(f.workdir, f.row("e1:release", "queued"))
+    appendPendingNotify(f.workdir, f.row("e2:recorder", "queued"))
+    // A row whose receipt always fails, ahead of the new rows, as Hightea's three stuck rows were on 2026-12-08.
+    appendPendingNotify(
+      f.workdir,
+      f.row("e0:recorder", "delivered", { result: "delivered", attempts: 1, receipt: "pending" }),
+    )
+    const deliveredAtEachReceipt: number[] = []
+    const draining = drainPendingNotifies(f.context, {
+      record: async (row) => {
+        deliveredAtEachReceipt.push(lines(f.log).length)
+        if (row.eventId === "e0") throw new Error("this receipt always fails")
+        return "recorded"
+      },
+    })
+    // The failed receipt is still surfaced, after every row behind it got its delivery and its receipt.
+    await expect(draining).rejects.toThrow("this receipt always fails")
+    expect(lines(f.log)).toHaveLength(3)
+    expect(deliveredAtEachReceipt).toEqual([3, 3, 3, 3])
+    expect(readPendingNotifies(f.workdir).map((each) => [each.key, each.receipt])).toEqual([
+      ["e1:recorder", "recorded"],
+      ["e1:release", "recorded"],
+      ["e2:recorder", "recorded"],
+      ["e0:recorder", "pending"],
+    ])
+  })
+
   it("retries a row a killed drain left delivering, exactly once", async () => {
     const f = await fixture()
     appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
@@ -272,7 +302,6 @@ describe("the notify drain", () => {
       bun.spawn = original
     }
   })
-
 
   it("re-enters the runtime launcher with its `yrd` program name, so the child parses `queue`, not the mode", () => {
     const original = process.argv

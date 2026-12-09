@@ -2466,6 +2466,35 @@ export async function coreQueueCommand(
    * `waiting` to put the wait on its health document as a fact instead, and
    * stays healthy. Neither ever takes the lock over.
    */
+  /**
+   * Start the detached notify drain when the journal owes a row and no drain runs. Called when a round begins and
+   * again when it ends (hh 42517): the drain stays in the runner's process group (41937), so a runner relaunch kills
+   * a drain mid-journal, and a sweep at round end alone left its rows waiting a whole round (4.5 min on Hightea,
+   * 2026-12-08 15:10 PST) or, on a quiet queue, until the next merge (57 min). The child is handed THIS round's queue
+   * address and project root, so a non-default-branch queue drains its own journal rather than a default branch's
+   * (review 41244). Never throws: a failed sweep must not mask the round's result.
+   */
+  const sweepDueDrain = async (): Promise<void> => {
+    try {
+      // Resolve the address only when a drain is actually due, so a quiet round pays no extra remote read.
+      if (notifyDrainDue(workdir)) {
+        sweepNotifyDrain({
+          workdir,
+          repo,
+          queue: formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))),
+          ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
+          ...(options.env === undefined ? {} : { env: options.env }),
+          ...(options.spawnDrain === undefined ? {} : { spawn: options.spawnDrain }),
+        })
+      }
+    } catch (error) {
+      io.stderr(
+        `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
+          "the queued notices wait for the next round\n",
+      )
+    }
+  }
+
   const lockedRound = async (
     round: Readonly<{
       before?: (declared: CapturedDeclaration) => Promise<YrdCliExitCode | undefined>
@@ -2557,6 +2586,8 @@ export async function coreQueueCommand(
       }
       const before = await round.before?.(declared)
       if (before !== undefined) return before
+      // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
+      await sweepDueDrain()
       if (round.only === undefined) await consumeSubmitIntents(declared)
       if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
@@ -2660,27 +2691,8 @@ export async function coreQueueCommand(
     } finally {
       lock?.release()
       // #41244: merged notices left the merge step, so the round returns without them; start the detached drain
-      // now that the lock is free. Detached and unref'd: the round never waits for a delivery. The child is handed
-      // THIS round's queue address and project root, so a non-default-branch queue drains its own journal rather
-      // than a default branch's (review 41244). Never throws: a failed sweep must not mask the round's result.
-      try {
-        // Resolve the address only when a drain is actually due, so a quiet round pays no extra remote read.
-        if (notifyDrainDue(workdir)) {
-          sweepNotifyDrain({
-            workdir,
-            repo,
-            queue: formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))),
-            ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
-            ...(options.env === undefined ? {} : { env: options.env }),
-            ...(options.spawnDrain === undefined ? {} : { spawn: options.spawnDrain }),
-          })
-        }
-      } catch (error) {
-        io.stderr(
-          `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
-            "the queued notices wait for the next round\n",
-        )
-      }
+      // now that the lock is free. Detached and unref'd: the round never waits for a delivery.
+      await sweepDueDrain()
     }
   }
 

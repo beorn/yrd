@@ -154,6 +154,11 @@ export async function drainPendingNotifies(
   let hardError: Error | undefined
   try {
     const rows = readPendingNotifies(context.workdir)
+    // Every delivery goes out before any receipt is written (hh 42517): a receipt is a git write on the change's
+    // event chain (~10 s on Hightea), and recording each one before the next delivery put 8 rows of one train ~90 s
+    // behind their merges, with a row whose receipt always fails costing every sweep its retry up front. A drain
+    // killed in the receipt pass leaves those receipts pending, and the next sweep records them, as before.
+    const settledRows: PendingNotifyRow[] = []
     for (const row of rows) {
       const owedDelivery = row.state === "queued" || row.state === "delivering"
       let current = row
@@ -182,6 +187,9 @@ export async function drainPendingNotifies(
           }
         }
       }
+      settledRows.push(current)
+    }
+    for (const current of settledRows) {
       if (options.record !== undefined && current.receipt !== "recorded" && current.receipt !== "unrecorded") {
         const receipt = await recordOneReceipt(context.workdir, current, options.record)
         if (receipt.row.receipt === "unrecorded") unrecorded++
