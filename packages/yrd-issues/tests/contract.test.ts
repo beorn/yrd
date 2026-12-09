@@ -23,7 +23,9 @@ describe("@yrd/issues contract", () => {
     expect(ISSUES_VERB_NAMES).not.toContain("watch")
     // #42729 (@cto e72713ca): the optional batch form of resolve.
     expect(ISSUES_VERB_NAMES).toContain("resolve-each")
-    expect(ISSUES_VERB_NAMES).toHaveLength(16)
+    // #42764 (57a98635) retired "activity" after #42729 counted 16; #42881 adds receipt-each back to 16.
+    expect(ISSUES_VERB_NAMES).not.toContain("activity")
+    expect(ISSUES_VERB_NAMES).toHaveLength(15)
     expect(isIssuesVerb("state")).toBe(true)
     expect(isIssuesVerb("watch")).toBe(false)
     expect(isIssuesVerb("states")).toBe(false)
