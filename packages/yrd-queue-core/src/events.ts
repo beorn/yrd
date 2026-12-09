@@ -2749,7 +2749,7 @@ async function readSelectedHistory(
 }
 
 /** Write one run decision against the row it judged; a rival tip discards that judgement. */
-type ChangeWrite = Readonly<{
+export type ChangeWrite = Readonly<{
   type: Exclude<ChangeEventType, "opened">
   at: Date
   commit?: string
@@ -2789,6 +2789,47 @@ export async function appendChangeEvent(
 }
 
 /**
+ * #42228 (queue 30 s phase 0(g2), the 2B plan @cto GO bb68d2c8): append consecutive events to one change chain as
+ * ONE leased push, judged in order against the chain before anything is staged. The round writes verifying and
+ * checking this way; each later write is a plain event (no `also`, no `prepareAlso`, not `stuck`, the same
+ * writer). Returns the written ids in order; `onPrepared` gets the head (the last one) and all of them.
+ */
+export async function appendChangeEvents(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  writes: readonly [ChangeWrite, ...ChangeWrite[]],
+  onPrepared?: PreparedEvents,
+  held?: RoundChains,
+): Promise<readonly string[]> {
+  const [write, ...then] = writes
+  for (const one of writes) assertChangeWriter(queue, one)
+  return (await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared, undefined, then)).events
+}
+
+/** #42228: the numbered form of appendChangeEvents, for a pair that is the round's first append. */
+export async function appendNumberedChangeEvents(
+  store: QueueLocation,
+  queue: string,
+  branch: string,
+  selectedTip: string,
+  writes: readonly [ChangeWrite, ...ChangeWrite[]],
+  identity: RunIndexIdentity,
+  onPrepared?: PreparedEvents,
+  held?: RoundChains,
+): Promise<Readonly<{ events: readonly string[]; number: number }>> {
+  const [write, ...then] = writes
+  for (const one of writes) assertChangeWriter(queue, one)
+  const result = await appendHeld(held, store, queue, branch, selectedTip, write, onPrepared, identity, then)
+  if (result.number === undefined) throw new Error(`${runIndexRef(queue)}: numbered publication returned no run number`)
+  return { events: result.events, number: result.number }
+}
+
+/** Called once the events are staged, before the push: the head, its run number when numbered, and every staged id. */
+export type PreparedEvents = (oid: Oid, runNumber?: number, events?: readonly Oid[]) => void
+
+/**
  * What one round already holds of the chains it writes (41283 slice 2B): the queue tip it read, and each change chain
  * as its own last append left it. An append whose selected tip is the held chain's last event stages on that
  * reading and goes out as its one leased push, with no queue read and no chain fetch before it. The lease is the
@@ -2809,10 +2850,13 @@ async function appendHeld(
   branch: string,
   selectedTip: string,
   write: ChangeWrite,
-  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  onPrepared?: PreparedEvents,
   numbered?: RunIndexIdentity,
-): Promise<Readonly<{ event: string; number?: number }>> {
-  if (held === undefined) return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered)
+  then: readonly ChangeWrite[] = [],
+): Promise<Readonly<{ event: string; events: readonly string[]; number?: number }>> {
+  if (held === undefined) {
+    return appendDecision(store, queue, branch, selectedTip, write, onPrepared, numbered, undefined, undefined, then)
+  }
   const chain = held.chains.get(branch)
   const queueTip = held.queueTip()
   // `stuck` leases the queue ref itself, so it reads it. A numbered append keeps the held chain and still reads the
@@ -2832,6 +2876,7 @@ async function appendHeld(
       numbered,
       undefined,
       kept,
+      then,
     )
     held.chains.set(branch, written.chain)
     return written
@@ -3147,11 +3192,18 @@ async function appendDecision(
   branch: string,
   selectedTip: string,
   write: ChangeWrite,
-  onPrepared?: (oid: Oid, runNumber?: number) => void,
+  onPrepared?: PreparedEvents,
   numbered?: RunIndexIdentity,
   retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
   kept?: HeldChain & Readonly<{ queueTip: Oid }>,
-): Promise<Readonly<{ event: string; number?: number; chain: HeldChain }>> {
+  then: readonly ChangeWrite[] = [],
+): Promise<Readonly<{ event: string; events: readonly string[]; number?: number; chain: HeldChain }>> {
+  for (const later of then) {
+    // #42228: a later write rides the first write's push and lease; it adds no ref and no fence of its own.
+    if (later.type === "stuck" || later.also !== undefined || later.prepareAlso !== undefined || later.writer !== write.writer) {
+      throw new TypeError(`${changesRef(queue, branch)}: a ${later.type} after ${write.type} in one push must be a plain event`)
+    }
+  }
   const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
   // A numbered append keeps its own queue read even on a held chain: that read is what fetches the run index beside
   // the queue tip (run-index.ts), and the index entry records the queue tip it read (#41355, @cto 8de2c40b).
@@ -3160,9 +3212,20 @@ async function appendDecision(
       ? kept.queueTip
       : (await readEventQueue(indexRead?.store ?? store, queue)).tip
   const { ref, events: history } = kept ?? (await readSelectedHistory(store, queue, branch, selectedTip))
-  const planned = decide(history, changeWriteInput(queueTip, write))
-  if (planned.length !== 1) {
-    throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${planned.length} events`)
+  const first = decide(history, changeWriteInput(queueTip, write))
+  if (first.length !== 1) {
+    throw new Error(`${changesRef(queue, branch)}: a run decision wrote ${first.length} events`)
+  }
+  // #42228: judge each later write on the state the earlier ones leave; an illegal step throws before any staging.
+  const laterInputs = then.map((later) => changeWriteInput(queueTip, later))
+  for (const input of laterInputs) assertChangeEventType(input.type)
+  if (laterInputs.length > 0) decidedState(history.reduce(evolve, initial), [...first, ...laterInputs])
+  const planned = [...first, ...laterInputs]
+  const writtenIds = (events: readonly Event[]): readonly string[] => {
+    if (events.length !== planned.length) {
+      throw new Error(`${ref} in ${store.repo}: ${planned.length} events planned, ${events.length} written`)
+    }
+    return events.map((event) => event.id)
   }
   // A stuck event's Queue: must still be the queue tip when it is published.
   // Otherwise a concurrent resume could appear after that tip but before stuck.
@@ -3187,7 +3250,7 @@ async function appendDecision(
     const index = await stageRunIndexEntry(store, queue, indexRead.tip(), numbered, queueTip, write.at)
     // The staged head AND the run number it consumed are one atomic push; a
     // caller probing a transport failure needs both (28793).
-    onPrepared?.(staged.head, index.number)
+    onPrepared?.(staged.head, index.number, staged.events.map((event) => event.id))
     try {
       await staged.publish({ also: [{ ref: indexRef, expect: indexRead.tip(), oid: index.next }, ...updates] })
     } catch (error) {
@@ -3207,7 +3270,8 @@ async function appendDecision(
       }
       throw error
     }
-    return { event: staged.head, number: index.number, chain: { ref, events: [...history, ...staged.events] } }
+    const ids = writtenIds(staged.events)
+    return { event: ids[0]!, events: ids, number: index.number, chain: { ref, events: [...history, ...staged.events] } }
   }
   // A transport error can arrive after the atomic push landed. The merge
   // publisher needs the exact event OID before that call so its remote read can
@@ -3218,13 +3282,17 @@ async function appendDecision(
       : await (async () => {
           const staged = await chain.stage(planned, { expect: selectedTip })
           const prepared = await write.prepareAlso?.(staged.head)
-          onPrepared?.(staged.head)
+          onPrepared?.(staged.head, undefined, staged.events.map((event) => event.id))
           const updates = [...(also ?? []), ...(prepared ?? [])]
           return staged.publish(updates.length === 0 ? {} : { also: updates })
         })()
   const written = result.events.findLast((event) => event.type === write.type)?.id
   if (written === undefined) throw new Error(`${ref} in ${store.repo}: ${write.type} event was not written`)
-  return { event: written, chain: { ref, events: [...history, ...result.events] } }
+  return {
+    event: then.length === 0 ? written : writtenIds(result.events)[0]!,
+    events: then.length === 0 ? [written] : writtenIds(result.events),
+    chain: { ref, events: [...history, ...result.events] },
+  }
 }
 
 /** End a branch and publish its disposition atomically: remote deletion, or the event that keeps a local tip. */
