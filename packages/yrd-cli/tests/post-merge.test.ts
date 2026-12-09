@@ -51,6 +51,7 @@ import {
   drop,
   trailer,
   type GitRunner,
+  type OpenCloses,
 } from "@yrd/queue-core"
 import { safeRemoveSync } from "removely"
 const roots: string[] = []
@@ -3377,6 +3378,158 @@ it.each(["stop", "kill"] as const)(
 )
 
 /**
+ * @failure A round's close ran only after the pass's held-event receipt reads (up to the 120 s budget, a cold read
+ *   ~144 s), so a stop or restart in that window, normal several times a day, left the close not-attempted. #42867
+ *   (ce2474c3) waited 41 min for two restarts and a catch-up over 258 branches (hh #43114, @cto 1eecb143).
+ * @level l2 @consumer the issue a merged branch's Closes: trailer names
+ */
+it("runs a round's close before the held-event receipt reads, so a stop during a slow read leaves it closed", async () => {
+  const root = world()
+  const started = join(root, "receipt-started")
+  const fixture = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(root, "event-calls")),
+    // The held event's receipt read is the cold walk: it starts, then never answers before the stop.
+    receipt: ["sh", "-c", 'touch "$1"; sleep 30', "receipt", started, "<key>"],
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const { repo, workdir, calls, git, store } = fixture
+  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
+  // Merged without --project-root, so neither close runs here: the pass below is the one that owes them.
+  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
+  await submitChange(fixture, "task/held", undefined, "held")
+  expect(
+    await coreQueueCommand(repo, io, { command: "merge", branch: "task/held", submitter: "fixture" }, merging),
+  ).toBe(0)
+  recordStoppedEventWriter(workdir, await mergedIdOf(store, "task/held"))
+  const branch = "task/closer"
+  await git(["fetch", "--quiet", "origin"])
+  await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+  writeFileSync(join(repo, "closer.txt"), "land this change")
+  await git(["add", "closer.txt"])
+  await git(["commit", "--quiet", "-m", "land closer\n\nCloses: issue-closed"])
+  await submit(git, "origin", { branch, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+  await git(["checkout", "--quiet", "main"])
+  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, merging)).toBe(0)
+  expect(existsSync(calls), "the merge itself closed nothing").toBe(false)
+
+  const target = (await readStatus(store, "main", branch)).merge!
+  const stop = new AbortController()
+  const reports: string[] = []
+  await using postMerge = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    stop: stop.signal,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message: string) => reports.push(message),
+    cleanup: async () => {},
+  })
+  postMerge.nudge({
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target,
+    base: target,
+    merged: [branch],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+    startupEvents: { target, observedAt: Date.now() },
+  })
+  try {
+    await vi.waitFor(() => expect(existsSync(started), reports.join("\n")).toBe(true), {
+      timeout: 30000,
+    })
+  } finally {
+    stop.abort()
+  }
+  await postMerge[Symbol.asyncDispose]()
+  expect(existsSync(calls) ? readFileSync(calls, "utf8") : "", "the round's close ran before the slow read").toMatch(
+    /^issue-closed\t/u,
+  )
+}, 120000)
+
+/**
+ * @failure A catch-up walked its 258+ branches in merge order, so a close an earlier stopped pass owed sat 178th
+ *   and the next stop came first (#42867, hh #43114, @cto 1eecb143).
+ * @level l2 @consumer the issue a merged branch's Closes: trailer names
+ */
+it("a catch-up runs the close an earlier stopped pass owes before every other branch", async () => {
+  const root = world()
+  const fixture = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(root, "event-calls")),
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\n" "$1" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const { repo, workdir, calls, git, store } = fixture
+  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
+  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
+  for (const label of ["first", "second", "owed"]) {
+    const branch = `task/${label}`
+    await git(["fetch", "--quiet", "origin"])
+    await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+    writeFileSync(join(repo, `${label}.txt`), label)
+    await git(["add", `${label}.txt`])
+    await git(["commit", "--quiet", "-m", `land ${label}\n\nCloses: issue-${label}`])
+    await submit(git, "origin", { branch, submitter: "fixture", target: { remote: "origin", branch: "main" } })
+    await git(["checkout", "--quiet", "main"])
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, merging)).toBe(0)
+  }
+  const target = (await readStatus(store, "main", "task/owed")).merge!
+  const reports: string[] = []
+  await using postMerge = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message: string) => reports.push(message),
+    cleanup: async () => {},
+  })
+  postMerge.nudge({
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target,
+    base: target,
+    merged: ["task/first", "task/second", "task/owed"],
+    // A catch-up's shape (the 18:37 record): it writes no merged events of its own.
+    mergedEvents: [],
+    staleCloses: [{ branch: "task/owed", mergedEvent: "", providerId: "", resume: true }],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+  })
+  await postMerge[Symbol.asyncDispose]()
+  expect(existsSync(calls), reports.join("\n")).toBe(true)
+  expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(["issue-owed", "issue-first", "issue-second"])
+}, 120000)
+
+/**
  * @failure A pass whose stop is already signalled when it would start leaves no evidence, so the next start cannot
  *   know a merged branch still owes its close (hh 41228).
  * @level l2 @consumer Yrd post-merge recovery after a stop or kill @testonly none
@@ -3444,6 +3597,7 @@ it("records a planned close for a pass the stop ends before it starts, and recov
       issueActions: (attempt.issueActions ?? []).map((action) => ({ ...action, status: "pending" })),
     }) + "\n",
   )
+  const opens: Array<OpenCloses | undefined> = []
   await using restarted = createPostMerge({
     workdir,
     git,
@@ -3452,8 +3606,21 @@ it("records a planned close for a pass the stop ends before it starts, and recov
     launchEvent: testLauncher,
     report: () => {},
     cleanup: async () => {},
+    open: (open) => opens.push(open),
   })
   expect(restarted.recover()).toEqual([{ branch, mergedEvent: "", providerId: "", resume: true }])
+  // hh #43114 (@cto 1eecb143): line health names the close the stopped pass never ran, the pass, and since when.
+  expect(opens.at(-1)).toEqual({
+    count: 1,
+    closes: [
+      {
+        branch,
+        merge: "target-oid",
+        error: expect.stringMatching(new RegExp(`^not attempted: .*\\(post-merge pass ${names[0]!}\\)$`, "u")),
+        since: (attempt as Record<string, unknown>).startedAt,
+      },
+    ],
+  })
   await restarted[Symbol.asyncDispose]()
 }, 60000)
 
