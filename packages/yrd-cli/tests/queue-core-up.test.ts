@@ -5504,6 +5504,110 @@ describe("yrd queue up, the service", () => {
   }, 30_000)
 
   /**
+   * @failure  Every landing that moved a watched component pin relaunched the runtime, even when the move touched
+   *           only that component's tests or docs: about one shared-main landing in four, each costing a round and
+   *           its cleanups (#42737). A move that changes nothing the runtime loads now relaunches nothing, and says so.
+   * @level    l2 (a declared component, a real remote, the real CLI)
+   * @consumer hab, whose supervised yrd stops relaunching on test-only landings
+   */
+  /** Mint a component commit on the loaded pin with `change`, record it at the target, and return its sha. */
+  const recordComponentCommit = async (
+    w: GitlinkVectorWorld,
+    name: string,
+    change: (scratch: string, side: ReturnType<typeof gitIn>) => Promise<void>,
+  ): Promise<string> => {
+    const checkout = join(w.work, w.componentPath)
+    const bare = (await gitIn(checkout)(["remote", "get-url", "origin"])).trim()
+    const scratch = join(w.workdir, "..", `bearly-${name}`)
+    await w.git(["clone", "--quiet", bare, scratch])
+    const side = gitIn(scratch)
+    await identity(side)
+    await side(["checkout", "--quiet", "-b", name, w.c])
+    await change(scratch, side)
+    await side(["commit", "--quiet", "-m", name])
+    const sha = (await side(["rev-parse", "HEAD"])).trim()
+    await side(["push", "--quiet", "origin", name])
+    await gitIn(checkout)(["fetch", "--quiet", "origin", name])
+    await w.git(["update-index", "--cacheinfo", "160000", sha, w.componentPath])
+    await w.git(["commit", "--quiet", "-m", `target records vendor/bearly at ${name}`])
+    await w.git(["push", "--quiet", "origin", "main"])
+    return sha
+  }
+
+  /**
+   * @failure  A move that RENAMES a runtime file into tests/ printed only the new, inert name, so the relaunch the
+   *           runtime needed was skipped (@cto a231f150). The diff runs with --no-renames: the old path shows too.
+   * @level    l2 (a declared component, a real remote, the real CLI)
+   * @consumer hab, whose supervised yrd must still relaunch when a loaded file leaves
+   */
+  it("still waits to relaunch when a DECLARED component renamed a runtime file into tests", async () => {
+    const w = await gitlinkVectorWorld()
+    await recordComponentCommit(w, "rename-into-tests", async (scratch, side) => {
+      mkdirSync(join(scratch, "tests"), { recursive: true })
+      await side(["mv", "lib.txt", "tests/lib.txt"])
+    })
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const service = w.command(
+      w.work,
+      run.io,
+      { command: "up", intervalSeconds: 0, stop: stop.signal, relaunchWaitCapMs: 50 },
+      { json: true, workdir: w.workdir },
+    )
+    try {
+      await vi.waitFor(() => expect(run.stdout(), run.stderr()).toContain("waiting-for-checkout"), { timeout: 8000 })
+      expect(run.stderr()).not.toContain("touching only tests or docs")
+    } finally {
+      stop.abort()
+      await service.catch(() => undefined)
+    }
+  }, 30_000)
+
+  it("does not exit when a DECLARED component moved only its tests", async () => {
+    const w = await gitlinkVectorWorld()
+    const testsOnly = await recordComponentCommit(w, "tests-only", async (scratch, side) => {
+      mkdirSync(join(scratch, "tests"), { recursive: true })
+      writeFileSync(join(scratch, "tests", "lib.test.ts"), "// a test only\n")
+      await side(["add", "tests/lib.test.ts"])
+    })
+    const run = capture(w.work)
+    const stop = new AbortController()
+    let rounds = 0
+    const service = w.command(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        relaunchWaitCapMs: 50,
+        afterRound: () => {
+          rounds += 1
+          if (rounds >= 2) stop.abort()
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    try {
+      await vi.waitFor(() => expect(rounds, `${run.stderr()}\n${run.stdout()}`).toBeGreaterThanOrEqual(2), {
+        timeout: 20_000,
+      })
+      await service
+      expect(
+        records(run).some((record) => record.reason === "gitlink-moved"),
+        run.stdout(),
+      ).toBe(false)
+      expect(run.stdout()).not.toContain("waiting-for-checkout")
+      expect(run.stderr()).toContain(
+        `${w.componentPath} moved ${w.c.slice(0, 12)}..${testsOnly.slice(0, 12)} touching only tests or docs (1 files); not relaunching for it`,
+      )
+    } finally {
+      stop.abort()
+      await service.catch(() => undefined)
+    }
+  }, 30_000)
+
+  /**
    * @failure  A mid-wait re-capture re-read only the paths that had already
    *           moved. A newer target that ALSO moved a second declared component
    *           left this wait bound to the first alone, so the loop exited onto a
