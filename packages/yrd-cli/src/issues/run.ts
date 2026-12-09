@@ -41,7 +41,12 @@ import {
   type IssuesEnvironmentHold,
   type IssuesProgress,
 } from "./in-progress.ts"
-import { ProgressServeProviderMissing, ProgressServeRefusal, readServedActivity, serveProgressReader } from "./progress-serve.ts"
+import {
+  ProgressServeProviderMissing,
+  ProgressServeRefusal,
+  readServedActivity,
+  serveProgressReader,
+} from "./progress-serve.ts"
 import { SCP_LIKE } from "../address.ts"
 
 export type { IssuesActivityEvent, IssuesEnvironmentHold } from "./in-progress.ts"
@@ -594,6 +599,7 @@ function startInProgressRead(
   serveArgv: readonly string[] | undefined,
   where: Readonly<{ root: string; cwd: string }>,
   env: NodeJS.ProcessEnv,
+  limits: Readonly<{ signal?: AbortSignal; timeoutMs?: number; noProgressTimeoutMs?: number }>,
 ): Promise<InProgressRead> {
   const now = Date.now()
   const settle = <T>(work: () => Promise<T>): Promise<Settled<T>> =>
@@ -605,7 +611,16 @@ function startInProgressRead(
   const activity =
     serveArgv === undefined
       ? undefined
-      : settle(() => readServedActivity({ argv: serveArgv, cwd: where.cwd, env, now, windowMs: OWNER_ACTIVITY_WINDOW_MS }))
+      : settle(() =>
+          readServedActivity({
+            argv: serveArgv,
+            cwd: where.cwd,
+            env,
+            now,
+            windowMs: OWNER_ACTIVITY_WINDOW_MS,
+            ...limits,
+          }),
+        )
   return Promise.all([holds, activity]).then(([h, a]) => ({
     now,
     holds: h,
@@ -1143,7 +1158,11 @@ export async function runIssuesVerb(
   // every answer. Each leg settles into a value or its error; the block below reports both exactly as before.
   const inProgressRead =
     IN_PROGRESS_VERBS.has(verb) && options.environments !== undefined
-      ? startInProgressRead(options.environments, declaration["list-page-serve"], { root, cwd: options.cwd }, env)
+      ? startInProgressRead(options.environments, declaration["list-page-serve"], { root, cwd: options.cwd }, env, {
+          ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+          ...(options.noProgressTimeoutMs === undefined ? {} : { noProgressTimeoutMs: options.noProgressTimeoutMs }),
+        })
       : undefined
   let parsed: unknown
   let streamedPages: Record<string, unknown>[] | undefined
@@ -1262,7 +1281,11 @@ export async function runIssuesVerb(
     }
     // Started before the native read (see `inProgressRead`); `readEnvironments` is defined here, so it is too.
     const read = await (inProgressRead ??
-      startInProgressRead(readEnvironments, declaration["list-page-serve"], { root, cwd: options.cwd }, env))
+      startInProgressRead(readEnvironments, declaration["list-page-serve"], { root, cwd: options.cwd }, env, {
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+        ...(options.noProgressTimeoutMs === undefined ? {} : { noProgressTimeoutMs: options.noProgressTimeoutMs }),
+      }))
     let holds: readonly IssuesEnvironmentHold[] | undefined
     if (read.holds.ok) holds = read.holds.value
     else {
