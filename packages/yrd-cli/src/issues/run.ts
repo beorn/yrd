@@ -1267,6 +1267,35 @@ export async function runIssuesVerb(
       )
     }
   }
+  if (verb === "receipt-each") {
+    // hh #42881: one receipt per line of <asks>, in order, each naming the key its line asked about.
+    const keys = (options.args[0] ?? "")
+      .split(/\r?\n/u)
+      .filter((line) => line.trim() !== "")
+      .map((line) => line.trim().split(/\s+/u)[0])
+    const entries =
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as { entries?: unknown }).entries
+        : undefined
+    if (
+      !Array.isArray(entries) ||
+      entries.length !== keys.length ||
+      !entries.every(
+        (entry, i) =>
+          typeof entry === "object" &&
+          entry !== null &&
+          !Array.isArray(entry) &&
+          (entry as { key?: unknown }).key === keys[i],
+      )
+    ) {
+      return fail(
+        1,
+        ISSUES_CODES.providerInvalidResult,
+        `${verb} ${command}`,
+        "exit 0 but expected {entries: [...]} with one receipt object per line of <asks>, in order, each naming its key",
+      )
+    }
+  }
   if (IN_PROGRESS_VERBS.has(verb) && (options.environments !== undefined || wantsProgress)) {
     const readEnvironments = options.environments
     if (readEnvironments === undefined) {
