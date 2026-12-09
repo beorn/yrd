@@ -1128,7 +1128,9 @@ export async function coreQueueCommand(
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
-    localStatus === undefined ? createEventStore(repo, eventRemote, selection, git.backend) : createLocalEventStore(repo, selection, git.backend)
+    localStatus === undefined
+      ? createEventStore(repo, eventRemote, selection, git.backend)
+      : createLocalEventStore(repo, selection, git.backend)
   const refuseMissingEventMarker = async (eventRemote: string, name: string): Promise<never> => {
     const prefix = queueRefPrefix(name)
     const refs = await listRefs(`${prefix}/`, statusEventStore(eventRemote))
@@ -3005,7 +3007,12 @@ export async function coreQueueCommand(
       if (request.branch === config.target.branch || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.tip)) {
         throw new Error("drop --local requires a non-target branch and a full expected commit oid")
       }
-      const eventStore = createEventStore(authorRepo, await remoteUrl(git, config.target.remote), selection, git.backend)
+      const eventStore = createEventStore(
+        authorRepo,
+        await remoteUrl(git, config.target.remote),
+        selection,
+        git.backend,
+      )
       const reading = await Promise.all([
         readEventQueue(eventStore, config.target.branch),
         readBranchHistory(eventStore, config.target.branch, request.branch, { invalid: "return" }),
@@ -3782,14 +3789,18 @@ export async function coreQueueCommand(
       }
     }
     case "archive": {
-      const result = await archiveQueue(createEventStore(repo, config.target.remote, selection, git.backend), config.target.branch, {
-        dryRun: request.dryRun,
-        by: request.by,
-        at: new Date(),
-        minAgeDays: request.minAgeDays,
-        state: request.state,
-        limit: request.limit,
-      })
+      const result = await archiveQueue(
+        createEventStore(repo, config.target.remote, selection, git.backend),
+        config.target.branch,
+        {
+          dryRun: request.dryRun,
+          by: request.by,
+          at: new Date(),
+          minAgeDays: request.minAgeDays,
+          state: request.state,
+          limit: request.limit,
+        },
+      )
       emit(
         io,
         options.json === true,
@@ -3807,7 +3818,10 @@ export async function coreQueueCommand(
       let activeShas: Set<string>
       try {
         activeShas = new Set<string>()
-        const events = await readEventQueueWithChanges(createEventStore(repo, remote, selection, git.backend), config.target.branch)
+        const events = await readEventQueueWithChanges(
+          createEventStore(repo, remote, selection, git.backend),
+          config.target.branch,
+        )
         for (const [_, history] of events.histories) {
           if (
             history.state.status !== "merged" &&
@@ -8433,11 +8447,9 @@ export async function sleepUntilWoken(
     const left = until - Date.now()
     if (left <= 0) return "interval"
     const step = seen === WAKE_UNREAD && outboxDue === undefined ? left : Math.min(WAKE_POLL_MS, left)
-    await delay(step, undefined, { signal: stop }).catch(
-      (error: unknown) => {
-        if (stop?.aborted !== true) throw error
-      },
-    )
+    await delay(step, undefined, { signal: stop }).catch((error: unknown) => {
+      if (stop?.aborted !== true) throw error
+    })
   }
 }
 
@@ -8528,7 +8540,8 @@ export async function openEventDetail(
     throw new Error(`event detail for ${row.branch} disagrees with the selected table row`)
   }
   const events = await readChangeEvents(
-    createEventStore(repo, config.target.remote, selectionFor(git)),
+    // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+    createEventStore(repo, config.target.remote, selectionFor(git), runnerFor(git).backend),
     label,
     row.branch,
     selected.tip,
