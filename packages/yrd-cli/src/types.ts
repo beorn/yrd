@@ -61,6 +61,10 @@ export type YrdCliIO = {
    * the nearest directory above it in the same repository, is the repository:
    * no command takes a repository operand and none resolves an alias. */
   cwd: string
+  /** hh #42849: the directory the person stood in when a host wrapper ran Yrd in `cwd` instead (hh's @in place). Read
+   * only to name a mismatch: a local drop whose branch is absent in the checkout it read, but present here, fails and
+   * names `--repo` rather than answering "already gone". Never selects a repository. */
+  callerCwd?: string
   /** Render Yrd argv in an absolute repository cwd as a POSIX shell command.
    * Pure display only: hosts preserve their entrypoint and authority readers.
    * Absent, the CLI prints standalone Yrd with an explicit cwd. */
