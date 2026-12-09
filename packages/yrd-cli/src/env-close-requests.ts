@@ -39,6 +39,15 @@ export const ENV_CLOSE_REQUEST_DIRNAME = "env-close-requests"
 /** How many rounds a coverage refusal may be retried before the request is retired. */
 export const MAX_COVERAGE_ATTEMPTS = 3
 
+/**
+ * #42304 (@cto 79874972): how long a close request may stand on a custody proof that could not be MADE before one page
+ * names it. Measured from the first unknown; past it the request still stands, because unknown is not a refusal.
+ */
+export const UNKNOWN_CUSTODY_STANDING_MS = 6 * 60 * 60 * 1000
+
+/** #42304: a request standing on an unprovable custody check: since when, and whether its one page was sent. */
+export type CustodyUnknownStanding = Readonly<{ since: string; paged?: boolean }>
+
 export type EnvCloseRequestOptions = Readonly<{ retain?: string; noRehome?: boolean; preserve?: boolean }>
 
 export type EnvCloseRequest = Readonly<{
@@ -57,7 +66,8 @@ export type EnvCloseRequest = Readonly<{
 }>
 
 /** What is stored on disk: the requester's intent plus the consumer's retry bound. */
-export type StoredCloseRequest = EnvCloseRequest & Readonly<{ coverageAttempts?: number }>
+export type StoredCloseRequest = EnvCloseRequest &
+  Readonly<{ coverageAttempts?: number; custodyUnknown?: CustodyUnknownStanding }>
 
 /**
  * A delegated `drop --release-checkout`: the caller's census could not certify
@@ -346,6 +356,19 @@ export function restoreCloseRequest(staged: string, file: string, attempts: numb
   removeFile(staged)
 }
 
+/**
+ * #42304: put a staged request back with its custody-unknown standing and its attempts UNCHANGED: an unprovable custody
+ * check is not a refusal round, so it spends none of the bound.
+ */
+export function standCloseRequest(staged: string, file: string, standing: CustodyUnknownStanding): void {
+  const stored = requireStaged(staged)
+  if (stored.intent === "release-checkout") {
+    throw new Error(`staged request ${staged} is a release, and only a close stands on custody (#42304)`)
+  }
+  publishCloseRequest(file, { ...stored, custodyUnknown: standing })
+  removeFile(staged)
+}
+
 /** Delete a request file; an already-absent one is not a fault. */
 export function dropCloseRequest(file: string): void {
   removeFile(file)
@@ -415,6 +438,22 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
   const attempts = raw.coverageAttempts
   if (attempts !== undefined && (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 0)) {
     throw bad("coverageAttempts must be a non-negative safe integer")
+  }
+  let custodyUnknown: CustodyUnknownStanding | undefined
+  if (raw.custodyUnknown !== undefined) {
+    const value = raw.custodyUnknown as Record<string, unknown> | null
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      typeof value.since !== "string" ||
+      Number.isNaN(Date.parse(value.since))
+    ) {
+      throw bad("custodyUnknown.since must be an ISO time")
+    }
+    if (value.paged !== undefined && typeof value.paged !== "boolean") {
+      throw bad("custodyUnknown.paged must be a boolean")
+    }
+    custodyUnknown = { since: value.since, ...(value.paged === undefined ? {} : { paged: value.paged }) }
   }
   if (releaseKeyed) {
     if (typeof raw.release !== "object" || raw.release === null) throw bad("release must be an object")
@@ -494,5 +533,6 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
     head: text("head"),
     ...(ending === undefined ? {} : { ending }),
     ...(attempts === undefined ? {} : { coverageAttempts: attempts }),
+    ...(custodyUnknown === undefined ? {} : { custodyUnknown }),
   }
 }

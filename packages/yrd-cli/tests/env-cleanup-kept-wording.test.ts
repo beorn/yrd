@@ -607,8 +607,13 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     expect(existsSync(file), "the refused request stands and is retried next round").toBe(true)
     expect(existsSync(w.env), "no removal was certified").toBe(true)
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain("worktree " + w.env)
-    expect((kept?.request as { coverageAttempts?: number }).coverageAttempts).toBe(1)
-    expect(why).toContain("close refused 1 of 3; the request stands and is retried next round")
+    // #42304: an unprovable custody check (unknown) is not a refusal round and spends no attempt; the others do.
+    expect((kept?.request as { coverageAttempts?: number }).coverageAttempts).toBe(kind === "unknown" ? undefined : 1)
+    expect(why).toContain(
+      kind === "unknown"
+        ? "no attempt spent; the request stands and is retried next round"
+        : "close refused 1 of 3; the request stands and is retried next round",
+    )
     if (kind === "unknown" || kind === "blocked") {
       expect(why).toContain(custody.detail)
       expect(why).toContain(custody.source)
@@ -622,6 +627,115 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     }
   },
 )
+
+// #42304 / #42288: a custody proof that could not be MADE (`status: "unknown"`) is neither a held component nor a
+// refusal round. Retiring the request at the bound without a suppression record makes the next census re-file the
+// same environment at attempt 0, so the walk, its teardown and its ~78 s refusal repeat every startup (live row:
+// q-20261208T151200492Z, /hh/var/wt/41726). The request must stand with NO attempt spent, so the next round retries
+// as soon as the witness store can answer.
+it("keeps a custody-unknown close request standing past the bound, counting no attempt", async () => {
+  const w = await world(new Date().toISOString())
+  const uid = process.getuid?.()
+  if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+  const file = writeCloseRequest(w.workdir, {
+    name: "env-fresh",
+    path: w.env,
+    requester: "requester",
+    uid,
+    at: new Date().toISOString(),
+    intent: "close",
+    predicate: "direct-admission",
+    options: { noRehome: true },
+    head: w.head,
+  }).file
+  const output = JSON.stringify({
+    kept: w.env,
+    reason: "component-custody",
+    custody: {
+      component: "km",
+      source: "surviving primary Git graph",
+      status: "unknown",
+      detail:
+        "witness store /hh/dev/.git/modules/km: its remote origin did not answer ls-remote (push credential: cached, expires 16:20Z)",
+    },
+  })
+  for (const round of [1, 2, 3]) {
+    vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
+      io.stdout(output)
+      return 0
+    })
+    const rows = await runRound(w, createEnvironmentCleanup(), `custody-unknown-${round}`, [])
+    expect(
+      rows.filter((row) => row.result === "retired"),
+      JSON.stringify(rows),
+    ).toEqual([])
+    const kept = rows.find((row) => row.result === "kept" && row.path === w.env)
+    expect(kept, JSON.stringify(rows)).toBeDefined()
+    const request = (kept as { request?: { coverageAttempts?: number } }).request
+    expect(
+      request?.coverageAttempts,
+      "an unprovable custody check must not spend one of the bound's attempts",
+    ).toBeUndefined()
+    expect(String(kept?.why)).toContain("did not answer ls-remote")
+    expect(existsSync(file), "the request stands for the round the store answers").toBe(true)
+    expect(existsSync(w.env), "no removal was certified").toBe(true)
+  }
+})
+
+// @cto 79874972 addition 1: unknown is not forever. A request kept standing for an unprovable custody check gets its
+// own named time bound (UNKNOWN_CUSTODY_STANDING_MS); past it the request STAYS and a single page names the
+// environment, its component and the cause, so a credential that never recovers is loud instead of a silent 78 s
+// walk on every startup. Only the journal row is pinned here; the loud part must reach an operator parent.
+it("pages once, by name, when a custody-unknown close stays unprovable past its bound", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] })
+  try {
+    const start = Date.now()
+    const w = await world(new Date(start).toISOString())
+    const uid = process.getuid?.()
+    if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+    const file = writeCloseRequest(w.workdir, {
+      name: "env-fresh",
+      path: w.env,
+      requester: "requester",
+      uid,
+      at: new Date().toISOString(),
+      intent: "close",
+      predicate: "direct-admission",
+      options: { noRehome: true },
+      head: w.head,
+    }).file
+    const detail =
+      "witness store /hh/dev/.git/modules/km: its remote origin did not answer ls-remote (push credential: cached, expires 16:20Z)"
+    const output = JSON.stringify({
+      kept: w.env,
+      reason: "component-custody",
+      custody: {
+        component: "km",
+        source: "surviving primary Git graph",
+        status: "unknown",
+        detail,
+      },
+    })
+    const rows: Record<string, unknown>[] = []
+    const hour = 60 * 60 * 1000
+    for (const hours of [0, 2, 4, 7]) {
+      vi.setSystemTime(new Date(start + hours * hour))
+      vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
+        io.stdout(output)
+        return 0
+      })
+      rows.push(...(await runRound(w, createEnvironmentCleanup(), `custody-bound-${hours}h`, [])))
+      expect(existsSync(file), "past the bound the request still stands; the page is the loud part").toBe(true)
+      expect(existsSync(w.env), "no removal was certified").toBe(true)
+    }
+    const named = rows.filter((row) => String(row.why).includes(`custody of ${w.env} unprovable for`))
+    expect(named.length, JSON.stringify(rows)).toBe(1)
+    expect(String(named[0]?.why)).toContain("km")
+    expect(String(named[0]?.why)).toContain("did not answer ls-remote")
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 /**
  * Add a real submodule `packages/alpha` to `w.repo` and `w.env` so `inspectComponentCustodyFreshness`
@@ -1065,11 +1179,11 @@ it("files a close request and consumes it through the full proof when startup co
     ).toBe(2)
     expect(start2.some((row) => row.result === "filed" && row.path === w.env)).toBe(true)
     // The full proof ran and refused without a provable custody witness: an unproven result has no suppression of
-    // its own, so the request STANDS bounded and is retried (@cto 76a8ecde (b)).
+    // its own, so the request STANDS and is retried (@cto 76a8ecde (b)); an unknown spends no attempt (#42304).
     const kept = start2.find((row) => row.result === "kept" && row.path === w.env)
     expect(kept, JSON.stringify(start2)).toBeDefined()
     expect(String(kept?.why)).toContain("GitSuper custody proof budget or input could not be verified")
-    expect(String(kept?.why)).toContain("close refused 1 of 3")
+    expect(String(kept?.why)).toContain("no attempt spent")
     expect(listCloseRequests(w.workdir)).toHaveLength(1)
   } finally {
     unlinkSync(alternatesPath)
