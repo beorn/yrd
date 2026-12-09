@@ -85,6 +85,7 @@ import {
   archiveQueue,
   QUEUE_RUN_WRITER,
   readChangeEvents,
+  isArchiveReadbackFailure,
 } from "../src/events.ts"
 import { eventNoticeOwed } from "../src/event-run.ts"
 import { settledBaseCommit } from "../src/settled-base.ts"
@@ -4144,6 +4145,8 @@ it("fails the run, naming what moved, when the archive lands but its read-back f
   }
   expect(String(failure)).toContain("round archive published but its read-back failed")
   expect(String(failure)).toContain("archive-custody-readback")
+  // The round tells this failure by its type, so a reworded message cannot turn the loud path back into a warning.
+  expect(isArchiveReadbackFailure(failure)).toBe(true)
   expect(String(failure)).toContain("refs/yrd-archive/main/task/old-unread")
   // The round's own work came first and is on origin; the archive move it could not confirm is there too.
   expect(await refAt(origin, "refs/heads/main")).toEqual(expect.any(String))
