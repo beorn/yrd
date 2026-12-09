@@ -101,11 +101,11 @@ async function yrd(
   let stderr = ""
   const io: YrdCliIO = {
     localBranchProtections: null,
-    // #41915: this host's Tribe verdict reader, standing in: every submitted id is a real GO for the head.
-    checkSubmittedVerdict: async (_id: string, head: string) => ({
-      kind: "real" as const,
+    // hh 42762: the merge gate's own verdict reader, standing in: every submitted id is a GO for the head.
+    readPublicationVerdict: async (_id: string, head: string) => ({
+      kind: "go" as const,
+      journalPath: "/test/tribe.db",
       approvedHead: head,
-      sender: "@cto",
     }),
     color: false,
     cwd: work,

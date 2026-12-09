@@ -88,17 +88,21 @@ describe("local submit request (hh 40878)", () => {
     git(service, "config", "yrd.workdir", join(w.state, "yrd"))
     await installedService(service)
     const { workdir } = await resolveQueueWorkdir(w.clone, undefined, process.env)
+    let reader: NonNullable<YrdCliIO["readPublicationVerdict"]> = async (_id, head) => ({
+      kind: "go",
+      journalPath: "/test/tribe.db",
+      approvedHead: head,
+    })
+    const useReader = (next: typeof reader): void => {
+      reader = next
+    }
     const run = async (...args: string[]) => {
       let stdout = ""
       let stderr = ""
       const exitCode = await runYrdProcess([process.execPath, YRD_ENTRY, ...args], {
         localBranchProtections: null,
-        // #41915: this host's Tribe verdict reader, standing in: every submitted id is a real GO for the head.
-        checkSubmittedVerdict: async (_id: string, head: string) => ({
-          kind: "real" as const,
-          approvedHead: head,
-          sender: "@cto",
-        }),
+        // hh 42762: the merge gate's own verdict reader, standing in (a GO for the head unless a test swaps it).
+        readPublicationVerdict: (...args) => reader(...args),
         color: false,
         cwd: w.clone,
         stdout: (text) => {
@@ -110,7 +114,7 @@ describe("local submit request (hh 40878)", () => {
       })
       return { exitCode, stdout, stderr }
     }
-    return { ...w, workdir, run, queue: "main", head: git(w.clone, "rev-parse", "HEAD") }
+    return { ...w, workdir, run, useReader, queue: "main", head: git(w.clone, "rev-parse", "HEAD") }
   }
 
   // hh 42525 (@cto f3060f89): the author's main predates a parent that landed minutes ago, so the gate pre-check
@@ -145,6 +149,113 @@ describe("local submit request (hh 40878)", () => {
       `publication paths from ${parent.slice(0, 12)} (already landed per the queue clone), not the local target ${declared.slice(0, 12)}`,
     )
     expect(JSON.parse(requested.stdout)).toMatchObject({ requested: true, head })
+  })
+
+  /** hh 42762 (@cto 7be111d9): submit asks the merge gate's own judge, so what merge would refuse refuses here. */
+  describe("a --cto-verdict on a gated change is judged by the merge gate's own reader (hh 42762)", () => {
+    async function gated() {
+      const w = await fixture()
+      markQueueServed(w.workdir)
+      const commit = (path: string, body: string): string => {
+        writeFileSync(join(w.clone, path), body)
+        git(w.clone, "add", path)
+        git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", path)
+        return git(w.clone, "rev-parse", "HEAD")
+      }
+      const declared = commit(".yrd.yml", "publication-review-paths: ['gated.ts']\n")
+      git(w.clone, "update-ref", "refs/heads/main", declared)
+      git(w.clone, "update-ref", "refs/remotes/origin/main", declared)
+      const head = commit("gated.ts", "the reviewed change\n")
+      return { ...w, declared, head }
+    }
+    const review = "bb555e0c-1111-2222-3333-444444444444"
+
+    it("refuses before filing when the gate's reader refuses, naming its reason", async () => {
+      const w = await gated()
+      w.useReader(async (id) => ({ kind: "refuse", reason: `Tribe verdict ${id} is NO-GO or lacks a GO summary` }))
+      const refused = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(refused.exitCode, refused.stderr).toBe(2)
+      expect(refused.stderr).toContain(`gated.ts: Tribe verdict ${review} is NO-GO or lacks a GO summary`)
+      expect(refused.stderr).toContain("nothing was submitted")
+      expect(listQueueIntents(w.workdir)).toEqual([])
+    })
+
+    it("hands the reader the head landed onto the local target, writing no ref", async () => {
+      const w = await gated()
+      const refs = git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")
+      const asked: { id: string; head: string; equivalence: Readonly<Record<string, string>> }[] = []
+      w.useReader(async (id, head, _prove, equivalence) => {
+        asked.push({ id, head, equivalence })
+        return { kind: "go", journalPath: "/test/tribe.db", approvedHead: head }
+      })
+      const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review, "--json")
+      expect(filed.exitCode, filed.stderr).toBe(0)
+      expect(JSON.parse(filed.stdout)).toMatchObject({ requested: true, head: w.head, review })
+      expect(asked).toHaveLength(1)
+      const [one] = asked
+      expect(one).toMatchObject({ id: review, head: w.head })
+      expect(one?.equivalence).toMatchObject({ submitted: w.head, base: w.declared })
+      const candidate = one?.equivalence["candidate"] ?? ""
+      expect(git(w.clone, "rev-parse", `${candidate}^{tree}`)).toBe(
+        git(w.clone, "merge-tree", "--write-tree", w.declared, w.head),
+      )
+      expect(git(w.clone, "rev-list", "--parents", "-n", "1", candidate)).toBe(`${candidate} ${w.declared} ${w.head}`)
+      expect(git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")).toBe(refs)
+    })
+
+    it("files a carry the judge proves, saying the merge judges it again", async () => {
+      const w = await gated()
+      w.useReader(async () => ({ kind: "go", journalPath: "/test/tribe.db", approvedHead: w.declared }))
+      const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(filed.exitCode, filed.stderr).toBe(0)
+      expect(filed.stderr).toContain(`GO'd ${w.declared}`)
+      expect(filed.stderr).toContain("judged again at merge")
+      expect(listQueueIntents(w.workdir)).toHaveLength(1)
+    })
+
+    it("refuses a carry of a root commit off the head's history that this host's queue clone cannot read", async () => {
+      const w = await gated()
+      git(w.clone, "checkout", "-q", "-b", "side", w.declared)
+      writeFileSync(join(w.clone, "gated.ts"), "the reviewed change\n")
+      git(w.clone, "add", "gated.ts")
+      git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", "side")
+      const side = git(w.clone, "rev-parse", "HEAD")
+      git(w.clone, "checkout", "-q", "task/local-submit")
+      w.useReader(async () => ({ kind: "go", journalPath: "/test/tribe.db", approvedHead: side }))
+
+      const refused = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(refused.exitCode, refused.stderr).toBe(2)
+      expect(refused.stderr).toContain(`approved ${side}, which is not in ${w.head}'s history`)
+      expect(refused.stderr).toContain(`no queue clone at ${join(w.workdir, "repo")}`)
+      expect(listQueueIntents(w.workdir)).toEqual([])
+
+      git(w.root, "clone", "-q", "--no-local", w.clone, join(w.workdir, "repo"))
+      git(join(w.workdir, "repo"), "fetch", "-q", w.clone, "side")
+      const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(filed.exitCode, filed.stderr).toBe(0)
+      expect(filed.stderr).toContain("judged again at merge")
+    })
+
+    it("leaves a change that does not merge cleanly onto the local target to the merge gate", async () => {
+      const w = await gated()
+      git(w.clone, "checkout", "-q", "-b", "moved", w.declared)
+      writeFileSync(join(w.clone, "gated.ts"), "the target's own edit\n")
+      git(w.clone, "add", "gated.ts")
+      git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", "moved")
+      const moved = git(w.clone, "rev-parse", "HEAD")
+      git(w.clone, "checkout", "-q", "task/local-submit")
+      git(w.clone, "update-ref", "refs/remotes/origin/main", moved)
+      git(w.clone, "update-ref", "refs/heads/main", moved)
+      let asked = 0
+      w.useReader(async (_id, head) => {
+        asked++
+        return { kind: "go", journalPath: "/test/tribe.db", approvedHead: head }
+      })
+      const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(filed.exitCode, filed.stderr).toBe(0)
+      expect(filed.stderr).toContain(`does not merge cleanly onto ${moved.slice(0, 12)}`)
+      expect(asked).toBe(0)
+    })
   })
 
   it("previews without writes, then records the local head and truthful request receipt without contacting origin", async () => {

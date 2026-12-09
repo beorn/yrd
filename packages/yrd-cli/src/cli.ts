@@ -35,6 +35,7 @@ import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
   activateRunIndex,
+  conflictingFiles,
   createEventStore,
   gitIn,
   isQueueEventShapeUnreadable,
@@ -47,6 +48,7 @@ import {
   refAt,
   refuseTarget,
   readRunLog,
+  reviewPublication,
   runIndexPath,
   runIndexRef,
   RUN_INDEX_CODES,
@@ -70,6 +72,8 @@ import {
   writeFixesMainMark,
   writeQueueIntent,
   yrdQueueRunnerDeclarations,
+  type Git,
+  type QueueConfig,
 } from "@yrd/queue-core"
 import type { CoreQueueCommand } from "./queue-core-commands.ts"
 import {
@@ -856,45 +860,39 @@ function buildProgram(
       if (at !== undefined && !targets.includes(at)) targets.push(at)
     }
     const [declaredAt] = targets
-    if (options.ctoVerdict !== undefined) {
-      // #41915 (@cto 2a0af6bf, f2c0bb3b): a verdict id is checked against Tribe before anything is queued. The seat
-      // comes from the target's own declaration, never this head's.
-      const declared =
-        declaredAt === undefined ? undefined : await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
-      if (declaredAt === undefined) {
-        io.stderr(
-          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so the verdict seat is read as @cto alone at submit; the merge gate reads the target's own declaration\n`,
-        )
-      }
-      await checkSubmittedVerdict(io, options.ctoVerdict, head, declared?.verdictSeat)
+    if (declaredAt === undefined) {
+      io.stderr(
+        `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths and any --cto-verdict were not checked at submit; the merge gate still checks them\n`,
+      )
     } else {
-      if (declaredAt === undefined) {
-        io.stderr(
-          `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
-        )
-      } else {
-        const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
-        const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
-        // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
-        // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
-        const lines: { line: string; landed: boolean }[] = []
-        const gated =
-          paths === undefined
-            ? undefined
-            : await submittedPublicationPath(git, paths, head, targets, {
-                ...landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
-                  lines.push({ line, landed: false }),
-                ),
-                report: (line, landed) => lines.push({ line, landed }),
-              })
-        for (const row of lines) {
-          if (gated !== undefined || row.landed) io.stderr(`yrd: ${row.line}\n`)
-        }
-        if (gated !== undefined) {
+      const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+      const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
+      // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
+      // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
+      const lines: { line: string; landed: boolean }[] = []
+      const gated =
+        paths === undefined
+          ? undefined
+          : await submittedPublicationPath(git, paths, head, targets, {
+              ...landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
+                lines.push({ line, landed: false }),
+              ),
+              report: (line, landed) => lines.push({ line, landed }),
+            })
+      for (const row of lines) {
+        if (gated !== undefined || row.landed) io.stderr(`yrd: ${row.line}\n`)
+      }
+      if (gated !== undefined && declared !== undefined) {
+        if (options.ctoVerdict === undefined) {
           throw new Error(
             `${missingVerdictReason(gated)}; nothing was submitted (the queue's .yrd.yml at ${declaredAt.slice(0, 12)} gates this path)`,
           )
         }
+        await judgeSubmittedVerdict(io, git, declared, options.ctoVerdict, head, declaredAt, {
+          clone: join(location.workdir, "repo"),
+          selection: location.selection,
+          env: localEnv,
+        })
       }
     }
     // A request is only a file the queue reads on its next round. Every round takes the round lock, and a running
@@ -2749,26 +2747,93 @@ type QueueMarkOptions = Readonly<{
  * unlisted mark as refused, so a stale local copy can delay a refusal but never grant one.
  */
 /**
- * #41915: `--cto-verdict` names a real GO. The host's reader checks the message exists, comes verified from the
- * declared verdict seat or @cto, and its summary starts "GO <40-char sha>". A GO for another sha is a carry or an
- * equivalent head, which only the merge can prove, so it is said and left to the merge gate (@cto f2c0bb3b Q2).
+ * hh 42762 (@cto 7be111d9): a --cto-verdict on a gated change is judged at submit by the merge gate's own judge,
+ * `reviewPublication` with this host's `readPublicationVerdict`, never a second copy, so what the merge would refuse
+ * (a NO-GO, a later NO-GO, a GO for another head that does not prove, a different tree, a component commit the
+ * judge cannot read) refuses here and spends no queue slot. The landing it judges is the head merged onto the local
+ * target in memory: objects only, no ref. A carry the judge proves is judged again at merge onto the target as it
+ * then stands (@cto f2c0bb3b Q2), and a head that does not merge cleanly here leaves the verdict to the merge.
+ * A carry's approved root commit must be one the merge can read: an ancestor of the head (it is fetched with it) or
+ * already in this host's queue clone, asked read-only as hh 42525's landed probe asks, never the author's store.
  */
-async function checkSubmittedVerdict(
-  io: Pick<YrdCliIO, "checkSubmittedVerdict" | "stderr">,
-  id: string,
+async function judgeSubmittedVerdict(
+  io: Pick<YrdCliIO, "readPublicationVerdict" | "stderr">,
+  git: Git,
+  declared: QueueConfig,
+  receipt: string,
   head: string,
-  verdictSeat: string | undefined,
+  target: string,
+  queue: Readonly<{ clone: string; selection: Parameters<typeof gitIn>[2]; env: NodeJS.ProcessEnv }>,
 ): Promise<void> {
-  if (io.checkSubmittedVerdict === undefined) {
-    throw new Error(
-      `--cto-verdict ${id} cannot be checked: this host offers no Tribe verdict reader; nothing was submitted`,
+  const merged = await conflictingFiles(git, target, head)
+  const conflicted = [...merged.files, ...merged.gitlinks]
+  if (conflicted.length > 0) {
+    io.stderr(
+      `yrd: ${head.slice(0, 12)} does not merge cleanly onto ${target.slice(0, 12)} here (${conflicted.join(", ")}), so --cto-verdict ${receipt} is judged at merge\n`,
+    )
+    return
+  }
+  const candidate = (
+    await git([
+      "-c",
+      "user.name=yrd submit",
+      "-c",
+      "user.email=yrd-submit@yrd.invalid",
+      "-c",
+      "commit.gpgSign=false",
+      "commit-tree",
+      merged.tree,
+      "-p",
+      target,
+      "-p",
+      head,
+      "-m",
+      "yrd submit: the landing the merge gate judges",
+    ])
+  ).trim()
+  const review = await reviewPublication(
+    git,
+    {
+      ...declared,
+      ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
+    },
+    { head, targetParent: target, candidate, receipt },
+  )
+  if (review === undefined) return
+  if (review.kind === "refuse") throw new Error(`${review.reason}; nothing was submitted`)
+  if (review.approvedHead !== head) {
+    await refuseUnreadableCarry(git, review.approvedHead, head, receipt, queue)
+    io.stderr(
+      `yrd: head ${head} differs from the GO'd ${review.approvedHead} in Tribe verdict ${receipt}; the judge proved the carry onto ${target.slice(0, 12)} here, and it is judged again at merge\n`,
     )
   }
-  const verdict = await io.checkSubmittedVerdict(id, head, verdictSeat)
-  if (verdict.kind === "refuse") throw new Error(`--cto-verdict ${id}: ${verdict.reason}; nothing was submitted`)
-  if (verdict.approvedHead !== head) {
-    io.stderr(
-      `yrd: head ${head} differs from the GO'd ${verdict.approvedHead} in Tribe verdict ${id} from ${verdict.sender}; the carry is judged at merge\n`,
+}
+
+/** hh 42762: a carried root commit the merge could not read refuses at submit; a component commit is the prover's. */
+async function refuseUnreadableCarry(
+  git: Git,
+  approved: string,
+  head: string,
+  receipt: string,
+  queue: Readonly<{ clone: string; selection: Parameters<typeof gitIn>[2]; env: NodeJS.ProcessEnv }>,
+): Promise<void> {
+  try {
+    await git(["cat-file", "-e", `${approved}^{commit}`])
+  } catch {
+    // silent-fallback-allow: not a root commit here, so it is a component commit the prover already judged.
+    return
+  }
+  if (await isAncestor(git, approved, head)) return
+  if (!existsSync(queue.clone)) {
+    throw new Error(
+      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history, and this host has no queue clone at ${queue.clone} to show the merge can read it; nothing was submitted. Cure: ask for a GO of the exact head ${head}`,
+    )
+  }
+  try {
+    await gitIn(queue.clone, undefined, queue.selection, { env: queue.env })(["cat-file", "-e", `${approved}^{commit}`])
+  } catch {
+    throw new Error(
+      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history and not readable in this host's queue clone ${queue.clone}, so the merge cannot prove the carry; nothing was submitted. Cure: ask for a GO of the exact head ${head}`,
     )
   }
 }
@@ -2998,7 +3063,6 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
-    | "checkSubmittedVerdict"
     | "reportGitAuthCure"
   >,
 ): Promise<never> {

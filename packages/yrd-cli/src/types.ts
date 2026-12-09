@@ -79,15 +79,6 @@ export type YrdCliIO = {
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
   /** Read the host review authority for an exact submitted head, only on matching publication paths. */
   readPublicationVerdict?: import("@yrd/queue-core").QueueRunOptions["readPublicationVerdict"]
-  /**
-   * #41915: check a submitted `--cto-verdict` id against the host's Tribe journal before anything is queued: the
-   * message exists, is a verified verdict from `verdictSeat` or @cto, and its summary starts "GO <40-char sha>".
-   */
-  checkSubmittedVerdict?: (
-    id: string,
-    head: string,
-    verdictSeat: string | undefined,
-  ) => Promise<{ kind: "real"; approvedHead: string; sender: string } | { kind: "refuse"; reason: string }>
   /** The host's existing staged-removal executor, called after an admitted retention pass. */
   recoverStagedWorktrees?: (
     input: Readonly<{
