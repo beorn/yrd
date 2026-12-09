@@ -1219,6 +1219,37 @@ export async function runIssuesVerb(
       )
     }
   }
+  if (verb === "resolve-each") {
+    const raws = (options.args[0] ?? "").split(/\r?\n/u).filter((line) => line.trim() !== "")
+    const entries =
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as { entries?: unknown }).entries
+        : undefined
+    const entryOk = (entry: unknown, raw: string): boolean => {
+      if (typeof entry !== "object" || entry === null) return false
+      const { raw: said, keys, error } = entry as { raw?: unknown; keys?: unknown; error?: unknown }
+      if (said !== raw) return false
+      if (typeof error === "string") return keys === undefined && error.length > 0
+      return (
+        Array.isArray(keys) &&
+        keys.length > 0 &&
+        keys.every((key) => typeof key === "string" && key.length > 0) &&
+        new Set(keys).size === keys.length
+      )
+    }
+    if (
+      !Array.isArray(entries) ||
+      entries.length !== raws.length ||
+      !entries.every((entry, i) => entryOk(entry, raws[i] as string))
+    ) {
+      return fail(
+        1,
+        ISSUES_CODES.providerInvalidResult,
+        `${verb} ${command}`,
+        "exit 0 but expected {entries: [...]} with one {raw, keys} or {raw, error} per line of <raws>, in order",
+      )
+    }
+  }
   if (IN_PROGRESS_VERBS.has(verb) && (options.environments !== undefined || wantsProgress)) {
     const readEnvironments = options.environments
     if (readEnvironments === undefined) {

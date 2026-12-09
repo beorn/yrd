@@ -1,0 +1,122 @@
+/**
+ * @failure  #42729: `yrd env open --issue` compared every recorded branch key with the requested issue through one
+ *           `resolve` child per key: about 136 km children at about 2 s each on every first open, most of the km-worker
+ *           CPU on hab1 at 99% (@dev/12, #42715). With `resolve-each` declared, those keys are read in one batched
+ *           child and every comparison answers exactly as the per-key reads did (@cto e72713ca).
+ * @level    l2 (temporary real Git repositories and real provider processes)
+ * @testonly none
+ * @consumer yrd env open's branch scan (env-commands.ts implicitIssueName), through the issue comparer's prime
+ */
+import { existsSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { safeRemoveSync } from "removely"
+import { afterAll, describe, expect, it } from "vitest"
+import { issueComparer, namesNoBead } from "../src/issue-sameness.ts"
+
+const TMP = realpathSync(tmpdir())
+const roots: string[] = []
+
+afterAll(() => {
+  for (const root of roots) safeRemoveSync(root, { within: TMP, allowedRoots: [TMP], allowMissing: true })
+})
+
+const GIT_ENV = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+  GIT_AUTHOR_NAME: "test",
+  GIT_AUTHOR_EMAIL: "test@example.invalid",
+  GIT_COMMITTER_NAME: "test",
+  GIT_COMMITTER_EMAIL: "test@example.invalid",
+  GIT_CONFIG_NOSYSTEM: "1",
+}
+
+function git(cwd: string, ...args: string[]): void {
+  const result = Bun.spawnSync(["git", ...args], { cwd, env: GIT_ENV, stdout: "pipe", stderr: "pipe" })
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")} in ${cwd}: ${result.stderr.toString()}`)
+}
+
+/**
+ * One provider for both verbs. `26585`, `#26585` and `@hh/tooling/26585-proof` are one issue; any raw containing `gone`
+ * is missing from saved state, as km says it; everything else is another issue. Each child logs its verb and raws.
+ */
+const PROVIDER = `
+const [verb, operand] = process.argv.slice(2)
+const log = process.env.CALLS
+const answer = (raw) => {
+  if (raw.includes("gone")) return { raw, error: JSON.stringify(raw) + ": issue not found in saved state" }
+  if (raw === "26585" || raw === "#26585" || raw === "@hh/tooling/26585-proof") return { raw, keys: ["k-26585"] }
+  return { raw, keys: ["k-" + raw.replace(/[^0-9a-z]/giu, "")] }
+}
+require("node:fs").appendFileSync(log, verb + "\\t" + operand.split("\\n").length + "\\n")
+if (verb === "resolve") {
+  const one = answer(operand)
+  if ("error" in one) { process.stderr.write(one.error + "\\n"); process.exit(1) }
+  process.stdout.write(JSON.stringify({ keys: one.keys }) + "\\n")
+} else {
+  process.stdout.write(JSON.stringify({ entries: operand.split("\\n").filter((l) => l.trim() !== "").map(answer) }) + "\\n")
+}
+`
+
+function project(declareEach: boolean): string {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-42729-")))
+  roots.push(root)
+  git(root, "init", "--quiet", "-b", "main")
+  const provider = join(root, "provider.cjs")
+  writeFileSync(provider, PROVIDER)
+  const node = process.execPath
+  const verbs: Record<string, string[]> = {
+    resolve: ["env", `CALLS=${join(root, ".calls")}`, node, provider, "resolve", "<raw>"],
+    ...(declareEach
+      ? { "resolve-each": ["env", `CALLS=${join(root, ".calls")}`, node, provider, "each", "<raws>"] }
+      : {}),
+  }
+  writeFileSync(join(root, "issues.yml"), JSON.stringify(verbs))
+  git(root, "add", ".")
+  git(root, "commit", "--quiet", "-m", "project")
+  return root
+}
+
+const calls = (root: string): string[] =>
+  existsSync(join(root, ".calls")) ? readFileSync(join(root, ".calls"), "utf8").split("\n").filter(Boolean) : []
+
+/** 136 unrelated recorded keys, one alias spelling of the issue, one stale path whose leaf is missing too. */
+const RECORDED = [
+  ...Array.from({ length: 136 }, (_, i) => `@hh/x/${40001 + i}-other`),
+  "@hh/tooling/26585-proof",
+  "@hh/old/gone-path",
+]
+
+async function scan(root: string) {
+  const comparer = issueComparer({ projectRoot: root, cwd: root, stderr: () => {} })
+  // The branch scan's own order: prime when the comparer offers it, then compare every recorded key.
+  await comparer.prime?.(["26585", ...RECORDED])
+  const answers = new Map<string, Awaited<ReturnType<typeof comparer.forBranchOpen>>>()
+  for (const key of RECORDED) answers.set(key, await comparer.forBranchOpen("26585", key))
+  return answers
+}
+
+describe("#42729: resolve-each reads the recorded keys in one child", () => {
+  it("137 recorded keys cost batched children, never one resolve child per key, and answer as the per-key reads do", async () => {
+    const root = project(true)
+    const answers = await scan(root)
+    const verbs = calls(root).map((line) => line.split("\t")[0])
+    expect(verbs.filter((verb) => verb === "resolve")).toEqual([])
+    // One batch for the issue and every key, one more for the stale path's leaf.
+    expect(calls(root)).toEqual(["each\t139", "each\t1"])
+
+    const perKey = await scan(project(false))
+    for (const key of RECORDED) expect(answers.get(key), key).toEqual(perKey.get(key))
+    expect(answers.get("@hh/tooling/26585-proof")).toEqual({ same: true })
+    expect(answers.get("@hh/x/40001-other")).toEqual({ same: false, resolved: true })
+    const gone = answers.get("@hh/old/gone-path")
+    expect(gone?.same).toBe(false)
+    expect(gone !== undefined && namesNoBead(gone, "@hh/old/gone-path")).toBe(true)
+  })
+
+  it("a project that declares only resolve keeps the per-key reads", async () => {
+    const root = project(false)
+    await scan(root)
+    // 137 recorded keys plus the issue, plus the stale path's leaf: each once, through the memo.
+    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toHaveLength(RECORDED.length + 2)
+  })
+})

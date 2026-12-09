@@ -391,12 +391,14 @@ async function implicitIssueName(
     base: string
     originUnreachable: boolean
     compareAlias?: SameIssue
+    /** #42729: read every key compareAlias will be asked about in one provider child first (`resolve-each`). */
+    primeAliases?: (raws: readonly string[]) => Promise<void>
     sameIssue: SameIssue
   }>,
   /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
   unread: string[],
 ): Promise<string> {
-  const { root, git, issue, base, originUnreachable, compareAlias, sameIssue } = input
+  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue } = input
   const prefix = "refs/heads/task/"
   const trackingPrefix = "refs/remotes/origin/task/"
   const local = createLocalEventStore(root, git.selection)
@@ -434,6 +436,9 @@ async function implicitIssueName(
     const matchingCommits = new Set(bindings.get(sigilSpelling(issue)))
     if (matchingCommits.size === 0 && compareAlias !== undefined) {
       const keys = [...bindings.keys()]
+      // #42729 (@cto e72713ca): about 136 recorded keys cost one km child each, about 2 s apiece, on every first open.
+      // One batched read fills the comparer's memo, so the loop below asks the provider nothing it already answered.
+      await primeAliases?.([issue, ...keys])
       // Reuse the provider's opaque-key comparer. One request may see many branches sharing an old key.
       // Bound the number of provider processes while the comparer memoizes both sides for this invocation.
       const concurrency = 4
@@ -1418,7 +1423,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
             issue: options.issue,
             base,
             originUnreachable: resolvedBase.originUnreachable,
-            ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen } : {}),
+            ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen, primeAliases: sameIssue.prime } : {}),
             sameIssue,
           },
           skippedIssueKeys,
