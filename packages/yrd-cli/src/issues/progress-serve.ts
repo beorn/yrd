@@ -134,6 +134,199 @@ function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {
 /** The client's frame, as this module needs it: the answer slot and the provider request inside it. */
 type ClientFrame = Readonly<{ seq: unknown; request: Record<string, unknown> }>
 
+/**
+ * One journal question as the provider reads it: the lines after a change number, from a time when given, as activity
+ * lines {seq, ts, actor, path} (#42764, @cto 0db231ee): the event bodies are not this reader's, and km owns the path.
+ */
+function journalRequestLine(seq: string, after: number, sinceTs: number | undefined): string {
+  return `${JSON.stringify({
+    seq,
+    request: {
+      journal: { after, limit: JOURNAL_LIMIT, fields: "activity", ...(sinceTs === undefined ? {} : { sinceTs }) },
+    },
+  })}\n`
+}
+
+/** The provider's answer to journal question `seq`, or a refusal naming what it broke. */
+function journalAnswerOf(line: string, seq: string): JournalAnswer {
+  let frame: unknown
+  try {
+    frame = JSON.parse(line)
+  } catch {
+    throw new ProgressServeRefusal(
+      "page-serve-frame-unparsable",
+      `the provider answered journal request ${seq} with a line that is not JSON: ${line.slice(0, 120)}`,
+    )
+  }
+  const answer = frame as { seq?: unknown; refusal?: unknown; journal?: unknown }
+  if (answer.seq !== seq) {
+    throw new ProgressServeRefusal(
+      "page-serve-frame-out-of-order",
+      `the provider answered ${JSON.stringify(answer.seq)} while ${seq} was asked`,
+    )
+  }
+  const refusal = answer.refusal
+  if (refusal !== undefined && refusal !== null) {
+    const named = isRecord(refusal) ? refusal : {}
+    throw new ProgressServeRefusal(
+      typeof named.code === "string" ? named.code : "page-serve-journal-refused",
+      `${typeof named.message === "string" ? named.message : "the provider refused the journal request"}${
+        typeof named.hint === "string" ? ` (${named.hint})` : ""
+      }`,
+    )
+  }
+  const journal = answer.journal
+  if (
+    !isRecord(journal) ||
+    typeof journal.generation !== "string" ||
+    typeof journal.head !== "number" ||
+    !Number.isFinite(journal.head) ||
+    typeof journal.asOf !== "number" ||
+    !Array.isArray(journal.lines) ||
+    typeof journal.more !== "boolean"
+  ) {
+    throw new ProgressServeRefusal(
+      "page-serve-journal-malformed",
+      `the provider answered ${seq} outside the journal shape: ${JSON.stringify(journal)?.slice(0, 200) ?? "absent"}`,
+    )
+  }
+  return {
+    generation: journal.generation,
+    head: journal.head,
+    asOf: journal.asOf,
+    lines: journal.lines,
+    more: journal.more,
+  }
+}
+
+function eventsOf(lines: readonly unknown[], where: string): readonly IssuesActivityEvent[] {
+  const events: IssuesActivityEvent[] = []
+  for (const [index, line] of lines.entries()) {
+    const event = activityEventOf(line, `${where} line ${String(index + 1)}`)
+    if (event !== undefined) events.push(event)
+  }
+  return events
+}
+
+function lastSeqOf(lines: readonly unknown[]): number | undefined {
+  const last = lines.at(-1)
+  return isRecord(last) && typeof last.seq === "number" && Number.isFinite(last.seq) ? last.seq : undefined
+}
+
+/**
+ * #42764 (@cto 71274005): the activity window, walked from change number 0 in bounded batches. The resident reader's
+ * rebuild and the one-shot `list-page --progress` both read the window through here, so the two routes read ONE input:
+ * the vault's journal frames, folded by the same `applyActivity`.
+ */
+async function walkActivityWindow(
+  read: (after: number, sinceTs: number | undefined) => Promise<JournalAnswer>,
+  began: number,
+  windowMs: number,
+  onEvents: (events: readonly IssuesActivityEvent[]) => void,
+): Promise<Readonly<{ head: number; generation: string; asOf: number; batches: number }>> {
+  let after = 0
+  let batches = 0
+  let head = 0
+  let asOf = began
+  let generation = ""
+  for (;;) {
+    const page = await read(after, after === 0 ? began - windowMs : undefined)
+    generation = page.generation
+    head = page.head
+    asOf = page.asOf
+    onEvents(eventsOf(page.lines, `journal batch ${String(batches + 1)}`))
+    batches++
+    if (!page.more) break
+    if (batches >= JOURNAL_BATCH_BOUND) {
+      throw new ProgressServeRefusal(
+        "page-serve-journal-unbounded",
+        `the activity window did not fit in ${String(JOURNAL_BATCH_BOUND)} batches of ${String(JOURNAL_LIMIT)} lines`,
+      )
+    }
+    const lastSeq = lastSeqOf(page.lines)
+    if (lastSeq === undefined || lastSeq <= after) {
+      throw new ProgressServeRefusal(
+        "page-serve-journal-stalled",
+        `the provider answered more after ${String(after)} without advancing past it`,
+      )
+    }
+    after = lastSeq
+  }
+  return { head, generation, asOf, batches }
+}
+
+/**
+ * #42764 (@cto 71274005): the one-shot `list-page --progress` reads its owner activity from the declared
+ * `list-page-serve` provider's journal frames, the input the resident reader folds, instead of a second command. It
+ * starts the provider once, walks the window, and lets it go. A provider that cannot start or answer refuses the read
+ * by name: there is no other activity input to fall back to, so the two routes cannot read two.
+ */
+export async function readServedActivity(
+  options: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv; now: number; windowMs?: number }>,
+): Promise<readonly IssuesActivityEvent[]> {
+  const [executable, ...args] = options.argv
+  if (executable === undefined) {
+    throw new ProgressServeRefusal("page-serve-no-command", "the declaration's list-page-serve argv is empty")
+  }
+  const env = definedEnv(options.env)
+  let child: ReturnType<typeof Bun.spawn>
+  try {
+    child = Bun.spawn([resolveExecutable(executable, env), ...args], {
+      cwd: options.cwd,
+      env,
+      stdio: ["pipe", "pipe", "inherit"],
+    })
+  } catch (error) {
+    throw new ProgressServeProviderMissing(executable, error)
+  }
+  const pipe = child.stdin as unknown as
+    | Readonly<{ write(text: string): unknown; flush(): Promise<number>; end(): unknown }>
+    | undefined
+  if (pipe === undefined || typeof pipe === "number") {
+    child.kill("SIGTERM")
+    throw new ProgressServeRefusal("page-serve-no-request-pipe", "the provider was started without a request pipe")
+  }
+  const lines = readLines(Readable.fromWeb(child.stdout as never))
+  let asked = 0
+  const events: IssuesActivityEvent[] = []
+  try {
+    await walkActivityWindow(
+      async (after, sinceTs) => {
+        const seq = `yrd-journal-${String(++asked)}`
+        pipe.write(journalRequestLine(seq, after, sinceTs))
+        await pipe.flush()
+        const next = await lines.next()
+        if (next.done === true) {
+          throw new ProgressServeRefusal(
+            "page-serve-reader-exited",
+            `the provider closed before answering journal request ${seq}`,
+          )
+        }
+        return journalAnswerOf(next.value, seq)
+      },
+      options.now,
+      options.windowMs ?? OWNER_ACTIVITY_WINDOW_MS,
+      (batch) => {
+        events.push(...batch)
+      },
+    )
+  } finally {
+    try {
+      pipe.end()
+    } catch {
+      // silent-fallback-allow: a pipe the provider already closed is the ordinary race with its own exit.
+    }
+    const graceful = await Promise.race([
+      child.exited.then(() => true),
+      new Promise<boolean>((resolve) => {
+        setTimeout(() => resolve(false), 2_000)
+      }),
+    ])
+    if (!graceful) child.kill("SIGTERM")
+  }
+  return events
+}
+
 export async function serveProgressReader(options: ProgressServeOptions): Promise<ProgressServeOutcome> {
   const [executable, ...args] = options.argv
   if (executable === undefined) {
@@ -208,7 +401,7 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
       new Promise<boolean>((resolve) => setTimeout(() => resolve(false), graceMs)),
     ])
     if (!graceful) child.kill("SIGTERM")
-    return await child.exited
+    return child.exited
   }
 
   async function send(text: string): Promise<void> {
@@ -227,110 +420,24 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
   async function journalRead(after: number, sinceTs: number | undefined): Promise<JournalAnswer> {
     const seq = `yrd-journal-${String(++internalSeq)}`
     const line = await withProvider(async () => {
-      await send(
-        `${JSON.stringify({
-          seq,
-          request: { journal: { after, limit: JOURNAL_LIMIT, ...(sinceTs === undefined ? {} : { sinceTs }) } },
-        })}\n`,
-      )
-      return await answerLine(`journal request ${seq}`)
+      await send(journalRequestLine(seq, after, sinceTs))
+      return answerLine(`journal request ${seq}`)
     })
-    let frame: unknown
-    try {
-      frame = JSON.parse(line)
-    } catch {
-      throw new ProgressServeRefusal(
-        "page-serve-frame-unparsable",
-        `the provider answered journal request ${seq} with a line that is not JSON: ${line.slice(0, 120)}`,
-      )
-    }
-    const answer = frame as { seq?: unknown; refusal?: unknown; journal?: unknown }
-    if (answer.seq !== seq) {
-      throw new ProgressServeRefusal(
-        "page-serve-frame-out-of-order",
-        `the provider answered ${JSON.stringify(answer.seq)} while ${seq} was asked`,
-      )
-    }
-    const refusal = answer.refusal
-    if (refusal !== undefined && refusal !== null) {
-      const named = isRecord(refusal) ? refusal : {}
-      throw new ProgressServeRefusal(
-        typeof named.code === "string" ? named.code : "page-serve-journal-refused",
-        `${typeof named.message === "string" ? named.message : "the provider refused the journal request"}${
-          typeof named.hint === "string" ? ` (${named.hint})` : ""
-        }`,
-      )
-    }
-    const journal = answer.journal
-    if (
-      !isRecord(journal) ||
-      typeof journal.generation !== "string" ||
-      typeof journal.head !== "number" ||
-      !Number.isFinite(journal.head) ||
-      typeof journal.asOf !== "number" ||
-      !Array.isArray(journal.lines) ||
-      typeof journal.more !== "boolean"
-    ) {
-      throw new ProgressServeRefusal(
-        "page-serve-journal-malformed",
-        `the provider answered ${seq} outside the journal shape: ${JSON.stringify(journal)?.slice(0, 200) ?? "absent"}`,
-      )
-    }
-    return {
-      generation: journal.generation,
-      head: journal.head,
-      asOf: journal.asOf,
-      lines: journal.lines,
-      more: journal.more,
-    }
-  }
-
-  function eventsOf(lines: readonly unknown[], where: string): readonly IssuesActivityEvent[] {
-    const events: IssuesActivityEvent[] = []
-    for (const [index, line] of lines.entries()) {
-      const event = activityEventOf(line, `${where} line ${String(index + 1)}`)
-      if (event !== undefined) events.push(event)
-    }
-    return events
-  }
-
-  function lastSeqOf(lines: readonly unknown[]): number | undefined {
-    const last = lines.at(-1)
-    return isRecord(last) && typeof last.seq === "number" && Number.isFinite(last.seq) ? last.seq : undefined
+    return journalAnswerOf(line, seq)
   }
 
   /** Read the whole window again from change number 0, once, and say why. */
   async function rebuild(reason: string): Promise<void> {
     const began = now()
-    let after = 0
     let state = EMPTY_ACTIVITY
-    let batches = 0
-    let head = 0
-    let asOf = began
-    let nextGeneration = ""
-    for (;;) {
-      const page = await journalRead(after, after === 0 ? began - windowMs : undefined)
-      nextGeneration = page.generation
-      head = page.head
-      asOf = page.asOf
-      state = applyActivity(state, eventsOf(page.lines, `journal batch ${String(batches + 1)}`), now(), windowMs)
-      batches++
-      if (!page.more) break
-      if (batches >= JOURNAL_BATCH_BOUND) {
-        throw new ProgressServeRefusal(
-          "page-serve-journal-unbounded",
-          `the activity window did not fit in ${String(JOURNAL_BATCH_BOUND)} batches of ${String(JOURNAL_LIMIT)} lines`,
-        )
-      }
-      const lastSeq = lastSeqOf(page.lines)
-      if (lastSeq === undefined || lastSeq <= after) {
-        throw new ProgressServeRefusal(
-          "page-serve-journal-stalled",
-          `the provider answered more after ${String(after)} without advancing past it`,
-        )
-      }
-      after = lastSeq
-    }
+    const {
+      head,
+      generation: nextGeneration,
+      asOf,
+      batches,
+    } = await walkActivityWindow(journalRead, began, windowMs, (events) => {
+      state = applyActivity(state, events, now(), windowMs)
+    })
     held = state
     appliedSeq = head
     headSeq = head
@@ -454,7 +561,7 @@ export async function serveProgressReader(options: ProgressServeOptions): Promis
   }
 
   async function relay(line: string, traverse: boolean): Promise<string> {
-    return await withProvider(async () => {
+    return withProvider(async () => {
       await send(`${line}\n`)
       let answer: string
       for (;;) {
