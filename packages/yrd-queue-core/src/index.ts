@@ -392,6 +392,7 @@ export type {
 export {
   missingVerdictReason,
   proveCommitEquivalence,
+  reviewPublication,
   submittedPublicationPath,
   LANDED_WALK_CAP,
   type LandedProbe,
