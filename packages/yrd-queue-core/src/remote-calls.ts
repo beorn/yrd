@@ -387,6 +387,28 @@ export function traceRemoteCalls(
   }
 }
 
+/**
+ * The round's closing row from its capture (#42237, queue-30s design §7: missing timing is a named gap, never a zero).
+ * Every round starts git, so a capture that recorded no git process never reached the round's git: its zeros would
+ * read as "no remote time" while the round's own `remote` rows summed 49-55 s (294/294 Hightea rounds and 230/231
+ * hh-dev on 2026-12-08). Such a capture is a warning row naming the gap; a counted one is the `remote-calls` row.
+ */
+export function remoteCallsClosingRecord(
+  counted: RemoteCalls,
+  directory: string,
+  beyondRefreshLimit: number,
+): Readonly<{ kind: "warning" | "remote-calls"; [field: string]: number | string | readonly string[] }> {
+  if (counted.processes === 0) {
+    return {
+      kind: "warning",
+      subject: "remote-calls",
+      gap: "empty-trace2-capture",
+      reason: `the round's trace2 capture at ${directory} recorded no git process (${String(counted.unreadable)} unreadable line(s)), so its remote calls are not counted: a named gap, not zero; the round's \`remote\` rows still time each call`,
+    }
+  }
+  return { kind: "remote-calls", ...roundRemoteCallsRow(counted, { beyondRefreshLimit }) }
+}
+
 /** One line for a person: `processes=… ssh_children=… remote_ms=… unreadable=… fetch=… ls-remote=… push=…`. */
 export function remoteCallsLine(calls: RemoteCalls): string {
   return Object.entries(remoteCallsRow(calls))

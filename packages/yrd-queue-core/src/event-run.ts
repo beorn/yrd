@@ -49,6 +49,7 @@ import {
   QUEUE_RUN_WRITER,
   singleLineTrailer,
   writeQueueEvent,
+  isArchiveReadbackFailure,
   type EventCheck,
   type EventChange,
   type EventQueue,
@@ -2002,7 +2003,7 @@ async function eventQueueRound(
       log.write({ kind: "observation", subject: "round-archived", moved: moved.length, eligible: toArchive.eligible })
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error)
-      if (reason.includes("archive-custody-readback:")) {
+      if (isArchiveReadbackFailure(error)) {
         log.write({ kind: "warning", subject: "round-archive-unverified", eligible: toArchive.eligible, reason })
         throw new Error(
           `round archive published but its read-back failed; the round's merges are recorded; what moved: ${reason}`,

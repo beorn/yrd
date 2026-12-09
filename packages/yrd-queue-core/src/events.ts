@@ -3882,6 +3882,23 @@ async function publishArchiveMoves(
   return heads
 }
 
+/**
+ * An archive publish landed and its read-back then failed or disagreed (#42230 F3, @cto bd4b0837): the refs moved,
+ * and the message names what moved. A round meeting it fails loud; a refusal before anything moved is another error.
+ * Callers tell the two apart by this type, never by the message text, so rewording it cannot make the loud path quiet.
+ */
+export class ArchiveReadbackError extends Error {
+  override readonly name = "ArchiveReadbackError"
+}
+
+/** Whether `error`, or any error in its cause chain, is an {@link ArchiveReadbackError}. */
+export function isArchiveReadbackFailure(error: unknown): boolean {
+  for (let current = error, depth = 0; current instanceof Error && depth < 32; current = current.cause, depth += 1) {
+    if (current instanceof ArchiveReadbackError) return true
+  }
+  return false
+}
+
 /** One listing proves every move of a batch: each cold ref at its published head, each hot ref gone. */
 async function readBackArchiveMoves(
   store: QueueLocation,
@@ -3895,7 +3912,7 @@ async function readBackArchiveMoves(
   try {
     observed = await readRefs(store.repo, "refs/", store.remote)
   } catch (cause) {
-    throw new Error(
+    throw new ArchiveReadbackError(
       `archive-custody-readback: ${named} at ${store.remote} could not be read (${String(cause)}); published ${heads.join(", ")}, previous ${moves.map(({ candidate }) => candidate.tip).join(", ")}; stop and page the queue owner`,
       { cause },
     )
@@ -3906,7 +3923,7 @@ async function readBackArchiveMoves(
     const coldTip = observed.get(candidate.coldRef)
     const hotTip = observed.get(candidate.ref)
     if (head === undefined || coldTip !== head || hotTip !== undefined) {
-      throw new Error(
+      throw new ArchiveReadbackError(
         `archive-custody-readback: ${candidate.coldRef} expected ${head}, read ${coldTip ?? "absent"}; ${candidate.ref} expected absent, read ${hotTip ?? "absent"}; previous ${candidate.tip}; stop and page the queue owner`,
       )
     }

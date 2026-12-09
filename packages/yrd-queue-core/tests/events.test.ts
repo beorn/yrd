@@ -60,6 +60,7 @@ import {
   setBranchIgnored,
   writeQueueEvent,
   writeQueueOverride,
+  isArchiveReadbackFailure,
 } from "../src/events.ts"
 
 const A = "a".repeat(40)
@@ -2038,6 +2039,8 @@ describe("the queue-format boundary", () => {
     const failedRef = changesRef("lab", transferred === 1 && !readback ? "task/b" : "task/a")
     expect(String(refusal)).toContain(`archive stopped at ${failedRef} after ${transferred}/2 transfers`)
     if (readback) expect(String(refusal)).toContain("archive-custody-readback")
+    // A refusal before anything moved is not a read-back failure; only the landed-then-unconfirmed move is (#42230 F3).
+    expect(isArchiveReadbackFailure(refusal)).toBe(readback)
     if (transferred === 1 && !readback) {
       expect(String(refusal)).toContain(`"coldRef":"${coldA}"`)
       expect(String(refusal)).toContain(`"previousTip":"${tips.get("task/a")}"`)
