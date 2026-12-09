@@ -170,10 +170,15 @@ export function retireIntentFile(workdir: string, queue: string, branch: string)
   return join(retireIntentDirectory(workdir), basename(withdrawIntentFile(workdir, queue, branch)))
 }
 
+export function submitIntentFile(workdir: string, queue: string, branch: string): string {
+  const withdrawal = withdrawIntentFile(workdir, queue, branch)
+  return join(dirname(withdrawal), `submit-${basename(withdrawal)}`)
+}
+
 export function queueIntentFile(workdir: string, intent: QueueIntent): string {
-  const withdrawal = withdrawIntentFile(workdir, intent.queue, intent.branch)
   if (intent.intent === "retire") return retireIntentFile(workdir, intent.queue, intent.branch)
-  return intent.intent === "withdraw" ? withdrawal : join(dirname(withdrawal), `submit-${basename(withdrawal)}`)
+  if (intent.intent === "submit") return submitIntentFile(workdir, intent.queue, intent.branch)
+  return withdrawIntentFile(workdir, intent.queue, intent.branch)
 }
 
 /**
@@ -449,6 +454,75 @@ export function retireRequestFor(workdir: string, queue: string, branch: string)
     }
   }
   return undefined
+}
+
+/** One branch's local submit request on this host, standing or settled: `yrd queue show` and `yrd ls` read it (hh 42589). */
+export type SubmitRequestReading = Readonly<{
+  id: string
+  file: string
+  submitter: string
+  requestedAt: string
+  head: string
+  outcome?: SubmitOutcome
+}>
+
+/**
+ * The submit request for one branch on this host: standing or being imported (no outcome yet), else the settled one.
+ * Between `yrd submit` and the round that imports it, the request is the only record: without this read, `queue show`
+ * said "no change" and `ls` listed it nowhere, so a queued submit read as a silent drop (@chief 5b8feaf4).
+ */
+export function submitRequestFor(workdir: string, queue: string, branch: string): SubmitRequestReading | undefined {
+  const file = submitIntentFile(workdir, queue, branch)
+  const name = basename(file)
+  for (const candidate of [file, join(dirname(file), ".processing", name), join(dirname(file), ".settled", name)]) {
+    const intent = readQueueIntent(candidate)
+    if (intent?.intent !== "submit" || intent.queue !== queue || intent.branch !== branch) continue
+    return submitRequestReading(candidate)
+  }
+  return undefined
+}
+
+function submitRequestReading(file: string): SubmitRequestReading | undefined {
+  const intent = readQueueIntent(file)
+  if (intent?.intent !== "submit") return undefined
+  return {
+    id: basename(file, ".json"),
+    file,
+    submitter: intent.submitter,
+    requestedAt: intent.at,
+    head: intent.head,
+    ...(intent.outcome === undefined ? {} : { outcome: intent.outcome }),
+  }
+}
+
+/** Every submit request standing or being imported for `queue`, in request order: `yrd ls` names them (hh 42589). */
+export function standingSubmitRequests(
+  workdir: string,
+  queue: string,
+): readonly (SubmitRequestReading & { branch: string })[] {
+  const rows: (SubmitRequestReading & { branch: string })[] = []
+  for (const file of [...listQueueIntentsInRequestOrder(workdir), ...listStagedQueueIntents(workdir)]) {
+    const intent = readQueueIntent(file)
+    const reading = submitRequestReading(file)
+    if (intent === undefined || reading === undefined || intent.queue !== queue) continue
+    rows.push({ ...reading, branch: intent.branch })
+  }
+  return rows
+}
+
+/** The one line `yrd queue show` prints for a local submit request. */
+export function submitRequestLine(reading: SubmitRequestReading): string {
+  const id = `(request ${reading.id})`
+  const outcome = reading.outcome
+  if (outcome === undefined) {
+    return `submit requested at ${reading.requestedAt} by ${reading.submitter} for ${reading.head} ${id}; the queue's next round imports it`
+  }
+  switch (outcome.kind) {
+    case "submitted":
+      return `submitted at ${outcome.at} by the queue service for ${reading.submitter}, head ${outcome.head} ${id}`
+    case "refused":
+      return `submit refused at ${outcome.at}: ${outcome.reason}; nothing was queued ${id}`
+  }
 }
 
 /** The one line `yrd queue show` prints for a local retire request. */

@@ -736,6 +736,38 @@ describe("local gitlink submission and queue publication", () => {
     expect(await remoteHead(join(w.root, "one.git"), "main")).toBe(one.unheld)
   }, 90_000)
 
+  // hh 42589 (@chief 5b8feaf4): builder6's request sat 4m45s unconsumed while `queue show` said "no change" and
+  // `ls` listed it nowhere, so a queued submit read as a silent drop. A standing request is named until consumed.
+  it("names a standing local submit request in show and ls until the queue consumes it", async () => {
+    const w = await world()
+    const branch = "task/requested-unseen"
+    const head = await authorPins(w, branch)
+    const requested = await requestLocal(w, branch)
+
+    const shown = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+    expect(shown.exitCode, shown.report).toBe(0)
+    expect(shown.stdout, shown.report).toContain(
+      `${branch}: submit requested at ${requested.at} by fixture for ${head} (request ${requested.id}); ` +
+        "the queue's next round imports it",
+    )
+    expect(shown.stdout, shown.report).not.toContain("no change for")
+    const json = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--json", "--fresh")
+    expect(JSON.parse(json.stdout), json.report).toMatchObject({
+      submitRequest: { value: { id: requested.id, head, submitter: "fixture" } },
+    })
+
+    const listed = await yrd(w.work, "ls", "--queue", "main", "--fresh")
+    expect(listed.exitCode, listed.report).toBe(0)
+    expect(listed.stdout, listed.report).toMatch(new RegExp(`requested[^\\n]*\\n[^]*${branch}`, "u"))
+
+    // Consumed: the request line names its outcome beside the published change.
+    const consumed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(consumed.exitCode, consumed.report).toBe(0)
+    const after = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+    expect(after.stdout, after.report).toContain(`${branch}: submitted at `)
+    expect(after.stdout, after.report).toContain(`(request ${requested.id})`)
+  }, 90_000)
+
   it("refuses a remote-held child when the requested author's checkout does not hold that head", async () => {
     const w = await world()
     const one = w.components[0]!
