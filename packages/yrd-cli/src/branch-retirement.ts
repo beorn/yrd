@@ -14,6 +14,7 @@ import {
   enumerateChangeSegments,
   seamProcess,
   createEventStore,
+  runnerFor,
   createLocalEventStore,
   gitIn,
   isAncestor,
@@ -3034,7 +3035,8 @@ export function createLandedBranchRetirement(
         }
     let ending: Awaited<ReturnType<typeof drop>> | undefined
     if (origin && !candidate.dryRun && landed.outcome === "removed" && remoteTip !== undefined) {
-      const eventStore = createEventStore(repo, store.remote, store.selection)
+      // #40878 B3 (@cto 5c2f8c30): the queue's own runner's backend, so the origin retirement uses the queue's env.
+      const eventStore = createEventStore(repo, store.remote, store.selection, runnerFor(store.git).backend)
       if (store.queue !== undefined) {
         ending = await drop(eventStore, {
           queue: store.queue,

@@ -3843,6 +3843,32 @@ it("keeps a local post-append error loud after an event ending lands", async () 
   expect((await readStatus(store, "main", "task/own-append")).status).toBe("failed")
 })
 
+/** @failure 42228 (queue 30 s phase 0(g2)): every merged round pushed its verifying and checking events separately
+ * (95 live hh-dev rounds 12-08, checkingWrite 3.6 s median), where the 2B plan had them as one push of two events.
+ * @level l3 @consumer the queue operator's round time
+ * The events test proves the pair is one push; only a round shows it writes the pair that way.
+ */
+it("publishes a round's verifying event only together with its checking event", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/pair", "pair.txt")
+  const hot = changesRef("main", "task/pair")
+  const pushed: string[] = []
+  using _backend = beforeGitomicPublish(async (_repo, updates) => {
+    for (const update of updates) if (update.ref === hot && update.oid !== null) pushed.push(update.oid)
+  })
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/pair"] })
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  const status = await readStatus(store, "main", "task/pair")
+  const events = await readChangeEvents(store, "main", "task/pair", status.tip!)
+  const verifying = events.find((event) => event.type === "verifying")
+  const checking = events.find((event) => event.type === "checking")
+  expect(verifying, "the round wrote a verifying event").toBeDefined()
+  expect(pushed, "checking was pushed").toContain(checking?.id)
+  expect(pushed, "verifying was never a push of its own").not.toContain(verifying?.id)
+})
+
 /** @failure 41283 slice 2B: a round held each change chain from its own last append and still read the queue ref
  * and fetched the chain before every later append, three remote round trips for one leased push.
  * @level l3 @consumer the queue operator's round time: state writes were 33 s of a 145 s round
@@ -4687,6 +4713,28 @@ it("does not land any batch member when a submitter withdraws another member bef
   const next = await queueRun({ ...(await w.options({})), train: 4 })
   expect(next).toMatchObject({ exitCode: 0, merged: [branches[0], branches[2]] })
   expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
+}, 60_000)
+
+// #40878 B3 (@cto 5c2f8c30): the queue hands its runner an env the process does not have (its credential policy), so
+// an event store must use the runner's backend. A store built with the process-env default reached the remote as the
+// process, outside that policy.
+it("a withdraw's event store reaches the remote through its runner's env, never the process env", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branch = "task/b3-withdraw"
+  await submitCommit(w, branch, "b3.txt")
+  // This remote's URL resolves only through a rewrite that exists in the runner's env, not in the process env.
+  await w.git(["remote", "add", "elsewhere", "yrd-b3-only-in-runner-env:queue"])
+  const env = {
+    ...process.env,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${w.remote}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "yrd-b3-only-in-runner-env:queue",
+  }
+  const runner = gitIn(w.work, undefined, gitIn(w.work).selection, { env })
+  await withdraw(runner, "elsewhere", { branch, by: "@dev/21", target: { branch: "main", remote: "elsewhere" } })
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  expect((await readStatus(store, "main", branch)).status).toBe("cancelled")
 }, 60_000)
 
 it("recovers every batch receipt when the atomic push loses its acknowledgement", async () => {

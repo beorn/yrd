@@ -30,7 +30,9 @@ import {
   adoptedChange,
   archiveQueue,
   appendChangeEvent,
+  appendChangeEvents,
   appendNumberedChangeEvent,
+  appendNumberedChangeEvents,
   changeInput,
   changesRef,
   decide,
@@ -3430,6 +3432,53 @@ describe("the queue-format boundary", () => {
    * @level l1 @consumer the queue round's appends (event-run.ts appendOwnedChange), 33 s of a 145 s round
    * Every append test above passes no held chain, so none shows the one-push path or its refusal.
    */
+  /**
+   * @failure 42228 (queue 30 s phase 0(g2)): the round wrote its verifying and checking events as two leased pushes,
+   * 3.6 s median for the second one on GitHub, where the 2B plan (@cto GO bb68d2c8) had them as one push of two events.
+   * @level l1 @consumer event-run.ts verifyingWrite, the round's verifying + checking pair
+   * The held-chain test above shows each append is one push; none shows two events in one push, or that the pair
+   * is judged in order before anything is pushed.
+   */
+  it("appends a round's verifying and checking as one leased push of two events, judged in order first", async () => {
+    const round = await heldRound("yrd-held-pair")
+    const { location, held, chain, ref } = round
+    try {
+      const prepared: (readonly string[])[] = []
+      const [verifying, checking] = await appendChangeEvents(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        [
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+          { type: "checking", at: new Date("2026-09-22T14:02:00.000Z"), run: "run-42228" },
+        ],
+        (_head, _number, events) => prepared.push(events ?? []),
+        held,
+      )
+      if (verifying === undefined || checking === undefined) throw new Error("the pair returned fewer than two ids")
+      expect(round.pushes).toHaveBeenCalledTimes(1)
+      const events = await chain.events()
+      expect(events.map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect(events.slice(1).map((event) => event.id)).toEqual([verifying, checking])
+      expect(prepared).toEqual([[verifying, checking]])
+      expect(held.chains.get("task/42")).toEqual({ ref, events: await readChangeEvents(location, "lab", "task/42", checking) })
+      expect((await readStatus(location, "lab", "task/42")).status).toBe("checking")
+
+      // A pair the change's states do not allow is refused before anything is pushed.
+      round.clear()
+      const refused = await appendChangeEvents(location, "lab", "task/42", checking, [
+        { type: "merged", at: new Date("2026-09-22T14:03:00.000Z"), commit: round.composed },
+        { type: "verifying", at: new Date("2026-09-22T14:03:00.000Z"), commit: round.composed },
+      ]).catch((error: unknown) => error)
+      expect(refused).toBeInstanceOf(Error)
+      expect(round.pushes).not.toHaveBeenCalled()
+      expect((await chain.events()).map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+    } finally {
+      round.restore()
+    }
+  })
+
   it("appends on the round's held chain in one push, and refuses a foreign event as a fresh reading does", async () => {
     const round = await heldRound("yrd-held-chain")
     const { location, held, chain, ref } = round
@@ -3772,6 +3821,60 @@ describe("the queue-format boundary", () => {
       expect(written.number).toBe(2)
       expect(await lookupRunIndex(location, "lab", 1)).toMatchObject({ kind: "known", record: { id: "run-rival" } })
       expect(await lookupRunIndex(location, "lab", 2)).toMatchObject({ kind: "known", record: { id: "run-1" } })
+    } finally {
+      round.restore()
+    }
+  })
+
+  /**
+   * @failure 42228 (@dev/5 REVISE c128bc61): the numbered append's Conflict retry passed only the first write, so a
+   * rival run-number allocation before the round's first push made the retry publish verifying alone and never write
+   * checking. The retry must carry every write of the push.
+   * @level l1 @consumer event-run.ts verifyingWrite, the round's numbered verifying + checking push
+   */
+  it("a rival allocation before the round's numbered pair is retried as the whole pair on the next number", async () => {
+    const round = await heldRound("yrd-numbered-rival-pair")
+    const { location, held, chain } = round
+    try {
+      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      const local = { repo: location.repo, backend: location.backend }
+      const rival = await open({ ...local, ref: "refs/heads/task/43" })
+      const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
+      const rivalChain = await openEvents({ ...local, ref: changesRef("lab", "task/43") })
+      const rivalOpened = await rivalChain.append(
+        [changeInput("opened", { queueTip: round.queueTip, at: new Date("2026-09-22T14:01:00Z"), commit: rivalHead, by: "@dev/3" })],
+        { expect: null },
+      )
+      if (rivalOpened.head === null) throw new Error("fixture rival has no tip")
+      await seed(round, round.opened)
+      round.beforeNextPublish(async () => {
+        await appendNumberedChangeEvent(
+          location,
+          "lab",
+          "task/43",
+          rivalOpened.head ?? "missing",
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+          { id: "run-rival", ...RUN },
+        )
+      })
+      const written = await appendNumberedChangeEvents(
+        location,
+        "lab",
+        "task/42",
+        round.opened,
+        [
+          { type: "verifying", at: new Date("2026-09-22T14:02:00.000Z"), commit: round.composed },
+          { type: "checking", at: new Date("2026-09-22T14:02:00.000Z"), run: "run-1" },
+        ],
+        { id: "run-1", ...RUN },
+        undefined,
+        held,
+      )
+      expect(written.number).toBe(2)
+      expect(written.events).toHaveLength(2)
+      const events = await chain.events()
+      expect(events.map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
+      expect(events.slice(1).map((event) => event.id)).toEqual(written.events)
     } finally {
       round.restore()
     }

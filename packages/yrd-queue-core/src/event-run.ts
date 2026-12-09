@@ -23,7 +23,10 @@ import { readEventChain, readEventsAbove, readRetainedEvent } from "./event-read
 
 import {
   appendChangeEvent,
+  appendChangeEvents,
   appendNumberedChangeEvent,
+  appendNumberedChangeEvents,
+  type ChangeWrite,
   type RoundChains,
   changesRef,
   enumerateChangeSegments,
@@ -727,7 +730,7 @@ async function eventQueueRound(
   // The exact event (and the run number it consumed) staged by an append through
   // the funnel. The landed probe reads it to tell "the push landed anyway" from
   // "a rival moved the ref" without re-staging (28793, @cto).
-  type StagedEvent = Readonly<{ oid: string; number?: number }>
+  type StagedEvent = Readonly<{ oid: string; number?: number; events?: readonly string[] }>
   type StagedMerge = StagedEvent & Readonly<{ queueTip: string }>
   const recordRunNumber = (number: number): void => {
     if (runNumber !== undefined) throw new Error(`${runIndexRef(queue)}: run ${log.id} was numbered twice`)
@@ -737,6 +740,7 @@ async function eventQueueRound(
   const appendOwnedChangeOnce = async (
     prepared: (staged: StagedEvent) => void,
     site: string,
+    then: readonly ChangeWrite[],
     ...args: Parameters<typeof appendChangeEvent>
   ): Promise<StagedEvent> => {
     // Early failures can precede checking, whose marker normally carries Run.
@@ -748,6 +752,24 @@ async function eventQueueRound(
     // The site is the name of the line that decided this append (29697, @cto R2), handed in by the caller like
     // runTransaction's site. A name written here would label all twenty-one of those lines at once, and a line
     // added later would be labelled without anyone choosing it.
+    if (then.length > 0) {
+      // #42228: the pair is one leased push; the head is its last event and every id is the round's own.
+      const writes = [write, ...then] as const
+      const onStaged = (oid: string, number?: number, events?: readonly string[]): void => {
+        prepared({ oid, ...(number === undefined ? {} : { number }), ...(events === undefined ? {} : { events }) })
+      }
+      if (runNumber !== undefined) {
+        const events = await withRemoteSeamGap(site, () =>
+          appendChangeEvents(args[0], args[1], args[2], args[3], writes, onStaged, roundChains),
+        )
+        return { oid: events.at(-1)!, events }
+      }
+      const numbered = await withRemoteSeamGap(site, () =>
+        appendNumberedChangeEvents(args[0], args[1], args[2], args[3], writes, runIdentity, onStaged, roundChains),
+      )
+      recordRunNumber(numbered.number)
+      return { oid: numbered.events.at(-1)!, events: numbered.events, number: numbered.number }
+    }
     if (runNumber !== undefined) {
       return {
         oid: await withRemoteSeamGap(site, () =>
@@ -773,14 +795,21 @@ async function eventQueueRound(
   // landed is not a failure at all: the landed probe reads the remote and returns the
   // staged event, so the retry neither fails the lease nor appends a second event.
   // Exhaustion is a HOLD, mapped once in the change loop's catch, never exit 2.
-  const appendOwnedChange = async (site: string, ...args: Parameters<typeof appendChangeEvent>): Promise<string> => {
+  const appendOwnedChange = async (site: string, ...args: Parameters<typeof appendChangeEvent>): Promise<string> =>
+    (await appendOwnedChanges(site, [], ...args)).at(-1)!
+  /** #42228: `then` rides the same leased push as the event in `args`; returns every written id, oldest first. */
+  const appendOwnedChanges = async (
+    site: string,
+    then: readonly ChangeWrite[],
+    ...args: Parameters<typeof appendChangeEvent>
+  ): Promise<readonly string[]> => {
     changeRefWrittenThisRound = true
     const [, evQueue, evBranch, evMarker] = args
     const ref = changesRef(evQueue, evBranch)
     let staged: StagedEvent
     try {
       staged = await publishWithTransientRetry<StagedEvent>(
-        (prepared) => appendOwnedChangeOnce(prepared, site, ...args),
+        (prepared) => appendOwnedChangeOnce(prepared, site, then, ...args),
         {
           repository: options.target.remote,
           ref,
@@ -819,8 +848,9 @@ async function eventQueueRound(
     }
     // The landed probe can return a staged event without re-running the append,
     // so name it here too: a later reconcile in this round reads `owned`.
-    owned.add(staged.oid)
-    return staged.oid
+    const written = staged.events ?? [staged.oid]
+    for (const oid of written) owned.add(oid)
+    return written
   }
   const appendOwnedMergeOnce = async (
     prepared: (staged: StagedMerge) => void,
@@ -3603,19 +3633,23 @@ async function eventQueueRound(
         return result(2, observedMerged, failed, [branch])
       }
       const raises = (await readRootChanges(git, candidate))?.changes ?? []
-      tip = await appendOwnedChange("verifyingWrite", store, queue, branch, tip, {
-        type: "verifying",
-        at: new Date(),
-        commit: candidate,
-      })
-      const verifyingTip = tip
-      // The run that checks it, named on the event: a branch-scoped show reads only event-linked journals (28615),
-      // so a check still running is found through this trailer before any ending event names the run.
-      tip = await appendOwnedChange("checkingWrite", store, queue, branch, tip, {
-        type: "checking",
-        at: new Date(),
-        run: log.id,
-      })
+      // The run that checks it, named on the checking event: a branch-scoped show reads only event-linked journals
+      // (28615), so a check still running is found through this trailer before any ending event names the run.
+      // #42228: verifying and checking are one leased push of two events (the 2B plan, @cto GO bb68d2c8).
+      const at = new Date()
+      const [verifyingTip, checkingTip] = await appendOwnedChanges(
+        "verifyingWrite",
+        [{ type: "checking", at, run: log.id }],
+        store,
+        queue,
+        branch,
+        tip,
+        { type: "verifying", at, commit: candidate },
+      )
+      if (verifyingTip === undefined || checkingTip === undefined) {
+        throw new Error(`${changesRef(queue, branch)}: the verifying and checking push returned no pair`)
+      }
+      tip = checkingTip
       const { singletonReason } = verified.verifying
       return {
         selectedChange,
