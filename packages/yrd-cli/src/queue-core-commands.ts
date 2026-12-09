@@ -5776,11 +5776,16 @@ export async function coreQueueCommand(
           if (stopped()) return 0
           // hh #40243 (@cto 0fbb9b46): after every round, stopped line or not, an outbox holding an undelivered page
           // goes to its entry under this service's own identity; a P0 never waits for the next merge.
-          await tellOutboxes(
-            { config: roundConfig ?? config, git, repo, targetSha: outcome.target, workdir, tempRoot, env },
-            outboxTold,
-            io,
-          )
+          const outboxContext: OutsideRoundTellContext = {
+            config: roundConfig ?? config,
+            git,
+            repo,
+            targetSha: outcome.target,
+            workdir,
+            tempRoot,
+            env,
+          }
+          await tellOutboxes(outboxContext, outboxTold, io)
           if (stopped()) return 0
           // hh #42032: every pass, a run the service ended during holds (fail closed), and every unheld pending merge
           // starts; this is how a merge a one-shot round queued, or one behind a cleared hold, runs.
@@ -5841,7 +5846,30 @@ export async function coreQueueCommand(
           const after = await reload(outcome.target)
           if (after !== undefined) return after
           if (stopped()) return 0
-          await sleepUntilWoken(workdir, wakeSeen, sleepMs, io, request.stop)
+          // hh #42637: an outbox filled during the sleep is handed over when due, not after the next round. Measured
+          // on yrd-hightea (--interval 120): a test-first ask waited 5m45s for the round after it, while .yrd.yml
+          // promises "at most once a minute even with no merge".
+          const wakeBy = Date.now() + sleepMs
+          let outboxLookedAt = 0
+          const outboxDue = (): boolean => {
+            const now = Date.now()
+            if (now - outboxLookedAt < OUTBOX_LOOK_MS) return false
+            outboxLookedAt = now
+            // A copy: only tellOutboxes records a handover.
+            return outboxesDue(outboxContext.config.notify, new Map(outboxTold), now).due.length > 0
+          }
+          for (;;) {
+            const woke = await sleepUntilWoken(
+              workdir,
+              wakeSeen,
+              Math.max(0, wakeBy - Date.now()),
+              io,
+              request.stop,
+              outboxDue,
+            )
+            if (woke !== "outbox" || stopped()) break
+            await tellOutboxes(outboxContext, outboxTold, io)
+          }
           if (stopped()) return 0
         }
       } finally {
@@ -8294,6 +8322,8 @@ export async function roundPhase(
 
 /** How often the sleep between rounds looks at the wake file: a submit starts a round within this, not the interval. */
 export const WAKE_POLL_MS = 250
+/** hh #42637: how often a sleeping service reads its declared outboxes; a directory read, so not every wake poll. */
+export const OUTBOX_LOOK_MS = 1_000
 
 /** The wake file's mark, or undefined; an unreadable file is said once per round and leaves only the interval. */
 function readWakeMark(workdir: string, io: YrdCliIO): string | undefined | typeof WAKE_UNREAD {
@@ -8312,6 +8342,7 @@ const WAKE_UNREAD = Symbol("wake file unreadable")
 /**
  * The sleep between rounds (queue-30s phase 0(a), @cto design 2026-12-06): until a filed request rewrites the wake
  * file, or `ms` at most, the interval now being only the fallback heartbeat. `seen` is the mark read before the round.
+ * `outboxDue` (hh #42637) ends it early as "outbox" when a declared outbox is due its handover.
  */
 export async function sleepUntilWoken(
   workdir: string,
@@ -8319,10 +8350,12 @@ export async function sleepUntilWoken(
   ms: number,
   io: YrdCliIO,
   stop?: AbortSignal,
-): Promise<"woken" | "interval" | "stopped"> {
+  outboxDue?: () => boolean,
+): Promise<"woken" | "interval" | "stopped" | "outbox"> {
   const until = Date.now() + ms
   for (;;) {
     if (stop?.aborted === true) return "stopped"
+    if (outboxDue?.() === true) return "outbox"
     if (seen !== WAKE_UNREAD) {
       const now = readWakeMark(workdir, io)
       if (now === WAKE_UNREAD) seen = WAKE_UNREAD
@@ -8330,7 +8363,8 @@ export async function sleepUntilWoken(
     }
     const left = until - Date.now()
     if (left <= 0) return "interval"
-    await delay(seen === WAKE_UNREAD ? left : Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch(
+    const step = seen === WAKE_UNREAD && outboxDue === undefined ? left : Math.min(WAKE_POLL_MS, left)
+    await delay(step, undefined, { signal: stop }).catch(
       (error: unknown) => {
         if (stop?.aborted !== true) throw error
       },
