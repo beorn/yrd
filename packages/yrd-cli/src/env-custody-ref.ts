@@ -496,6 +496,23 @@ export type CustodyCensus = Readonly<{
  * Read every registered worktree's opening record. The main checkout is a registered worktree too; that it never ran
  * `yrd env open` is a real answer (it names no custody), not an unknown.
  */
+/**
+ * #42703: every registered worktree's admin dir, keyed by its worktree path, read from each
+ * `<common dir>/worktrees/<id>/gitdir` pointer — the one place a registration whose directory is gone still names it.
+ */
+async function adminDirsByWorktree(git: ReturnType<GitAt>): Promise<ReadonlyMap<string, string>> {
+  const common = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+  const registry = join(common, "worktrees")
+  const admins = new Map<string, string>()
+  for (const id of existsSync(registry) ? readdirSync(registry) : []) {
+    const admin = join(registry, id)
+    const pointer = join(admin, "gitdir")
+    if (!existsSync(pointer)) continue
+    admins.set(dirname(resolve(admin, readFileSync(pointer, "utf8").trim())), admin)
+  }
+  return admins
+}
+
 export async function readCustodyCensus(options: Readonly<{ gitAt: GitAt; root: string }>): Promise<CustodyCensus> {
   const startedAt = new Date().toISOString()
   const liveAt = new Map<string, Set<string>>()
@@ -519,16 +536,25 @@ export async function readCustodyCensus(options: Readonly<{ gitAt: GitAt; root: 
       skipped: [{ path: resolve(options.root), why }],
     }
   }
+  let registryAdmins: ReadonlyMap<string, string> | undefined
   for (const row of rows) {
     let admin: string
     try {
       admin = (await options.gitAt(row.path)(["rev-parse", "--absolute-git-dir"])).trim()
     } catch (error) {
-      const why = `worktree admin dir unreadable (${error instanceof Error ? error.message : String(error)})`
-      preserveAll = true
-      unreadable.push(`${row.path}: ${why}`)
-      skipped.push({ path: row.path, why })
-      continue
+      // #42703: git cannot locate this worktree's admin dir from inside it — its directory is gone (a landing tree
+      // deleted without `git worktree remove`), or its admin dir lost HEAD or commondir. The registration's admin dir
+      // still names it from the common dir; its record is read there, so it names its group like any other.
+      registryAdmins ??= await adminDirsByWorktree(options.gitAt(resolve(options.root)))
+      const found = registryAdmins.get(resolve(row.path))
+      if (found === undefined) {
+        const why = `worktree admin dir unreadable (${error instanceof Error ? error.message : String(error)})`
+        preserveAll = true
+        unreadable.push(`${row.path}: ${why}`)
+        skipped.push({ path: row.path, why })
+        continue
+      }
+      admin = found
     }
     const opening = readEnvOpenRecord(admin)
     if (opening.status === "unrecorded") {
