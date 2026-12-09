@@ -260,10 +260,30 @@ async function walkActivityWindow(
  * `list-page-serve` provider's journal frames, the input the resident reader folds, instead of a second command. It
  * starts the provider once, walks the window, and lets it go. A provider that cannot start or answer refuses the read
  * by name: there is no other activity input to fall back to, so the two routes cannot read two.
+ *
+ * @cto 134107e4: the read runs under the caller's limits, as the `activity:` command it replaced ran under
+ * runDeclared's: `timeoutMs` bounds the whole walk, `noProgressTimeoutMs` each answer, and `signal` stops it. Any of
+ * them ends the read by name and kills the provider at once; a provider that never answers cannot hold the read.
  */
 export async function readServedActivity(
-  options: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv; now: number; windowMs?: number }>,
+  options: Readonly<{
+    argv: readonly string[]
+    cwd: string
+    env: NodeJS.ProcessEnv
+    now: number
+    windowMs?: number
+    signal?: AbortSignal
+    timeoutMs?: number
+    noProgressTimeoutMs?: number
+  }>,
 ): Promise<readonly IssuesActivityEvent[]> {
+  const startedAt = performance.now()
+  if (options.signal?.aborted === true) {
+    throw new ProgressServeRefusal(
+      "page-serve-stopped",
+      `stopped before the provider started: ${String(options.signal.reason)}`,
+    )
+  }
   const [executable, ...args] = options.argv
   if (executable === undefined) {
     throw new ProgressServeRefusal("page-serve-no-command", "the declaration's list-page-serve argv is empty")
@@ -287,6 +307,54 @@ export async function readServedActivity(
     throw new ProgressServeRefusal("page-serve-no-request-pipe", "the provider was started without a request pipe")
   }
   const lines = readLines(Readable.fromWeb(child.stdout as never))
+  /** Set when a limit ended the read: the provider is killed at once instead of being let go gracefully. */
+  let ended = false
+  const nextAnswer = async (seq: string): Promise<IteratorResult<string>> => {
+    const timers: ReturnType<typeof setTimeout>[] = []
+    let onAbort: (() => void) | undefined
+    const limits: Promise<never>[] = []
+    const end = (code: string, detail: string) =>
+      new ProgressServeRefusal(code, `${code}: journal request ${seq}: ${detail}`)
+    if (options.signal !== undefined) {
+      const signal = options.signal
+      if (signal.aborted) throw end("page-serve-stopped", `stopped: ${String(signal.reason)}`)
+      limits.push(
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(end("page-serve-stopped", `stopped: ${String(signal.reason)}`))
+          signal.addEventListener("abort", onAbort, { once: true })
+        }),
+      )
+    }
+    const after = (ms: number, code: string, detail: string) =>
+      limits.push(
+        new Promise<never>((_, reject) => {
+          timers.push(setTimeout(() => reject(end(code, detail)), Math.max(0, ms)))
+        }),
+      )
+    if (options.timeoutMs !== undefined) {
+      after(
+        options.timeoutMs - (performance.now() - startedAt),
+        "page-serve-timeout",
+        `no answer within the read's ${String(options.timeoutMs)} ms; the provider was killed`,
+      )
+    }
+    if (options.noProgressTimeoutMs !== undefined) {
+      after(
+        options.noProgressTimeoutMs,
+        "page-serve-no-progress",
+        `no answer for ${String(options.noProgressTimeoutMs)} ms; the provider was killed`,
+      )
+    }
+    try {
+      return limits.length === 0 ? await lines.next() : await Promise.race([lines.next(), ...limits])
+    } catch (error) {
+      ended = true
+      throw error
+    } finally {
+      for (const timer of timers) clearTimeout(timer)
+      if (onAbort !== undefined) options.signal?.removeEventListener("abort", onAbort)
+    }
+  }
   let asked = 0
   const events: IssuesActivityEvent[] = []
   try {
@@ -295,7 +363,7 @@ export async function readServedActivity(
         const seq = `yrd-journal-${String(++asked)}`
         pipe.write(journalRequestLine(seq, after, sinceTs))
         await pipe.flush()
-        const next = await lines.next()
+        const next = await nextAnswer(seq)
         if (next.done === true) {
           throw new ProgressServeRefusal(
             "page-serve-reader-exited",
@@ -311,6 +379,10 @@ export async function readServedActivity(
       },
     )
   } finally {
+    if (ended) {
+      child.kill("SIGKILL")
+      await child.exited
+    }
     try {
       pipe.end()
     } catch {
