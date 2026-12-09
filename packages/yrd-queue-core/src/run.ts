@@ -21,7 +21,7 @@ import { removeEmptyWorktreeRunDirectory } from "./worktree.ts"
 import { openLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { overrideLine, type OverrideEntry, type OverrideTable } from "./override.ts"
 import type { PauseRecord } from "./pause.ts"
-import { BEYOND_REFRESH_LIMIT, roundRemoteCallsRow, traceRemoteCalls } from "./remote-calls.ts"
+import { BEYOND_REFRESH_LIMIT, remoteCallsClosingRecord, traceRemoteCalls } from "./remote-calls.ts"
 import { remoteUrl, type GitAuthCure } from "./remote.ts"
 import type { Change } from "./refs.ts"
 import type { PlumbingLog } from "./worktree.ts"
@@ -359,7 +359,8 @@ async function queueRunWithLog(options: QueueRunOptions, log: QueueRunLog): Prom
   // `seams` is what makes the row answer "who": without it `YRD_SEAM` is not among the variables git records,
   // and every millisecond lands in `seam.unattributed` — the round counted its remote time and could not name a
   // caller for one line of it (29697 row 1). The labels are set by the round's own call sites.
-  const traced = traceRemoteCalls(join(options.workdir, "logs", log.id, "trace2"), {
+  const traceDirectory = join(options.workdir, "logs", log.id, "trace2")
+  const traced = traceRemoteCalls(traceDirectory, {
     refresh: true,
     seams: true,
     ...(options.env === undefined ? {} : { env: options.env }),
@@ -367,10 +368,7 @@ async function queueRunWithLog(options: QueueRunOptions, log: QueueRunLog): Prom
   options = { ...options, env: { ...(options.env ?? process.env), ...traced.env } }
   resources.defer(() => {
     try {
-      log.write({
-        kind: "remote-calls",
-        ...roundRemoteCallsRow(traced.end(), { beyondRefreshLimit: BEYOND_REFRESH_LIMIT }),
-      })
+      log.write(remoteCallsClosingRecord(traced.end(), traceDirectory, BEYOND_REFRESH_LIMIT))
     } catch (error) {
       // The count is evidence about the round, never its outcome: an unreadable trace is a named warning row.
       log.write({
