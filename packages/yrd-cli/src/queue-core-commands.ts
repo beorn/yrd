@@ -326,6 +326,7 @@ import {
   removeWorktreeRunScaffold,
   type SubmitGitlink,
   queueWakeMark,
+  registeredWorktrees,
 } from "@yrd/queue-core"
 import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
@@ -1617,6 +1618,10 @@ export async function coreQueueCommand(
     outcome: CleanupOutcome,
     declared: CapturedDeclaration,
     render: (record: LogRecord) => void,
+    // #42288: set only for the startup catch-up; it aborts when a round's cleanup is queued. Only the close-request pass
+    // honours it, between closes, and its standing requests stay filed: that pass is the one that runs to a ten-minute
+    // budget. The bounded branch loops, cursor batch and stage recovery finish as they always did.
+    yieldTo?: AbortSignal,
   ): Promise<void> => {
     const config = declared.config
     const authorRepo = repositoryHere(io.cwd) ?? repo
@@ -1653,6 +1658,9 @@ export async function coreQueueCommand(
       try {
         // Capture native identities before cleanup can destroy their checkout metadata.
         await authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
+        // #42288: one registry read for the whole pass, taken on first need, never one per merged branch.
+        let registry: ReturnType<typeof registeredWorktrees> | undefined
+        const readRegistry = (): ReturnType<typeof registeredWorktrees> => (registry ??= registeredWorktrees(authorGit))
         for (const branch of outcome.merged) {
           if (postMergeSignal?.aborted) break
           const change = await readStatus(eventStore, config.target.branch, branch, knownQueue)
@@ -1674,6 +1682,7 @@ export async function coreQueueCommand(
               base,
               target: outcome.target,
               log: retirementLog,
+              readRegistry,
             })),
           )
         }
@@ -1720,6 +1729,7 @@ export async function coreQueueCommand(
           env,
           selection,
           ...(postMergeSignal === undefined ? {} : { stop: postMergeSignal }),
+          ...(yieldTo === undefined ? {} : { yieldTo }),
           onEnvironmentClosed: teller,
           // 29772: the round reruns a delegated release itself, --apply, under the same admission.
           releaseCheckout: async (filed) => {
@@ -1951,24 +1961,28 @@ export async function coreQueueCommand(
               (branch) => readClosedChange(eventStore, config.target.branch, branch),
               io,
             ),
-          cleanup: async (context: {
-            code: string
-            config: string
-            repo: string
-            queue: string
-            target: string
-            base: string
-            merged: readonly string[]
-            mergedEvents?: readonly string[]
-            startupEvents?: Readonly<{ target: string; observedAt: number }>
-            staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
-            projectRoot?: string
-            queueBranch: string
-            remote: string
-            /** hh #39534: the round's declaration value, `null` when it names none; absent when none was read. */
-            eventActor?: string | null
-            cleanup: (merged: readonly string[]) => Promise<void>
-          }) => context.cleanup(context.merged),
+          cleanup: async (
+            context: {
+              code: string
+              config: string
+              repo: string
+              queue: string
+              target: string
+              base: string
+              merged: readonly string[]
+              mergedEvents?: readonly string[]
+              startupEvents?: Readonly<{ target: string; observedAt: number }>
+              catchup?: boolean
+              staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
+              projectRoot?: string
+              queueBranch: string
+              remote: string
+              /** hh #39534: the round's declaration value, `null` when it names none; absent when none was read. */
+              eventActor?: string | null
+              cleanup: (merged: readonly string[], yieldTo?: AbortSignal) => Promise<void>
+            },
+            yieldTo?: AbortSignal,
+          ) => context.cleanup(context.merged, yieldTo),
         })
       : undefined
   /**
@@ -5599,12 +5613,13 @@ export async function coreQueueCommand(
                 merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
                 mergedEvents: [],
                 startupEvents: { target: declared.oid, observedAt: Date.now() },
+                catchup: true,
                 staleCloses: retry,
                 eventActor: declared.config.eventActor ?? null,
                 ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
                 queueBranch: declared.config.target.branch,
                 remote: declared.config.target.remote,
-                cleanup: async (acted) => {
+                cleanup: async (acted, yieldTo) => {
                   await cleanupAfterRound(
                     {
                       run: startupLog.id,
@@ -5615,6 +5630,7 @@ export async function coreQueueCommand(
                     },
                     declared,
                     () => {},
+                    yieldTo,
                   )
                 },
               })

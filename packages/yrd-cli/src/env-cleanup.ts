@@ -475,7 +475,11 @@ async function consumeCloseRequests(
     // A release request is always a seat's own; only a close carries `ending`.
     const automatic = (request: StoredEnvRequest) => request.intent === "close" && request.ending !== undefined
     const seat = Number(automatic(a.request)) - Number(automatic(b.request))
-    const age = a.request.at === b.request.at ? 0 : a.request.at < b.request.at ? -1 : 1
+    // #42288 (@cto 5a0b784d): a request a pass already tried and put back waits behind every untried one, so the
+    // next pass resumes after it rather than re-spending the budget on the same refused rows at the front.
+    const left = a.request.triedAt ?? a.request.at
+    const right = b.request.triedAt ?? b.request.at
+    const age = left === right ? 0 : left < right ? -1 : 1
     return seat || age || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
   })
   const releases = readable.flatMap(({ file, request }) =>
@@ -1478,6 +1482,8 @@ async function cleanupEnvironments(
     env?: NodeJS.ProcessEnv
     selection: GitSelection
     stop?: AbortSignal
+    /** #42288: set only on the startup catch-up; aborts when a round's cleanup is queued, and stops only the close-request pass. */
+    yieldTo?: AbortSignal
     /** Told about each environment this run closed; telling never gates the close. */
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
     /** Runs a delegated `drop --release-checkout` in this round (29772); absent, release requests stay standing. */
@@ -1908,8 +1914,16 @@ async function cleanupEnvironments(
   }
   // 22894: a close no caller here could certify is consumed BEFORE the cursor
   // batch, using this round's own census; incomplete coverage preserves it.
+  // #42288: the close-request pass, the one that runs to a ten-minute budget, also yields to a round's cleanup; the
+  // bounded cursor batch below finishes either way, so its batching and cursor are those of a pass that was never cut.
+  const closeStop =
+    input.yieldTo === undefined
+      ? input.stop
+      : input.stop === undefined
+        ? input.yieldTo
+        : AbortSignal.any([input.stop, input.yieldTo])
   const requests = await consumeCloseRequests({
-    ...(input.stop === undefined ? {} : { stop: input.stop }),
+    ...(closeStop === undefined ? {} : { stop: closeStop }),
     workdir,
     registry,
     primaryRoot,

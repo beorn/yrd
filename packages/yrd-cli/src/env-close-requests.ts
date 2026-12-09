@@ -67,7 +67,16 @@ export type EnvCloseRequest = Readonly<{
 
 /** What is stored on disk: the requester's intent plus the consumer's retry bound. */
 export type StoredCloseRequest = EnvCloseRequest &
-  Readonly<{ coverageAttempts?: number; custodyUnknown?: CustodyUnknownStanding }>
+  Readonly<{
+    coverageAttempts?: number
+    custodyUnknown?: CustodyUnknownStanding
+    /**
+     * #42288 (@cto 5a0b784d): when a pass last tried this request and put it back standing. The consumer orders by it
+     * (falling back to `at`), so a pass resumes after what it already tried instead of re-spending its budget on the
+     * same refused rows at the front. `at` stays the requester's own intent time.
+     */
+    triedAt?: string
+  }>
 
 /**
  * A delegated `drop --release-checkout`: the caller's census could not certify
@@ -95,7 +104,7 @@ export type EnvReleaseRequest = Readonly<{
   }>
 }>
 
-export type StoredReleaseRequest = EnvReleaseRequest & Readonly<{ coverageAttempts?: number }>
+export type StoredReleaseRequest = EnvReleaseRequest & Readonly<{ coverageAttempts?: number; triedAt?: string }>
 
 /** Any standing request; `intent` says which. */
 export type StoredEnvRequest = StoredCloseRequest | StoredReleaseRequest
@@ -352,7 +361,7 @@ export function unstageCloseRequest(staged: string, file: string): boolean {
 
 /** Put a staged request back under its own name, carrying the consumer's retry bound. */
 export function restoreCloseRequest(staged: string, file: string, attempts: number): void {
-  publishCloseRequest(file, { ...requireStaged(staged), coverageAttempts: attempts })
+  publishCloseRequest(file, { ...requireStaged(staged), coverageAttempts: attempts, triedAt: new Date().toISOString() })
   removeFile(staged)
 }
 
@@ -365,7 +374,7 @@ export function standCloseRequest(staged: string, file: string, standing: Custod
   if (stored.intent === "release-checkout") {
     throw new Error(`staged request ${staged} is a release, and only a close stands on custody (#42304)`)
   }
-  publishCloseRequest(file, { ...stored, custodyUnknown: standing })
+  publishCloseRequest(file, { ...stored, custodyUnknown: standing, triedAt: new Date().toISOString() })
   removeFile(staged)
 }
 
@@ -439,6 +448,10 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
   if (attempts !== undefined && (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 0)) {
     throw bad("coverageAttempts must be a non-negative safe integer")
   }
+  const triedAt = raw.triedAt
+  if (triedAt !== undefined && (typeof triedAt !== "string" || Number.isNaN(Date.parse(triedAt)))) {
+    throw bad("triedAt must be an ISO time")
+  }
   let custodyUnknown: CustodyUnknownStanding | undefined
   if (raw.custodyUnknown !== undefined) {
     const value = raw.custodyUnknown as Record<string, unknown> | null
@@ -485,6 +498,7 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
         ...(release.discard === undefined ? {} : { discard: release.discard }),
       },
       ...(attempts === undefined ? {} : { coverageAttempts: attempts }),
+      ...(triedAt === undefined ? {} : { triedAt }),
     }
   }
   const options = raw.options
@@ -534,5 +548,6 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
     ...(ending === undefined ? {} : { ending }),
     ...(attempts === undefined ? {} : { coverageAttempts: attempts }),
     ...(custodyUnknown === undefined ? {} : { custodyUnknown }),
+    ...(triedAt === undefined ? {} : { triedAt }),
   }
 }

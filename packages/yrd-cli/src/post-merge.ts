@@ -235,6 +235,11 @@ type Context = Readonly<{
   mergedEvents?: readonly string[]
   /** The startup target and its observation fence, independent of later live rounds and their author environments. */
   startupEvents?: Readonly<{ target: string; observedAt: number }>
+  /**
+   * #42288: set only on the service's startup catch-up, whose cleanup walks every merged environment branch and yields
+   * to a round's cleanup. `startupEvents` cannot say this: a live round carries it too while startup recovery is open.
+   */
+  catchup?: boolean
   staleCloses?: readonly StaleClose[]
   projectRoot?: string
   queueBranch?: string
@@ -1479,10 +1484,7 @@ const ASKED_AGAIN_NEXT_PASS =
   /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at |yrd-issues-provider-failed: receipt /u
 
 /** Group the recovery actions that were held, by cause. Count 0 when recovery held nothing, never undefined (hh 42551). */
-export function heldIssueEvents(
-  actions: readonly Record<string, unknown>[],
-  now: Date = new Date(),
-): HeldIssueEvents {
+export function heldIssueEvents(actions: readonly Record<string, unknown>[], now: Date = new Date()): HeldIssueEvents {
   const rows = new Map<string, { cause: string; count: number; cure?: string }>()
   let count = 0
   for (const action of actions) {
@@ -2019,7 +2021,11 @@ export function createPostMerge<C extends Context>(
     stop?: AbortSignal
     /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
     eventActor?: string
-    cleanup: (context: C) => Promise<void>
+    /**
+     * Run one cleanup. `yieldTo` is set only for a startup catch-up: it aborts when a round's cleanup is queued, and
+     * the cleanup stops at its next row or branch boundary so the round goes first (#42288, @cto 5a0b784d).
+     */
+    cleanup: (context: C, yieldTo?: AbortSignal) => Promise<void>
     report: (message: string) => void
     git?: GitRunner
     store?: QueueLocation
@@ -2195,8 +2201,15 @@ export function createPostMerge<C extends Context>(
   let recoveryOpen: C["startupEvents"]
   let recoveryContinues = false
   let active: Promise<void> | undefined
+  // #42288 (@cto 5a0b784d): two queues, so a round's cleanup never starves behind an unbounded startup catch-up. A
+  // round goes first; a running catch-up yields to it at its next boundary and resumes after it, from its own durable
+  // progress (closed requests stay closed, the sweep keeps its cursor). Before, both coalesced into one slot behind the
+  // catch-up, and a service that relaunched every ten minutes ran one round cleanup in thirty lifetimes.
   let cleanupPending: C | undefined
+  let catchupPending: C | undefined
   let cleanupActive: Promise<void> | undefined
+  let catchupYield: AbortController | undefined
+  const isCatchup = (context: C): boolean => context.catchup === true
   let closing = false
   const eventBranches = (context: C): readonly string[] =>
     context.mergedEvents === undefined
@@ -2239,23 +2252,43 @@ export function createPostMerge<C extends Context>(
     pending = undefined
   }
   const dropCleanupPending = (): void => {
-    if (cleanupPending === undefined) return
-    options.report(
-      JSON.stringify(cleanupPending.merged) +
-        ": pending post-merge cleanup dropped during shutdown; startup catch-up handles remaining environment rows; branches without rows need branch triage",
-    )
+    for (const dropped of [cleanupPending, catchupPending]) {
+      if (dropped === undefined) continue
+      options.report(
+        JSON.stringify(dropped.merged) +
+          ": pending post-merge cleanup dropped during shutdown; startup catch-up handles remaining environment rows; branches without rows need branch triage",
+      )
+    }
     cleanupPending = undefined
+    catchupPending = undefined
+  }
+  const takeNext = (): C | undefined => {
+    const next = cleanupPending ?? catchupPending
+    if (next === cleanupPending) cleanupPending = undefined
+    else catchupPending = undefined
+    return next
   }
   const pumpCleanup = async (): Promise<void> => {
-    while (cleanupPending !== undefined && !options.stop?.aborted) {
-      const next = cleanupPending
-      cleanupPending = undefined
+    while (!options.stop?.aborted) {
+      const next = takeNext()
+      if (next === undefined) break
+      const yielding = isCatchup(next) ? new AbortController() : undefined
+      catchupYield = yielding
       try {
-        await options.cleanup(next)
+        await options.cleanup(next, yielding?.signal)
       } catch (error) {
         options.report(
           "post-merge cleanup failed for " + next.target + "; retained for the next catch-up: " + String(error),
         )
+      } finally {
+        catchupYield = undefined
+      }
+      // A catch-up that yielded is not finished: it waits behind the round that took its turn, never dropped.
+      if (yielding?.signal.aborted === true && !options.stop?.aborted) {
+        options.report(
+          JSON.stringify(next.merged) + ": startup catch-up yielded to a round's cleanup; it resumes after that round",
+        )
+        catchupPending = coalesce(catchupPending, next)
       }
     }
     if (options.stop?.aborted) dropCleanupPending()
@@ -2265,11 +2298,17 @@ export function createPostMerge<C extends Context>(
       .catch((error) => options.report("post-merge cleanup failed: " + String(error)))
       .finally(() => {
         cleanupActive = undefined
-        if (cleanupPending !== undefined && !options.stop?.aborted) startCleanup()
+        if ((cleanupPending !== undefined || catchupPending !== undefined) && !options.stop?.aborted) startCleanup()
       })
   }
   const scheduleCleanup = (context: C): void => {
-    cleanupPending = coalesce(cleanupPending, context)
+    if (isCatchup(context)) catchupPending = coalesce(catchupPending, context)
+    else {
+      cleanupPending = coalesce(cleanupPending, context)
+      // Only a round that merged something has cleanup worth jumping the line for; an empty round waits its turn, so a
+      // restart's first, empty round never cuts the catch-up short before it closes anything.
+      if (context.merged.length > 0) catchupYield?.abort()
+    }
     if (cleanupActive === undefined) startCleanup()
   }
   /** The round's `merged` item events; a failure is reported and returned, never thrown into the update or close. */
