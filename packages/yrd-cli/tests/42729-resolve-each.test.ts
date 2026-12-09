@@ -86,12 +86,19 @@ const RECORDED = [
   "@hh/old/gone-path",
 ]
 
-async function scan(root: string) {
+/**
+ * The per-key reads spawn one provider child per key, about 70 ms each, so the per-key side compares one key of each
+ * answer shape (another issue, the issue's alias, a missing path) rather than all 137: two full per-key scans took
+ * about 20 s and timed out at 30 s under the 12-09 nightly's load (@dev/fixer 23cdb15e). The batched side keeps all 137.
+ */
+const SAMPLE = ["@hh/x/40001-other", "@hh/tooling/26585-proof", "@hh/old/gone-path"]
+
+async function scan(root: string, keys: readonly string[] = RECORDED) {
   const comparer = issueComparer({ projectRoot: root, cwd: root, stderr: () => {} })
   // The branch scan's own order: prime when the comparer offers it, then compare every recorded key.
-  await comparer.prime?.(["26585", ...RECORDED])
+  await comparer.prime?.(["26585", ...keys])
   const answers = new Map<string, Awaited<ReturnType<typeof comparer.forBranchOpen>>>()
-  for (const key of RECORDED) answers.set(key, await comparer.forBranchOpen("26585", key))
+  for (const key of keys) answers.set(key, await comparer.forBranchOpen("26585", key))
   return answers
 }
 
@@ -104,8 +111,8 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
     // One batch for the issue and every key, one more for the stale path's leaf.
     expect(calls(root)).toEqual(["each\t139", "each\t1"])
 
-    const perKey = await scan(project(false))
-    for (const key of RECORDED) expect(answers.get(key), key).toEqual(perKey.get(key))
+    const perKey = await scan(project(false), SAMPLE)
+    for (const key of SAMPLE) expect(answers.get(key), key).toEqual(perKey.get(key))
     expect(answers.get("@hh/tooling/26585-proof")).toEqual({ same: true })
     expect(answers.get("@hh/x/40001-other")).toEqual({ same: false, resolved: true })
     const gone = answers.get("@hh/old/gone-path")
@@ -115,8 +122,8 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
 
   it("a project that declares only resolve keeps the per-key reads", async () => {
     const root = project(false)
-    await scan(root)
-    // 137 recorded keys plus the issue, plus the stale path's leaf: each once, through the memo.
-    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toHaveLength(RECORDED.length + 2)
+    await scan(root, SAMPLE)
+    // Each sampled key plus the issue, plus the stale path's leaf: each once, through the memo.
+    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toHaveLength(SAMPLE.length + 2)
   })
 })

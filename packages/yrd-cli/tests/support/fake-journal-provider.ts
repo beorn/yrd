@@ -1,4 +1,5 @@
 /**
+ * @fakes @yrd/cli
  * A `list-page-serve` provider that answers only `journal` frames, from a fixture file of journal lines, two lines a
  * batch so a window walk takes more than one. `refuse` as the second argument answers every request with a refusal;
  * `full` answers activity requests with full records (an event body), as a provider that predates the projection does.
