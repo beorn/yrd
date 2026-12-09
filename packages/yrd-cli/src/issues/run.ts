@@ -41,7 +41,12 @@ import {
   type IssuesEnvironmentHold,
   type IssuesProgress,
 } from "./in-progress.ts"
-import { ProgressServeProviderMissing, ProgressServeRefusal, readServedActivity, serveProgressReader } from "./progress-serve.ts"
+import {
+  ProgressServeProviderMissing,
+  ProgressServeRefusal,
+  readServedActivity,
+  serveProgressReader,
+} from "./progress-serve.ts"
 import { SCP_LIKE } from "../address.ts"
 
 export type { IssuesActivityEvent, IssuesEnvironmentHold } from "./in-progress.ts"
@@ -605,7 +610,9 @@ function startInProgressRead(
   const activity =
     serveArgv === undefined
       ? undefined
-      : settle(() => readServedActivity({ argv: serveArgv, cwd: where.cwd, env, now, windowMs: OWNER_ACTIVITY_WINDOW_MS }))
+      : settle(() =>
+          readServedActivity({ argv: serveArgv, cwd: where.cwd, env, now, windowMs: OWNER_ACTIVITY_WINDOW_MS }),
+        )
   return Promise.all([holds, activity]).then(([h, a]) => ({
     now,
     holds: h,
@@ -1245,6 +1252,35 @@ export async function runIssuesVerb(
         ISSUES_CODES.providerInvalidResult,
         `${verb} ${command}`,
         "exit 0 but expected {entries: [...]} with one {raw, keys} or {raw, error} per line of <raws>, in order",
+      )
+    }
+  }
+  if (verb === "receipt-each") {
+    // hh #42881: one receipt per line of <asks>, in order, each naming the key its line asked about.
+    const keys = (options.args[0] ?? "")
+      .split(/\r?\n/u)
+      .filter((line) => line.trim() !== "")
+      .map((line) => line.trim().split(/\s+/u)[0])
+    const entries =
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as { entries?: unknown }).entries
+        : undefined
+    if (
+      !Array.isArray(entries) ||
+      entries.length !== keys.length ||
+      !entries.every(
+        (entry, i) =>
+          typeof entry === "object" &&
+          entry !== null &&
+          !Array.isArray(entry) &&
+          (entry as { key?: unknown }).key === keys[i],
+      )
+    ) {
+      return fail(
+        1,
+        ISSUES_CODES.providerInvalidResult,
+        `${verb} ${command}`,
+        "exit 0 but expected {entries: [...]} with one receipt object per line of <asks>, in order, each naming its key",
       )
     }
   }
