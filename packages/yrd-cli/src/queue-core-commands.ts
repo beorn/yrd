@@ -7920,6 +7920,7 @@ function runOptions(
   const { config, oid } = declared
   return {
     checks: config.checks,
+    ...(config.environments === undefined ? {} : { environments: config.environments }),
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
     ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),

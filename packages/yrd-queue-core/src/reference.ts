@@ -29,8 +29,9 @@
 import { transportFaultIn } from "./setup-transport.ts"
 import { accessSync, constants, existsSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { localMainsAtPin } from "git-super/local-main"
 import { ensureCommitObject } from "git-super/objects"
-import { GitExit, refAt, seamProcess, type Git } from "./git.ts"
+import { GitExit, gitlinkRows, refAt, runnerFor, seamProcess, type Git } from "./git.ts"
 import { DERIVE_COMPONENT_MAIN_SEAM, withRemoteSeam } from "./remote-calls.ts"
 import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "./remote.ts"
 
@@ -722,4 +723,80 @@ export async function holdsCommit(git: Git, sha: string): Promise<boolean> {
     // caller fetches and then re-asks rather than treating this as an error.
     return false
   }
+}
+
+/** What a submit's candidate leaves out, and the unmoved gitlinks it keeps with git-super's reason (29560). */
+export type UnmovedGitlinks = Readonly<{
+  excluded: readonly Readonly<{ path: string; sha: string }>[]
+  kept: readonly Readonly<{ path: string; reason: string; error: boolean }>[]
+}>
+
+const BY_PATH = (left: Readonly<{ path: string }>, right: Readonly<{ path: string }>): number =>
+  left.path < right.path ? -1 : left.path > right.path ? 1 : 0
+
+/**
+ * The root gitlinks a submit's candidate can leave out (29560): declared at the target, at the same pin in the target,
+ * the head and their one merge base (git-super merge's own exclusion contract, so it refuses a list this gets wrong),
+ * with the same `.gitmodules` section in all three (a url, branch or path change is a move, @cto 7015ba5e), and whose
+ * component main, read the way the merge reads it, IS that pin. A merge raises a pin whose main ran ahead even when
+ * nobody moved it, so such a gitlink stays in and its raise shows in the receipt (@cto 0a2690f0). With more than one
+ * merge base, or any main git-super cannot confirm locally, the component stays in, as before. Every unmoved gitlink
+ * it keeps comes back with git-super's reason for the caller to report.
+ */
+export async function unmovedGitlinks(
+  git: Git,
+  root: string,
+  targetHead: string,
+  head: string,
+  bases: readonly string[],
+  paths?: ReadonlySet<string>,
+): Promise<UnmovedGitlinks> {
+  const none: UnmovedGitlinks = { excluded: [], kept: [] }
+  const base = bases.length === 1 ? bases[0] : undefined
+  if (base === undefined) return none
+  const declared = await declaredSubmodules(git, targetHead)
+  if (declared.size === 0) return none
+  const [atTarget, towardTarget, towardHead, configAtBase, configAtTarget, configAtHead] = await Promise.all([
+    gitlinksAt(
+      git,
+      targetHead,
+      [...declared.keys()].filter((path) => paths?.has(path) ?? true),
+    ),
+    gitlinkRows(git, base, targetHead),
+    gitlinkRows(git, base, head),
+    declaredSubmoduleConfig(git, base),
+    declaredSubmoduleConfig(git, targetHead),
+    declaredSubmoduleConfig(git, head),
+  ])
+  const moved = new Set([...towardTarget, ...towardHead].map((row) => row.path))
+  const unmoved = atTarget.filter((row) => {
+    if (moved.has(row.path)) return false
+    const atBase = configAtBase.get(row.path)
+    return atBase !== undefined && atBase === configAtTarget.get(row.path) && atBase === configAtHead.get(row.path)
+  })
+  if (unmoved.length === 0) return none
+  // The query reads each component's persistent store, which for a linked worktree (every yrd environment) sits under
+  // the common dir's modules/, outside this root: the seam answers for both, each request bound to its own directory.
+  const common = resolve((await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
+  const answers = new Map(
+    (
+      await localMainsAtPin({
+        repository: root,
+        commit: targetHead,
+        paths: unmoved.map((row) => row.path),
+        process: seamProcess(git, root, { also: [join(common, "modules")], at: (cwd) => runnerFor(git).at(cwd) }),
+      })
+    ).map((answer) => [answer.path, answer]),
+  )
+  const excluded: Array<Readonly<{ path: string; sha: string }>> = []
+  const kept: Array<Readonly<{ path: string; reason: string; error: boolean }>> = []
+  for (const row of unmoved) {
+    const answer = answers.get(row.path)
+    if (answer?.atPin === true) {
+      excluded.push(row)
+    } else {
+      kept.push({ path: row.path, reason: answer?.reason ?? "git-super gave no answer", error: answer?.error ?? true })
+    }
+  }
+  return { excluded: excluded.sort(BY_PATH), kept: kept.sort(BY_PATH) }
 }

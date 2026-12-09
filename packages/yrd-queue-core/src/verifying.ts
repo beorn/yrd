@@ -77,6 +77,8 @@ export type VerificationOptions = Readonly<{
    * Run custom preparation or modeling in the candidate worktree before git-super merge runs.
    */
   beforeMerge?: (candidateWorktree: string) => Promise<void>
+  /** Finish composing the checkout using the exact commit GitSuper recorded, before derive runs. */
+  afterMerge?: (candidateWorktree: string, commit: string) => Promise<void>
   /**
    * Times a named part of the verification into the caller's journal. Only the
    * queue round passes it; without it nothing is timed.
@@ -109,6 +111,9 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
       await timed("beforeMerge", () => beforeMerge(worktree.path))
     }
     result = await superMerge(options, worktree.path, options.head, options.message, worktree.excludedSubmodules)
+    if (result.state === "updated" && !result.partial && result.commit !== undefined) {
+      await options.afterMerge?.(worktree.path, result.commit)
+    }
   } catch (error) {
     await discardWorktree(worktree)
     throw error
@@ -186,6 +191,9 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
           await inWorktree(["checkout", "--quiet", "--no-recurse-submodules", "--detach", options.predecessor])
         }
         recomposed = await superMerge(options, worktree.path, outcome.carrier, message, worktree.excludedSubmodules)
+        if (recomposed.state === "updated" && !recomposed.partial && recomposed.commit !== undefined) {
+          await options.afterMerge?.(worktree.path, recomposed.commit)
+        }
       } catch (error) {
         await discardWorktree(worktree)
         throw error
