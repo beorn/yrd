@@ -10,10 +10,19 @@
  * @testonly none
  */
 
-import { describe, expect, it } from "vitest"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterAll, describe, expect, it } from "vitest"
+import { testGitIn } from "../../../tests/support/test-git-in.ts"
 import type { Git } from "../src/git.ts"
 import { readCompleteGitSuperDiff } from "../src/git.ts"
-import { reviewPublication, singletonPublicationPath } from "../src/publication-review.ts"
+import {
+  LANDED_WALK_CAP,
+  reviewPublication,
+  singletonPublicationPath,
+  submittedPublicationPath,
+} from "../src/publication-review.ts"
 
 const BASE = "1111111111111111111111111111111111111111"
 const CANDIDATE = "2222222222222222222222222222222222222222"
@@ -254,5 +263,72 @@ describe("reviewPublication", () => {
     expect(
       await reviewPublication(scopeGit([".yrd.yml"]), { publicationReviewPaths: undefined }, change()),
     ).toBeUndefined()
+  })
+})
+
+// hh 42525 (@cto f3060f89): @dev/12's a303b907 sat on c3d0a6b8, merged minutes earlier; the author's local main still
+// predated that merge, so submit asked a GO for git-state-mutation-sink.ts, a file only the landed parent changed.
+describe("submit's review base when the local target is stale", () => {
+  const roots: string[] = []
+  afterAll(() => {
+    // raw-delete-allow: this describe's own mkdtemp repositories
+    for (const root of roots) rmSync(root, { force: true, recursive: true })
+  })
+
+  async function staleTarget() {
+    const root = mkdtempSync(join(tmpdir(), "yrd-submit-review-base-"))
+    roots.push(root)
+    const git = testGitIn(root)
+    await git(["init", "--quiet", "--initial-branch=main"])
+    await git(["config", "user.email", "queue@yrd.test"])
+    await git(["config", "user.name", "yrd"])
+    const commit = async (path: string): Promise<string> => {
+      writeFileSync(join(root, path), `${path}\n`)
+      await git(["add", path])
+      await git(["commit", "--quiet", "-m", path])
+      return (await git(["rev-parse", "HEAD"])).trim()
+    }
+    const stale = await commit("init.txt")
+    const landedParent = await commit("gated.ts")
+    const head = await commit("own.ts")
+    return { git, stale, landedParent, head }
+  }
+
+  it("takes the newest landed commit of the head's own history as the base, and says so", async () => {
+    const r = await staleTarget()
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], r.head, [r.stale])).toBe("gated.ts")
+    const lines: string[] = []
+    const gated = await submittedPublicationPath(r.git, ["gated.ts"], r.head, [r.stale], {
+      landed: async (commit) => commit === r.landedParent,
+      report: (line) => lines.push(line),
+    })
+    expect(gated).toBeUndefined()
+    expect(lines).toEqual([
+      `publication paths from ${r.landedParent.slice(0, 12)} (already landed per the queue clone), not the local target ${r.stale.slice(0, 12)}`,
+    ])
+  })
+
+  it("keeps the local base, naming why, when nothing landed or the clone cannot answer", async () => {
+    const r = await staleTarget()
+    const lines: string[] = []
+    expect(
+      await submittedPublicationPath(r.git, ["gated.ts"], r.head, [r.stale], {
+        landed: async () => false,
+        report: (line) => lines.push(line),
+      }),
+    ).toBe("gated.ts")
+    expect(
+      await submittedPublicationPath(r.git, ["gated.ts"], r.head, [r.stale], {
+        landed: async () => {
+          throw new Error("no origin/main in the clone")
+        },
+        report: (line) => lines.push(line),
+      }),
+    ).toBe("gated.ts")
+    expect(lines).toEqual([
+      `none of the head's 2 own commit(s) has landed per the queue clone; publication paths from the local target ${r.stale.slice(0, 12)}`,
+      `the queue clone could not say what has landed (no origin/main in the clone); publication paths from the local target ${r.stale.slice(0, 12)}`,
+    ])
+    expect(LANDED_WALK_CAP).toBe(64)
   })
 })

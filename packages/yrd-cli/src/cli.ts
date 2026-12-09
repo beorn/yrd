@@ -30,7 +30,7 @@
  */
 
 import { Command as CliCommand, CommanderError, Option, int } from "@silvery/commander"
-import { realpathSync, statSync } from "node:fs"
+import { existsSync, realpathSync, statSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
@@ -51,6 +51,8 @@ import {
   runIndexRef,
   RUN_INDEX_CODES,
   submittedPublicationPath,
+  isAncestor,
+  type LandedProbe,
   unreadableQueueHealthDocument,
   verdictGatedPaths,
   wakeQueue,
@@ -873,7 +875,21 @@ function buildProgram(
       } else {
         const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
         const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
-        const gated = paths === undefined ? undefined : await submittedPublicationPath(git, paths, head, targets)
+        // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
+        // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
+        const lines: { line: string; landed: boolean }[] = []
+        const gated =
+          paths === undefined
+            ? undefined
+            : await submittedPublicationPath(git, paths, head, targets, {
+                ...landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
+                  lines.push({ line, landed: false }),
+                ),
+                report: (line, landed) => lines.push({ line, landed }),
+              })
+        for (const row of lines) {
+          if (gated !== undefined || row.landed) io.stderr(`yrd: ${row.line}\n`)
+        }
         if (gated !== undefined) {
           throw new Error(
             `${missingVerdictReason(gated)}; nothing was submitted (the queue's .yrd.yml at ${declaredAt.slice(0, 12)} gates this path)`,
@@ -2998,4 +3014,35 @@ export async function runYrdExecutable(
   const exitCode = await runYrdProcess(process.argv, io)
   await drainOutput()
   process.exit(exitCode)
+}
+
+/**
+ * hh 42525: whether a commit is already on `queue` per this host's queue clone (its own store: no alternates, so the
+ * author's store cannot answer for a merge minutes old). Reads only. No clone, or a clone without origin/<queue>, gives
+ * no probe and says why through `say`; a commit the clone lacks has not landed.
+ */
+function landedProbe(
+  clone: string,
+  queue: string,
+  selection: Parameters<typeof gitIn>[2],
+  env: NodeJS.ProcessEnv,
+  say: (line: string) => void,
+): { landed?: LandedProbe } {
+  if (!existsSync(clone)) {
+    say(`this host has no queue clone at ${clone}, so publication paths are read from the local target`)
+    return {}
+  }
+  const git = gitIn(clone, undefined, selection, { env })
+  const tip = `refs/remotes/origin/${queue}`
+  return {
+    landed: async (commit) => {
+      try {
+        await git(["cat-file", "-e", `${commit}^{commit}`])
+      } catch {
+        // silent-fallback-allow: a commit the queue clone has never seen has not landed; the local base is used.
+        return false
+      }
+      return isAncestor(git, commit, tip)
+    },
+  }
 }

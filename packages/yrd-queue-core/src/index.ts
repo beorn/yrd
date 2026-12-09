@@ -393,6 +393,8 @@ export {
   missingVerdictReason,
   proveCommitEquivalence,
   submittedPublicationPath,
+  LANDED_WALK_CAP,
+  type LandedProbe,
   verdictGatedPaths,
 } from "./publication-review.ts"
 export { QueuePaused, QueueNotPaused, liftLine, pauseLine, stopFact, stuckCures } from "./pause.ts"

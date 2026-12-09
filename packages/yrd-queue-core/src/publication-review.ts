@@ -1,4 +1,66 @@
 import { mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
+
+/**
+ * Whether a commit of the head's own history is already on the queue's branch, answered from a store that saw the
+ * merge (this host's queue clone), never from origin (hh 42525, @cto f3060f89). Throws when it cannot answer.
+ */
+export type LandedProbe = (commit: string) => Promise<boolean>
+
+/** How far back the submit pre-check looks for a landed commit of the head's own history before using the local base. */
+export const LANDED_WALK_CAP = 64
+
+/** One target's review base at submit, and the line that says which it is and why. */
+type SubmitReviewBase = Readonly<{ bases: readonly string[]; line?: string; landed: boolean }>
+
+/**
+ * hh 42525: a stale local target (an author's origin/<queue> that predates a merge minutes old) puts the base before a
+ * parent that already landed, so the pre-check charged the head with that parent's protected files (a303b907 asked
+ * for a GO on git-state-mutation-sink.ts, which only its merged parent c3d0a6b8 changed). Walk target..head newest
+ * first and take the first commit the probe says has landed as the base; past the cap, or with no probe, the merge
+ * base as before. Each line names the base, so a surprising GO ask is explained by the line that made it.
+ */
+async function submitReviewBase(
+  git: Git,
+  head: string,
+  target: string,
+  landed: LandedProbe | undefined,
+): Promise<SubmitReviewBase> {
+  const local = await mergeBases(git, head, target)
+  if (landed === undefined) return { bases: local, landed: false }
+  const own = (
+    await git(["rev-list", "--topo-order", `--max-count=${String(LANDED_WALK_CAP + 1)}`, `${target}..${head}`])
+  )
+    .split("\n")
+    .filter((line) => line !== "")
+  const short = (sha: string) => sha.slice(0, 12)
+  try {
+    for (const commit of own.slice(0, LANDED_WALK_CAP)) {
+      if (await landed(commit)) {
+        return {
+          bases: [commit],
+          landed: true,
+          line: `publication paths from ${short(commit)} (already landed per the queue clone), not the local target ${short(target)}`,
+        }
+      }
+    }
+  } catch (error) {
+    return {
+      bases: local,
+      landed: false,
+      line:
+        `the queue clone could not say what has landed (${error instanceof Error ? error.message : String(error)}); ` +
+        `publication paths from the local target ${short(target)}`,
+    }
+  }
+  return {
+    bases: local,
+    landed: false,
+    line:
+      own.length > LANDED_WALK_CAP
+        ? `no landed ancestor within ${String(LANDED_WALK_CAP)} commits; publication paths from the local target ${short(target)}`
+        : `none of the head's ${String(own.length)} own commit(s) has landed per the queue clone; publication paths from the local target ${short(target)}`,
+  }
+}
 import type { QueueRunOptions } from "./run.ts"
 
 type ReviewInput = Readonly<{
@@ -522,11 +584,14 @@ export async function submittedPublicationPath(
   paths: readonly string[],
   head: string,
   targets: readonly string[],
+  options: { readonly landed?: LandedProbe; readonly report?: (line: string, landed: boolean) => void } = {},
 ): Promise<string | undefined> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
   let common: string[] | undefined
   for (const target of targets) {
-    const bases = await mergeBases(git, head, target)
+    const base = await submitReviewBase(git, head, target, options.landed)
+    const bases = base.bases
+    if (base.line !== undefined) options.report?.(base.line, base.landed)
     if (bases.length === 0) continue
     const matched = new Set(
       (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, head)))).flatMap((diff) =>
