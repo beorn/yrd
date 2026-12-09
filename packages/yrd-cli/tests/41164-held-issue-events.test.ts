@@ -66,6 +66,13 @@ describe("held issue events, by cause (hh 41164)", () => {
     expect(line.split("\n")).toHaveLength(1)
   })
 
+  // hh 42551: an undefined answer here left the health fact out, and a reader of an absent field reads zero held.
+  it("a recovery that held nothing answers count 0, not nothing", () => {
+    const settled = [{ verb: "event", recovery: true, status: "recorded", providerId: "x" }]
+    expect(heldIssueEvents(settled, NOW)).toEqual({ count: 0, at: NOW.toISOString(), causes: [] })
+    expect(heldIssueEvents([], NOW)).toEqual({ count: 0, at: NOW.toISOString(), causes: [] })
+  })
+
   it("keeps an unknown cause in its own words, with no cure, as one row for every event that shares it", () => {
     const result = heldIssueEvents(
       [

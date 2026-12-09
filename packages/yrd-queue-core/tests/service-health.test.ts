@@ -130,6 +130,24 @@ describe("the health document", () => {
     expect(none.facts?.heldIssueEvents).toBeUndefined()
   })
 
+  // hh 42551 (@dev/6 16:20 PST 12-08): both queues' documents had no heldIssueEvents while their startup recoveries
+  // held 490 and 858 events, and a reader of an absent field reads zero. The fact is stated in every state.
+  test("before recovery reports, the document says pending, never leaves the fact out", () => {
+    const since = new Date(NOW.getTime() - 30_000).toISOString()
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since })
+    expect(doc.facts?.heldIssueEvents, "a just-restarted queue's first document").toEqual({ state: "pending", since })
+    expect(doc.state, "not yet reported is no fault").toBe("healthy")
+    expect(doc.error).toBeUndefined()
+  })
+
+  test("a recovery that holds nothing states count 0, never leaves the fact out", () => {
+    const none = { count: 0, at: NOW.toISOString(), causes: [] }
+    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), none)
+    expect(doc.facts?.heldIssueEvents).toEqual(none)
+    expect(doc.state).toBe("healthy")
+    expect(doc.error).toBeUndefined()
+  })
+
   test("a held cause with no named cure pages, and never hides a line fault", () => {
     const held = {
       count: 5,
