@@ -19,7 +19,7 @@ import {
   type TransientPush5xx,
   type TransientPushAttempt,
 } from "./transient-push.ts"
-import { readEventChain, readEventsAbove, readRetainedEvent } from "./event-read.ts"
+import { readEventChain, readEventsAbove, readRetainedEvent, type AlsoRead } from "./event-read.ts"
 
 import {
   appendChangeEvent,
@@ -27,6 +27,8 @@ import {
   appendNumberedChangeEvent,
   appendNumberedChangeEvents,
   type ChangeWrite,
+  archiveRoundChains,
+  roundArchiveCandidates,
   type RoundChains,
   changesRef,
   enumerateChangeSegments,
@@ -40,6 +42,7 @@ import {
   queueResumedAfter,
   queueRef,
   readEventOps,
+  readEventOpsWithRefs,
   readEventQueueWithChain,
   project,
   readStatus,
@@ -108,7 +111,7 @@ import {
   recordProgramVerdict,
   recordSynthesizedPassResults,
 } from "./program-root.ts"
-import { archivedChangesPrefix, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
+import { archivedChangesPrefix, pauseRef, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
@@ -525,11 +528,17 @@ type PreparedEventRound = Readonly<{
  * #41727 (@cto 8da0b29e): set by a round that merged and left nothing waiting. It lists the queue afresh after the
  * round, and hands on an idle reading only when that listing shows nothing this round did not know.
  */
-type AfterWork = { check?: () => Promise<IdleRound | undefined> }
+type AfterWork = {
+  check?: () => Promise<IdleRound | undefined>
+  /** #42230 (@cto 239efcf4): the round's archive, run after its merge and judge writes so no merge waits on it. */
+  archive?: () => Promise<void>
+}
 
 export async function eventQueueRun(options: QueueRunOptions, prepared: PreparedEventRound): Promise<QueueRunOutcome> {
   const afterWork: AfterWork = {}
   const outcome = await eventQueueRound(options, prepared, afterWork)
+  // Before the idle check: that check lists the queue afresh, so the archive's moves are in the reading it hands on.
+  if (afterWork.archive !== undefined && outcome.exitCode !== 2) await afterWork.archive()
   if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
   const idle = await afterWork.check()
   return idle === undefined ? outcome : { ...outcome, idle }
@@ -1747,7 +1756,24 @@ async function eventQueueRound(
       ...("why" in receipts ? { movedBy: receipts.why } : {}),
     })
   }
-  let operational = await withRemoteSeam("roundOpen", () => readOps())
+  // #42230 (@cto 82ccd513): the round open is one fetch. The queue and retired pause refs ride the fetch of the change
+  // chains, fenced against the same opening listing, and the ops are read from those tips. Before, the queue refs
+  // and the chains were two calls (roundOpen 6.0 s, prePick 12.2 s medians over 264 hh-dev rounds), and only the
+  // override clock ran between them, which writes the queue ref alone and re-reads the ops itself (below).
+  const openingRefs: AlsoRead = { refs: [queueRef(queue), pauseRef(queue)], seen: new Map() }
+  const opened = await withRemoteSeam("roundOpen", async () => {
+    const chains = await listChangeHistories(store, queue, {
+      branches: "all",
+      hotOnly: true,
+      also: openingRefs,
+      ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
+    })
+    const fetched = new Map<string, string>()
+    for (const [ref, oid] of openingRefs.seen) if (oid !== null) fetched.set(ref, oid)
+    const { ops } = await readEventOpsWithRefs(store, git, queue, target, undefined, { fetched })
+    return { chains, ops }
+  })
+  let operational = opened.ops
   // No override can expire or need a reminder when the table is empty. Keep
   // the round's injected clock for its stop window until a clock act is due.
   const clock =
@@ -1806,22 +1832,14 @@ async function eventQueueRound(
     }
   }
   // The pre-pick read was four to five remote calls, 22 s of the first measured round (queue-30s phase 0(g) slice 2,
-  // @cto 279ce54c): the operational state read again, the queue format and the queue read once more with the answer
-  // thrown away, a second listing of every ref, then the one fetch of the change chains. Only that fetch is left.
-  // The operational state is read again only when the override clock ran, which is the one thing between the two
-  // reads that writes the queue. The chains are selected from the round's opening listing while this round has
-  // written none of them; the fetch compares every selected tip with that listing and lists afresh on a difference.
+  // @cto 279ce54c), then the one fetch of the change chains, which #42230 folded into the round open above. The
+  // operational state is read again only when the override clock ran, the one thing since the open that writes the
+  // queue; it writes no change chain, so the chains the open read still stand.
   if (operational.overrides.entries.length > 0) operational = await withRemoteSeam("prePick", () => readOps())
   let queueState = operational.queue
   idleRead.overrides = operational.overrides
   roundHeld.queueTip = operational.queue.tip
-  const { histories, invalid } = await withRemoteSeam("prePick", () =>
-    listChangeHistories(store, queue, {
-      branches: "all",
-      knownQueue: operational.queue,
-      ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
-    }),
-  )
+  const { histories, invalid } = opened.chains
   // #41355 (@cto 8de2c40b, 8fa253f0): the round holds what prePick just read, so a branch's first append (the
   // numbered verifying among them, 14 s against checking's 4 s) leases that chain instead of reading it again. Only a
   // live changes/ chain whose tip is the opening listing's is seeded, never an archived one; appendHeld still uses a
@@ -1831,6 +1849,33 @@ async function eventQueueRound(
     const tip = history.events.at(-1)?.id
     if (tip !== undefined && listedAtOpen.get(ref) === tip && !roundChains.chains.has(branch)) {
       roundChains.chains.set(branch, { ref, events: history.events })
+    }
+  }
+  // #42230 (@cto 29b0cf3a, 239efcf4): the round reads only live chains, and archives the ended ones it just read once
+  // their ending is ARCHIVE_MIN_AGE_DAYS old, at most ROUND_ARCHIVE_CAP a round in one publish. It runs LAST, after
+  // the round's merge and judge writes (eventQueueRun), so a merge never waits on it. The round's writes move the
+  // queue tip, so the lease reads it once then. A refusal is said once in this round's record and the next round
+  // tries again; it never fails the round.
+  // The selection and its clock read wait for the after-work too: the round's own clock reads come first.
+  afterWork.archive = async () => {
+    const archiveAt = new Date(options.now?.() ?? Date.now())
+    const toArchive = roundArchiveCandidates(histories, queue, archiveAt)
+    if (toArchive.moves.length === 0) return
+    try {
+      const moved = await withRemoteSeam("roundArchive", async () => {
+        const queueTip = (await refsList(queueRef(queue))).get(queueRef(queue))
+        if (queueTip === undefined) throw new Error(`${queueRef(queue)} is absent at the archive's lease`)
+        return archiveRoundChains(store, queue, toArchive, { queueTip, at: archiveAt, by: QUEUE_RUN_WRITER })
+      })
+      for (const { branch } of moved) roundChains.chains.delete(branch)
+      log.write({ kind: "observation", subject: "round-archived", moved: moved.length, eligible: toArchive.eligible })
+    } catch (error) {
+      log.write({
+        kind: "warning",
+        subject: "round-archive-failed",
+        eligible: toArchive.eligible,
+        reason: error instanceof Error ? error.message : String(error),
+      })
     }
   }
   // 27198: ONE queue-level `notify-floors` snapshot per run, before any ending
