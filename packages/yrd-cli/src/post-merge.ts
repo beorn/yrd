@@ -2012,6 +2012,9 @@ async function recoverSubmittedEvent(
  */
 const STOP_ABORTED_PROVIDER_DIAGNOSTIC = /(?:^|: )stopped: AbortError\b/u
 
+/** What a cleanup says when it ends: `yielded` only when a startup catch-up stopped early on `yieldTo` (#42288). */
+export type PostMergeCleanupEnd = Readonly<{ yielded: boolean }>
+
 /** Serial provider writes and serial cleanup have independent lifetimes; attempt evidence is never replay authority. */
 export function createPostMerge<C extends Context>(
   options: Readonly<{
@@ -2025,7 +2028,7 @@ export function createPostMerge<C extends Context>(
      * Run one cleanup. `yieldTo` is set only for a startup catch-up: it aborts when a round's cleanup is queued, and
      * the cleanup stops at its next row or branch boundary so the round goes first (#42288, @cto 5a0b784d).
      */
-    cleanup: (context: C, yieldTo?: AbortSignal) => Promise<void>
+    cleanup: (context: C, yieldTo?: AbortSignal) => Promise<PostMergeCleanupEnd | void>
     report: (message: string) => void
     git?: GitRunner
     store?: QueueLocation
@@ -2274,8 +2277,9 @@ export function createPostMerge<C extends Context>(
       if (next === undefined) break
       const yielding = isCatchup(next) ? new AbortController() : undefined
       catchupYield = yielding
+      let end: PostMergeCleanupEnd | void = undefined
       try {
-        await options.cleanup(next, yielding?.signal)
+        end = await options.cleanup(next, yielding?.signal)
       } catch (error) {
         options.report(
           "post-merge cleanup failed for " + next.target + "; retained for the next catch-up: " + String(error),
@@ -2283,8 +2287,10 @@ export function createPostMerge<C extends Context>(
       } finally {
         catchupYield = undefined
       }
-      // A catch-up that yielded is not finished: it waits behind the round that took its turn, never dropped.
-      if (yielding?.signal.aborted === true && !options.stop?.aborted) {
+      // A catch-up that yielded is not finished: it waits behind the round that took its turn, never dropped. One that
+      // was told to yield but ran every pass to its end is finished: only the cleanup knows whether it stopped early
+      // (post-merge review 10f9038c), so a signal that fired is not read as a yield.
+      if (yielding !== undefined && end?.yielded === true && !options.stop?.aborted) {
         options.report(
           JSON.stringify(next.merged) + ": startup catch-up yielded to a round's cleanup; it resumes after that round",
         )

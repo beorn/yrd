@@ -357,7 +357,14 @@ async function consumeCloseRequests(
     stop?: AbortSignal
   }>,
 ): Promise<
-  Readonly<{ attempted: number; closed: number; handled: ReadonlySet<string>; proofs: readonly WorktreeRemovalProof[] }>
+  Readonly<{
+    attempted: number
+    closed: number
+    handled: ReadonlySet<string>
+    proofs: readonly WorktreeRemovalProof[]
+    /** Requests left standing because `stop` fired, not because the budget ran out (#42288 review 10f9038c). */
+    deferredOnStop: number
+  }>
 > {
   const proofs: WorktreeRemovalProof[] = []
   const { workdir, registry, worktrees, io, outcome } = input
@@ -467,7 +474,7 @@ async function consumeCloseRequests(
       journal(file, undefined, file, "unreadable", String(cause))
     }
   }
-  if (readable.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs }
+  if (readable.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs, deferredOnStop: 0 }
   readable.sort((a, b) => {
     // A seat's own request (no `ending`) goes before the round's automatic filings for ended environments, so a
     // seat waits only behind other seats (31447, @cto 212b4ba9). Writers use UTC ISO times; retries retain the
@@ -626,7 +633,7 @@ async function consumeCloseRequests(
     )
     dropCloseRequest(staged)
   }
-  if (closes.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs }
+  if (closes.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs, deferredOnStop: 0 }
   let inventory = await environmentInventory(registry, worktrees, workdir)
   let inventoryStale = false
   const budgetStartedAt = Date.now()
@@ -639,6 +646,7 @@ async function consumeCloseRequests(
         : undefined
   let attempted = 0
   let closed = 0
+  let deferredOnStop = 0
   const handled = new Set<string>()
   for (const { file, request } of closes) {
     liveUsePrecheckFailure = undefined
@@ -704,6 +712,7 @@ async function consumeCloseRequests(
     }
     const spent = budgetSpent()
     if (spent !== undefined) {
+      if (input.stop?.aborted === true) deferredOnStop += 1
       handled.delete(request.path)
       journal(file, request, request.path, "deferred", spent)
       continue
@@ -999,7 +1008,7 @@ async function consumeCloseRequests(
     input.custodyRefusals.delete(request.path)
     keepRefusedClose(retiredWhy)
   }
-  return { attempted, closed, handled, proofs }
+  return { attempted, closed, handled, proofs, deferredOnStop }
 }
 
 /**
@@ -1484,6 +1493,8 @@ async function cleanupEnvironments(
     stop?: AbortSignal
     /** #42288: set only on the startup catch-up; aborts when a round's cleanup is queued, and stops only the close-request pass. */
     yieldTo?: AbortSignal
+    /** Told when the close-request pass left a request standing because `yieldTo` fired: the catch-up is unfinished. */
+    onYielded?: () => void
     /** Told about each environment this run closed; telling never gates the close. */
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
     /** Runs a delegated `drop --release-checkout` in this round (29772); absent, release requests stay standing. */
@@ -1939,6 +1950,7 @@ async function cleanupEnvironments(
   })
   proofs.push(...requests.proofs)
   closed += requests.closed
+  if (requests.deferredOnStop > 0 && input.yieldTo?.aborted === true) input.onYielded?.()
   const lookups = 0
   const startedAt = Date.now()
   // 33170 @cto 1a7a3153: one issue read per distinct issue per round, only for a candidate every other keep has
