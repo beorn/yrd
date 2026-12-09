@@ -759,7 +759,8 @@ async function eventQueueRound(
   /**
    * #42942: one `remote-split` row per numbered append, splitting its wait into the remote reads it made (the queue
    * and run-index read), the local staging up to the prepared callback, and the push after it. `prepares` above 1
-   * means a lease refusal retried the whole append; that retry's read and staging fall inside `pushMs`.
+   * means a lease refusal retried the whole append; that retry's read and staging fall inside `pushMs`. `local`
+   * names the backend calls inside the staging as "method:ms:calls", slowest first.
    */
   const numberedSplit = (site: string) => {
     const began = performance.now()
@@ -767,6 +768,7 @@ async function eventQueueRound(
     let reads = 0
     let prepares = 0
     let stagedAt: number | undefined
+    const local: Record<string, { ms: number; calls: number }> = {}
     return {
       // A fresh backend object per call is safe here: the append path passes no knownQueue, so assertQueueLocation
       // (events.ts) never compares this backend's identity, and HeldChain keeps no backend (@dev/5 6901f196).
@@ -784,7 +786,26 @@ async function eventQueueRound(
             }
           }
         }
-        return { ...location, backend: { ...location.backend, fetchRefs: timedFetch } }
+        // #42942 slice 3: every other backend call before the prepared callback is local work inside stageMs (ref and
+        // history reads, tree and blob reads, object and commit writes); time each by its method name. publish is the
+        // push itself and stays out.
+        // A method that returns no promise (readHistoryEdges' async iterable) is passed through untimed.
+        const backend: Record<string, unknown> = { ...location.backend, fetchRefs: timedFetch }
+        for (const [name, method] of Object.entries(location.backend)) {
+          if (typeof method !== "function" || name === "fetchRefs" || name === "publish") continue
+          backend[name] = (...call: unknown[]): unknown => {
+            const start = performance.now()
+            const result = (method as (...args: unknown[]) => unknown).apply(location.backend, call)
+            if (!(result instanceof Promise)) return result
+            return result.finally(() => {
+              if (stagedAt !== undefined) return
+              const spent = (local[name] ??= { ms: 0, calls: 0 })
+              spent.ms += performance.now() - start
+              spent.calls++
+            })
+          }
+        }
+        return { ...location, backend: backend as unknown as QueueLocation["backend"] }
       },
       staged:
         <Args extends readonly unknown[]>(callback: (...staged: Args) => void) =>
@@ -810,6 +831,12 @@ async function eventQueueRound(
             reads,
             stageMs: Math.round(prepared - began - readMs),
             pushMs: Math.round(ended - prepared),
+            // One "method:ms:calls" entry per backend method, slowest first. Summed per method, so calls made in
+            // parallel can add up past stageMs; stageMs less their sum is the in-process work (decisions, parsing)
+            // when they ran one after another.
+            local: Object.entries(local)
+              .sort(([, a], [, b]) => b.ms - a.ms)
+              .map(([name, spent]) => `${name}:${Math.round(spent.ms)}:${spent.calls}`),
             prepares,
             ...(threw ? { threw: true } : {}),
           })

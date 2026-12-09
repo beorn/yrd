@@ -3913,6 +3913,12 @@ it("splits the round's numbered verifying push into its read, its staging and it
   // makes no read of its own; it read the queue with the index here before (reads: 1).
   expect(splits[0]).toMatchObject({ site: "verifyingWrite", reads: 0, readMs: 0, prepares: 1 })
   for (const field of ["stageMs", "pushMs"]) expect(splits[0]?.[field]).toBeGreaterThanOrEqual(0)
+  // #42942 slice 3 (@cto db3474e3): the staging names its backend calls, so the next cut aims at the one that costs.
+  const local = (splits[0]?.local ?? []) as readonly string[]
+  for (const entry of local) expect(entry, "method:ms:calls").toMatch(/^[A-Za-z]+:\d+:[1-9]\d*$/u)
+  const names = local.map((entry) => entry.split(":")[0])
+  expect(names, "the staged event's commit write is timed").toContain("writeCommit")
+  expect(names, "publish is the push, never staging").not.toContain("publish")
 })
 
 /** @failure 42942 slice 2 (@cto 728bafae): a numbered append staged on the queue and run-index tips the round read at
