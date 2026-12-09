@@ -170,6 +170,31 @@ describe("local submit request (hh 40878)", () => {
     }
     const review = "bb555e0c-1111-2222-3333-444444444444"
 
+    it("says a --cto-verdict on a change that touches no gated path was not read, and asks no reader", async () => {
+      const w = await fixture()
+      markQueueServed(w.workdir)
+      writeFileSync(join(w.clone, ".yrd.yml"), "publication-review-paths: ['gated.ts']\n")
+      git(w.clone, "add", ".yrd.yml")
+      git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", "gate list")
+      const declared = git(w.clone, "rev-parse", "HEAD")
+      git(w.clone, "update-ref", "refs/heads/main", declared)
+      git(w.clone, "update-ref", "refs/remotes/origin/main", declared)
+      writeFileSync(join(w.clone, "own.ts"), "an ungated change\n")
+      git(w.clone, "add", "own.ts")
+      git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", "own")
+      let asked = 0
+      w.useReader(async () => {
+        asked += 1
+        return { kind: "refuse", reason: "never asked" }
+      })
+      const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(filed.exitCode, filed.stderr).toBe(0)
+      expect(filed.stderr).toContain(
+        `--cto-verdict ${review} was not read: this change touches none of the review-gated paths the queue's .yrd.yml at ${declared.slice(0, 12)} declares`,
+      )
+      expect(asked).toBe(0)
+    })
+
     it("refuses before filing when the gate's reader refuses, naming its reason", async () => {
       const w = await gated()
       w.useReader(async (id) => ({ kind: "refuse", reason: `Tribe verdict ${id} is NO-GO or lacks a GO summary` }))

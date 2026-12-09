@@ -893,6 +893,15 @@ function buildProgram(
           selection: location.selection,
           env: localEnv,
         })
+      } else if (options.ctoVerdict !== undefined) {
+        // hh 42762: the merge gate reads a verdict only for a gated change, so an unread one is said, never kept quietly.
+        io.stderr(
+          `yrd: --cto-verdict ${options.ctoVerdict} was not read: ${
+            paths === undefined
+              ? `the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares no review-gated paths`
+              : `this change touches none of the review-gated paths the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares`
+          }, and the merge gate reads a verdict only for a change that does\n`,
+        )
       }
     }
     // A request is only a file the queue reads on its next round. Every round takes the round lock, and a running
