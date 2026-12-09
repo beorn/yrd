@@ -3868,6 +3868,38 @@ it("fetches a change's chain for none of the round's appends, the first one incl
   expect(fetches).toBe(2)
 })
 
+/** @failure 42230 (queue-30s phase 0(g4)): the round open fetched the queue ref, then fetched every change chain in a
+ * second call: roundOpen 6.0 s and prePick 12.2 s medians over 264 hh-dev rounds, each fetch paying its own listing and
+ * its own confirming listing. Only the override clock ran between them, and it re-reads the ops itself.
+ * @level l3 @consumer the queue operator's round time
+ * The events tests see one reader at a time; only a round shows the two reads became one call.
+ */
+it("fetches the queue ref beside the change chains in one call at round open (42230)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/one-open", "one-open.txt")
+  const calls: string[][] = []
+  using _backend = beforeGitomicPublish(
+    async () => {},
+    async (_repo, refs) => {
+      calls.push(typeof refs === "string" ? [refs] : [...refs])
+    },
+  )
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/one-open"] })
+  const opening = calls.find((refs) => refs.includes(queueRef("main")))
+  expect(opening, JSON.stringify(calls)).toEqual(expect.arrayContaining([changesRef("main", "task/one-open")]))
+  // The chain read is that call: no call before the pick fetches the chain on its own.
+  expect(calls.indexOf(opening!), JSON.stringify(calls)).toBe(
+    calls.findIndex((refs) => refs.includes(changesRef("main", "task/one-open"))),
+  )
+  const sites = logRecords(outcome)
+    .filter((row) => row.kind === "remote")
+    .map((row) => row.site)
+  expect(sites.filter((site) => site === "roundOpen")).toHaveLength(1)
+  expect(sites).not.toContain("prePick")
+})
+
 /** @failure queue-30s phase 0(d)+(g): a round's remote calls outside its timed steps left no time in the journal
  * (13 to 17 a merged member on the Hightea queue), the failed notice among them, and the round listed the remote
  * three times at its start and once more per train member.
@@ -3891,9 +3923,9 @@ it("times every remote call outside a step, and lists the remote once for the wh
   }
   const sites = remote.map((row) => row.site)
   expect(sites.filter((site) => site === "roundListing")).toHaveLength(1)
-  // Slice 2: the pre-pick read is one call (the fetch of the change chains); it read the operational state a second
-  // time and listed every ref again before.
-  expect(sites.filter((site) => site === "prePick")).toHaveLength(1)
+  // Slice 2 made the pre-pick read one call; 42230 made it part of the round-open read.
+  expect(sites.filter((site) => site === "roundOpen")).toHaveLength(1)
+  expect(sites).not.toContain("prePick")
   // The listing answered each of these; a branch it did not hold would still be probed live.
   for (const gone of ["lineAdvertise", "targetRead", "branchHeadsRepair", "branchPresence"]) {
     expect(sites).not.toContain(gone)

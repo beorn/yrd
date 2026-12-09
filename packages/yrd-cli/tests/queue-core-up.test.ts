@@ -8108,11 +8108,15 @@ esac
                   // Optional absent refs are valid inventory members. More than 256
                   // names select Gitomic's advertised, batched acquisition path.
                   if (typeof refs !== "string" && refs.includes(tips[0]!.ref)) {
+                    // 42230: a caller's listing would stand in for Gitomic's own first advertisement, and this
+                    // row moves the ref after THAT advertisement (33449); Gitomic lists for itself here. The
+                    // caller-listing path has its own vendor row (gitomic multi.test.ts, hh 42230).
+                    const { listed: _callerListing, ...ownAdvertisement } = args[3] ?? {}
                     return await fetch(
                       args[0],
                       [...refs, ...Array.from({ length: 257 }, (_, i) => `refs/yrd/main/changes/task/absent-${i}`)],
                       args[2],
-                      args[3],
+                      ownAdvertisement,
                     )
                   }
                   if (backend.fetchRefs === undefined) throw new Error("fixture lost native fetch")

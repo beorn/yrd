@@ -267,10 +267,16 @@ async function readMultiPrefixInventory(
   // atomically moves between them. Fetch only selected event refs, never all advertised branch objects.
   const backend = store.backend
   if (backend?.listRefs === undefined) throw new TypeError("multi-prefix event reading requires a ref-capable backend")
+  // #42230 (@cto 223156a7): a selection made from a refs/ listing hands that listing on, so a large fetch observes
+  // from it instead of listing the remote again; the fetch still confirms what it skips with a listing of its own.
+  let listing: ReadonlyMap<string, Oid> | undefined
   const fetch = async (repo: string, refs: readonly string[], remote: string): Promise<ReadonlyMap<string, Oid>> => {
     if (backend.fetchRefs === undefined) throw new TypeError("remote event reading requires a fetch-capable backend")
     try {
-      return await backend.fetchRefs(repo, refs, remote, { absent: "omit" })
+      return await backend.fetchRefs(repo, refs, remote, {
+        absent: "omit",
+        ...(listing === undefined ? {} : { listed: listing }),
+      })
     } catch (error) {
       // Acquisition can itself exhaust its observation window before returning
       // tips. Only that fetch's named conflict joins the existing inventory retry.
@@ -283,19 +289,42 @@ async function readMultiPrefixInventory(
   // and objects without advertising every other branch. A listing selects its two prefixes first.
   let acquiredExact = false
   let advertised: ReadonlyMap<string, Oid>
-  if (also !== undefined && !(exact && store.remote !== undefined)) {
-    throw new TypeError("refs read alongside event chains need an exact remote read of named chain refs")
+  // #42230: a listed multi-prefix read on a remote may carry refs too (the round open's queue and pause refs), so
+  // the round's two remote reads are one fetch. A recent or bounded read keeps the exact-read rule.
+  if (
+    also !== undefined &&
+    !(store.remote !== undefined && (exact || (recent === undefined && maxEvents === undefined)))
+  ) {
+    throw new TypeError(
+      "refs read alongside event chains need a remote read of named chain refs or a full multi-prefix read",
+    )
   }
   if (exact && store.remote !== undefined) {
     advertised = await fetch(store.repo, [...prefix, ...(also?.refs ?? [])], store.remote)
     acquiredExact = true
     for (const ref of also?.refs ?? []) also?.seen.set(ref, advertised.get(ref) ?? null)
-  } else advertised = listed ?? (await listRefs("refs/", store))
+  } else {
+    advertised = listed ?? (await listRefs("refs/", store))
+    if (store.remote !== undefined) listing = advertised
+  }
   let selected = new Map(
     [...advertised].filter(([ref]) =>
       prefix.some((part) => ref === part || (part.endsWith("/") && ref.startsWith(part))),
     ),
   )
+  if (also !== undefined && !acquiredExact) {
+    // #42230: the selected chains and the named refs in one call. Each named ref is fenced against the same
+    // advertisement as the chains, so a queue write between the listing and this fetch is a moved ref and the read
+    // lists afresh, never a mix of two inventories.
+    const acquired = await fetch(store.repo, [...selected.keys(), ...also.refs], store.remote as string)
+    const moved = [...selected].filter(([ref, oid]) => acquired.get(ref) !== oid).map(([ref]) => ref)
+    for (const ref of also.refs) {
+      if ((acquired.get(ref) ?? null) !== (advertised.get(ref) ?? null)) moved.push(ref)
+    }
+    if (moved.length > 0) throw new EventRefsMoved(moved)
+    for (const ref of also.refs) also.seen.set(ref, acquired.get(ref) ?? null)
+    acquiredExact = true
+  }
   if (selected.size === 0) return new Map()
   if (recent !== undefined && !exact) {
     if (store.remote !== undefined && !acquiredExact) {

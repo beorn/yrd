@@ -7,7 +7,13 @@ import { dropTrackingRefs, retireOriginBranch } from "./origin-branch-retirement
 import { readCommitSubmodules, type CommitGitlink } from "git-super/commit-graph"
 import { listRefs, openEvents, trailers } from "./git.ts"
 import { publishWithTransientRetry } from "./transient-push.ts"
-import { readEventChain, readEventChains, readRetainedEvent, type RecentEventReadOptions } from "./event-read.ts"
+import {
+  readEventChain,
+  readEventChains,
+  readRetainedEvent,
+  type AlsoRead,
+  type RecentEventReadOptions,
+} from "./event-read.ts"
 import type { AlsoRef, Appended, Decide, Event, EventInput, GitomicBackend, Oid, RefUpdate } from "./git.ts"
 
 import {
@@ -3969,23 +3975,32 @@ export async function listChangeHistories(
     knownQueue?: EventQueue
     /** The caller's own `refs/` listing of this store, for an "all" read: it selects the chains instead of a second listing. */
     listed?: ReadonlyMap<string, Oid>
+    /**
+     * #42230: refs fetched in the chain read's one call, fenced against the same listing, each tip landing in
+     * `also.seen`. The round open passes the queue and pause refs and reads the queue from those tips with
+     * readEventOpsWithRefs, which validates the queue chain, so this read skips its own queue check.
+     */
+    also?: AlsoRead
   }>,
 ): Promise<ChangeHistories & Readonly<{ branches: "all" | readonly string[]; errors: ReadonlyMap<string, Error> }>> {
   if (options?.branches !== "all" && !Array.isArray(options?.branches)) {
     throw new TypeError('listChangeHistories requires explicit branches: "all" or a branch array')
   }
-  if (options.knownQueue === undefined) {
+  if (options.also !== undefined && options.branches !== "all") {
+    throw new TypeError('listChangeHistories reads refs alongside the chains only for an "all" read')
+  }
+  if (options.knownQueue === undefined && options.also === undefined) {
     if ((await queueFormat(store, queue)) !== "event") {
       throw new Error(`queue ${queue} in ${store.repo} has no event queue chain`)
     }
     await readEventQueue(store, queue)
-  } else {
+  } else if (options.knownQueue !== undefined) {
     assertQueueLocation(store, queue, options.knownQueue)
   }
   const prefixes = [`${queueRefPrefix(queue)}/changes/`, archivedChangesPrefix(queue)]
   const errors = new Map<string, Error>()
   if (options.branches === "all") {
-    const chains = await readEventChains(prefixes, store, undefined, undefined, options.listed)
+    const chains = await readEventChains(prefixes, store, undefined, options.also, options.listed)
     return { branches: "all", ...projectChangeHistories(chains, prefixes, store.repo), errors }
   }
   const branches = [...new Set<string>(options.branches)]
