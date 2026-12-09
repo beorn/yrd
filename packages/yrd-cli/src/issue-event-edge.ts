@@ -113,7 +113,7 @@ export type IssueEventLaunchInput = Readonly<{
 }>
 
 /** `declaredAt` is the commit whose issues.yml answered, named on every answer it gave when it is not the event's own. */
-type IssueEventReceipt =
+export type IssueEventReceipt =
   | Readonly<{ status: "applied" | "absent"; declaredAt?: string }>
   | Readonly<{ status: "held"; reason: string; declaredAt?: string }>
   | Readonly<{ status: "ended"; outcome: IssueEventEndedOutcome; reason: string; declaredAt?: string }>
@@ -130,8 +130,23 @@ export const issueEventReceiptWindow = (
   budgetMs: number = ISSUE_EVENT_WRITE_TIMEOUT_MS,
 ): IssueEventReceiptWindow => ({ since, through: new Date(since.getTime() + budgetMs) })
 
-/** What a test replaces in recovery: the write's attempt budget, the clock, and one pass's budget for reads. */
-export type IssueEventRecoveryClock = Readonly<{ budgetMs?: number; now?: () => number; passBudgetMs?: number }>
+/** How recovery reads one event's receipt: `readIssueEventReceipt`, or a pass's batched answers (hh #42881). */
+export type IssueEventReceiptReader = (
+  input: Pick<IssueEventLaunchInput, "opId" | "projectRoot" | "declaration" | "cwd" | "env">,
+  window: IssueEventReceiptWindow,
+  signal?: AbortSignal,
+) => Promise<IssueEventReceipt>
+
+/**
+ * What a test, or a recovery pass, replaces in recovery: the write's attempt budget, the clock, one pass's budget for
+ * reads, and how a receipt is read (a pass that batched its reads answers from them).
+ */
+export type IssueEventRecoveryClock = Readonly<{
+  budgetMs?: number
+  now?: () => number
+  passBudgetMs?: number
+  readReceipt?: IssueEventReceiptReader
+}>
 
 /**
  * Read the original operation through its provider. Only an explicit answer for this key can settle or allow replay.
@@ -183,15 +198,28 @@ export async function readIssueEventReceipt(
         : outcome.message,
     )
   }
+  return answeredReceipt(input.opId, window, outcome.envelope.result, declaredAt)
+}
+
+/** What one provider receipt says about `opId` over `window`; `declaredAt` names the declaration that answered. */
+function answeredReceipt(
+  opId: string,
+  window: IssueEventReceiptWindow,
+  result: unknown,
+  declaredAt: string | undefined,
+): IssueEventReceipt {
   const answered = declaredAt === undefined ? {} : { declaredAt }
   // From here a declaration did answer, so a hold names it too.
-  const heldAnswer = (reason: string): IssueEventReceipt => ({ ...held(reason), ...answered })
-  const result = outcome.envelope.result
+  const heldAnswer = (reason: string): IssueEventReceipt => ({
+    status: "held",
+    reason: `${opId}: ${reason}`,
+    ...answered,
+  })
   if (typeof result !== "object" || result === null || Array.isArray(result)) {
     return heldAnswer("expected one receipt object")
   }
   const { status, key, at, asOf, reason, outcome: ended } = result as Record<string, unknown>
-  if (key !== input.opId) return heldAnswer("provider receipt did not match the original event key")
+  if (key !== opId) return heldAnswer("provider receipt did not match the original event key")
   if (status === "refused" && typeof reason === "string" && reason.trim() !== "") {
     return heldAnswer(`provider refused the receipt: ${reason.slice(0, 300)}`)
   }
@@ -212,6 +240,78 @@ export async function readIssueEventReceipt(
   return heldAnswer(
     `provider did not establish an applied receipt, or an absence through ${window.through.toISOString()}`,
   )
+}
+
+/** One event a recovery pass asks about in its batched read (hh #42881). */
+export type IssueEventReceiptAsk = Readonly<{
+  input: Parameters<IssueEventReceiptReader>[0]
+  window: IssueEventReceiptWindow
+}>
+
+/** The memo key of one ask: the same event over the same window is the same question. */
+export const issueEventReceiptAskKey = (opId: string, window: IssueEventReceiptWindow): string =>
+  `${opId} ${window.since.toISOString()} ${window.through.toISOString()}`
+
+/** The most asks one `receipt-each` child carries: each line is ~110 bytes and one argv element must stay under 128 KiB. */
+export const ISSUE_EVENT_RECEIPT_BATCH = 500
+
+/**
+ * hh #42881 (@cto 071ffd35): read many events' receipts through `receipt-each`, one child per
+ * ISSUE_EVENT_RECEIPT_BATCH asks, through the declaration at the target (as the single read falls back to, hh 41167;
+ * an answer for an event declared elsewhere names the target in `declaredAt`). Each answer means exactly what one
+ * `receipt` read of that event means. `unsupported` when the target declares no `receipt-each`: the caller keeps
+ * its per-event reads. Any other failure is returned by name, with the answers of the batches before it.
+ */
+export async function readIssueEventReceipts(
+  asks: readonly IssueEventReceiptAsk[],
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<Readonly<{ receipts: Map<string, IssueEventReceipt>; unsupported?: true; failure?: string }>> {
+  const receipts = new Map<string, IssueEventReceipt>()
+  const first = asks[0]
+  if (first === undefined) return { receipts }
+  for (let at = 0; at < asks.length; at += ISSUE_EVENT_RECEIPT_BATCH) {
+    const batch = asks.slice(at, at + ISSUE_EVENT_RECEIPT_BATCH)
+    const declaration = first.input.declaration
+    const outcome = await runIssuesVerb({
+      verb: "receipt-each",
+      args: [
+        batch
+          .map(({ input, window }) => `${input.opId} ${window.since.toISOString()} ${window.through.toISOString()}`)
+          .join("\n"),
+      ],
+      projectRoot: first.input.projectRoot,
+      cwd: first.input.cwd,
+      env: first.input.env,
+      ...(declaration === undefined
+        ? {}
+        : {
+            declarationRepository: declaration.repository,
+            declarationCommit: declaration.target,
+            targetCommit: declaration.target,
+          }),
+      timeoutMs,
+      signal,
+    })
+    if (!outcome.ok) {
+      if (outcome.code === ISSUES_CODES.unsupported || outcome.code === ISSUES_CODES.declarationMissing) {
+        return { receipts, unsupported: true }
+      }
+      return { receipts, failure: outcome.message }
+    }
+    const entries = (outcome.envelope.result as { entries: readonly unknown[] }).entries
+    for (const [index, { input, window }] of batch.entries()) {
+      const declaredAt =
+        input.declaration === undefined || input.declaration.commit === input.declaration.target
+          ? undefined
+          : input.declaration.target
+      receipts.set(
+        issueEventReceiptAskKey(input.opId, window),
+        answeredReceipt(input.opId, window, entries[index], declaredAt),
+      )
+    }
+  }
+  return { receipts }
 }
 
 function receiptTime(value: unknown): number {
@@ -303,7 +403,7 @@ export async function recoverIssueEvent(
         "the receipt is asked after it, at the next recovery",
     )
   }
-  const receipt = await readIssueEventReceipt(input, window, signal)
+  const receipt = await (clock.readReceipt ?? readIssueEventReceipt)(input, window, signal)
   const answered = receipt.declaredAt === undefined ? {} : { receiptDeclaredAt: receipt.declaredAt }
   if (receipt.status === "ended") {
     // hh 41283 (@cto 7e954129): settled, not a fault. The write ended at the provider, so there is nothing to replay
