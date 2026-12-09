@@ -117,6 +117,7 @@ import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
 import { remoteSeam, withRemoteSeam as labelRemoteSeam } from "./remote-calls.ts"
+import { heldRunIndexRead } from "./run-index.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
 import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
@@ -583,16 +584,24 @@ async function eventQueueRound(
   afterWork: AfterWork,
 ): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
-  const store = {
-    ...createEventStore(
-      options.repo,
-      options.target.remote,
-      options.selection ?? selectionFor(prepared.selected),
-      prepared.selected.backend,
-    ),
-    retryBudgetMs: options.retryBudgetMs ?? DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS,
-  }
   const queue = options.target.branch
+  // #42942 (8de2c40b part 2): every queue read the round makes brings the run index along (heldRunIndexRead), so the
+  // round's one numbered append stages on the index and queue tips it already holds and makes no read of its own.
+  // The round keeps ONE store object, wrapped once here: a queue projection remembers the backend it was read through
+  // and assertQueueLocation refuses a later read through another.
+  const indexed = heldRunIndexRead(
+    {
+      ...createEventStore(
+        options.repo,
+        options.target.remote,
+        options.selection ?? selectionFor(prepared.selected),
+        prepared.selected.backend,
+      ),
+      retryBudgetMs: options.retryBudgetMs ?? DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS,
+    },
+    queue,
+  )
+  const store = indexed.store
   const { git, gitOptions, hooksPath, log, selected, url } = prepared
   /**
    * One `remote` row for a remote call the round makes outside a timed step (queue-30s phase 0(d)): the calling
@@ -759,6 +768,8 @@ async function eventQueueRound(
     let prepares = 0
     let stagedAt: number | undefined
     return {
+      // A fresh backend object per call is safe here: the append path passes no knownQueue, so assertQueueLocation
+      // (events.ts) never compares this backend's identity, and HeldChain keeps no backend (@dev/5 6901f196).
       store: (location: QueueLocation): QueueLocation => {
         const fetchRefs = location.backend.fetchRefs
         if (fetchRefs === undefined) return location
@@ -849,6 +860,7 @@ async function eventQueueRound(
         ),
       )
       recordRunNumber(numbered.number)
+      roundHeld.numbered = true
       return { oid: numbered.events.at(-1)!, events: numbered.events, number: numbered.number }
     }
     if (runNumber !== undefined) {
@@ -874,6 +886,7 @@ async function eventQueueRound(
       ),
     )
     recordRunNumber(written.number)
+    roundHeld.numbered = true
     return { oid: written.event, number: written.number }
   }
   // A GitHub 5xx on the change-ref push (refs/yrd/<queue>/changes/<branch>) is a
@@ -1025,8 +1038,13 @@ async function eventQueueRound(
   // Set by the round's first append to a change chain: from then on the opening listing no longer describes them.
   let changeRefWrittenThisRound = false
   // 41283 slice 2B: what this round holds of the chains it writes, so an append is one leased push (see RoundChains).
-  const roundHeld: { queueTip: string | undefined } = { queueTip: undefined }
-  const roundChains: RoundChains = { queueTip: () => roundHeld.queueTip, chains: new Map() }
+  const roundHeld: { queueTip: string | undefined; numbered: boolean } = { queueTip: undefined, numbered: false }
+  // The index tip the round's latest queue read fetched; once the round's one numbered append has written, none.
+  const roundChains: RoundChains = {
+    queueTip: () => roundHeld.queueTip,
+    chains: new Map(),
+    runIndexTip: () => (roundHeld.numbered ? undefined : indexed.tip()),
+  }
   const listedUnder = (under: string): Map<string, string> =>
     new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
   const advertised = listedUnder(prefix)
