@@ -1478,11 +1478,11 @@ const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: 
 const ASKED_AGAIN_NEXT_PASS =
   /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at |yrd-issues-provider-failed: receipt /u
 
-/** Group the recovery actions that were held, by cause. Undefined when recovery held nothing. */
+/** Group the recovery actions that were held, by cause. Count 0 when recovery held nothing, never undefined (hh 42551). */
 export function heldIssueEvents(
   actions: readonly Record<string, unknown>[],
   now: Date = new Date(),
-): HeldIssueEvents | undefined {
+): HeldIssueEvents {
   const rows = new Map<string, { cause: string; count: number; cure?: string }>()
   let count = 0
   for (const action of actions) {
@@ -1511,7 +1511,7 @@ export function heldIssueEvents(
     row.count++
     rows.set(cause, row)
   }
-  if (count === 0) return undefined
+  if (count === 0) return { count: 0, at: now.toISOString(), causes: [] }
   return { count, at: now.toISOString(), causes: [...rows.values()].sort((a, b) => b.count - a.count) }
 }
 
@@ -1863,7 +1863,7 @@ async function recordMergedEvents(
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
   const held = heldIssueEvents(outcomes)
-  if (held !== undefined) input.report(heldIssueEventsLine(held))
+  if (held.count > 0) input.report(heldIssueEventsLine(held))
   return outcomes
 }
 
@@ -2031,7 +2031,7 @@ export function createPostMerge<C extends Context>(
     /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
     issueEventClock?: IssueEventRecoveryClock
     /** Told what the startup recovery holds, undefined when it holds nothing, once that pass has read its events. */
-    held?: (held: HeldIssueEvents | undefined) => void
+    held?: (held: HeldIssueEvents) => void
     /**
      * Told what the start-time declaration read found missing, undefined when issues.yml declares every verb Yrd
      * calls (hh 41193, @cto 6f03b379). Reported once at start, never per event.

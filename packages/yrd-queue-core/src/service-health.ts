@@ -489,7 +489,17 @@ export type HeldIssueEvents = Readonly<{
   causes: readonly Readonly<{ cause: string; count: number; cure?: string }>[]
 }>
 
+/**
+ * What a line health document states about held issue events, in every state (hh 42551): `pending` from the serving
+ * start until startup recovery reports, then that report, count 0 included. An absent fact read as zero held while
+ * two queues' recoveries held 490 and 858.
+ */
+export type HeldIssueEventsFact = HeldIssueEvents | Readonly<{ state: "pending"; since: string }>
+
 export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
+
+/** How long a serving start may say its startup recovery has not reported before that pages (@cto a7539bb6). */
+export const HELD_ISSUE_EVENTS_PENDING_MAX_MS = 10 * 60_000
 
 /** A merged change's close that failed and is still carried: neither settled nor given up on (hh 41733). */
 export type OpenClose = Readonly<{
@@ -615,16 +625,37 @@ export function withMissingIssueVerbs(
 }
 
 /**
- * The held events as a fact every reader of the health document sees. The line stays healthy while every cause
- * names its cure; a cause with no cure pages, unless a line fault already does.
+ * The held events as a fact every reader of the health document sees, in every state (hh 42551): pending until
+ * startup recovery reports, then its count, 0 included. The line stays healthy while every cause names its cure; a
+ * cause with no cure pages, unless a line fault already does. Pending past HELD_ISSUE_EVENTS_PENDING_MAX_MS pages too
+ * (@cto a7539bb6): a start that skipped its recovery, or a recovery that hung, would otherwise read pending forever.
  */
 export function withHeldIssueEvents(
   given: QueueHealthDocument,
-  held: HeldIssueEvents | undefined,
+  held: HeldIssueEventsFact,
+  now: Date = new Date(),
 ): QueueHealthDocument {
   const document = withoutFact(given, "heldIssueEvents", (code) => code === HELD_ISSUE_EVENTS_CODE)
-  if (held === undefined || held.count === 0) return document
   const facts = { ...document.facts, heldIssueEvents: held }
+  if ("state" in held) {
+    const waited = now.getTime() - Date.parse(held.since)
+    if (!(waited > HELD_ISSUE_EVENTS_PENDING_MAX_MS) || document.error !== undefined) return { ...document, facts }
+    return {
+      ...document,
+      state: "unhealthy",
+      facts,
+      error: {
+        code: HELD_ISSUE_EVENTS_CODE,
+        cause: `startup recovery has not reported held issue events since ${held.since}`,
+        resolution: [
+          "Read this queue's service log since that time for the startup recovery's start and any error before it.",
+          "A start that skipped recovery, or a recovery that hung, never reports: restart the queue service.",
+          "This page clears when recovery reports, with its count of held events, 0 included.",
+        ],
+      },
+    }
+  }
+  if (held.count === 0) return { ...document, facts }
   const unowned = held.causes.filter((row) => row.cure === undefined)
   if (unowned.length === 0 || document.error !== undefined) return { ...document, facts }
   const named = unowned.map((row) => `${String(row.count)} held because ${row.cause}`).join("; ")

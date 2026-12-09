@@ -66,6 +66,13 @@ describe("held issue events, by cause (hh 41164)", () => {
     expect(line.split("\n")).toHaveLength(1)
   })
 
+  // hh 42551: an undefined answer here left the health fact out, and a reader of an absent field reads zero held.
+  it("a recovery that held nothing answers count 0, not nothing", () => {
+    const settled = [{ verb: "event", recovery: true, status: "recorded", providerId: "x" }]
+    expect(heldIssueEvents(settled, NOW)).toEqual({ count: 0, at: NOW.toISOString(), causes: [] })
+    expect(heldIssueEvents([], NOW)).toEqual({ count: 0, at: NOW.toISOString(), causes: [] })
+  })
+
   it("keeps an unknown cause in its own words, with no cure, as one row for every event that shares it", () => {
     const result = heldIssueEvents(
       [
@@ -157,15 +164,11 @@ describe("held issue events, by cause (hh 41164)", () => {
     const back = stampProviderOutage(since, key, { status: "fulfilled" }, later.getTime())
     expect(back).toEqual({ status: "fulfilled" })
     expect(since.has(key)).toBe(false)
-    expect(heldIssueEvents([{ recovery: true, providerId: key, ...back }], later)).toBeUndefined()
+    expect(heldIssueEvents([{ recovery: true, providerId: key, ...back }], later)?.count).toBe(0)
     // A different hold (the verb is missing) is never stamped.
     expect(
       stampProviderOutage(since, key, held(key, "yrd-issues-verb-unsupported: receipt: x"), 1).heldSince,
     ).toBeUndefined()
-  })
-
-  it("answers undefined when recovery held nothing", () => {
-    expect(heldIssueEvents([{ verb: "event", recovery: true, status: "recorded" }], NOW)).toBeUndefined()
   })
 })
 
