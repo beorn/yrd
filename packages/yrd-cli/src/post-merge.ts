@@ -2611,8 +2611,9 @@ export function createPostMerge<C extends Context>(
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
-      // A stop ends the pass after the one attempt above left its evidence; never another attempt under it.
-      if (options.stop?.aborted) break
+      // Under a stop, no recovery pass follows; the loop condition admits only a round that merged branches, so a
+      // round nudged in during the attempt above gets its own evidence-only attempt too (hh 42685; 41228).
+      if (options.stop?.aborted) continue
       if (recoveryOpen === undefined) continue
       // A nudge during the attempt may have queued a round; the compiler cannot see that write through the await.
       const queued = waiting()
@@ -2679,7 +2680,8 @@ export function createPostMerge<C extends Context>(
     // Production reload aborts first. Without abort, an active attempt's
     // finally may still offer its own cleanup; both lifetimes drain below.
     if (options.stop !== undefined) {
-      dropPending()
+      // hh 42685: an aborted reload leaves a merged round to the pump, whose evidence-only attempt records it.
+      if (!options.stop.aborted || !(pending?.context.merged.length ?? 0)) dropPending()
       dropCleanupPending()
     }
     await drain()
