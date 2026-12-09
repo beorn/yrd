@@ -6004,7 +6004,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       repo,
       "main",
       (await git(["rev-parse", "HEAD"])).trim(),
-      new Date("2026-09-24T23:00:00.000Z"),
+      new Date(Date.now() - 120_000),
     )
     const branch = `task/event-${status}`
     await git(["checkout", "--quiet", "-b", branch])
@@ -6023,7 +6023,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       first.stderr(),
     ).toBe(0)
     const chain = await openEvents({ ...store, ref: changesRef("main", branch), writer: "yrd" })
-    const at = new Date("2026-09-24T23:01:00.000Z")
+    // Dated near now: a merged ending older than the archive's age (7 days) is archived by the round the paused submit
+    // runs (#42230), which this case is not about. Its fixed September dates made it fail once rounds began archiving.
+    const at = new Date(Date.now() - 60_000)
     const inputs =
       status === "merging"
         ? [
