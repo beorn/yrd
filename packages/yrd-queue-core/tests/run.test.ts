@@ -3909,8 +3909,49 @@ it("splits the round's numbered verifying push into its read, its staging and it
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/split"] })
   const splits = logRecords(outcome).filter((row) => row.kind === "remote-split")
   expect(splits, "one split row, for the round's one numbered append").toHaveLength(1)
-  expect(splits[0]).toMatchObject({ site: "verifyingWrite", reads: 1, prepares: 1 })
-  for (const field of ["readMs", "stageMs", "pushMs"]) expect(splits[0]?.[field]).toBeGreaterThanOrEqual(0)
+  // #42942 slice 2 (8de2c40b part 2): the round's opening read brought the run index along, so the numbered append
+  // makes no read of its own; it read the queue with the index here before (reads: 1).
+  expect(splits[0]).toMatchObject({ site: "verifyingWrite", reads: 0, readMs: 0, prepares: 1 })
+  for (const field of ["stageMs", "pushMs"]) expect(splits[0]?.[field]).toBeGreaterThanOrEqual(0)
+  // #42942 slice 3 (@cto db3474e3): the staging names its backend calls, so the next cut aims at the one that costs.
+  const local = (splits[0]?.local ?? []) as readonly string[]
+  for (const entry of local) expect(entry, "method:ms:calls").toMatch(/^[A-Za-z]+:\d+:[1-9]\d*$/u)
+  const names = local.map((entry) => entry.split(":")[0])
+  expect(names, "the staged event's commit write is timed").toContain("writeCommit")
+  expect(names, "publish is the push, never staging").not.toContain("publish")
+})
+
+/** @failure 42942 slice 2 (@cto 728bafae): a numbered append staged on the queue and run-index tips the round read at
+ * open would let a foreign queue append made since then go through unseen, because the numbered push leased only the
+ * change ref and the run-index ref.
+ * @level l3 @consumer the queue operator: a run's first queue tip, and a queue event nobody's push overwrites unseen
+ */
+it("refuses a numbered append staged at open when the queue moved since, and retries it on a fresh read", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/moved-queue", "moved.txt")
+  const indexRef = `${queueRefPrefix("main")}/runs`
+  let foreign: string | undefined
+  using _backend = beforeGitomicPublish(async (_repo, updates) => {
+    if (foreign !== undefined || !updates.some((update) => update.ref === indexRef)) return
+    foreign = "writing"
+    // Another writer appends to the queue between the round's open and its numbered push.
+    await writeQueueEvent(store, "main", { type: "paused", by: "operator", reason: "foreign", at: new Date() })
+    await writeQueueEvent(store, "main", { type: "resumed", by: "operator", reason: "foreign", at: new Date() })
+    foreign = (await gitIn(w.remote)(["rev-parse", queueRef("main")])).trim()
+  })
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  expect(foreign, "the foreign queue append ran before the numbered push").toMatch(/^[0-9a-f]{40}/u)
+  const split = logRecords(outcome).find((row) => row.kind === "remote-split")
+  // The push leased the queue ref at the tip read at open, so it refused, and the retry read both refs afresh.
+  expect(split).toMatchObject({ site: "verifyingWrite", prepares: 2 })
+  const events = await (await openEvents({ ...store, ref: queueRef("main") })).events()
+  expect(events.some((event) => event.id === foreign), "the foreign queue append survived").toBe(true)
+  const run = await lookupRunIndex(store, "main", 1)
+  expect(run.kind === "known" ? run.record.firstQueueTip : undefined, "the retried entry records the fresh tip").toBe(
+    foreign,
+  )
 })
 
 /** @failure 41283 slice 2B: a round held each change chain from its own last append and still read the queue ref

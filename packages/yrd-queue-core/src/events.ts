@@ -2846,6 +2846,12 @@ export type PreparedEvents = (oid: Oid, runNumber?: number, events?: readonly Oi
 export type RoundChains = Readonly<{
   queueTip: () => Oid | undefined
   chains: Map<string, HeldChain>
+  /**
+   * #42942 (8de2c40b part 2): the run-index tip the round's opening queue read fetched beside the queue tip. A numbered
+   * append on a held chain stages on it and leases the index ref AND the queue ref at the tips the round read, so it
+   * makes no read of its own; a moved ref of either kind refuses and the append retries on a fresh read.
+   */
+  runIndexTip?: () => Oid | undefined
 }>
 export type HeldChain = Readonly<{ ref: string; events: readonly Event[] }>
 
@@ -2867,9 +2873,10 @@ async function appendHeld(
   const queueTip = held.queueTip()
   // `stuck` leases the queue ref itself, so it reads it. A numbered append keeps the held chain and still reads the
   // queue with the run index (appendDecision); only the chain read goes (#41355, @cto 8de2c40b).
+  const indexTip = numbered === undefined ? undefined : held.runIndexTip?.()
   const kept =
     chain !== undefined && queueTip !== undefined && chain.events.at(-1)?.id === selectedTip && write.type !== "stuck"
-      ? { ...chain, queueTip }
+      ? { ...chain, queueTip, ...(indexTip === undefined ? {} : { indexTip }) }
       : undefined
   try {
     const written = await appendDecision(
@@ -3201,7 +3208,7 @@ async function appendDecision(
   onPrepared?: PreparedEvents,
   numbered?: RunIndexIdentity,
   retry?: Readonly<{ deadline: number; attempts: number; budgetMs: number }>,
-  kept?: HeldChain & Readonly<{ queueTip: Oid }>,
+  kept?: HeldChain & Readonly<{ queueTip: Oid; indexTip?: Oid }>,
   then: readonly ChangeWrite[] = [],
 ): Promise<Readonly<{ event: string; events: readonly string[]; number?: number; chain: HeldChain }>> {
   for (const later of then) {
@@ -3210,9 +3217,12 @@ async function appendDecision(
       throw new TypeError(`${changesRef(queue, branch)}: a ${later.type} after ${write.type} in one push must be a plain event`)
     }
   }
-  const indexRead = numbered === undefined ? undefined : queueReadWithRunIndex(store, queue)
-  // A numbered append keeps its own queue read even on a held chain: that read is what fetches the run index beside
-  // the queue tip (run-index.ts), and the index entry records the queue tip it read (#41355, @cto 8de2c40b).
+  // #42942 (8de2c40b part 2, @cto 728bafae): a numbered append on a held chain whose round fetched the run index at
+  // open stages on the tips the round read and leases both refs at them; otherwise it reads the queue with the run
+  // index afresh, as every numbered append did before. The index entry then records the queue tip the round read at
+  // open: firstQueueTip is display only (runs show) and a verifying or checking Queue: is checked for format only.
+  const heldIndex = numbered === undefined ? undefined : kept?.indexTip
+  const indexRead = numbered === undefined || heldIndex !== undefined ? undefined : queueReadWithRunIndex(store, queue)
   const queueTip =
     kept !== undefined && indexRead === undefined
       ? kept.queueTip
@@ -3250,15 +3260,22 @@ async function appendDecision(
     ) {
       throw new TypeError(`${indexRef}: run identity needs id, startedAt, host and actor`)
     }
-    if (indexRead === undefined) throw new Error(`${indexRef}: numbered queue read was absent`)
+    if (indexRead === undefined && heldIndex === undefined) throw new Error(`${indexRef}: numbered queue read was absent`)
+    const indexTip = heldIndex ?? indexRead!.tip()
     const staged = await chain.stage(planned, { expect: selectedTip })
     const updates = [...(also ?? []), ...((await write.prepareAlso?.(staged.head)) ?? [])]
-    const index = await stageRunIndexEntry(store, queue, indexRead.tip(), numbered, queueTip, write.at)
+    // A held reading is fenced on the queue ref as well: a foreign queue append since the round's open refuses here
+    // instead of going through unseen. A fresh reading leases only the index, as before.
+    const fence =
+      heldIndex === undefined || updates.some((update) => update.ref === queueRef(queue))
+        ? []
+        : [{ ref: queueRef(queue), expect: queueTip, oid: queueTip }]
+    const index = await stageRunIndexEntry(store, queue, indexTip, numbered, queueTip, write.at)
     // The staged head AND the run number it consumed are one atomic push; a
     // caller probing a transport failure needs both (28793).
     onPrepared?.(staged.head, index.number, staged.events.map((event) => event.id))
     try {
-      await staged.publish({ also: [{ ref: indexRef, expect: indexRead.tip(), oid: index.next }, ...updates] })
+      await staged.publish({ also: [{ ref: indexRef, expect: indexTip, oid: index.next }, ...fence, ...updates] })
     } catch (error) {
       if (
         error instanceof Conflict &&

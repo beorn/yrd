@@ -117,6 +117,7 @@ import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
 import { remoteSeam, withRemoteSeam as labelRemoteSeam } from "./remote-calls.ts"
+import { heldRunIndexRead } from "./run-index.ts"
 import { SETUP, SetupFailed, discardWorktree } from "./worktree.ts"
 import { installInputsChanged } from "./install-inputs.ts"
 import { decideFixesMainMark, readFixesMainMark, settleFixesMainMark, type FixesMainMark } from "./fixes-main-mark.ts"
@@ -583,16 +584,24 @@ async function eventQueueRound(
   afterWork: AfterWork,
 ): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
-  const store = {
-    ...createEventStore(
-      options.repo,
-      options.target.remote,
-      options.selection ?? selectionFor(prepared.selected),
-      prepared.selected.backend,
-    ),
-    retryBudgetMs: options.retryBudgetMs ?? DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS,
-  }
   const queue = options.target.branch
+  // #42942 (8de2c40b part 2): every queue read the round makes brings the run index along (heldRunIndexRead), so the
+  // round's one numbered append stages on the index and queue tips it already holds and makes no read of its own.
+  // The round keeps ONE store object, wrapped once here: a queue projection remembers the backend it was read through
+  // and assertQueueLocation refuses a later read through another.
+  const indexed = heldRunIndexRead(
+    {
+      ...createEventStore(
+        options.repo,
+        options.target.remote,
+        options.selection ?? selectionFor(prepared.selected),
+        prepared.selected.backend,
+      ),
+      retryBudgetMs: options.retryBudgetMs ?? DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS,
+    },
+    queue,
+  )
+  const store = indexed.store
   const { git, gitOptions, hooksPath, log, selected, url } = prepared
   /**
    * One `remote` row for a remote call the round makes outside a timed step (queue-30s phase 0(d)): the calling
@@ -750,7 +759,8 @@ async function eventQueueRound(
   /**
    * #42942: one `remote-split` row per numbered append, splitting its wait into the remote reads it made (the queue
    * and run-index read), the local staging up to the prepared callback, and the push after it. `prepares` above 1
-   * means a lease refusal retried the whole append; that retry's read and staging fall inside `pushMs`.
+   * means a lease refusal retried the whole append; that retry's read and staging fall inside `pushMs`. `local`
+   * names the backend calls inside the staging as "method:ms:calls", slowest first.
    */
   const numberedSplit = (site: string) => {
     const began = performance.now()
@@ -758,7 +768,10 @@ async function eventQueueRound(
     let reads = 0
     let prepares = 0
     let stagedAt: number | undefined
+    const local: Record<string, { ms: number; calls: number }> = {}
     return {
+      // A fresh backend object per call is safe here: the append path passes no knownQueue, so assertQueueLocation
+      // (events.ts) never compares this backend's identity, and HeldChain keeps no backend (@dev/5 6901f196).
       store: (location: QueueLocation): QueueLocation => {
         const fetchRefs = location.backend.fetchRefs
         if (fetchRefs === undefined) return location
@@ -773,7 +786,26 @@ async function eventQueueRound(
             }
           }
         }
-        return { ...location, backend: { ...location.backend, fetchRefs: timedFetch } }
+        // #42942 slice 3: every other backend call before the prepared callback is local work inside stageMs (ref and
+        // history reads, tree and blob reads, object and commit writes); time each by its method name. publish is the
+        // push itself and stays out.
+        // A method that returns no promise (readHistoryEdges' async iterable) is passed through untimed.
+        const backend: Record<string, unknown> = { ...location.backend, fetchRefs: timedFetch }
+        for (const [name, method] of Object.entries(location.backend)) {
+          if (typeof method !== "function" || name === "fetchRefs" || name === "publish") continue
+          backend[name] = (...call: unknown[]): unknown => {
+            const start = performance.now()
+            const result = (method as (...args: unknown[]) => unknown).apply(location.backend, call)
+            if (!(result instanceof Promise)) return result
+            return result.finally(() => {
+              if (stagedAt !== undefined) return
+              const spent = (local[name] ??= { ms: 0, calls: 0 })
+              spent.ms += performance.now() - start
+              spent.calls++
+            })
+          }
+        }
+        return { ...location, backend: backend as unknown as QueueLocation["backend"] }
       },
       staged:
         <Args extends readonly unknown[]>(callback: (...staged: Args) => void) =>
@@ -799,6 +831,12 @@ async function eventQueueRound(
             reads,
             stageMs: Math.round(prepared - began - readMs),
             pushMs: Math.round(ended - prepared),
+            // One "method:ms:calls" entry per backend method, slowest first. Summed per method, so calls made in
+            // parallel can add up past stageMs; stageMs less their sum is the in-process work (decisions, parsing)
+            // when they ran one after another.
+            local: Object.entries(local)
+              .sort(([, a], [, b]) => b.ms - a.ms)
+              .map(([name, spent]) => `${name}:${Math.round(spent.ms)}:${spent.calls}`),
             prepares,
             ...(threw ? { threw: true } : {}),
           })
@@ -849,6 +887,7 @@ async function eventQueueRound(
         ),
       )
       recordRunNumber(numbered.number)
+      roundHeld.numbered = true
       return { oid: numbered.events.at(-1)!, events: numbered.events, number: numbered.number }
     }
     if (runNumber !== undefined) {
@@ -874,6 +913,7 @@ async function eventQueueRound(
       ),
     )
     recordRunNumber(written.number)
+    roundHeld.numbered = true
     return { oid: written.event, number: written.number }
   }
   // A GitHub 5xx on the change-ref push (refs/yrd/<queue>/changes/<branch>) is a
@@ -1025,8 +1065,13 @@ async function eventQueueRound(
   // Set by the round's first append to a change chain: from then on the opening listing no longer describes them.
   let changeRefWrittenThisRound = false
   // 41283 slice 2B: what this round holds of the chains it writes, so an append is one leased push (see RoundChains).
-  const roundHeld: { queueTip: string | undefined } = { queueTip: undefined }
-  const roundChains: RoundChains = { queueTip: () => roundHeld.queueTip, chains: new Map() }
+  const roundHeld: { queueTip: string | undefined; numbered: boolean } = { queueTip: undefined, numbered: false }
+  // The index tip the round's latest queue read fetched; once the round's one numbered append has written, none.
+  const roundChains: RoundChains = {
+    queueTip: () => roundHeld.queueTip,
+    chains: new Map(),
+    runIndexTip: () => (roundHeld.numbered ? undefined : indexed.tip()),
+  }
   const listedUnder = (under: string): Map<string, string> =>
     new Map([...listedAtOpen].filter(([ref]) => ref.startsWith(under)))
   const advertised = listedUnder(prefix)
