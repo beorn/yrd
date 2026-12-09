@@ -75,6 +75,7 @@ import {
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
+import { conflictingFiles } from "./conflict-notice.ts"
 import {
   declaredSubmoduleConfig,
   declaredSubmodules,
@@ -390,10 +391,30 @@ export type SubmitPlace = Readonly<
 /** Why a replaced head's place was not kept when the new head is not a merge of main onto it (41358). */
 const NOT_A_MERGE_OF_MAIN = "not a merge of main onto it; queued as new"
 
-/** Whether `head` merges the target onto `queued`: exactly two parents, the first `queued`, the other on `target`. */
-async function mergesMainOnto(git: Git, head: string, queued: string, target: string): Promise<boolean> {
+/**
+ * Why `head` does not keep `queued`'s place, or undefined when it does: it merges the target onto `queued` (exactly
+ * two parents, the first `queued`, the other on `target`; 41358), and its tree differs from Git's standard merge of
+ * those two parents only in the paths that merge leaves conflicted (42336, @cto c02d579b). Parents alone cannot tell a
+ * conflict resolution from new content written inside the merge commit; any other difference is new content, so the
+ * change goes to the back, naming the first such path. A merge that cannot be read sends it to the back with the error.
+ */
+async function placeRefusal(git: Git, head: string, queued: string, target: string): Promise<string | undefined> {
   const [first, other, ...more] = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u)
-  return first === queued && other !== undefined && more.length === 0 && (await isAncestor(git, other, target))
+  if (first !== queued || other === undefined || more.length !== 0 || !(await isAncestor(git, other, target))) {
+    return NOT_A_MERGE_OF_MAIN
+  }
+  let outside: string | undefined
+  try {
+    const merged = await conflictingFiles(git, queued, other)
+    const conflicted = new Set([...merged.files, ...merged.gitlinks])
+    const changed = await git(["diff-tree", "-r", "-z", "--no-renames", "--name-only", merged.tree, `${head}^{tree}`])
+    outside = changed.split("\0").find((path) => path !== "" && !conflicted.has(path))
+  } catch (error) {
+    return `a merge of main onto it whose difference from Git's merge of the two could not be read (${(error as Error).message}); queued as new`
+  }
+  return outside === undefined
+    ? undefined
+    : `a merge of main onto it that also changes ${outside}, which Git's merge of the two left unconflicted; queued as new`
 }
 
 export type PublishedGitlink = Readonly<{
@@ -1505,14 +1526,12 @@ async function submitEvent(
       before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
         ? before.commit
         : undefined
-    const replaces =
-      replacing !== undefined && (await mergesMainOnto(git, head, replacing, inspected.targetHead))
-        ? replacing
-        : undefined
+    const refusal = replacing === undefined ? undefined : await placeRefusal(git, head, replacing, inspected.targetHead)
+    const replaces = replacing !== undefined && refusal === undefined ? replacing : undefined
     const placeLine =
       replacing === undefined
         ? ""
-        : `; replaces ${replacing.slice(0, 12)}${replaces === undefined ? `: ${NOT_A_MERGE_OF_MAIN}` : ", a merge of main onto it"}`
+        : `; replaces ${replacing.slice(0, 12)}${refusal === undefined ? ", a merge of main onto it" : `: ${refusal}`}`
     const input = changeInput("opened", {
       queueTip: ops.queue.tip,
       base: inspected.targetHead,
@@ -1725,7 +1744,11 @@ async function submitEvent(
         ? undefined
         : replaced?.kept === true && reopened?.since !== undefined
           ? { replaces: replacing, kept: true, since: reopened.since }
-          : { replaces: replacing, kept: false, why: replaced?.kept === false ? replaced.why : NOT_A_MERGE_OF_MAIN }
+          : {
+              replaces: replacing,
+              kept: false,
+              why: replaced?.kept === false ? replaced.why : (refusal ?? NOT_A_MERGE_OF_MAIN),
+            }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)

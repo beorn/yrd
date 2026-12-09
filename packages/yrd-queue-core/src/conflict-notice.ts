@@ -26,8 +26,11 @@ import { hears, notifyConflict, type ConflictNotice, type OutsideRound } from ".
 
 const GITLINK_MODE = "160000"
 
-/** What Git's standard merge of a head into main leaves conflicted: real files, and paths conflicted only as gitlinks. */
-export type MergeConflicts = Readonly<{ files: readonly string[]; gitlinks: readonly string[] }>
+/**
+ * What Git's standard merge of a head into main leaves conflicted: real files, and paths conflicted only as gitlinks,
+ * with the tree that merge writes (conflict markers in the conflicted files).
+ */
+export type MergeConflicts = Readonly<{ files: readonly string[]; gitlinks: readonly string[]; tree: string }>
 
 /**
  * The paths Git's standard merge of `head` into `main` leaves conflicted, each sorted; both empty when it merges
@@ -36,8 +39,17 @@ export type MergeConflicts = Readonly<{ files: readonly string[]; gitlinks: read
 export async function conflictingFiles(git: Git, main: string, head: string): Promise<MergeConflicts> {
   let output: string
   try {
-    await git(["-c", "core.commitGraph=false", "merge-tree", "--write-tree", "-z", "--no-messages", main, head])
-    return { files: [], gitlinks: [] }
+    const clean = await git([
+      "-c",
+      "core.commitGraph=false",
+      "merge-tree",
+      "--write-tree",
+      "-z",
+      "--no-messages",
+      main,
+      head,
+    ])
+    return { files: [], gitlinks: [], tree: writtenTree(clean, main, head) }
   } catch (error) {
     // Exit 1 is Git's "the merge has conflicts"; its stdout is the tree, then one `<mode> <oid> <stage>\t<path>` per
     // conflicted stage, each NUL-terminated. Anything else is a failure the caller names.
@@ -62,7 +74,16 @@ export async function conflictingFiles(git: Git, main: string, head: string): Pr
     if ([...seen].every((mode) => mode === GITLINK_MODE)) gitlinks.push(path)
     else files.push(path)
   }
-  return { files: files.sort(), gitlinks: gitlinks.sort() }
+  return { files: files.sort(), gitlinks: gitlinks.sort(), tree: writtenTree(output, main, head) }
+}
+
+/** The tree oid merge-tree's `-z` output starts with; output that does not start with one throws by name. */
+function writtenTree(output: string, main: string, head: string): string {
+  const tree = (output.split("\0")[0] ?? "").trim()
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(tree)) {
+    throw new Error(`git merge-tree ${main} ${head} printed no tree oid first: ${JSON.stringify(output.slice(0, 80))}`)
+  }
+  return tree
 }
 
 /**

@@ -2107,6 +2107,83 @@ describe("event submit", () => {
     expect(trailer(sideOpened, "Replaces")).toBeUndefined()
     expect(sideOpened.title).toContain(line(own))
   })
+
+  /** A merge of `from` onto `branch` whose commit also writes `files` (first parent the branch's head). A conflicted
+   * merge stops before its commit, so the files written are the resolution; returns the merge's sha. */
+  async function mergeWriting(w: World, branch: string, from: string, files: Record<string, string>): Promise<string> {
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["merge", "--quiet", "--no-ff", "--no-commit", from]).catch(() => undefined)
+    for (const [file, text] of Object.entries(files)) {
+      writeFileSync(join(w.work, file), text)
+      await w.git(["add", file])
+    }
+    await w.git(["commit", "--quiet", "--no-edit"])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    return head
+  }
+
+  /** One file both sides write: `branch` queued with its side, then main moves with the other. */
+  async function queuedAgainstMain(w: World, branch: string) {
+    await w.git(["checkout", "--quiet", "-b", branch, "main"])
+    writeFileSync(join(w.work, "shared.txt"), "branch side\n")
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", "branch side"])
+    const queued = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    const request = { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    const opened = await readStatus(store(w), "main", branch)
+    writeFileSync(join(w.work, "shared.txt"), "main side\n")
+    await w.git(["add", "shared.txt"])
+    await w.git(["commit", "--quiet", "-m", "main side"])
+    await w.git(["push", "--quiet", "origin", "main"])
+    return { queued, request, opened }
+  }
+
+  // @failure a resubmit whose merge of main also carries edits Git's merge never made keeps a place it did not earn
+  // (42336, @cto c02d579b): parents alone cannot tell a conflict resolution from new content inside the merge commit.
+  it("42336: a merge of main that also changes a path Git's merge left unconflicted goes to the back, naming it", async () => {
+    const w = await world()
+    const queued = await branchWithCommit(w, "task/evil", "one.txt")
+    const request = { branch: "task/evil", submitter: "@dev/2", target: { branch: "main", remote: "origin" } }
+    await submit(w.git, "origin", request)
+    await commitOnMain(w, "main-moved.txt")
+    const evil = await mergeWriting(w, "task/evil", "main", { "extra.txt": "extra\n" })
+    const result = await submit(w.git, "origin", request)
+    const why =
+      "a merge of main onto it that also changes extra.txt, which Git's merge of the two left unconflicted; queued as new"
+    expect(result).toMatchObject({ head: evil, place: { replaces: queued, kept: false, why } })
+    const opened = await lastOpened(w, "task/evil")
+    expect(trailer(opened, "Replaces")).toBeUndefined()
+    expect(opened.title).toContain(`replaces ${queued.slice(0, 12)}: ${why}`)
+  })
+
+  // @failure a resubmit that only resolves the merge's conflicts loses its place, or one that resolves them and edits
+  // another file keeps it (42336): the head may differ from merge-tree's conflicted tree in the conflicted paths only.
+  it("42336: a merge of main that differs from Git's merge only in its conflicted paths keeps its place", async () => {
+    const w = await world()
+    const { queued, request, opened } = await queuedAgainstMain(w, "task/resolve")
+    const resolved = await mergeWriting(w, "task/resolve", "main", { "shared.txt": "both sides\n" })
+    expect(await submit(w.git, "origin", request)).toMatchObject({
+      head: resolved,
+      place: { replaces: queued, kept: true, since: opened.since },
+    })
+    const v = await world()
+    const other = await queuedAgainstMain(v, "task/resolve-more")
+    const more = await mergeWriting(v, "task/resolve-more", "main", {
+      "shared.txt": "both sides\n",
+      "more.txt": "more\n",
+    })
+    expect(await submit(v.git, "origin", other.request)).toMatchObject({
+      head: more,
+      place: {
+        replaces: other.queued,
+        kept: false,
+        why: "a merge of main onto it that also changes more.txt, which Git's merge of the two left unconflicted; queued as new",
+      },
+    })
+  })
   /** @failure Submit fails to request local Equal reads while the queue round must keep its old argv.
    * @level l2 @consumer Yrd submit admission
    */
