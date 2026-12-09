@@ -4519,6 +4519,11 @@ export async function coreQueueCommand(
           io.stderr(`yrd: ${line}\n`)
         },
         repo,
+        {
+          // #42229: the runner-ref pushes run outside every round's journal; this row is how they are counted.
+          onPush: (push) =>
+            log?.info?.(`runner push ${push.outcome} ${String(push.ms)} ms`, { ...push, ref: publisher.ref }),
+        },
       )
       const setRunnerState = (
         state: RunnerClaim["state"],
@@ -5374,7 +5379,7 @@ export async function coreQueueCommand(
           }
           if (Date.now() >= nextRunnerBeat) {
             nextRunnerBeat = Date.now() + runnerBeatMs
-            void publisher.publish(runnerClaim(), true)
+            void publisher.publish(runnerClaim())
           }
           void notePhase()
         }, heartbeat.intervalMs)

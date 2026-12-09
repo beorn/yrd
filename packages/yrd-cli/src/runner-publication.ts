@@ -267,15 +267,46 @@ export class RunnerConflict extends Error {
   }
 }
 
-type Queued = { claim: RunnerClaim; beat: boolean; resolve: () => void }
+/**
+ * #42229: the least time between two runner-ref pushes once this runner owns the ref. Each claim restates the
+ * whole runner state, so claims that arrive inside the gap coalesce latest-wins. 30 s is far below the smallest
+ * phase bound (5 min) and the 180 s of silence a 60 s beat allows a reader before it calls the runner silent.
+ */
+export const RUNNER_PUBLISH_SPACING_MS = 30_000
 
-/** Serial leased writes; pending beats coalesce while transitions retain their order. */
+/** One runner-ref push attempt, timed: the runner's pushes are outside every round's journal. */
+export type RunnerPush = Readonly<{
+  ms: number
+  state: RunnerClaim["state"]
+  /** Claims this push replaced without writing them. */
+  coalesced: number
+  outcome: "ok" | "failed"
+}>
+
+export type RunnerPublisherOptions = Readonly<{
+  /** Least gap between pushes; default {@link RUNNER_PUBLISH_SPACING_MS}. */
+  spacingMs?: number
+  onPush?: (push: RunnerPush) => void
+}>
+
+type Pending = { claim: RunnerClaim; coalesced: number; resolves: (() => void)[] }
+
+/**
+ * Serial leased writes of one pending claim, latest-wins, at most one push per spacing once this runner owns the
+ * ref (#42229). A claim is written at once while the ref is not yet won, when it is the stopped claim, and when
+ * the published claim's deadline or round due would pass inside the gap.
+ */
 export class RunnerPublisher {
   readonly ref: string
   private tip: string | undefined
   private known = false
-  private pending: Queued[] = []
+  private pending: Pending | undefined
   private running = false
+  private published: RunnerClaim | undefined
+  private lastPushAt: number | undefined
+  private wake: (() => void) | undefined
+  private readonly spacingMs: number
+  private readonly onPush: ((push: RunnerPush) => void) | undefined
   conflict: RunnerConflict | undefined
   waiting: string | undefined
   owns = false
@@ -289,23 +320,53 @@ export class RunnerPublisher {
     ) => void,
     private readonly onNotice: (line: string) => void,
     private readonly repo: string,
+    options: RunnerPublisherOptions = {},
   ) {
     this.ref = runnerRef(queue)
+    this.spacingMs = options.spacingMs ?? RUNNER_PUBLISH_SPACING_MS
+    this.onPush = options.onPush
   }
 
-  publish(claim: RunnerClaim, beat = false): Promise<void> {
+  /** Resolves when a write carrying this claim, or a newer one that replaced it, has finished or failed. */
+  publish(claim: RunnerClaim): Promise<void> {
     return new Promise((resolve) => {
       if (this.conflict !== undefined) {
         resolve()
         return
       }
-      if (beat && this.pending.at(-1)?.beat === true) {
-        // The old beat has not started its write. Its caller has no separate
-        // outcome to await: the new beat carries its freshest At and state.
-        this.pending.pop()?.resolve()
+      const prior = this.pending
+      this.pending = {
+        claim,
+        coalesced: prior === undefined ? 0 : prior.coalesced + 1,
+        resolves: [...(prior?.resolves ?? []), resolve],
       }
-      this.pending.push({ claim, beat, resolve })
+      // Re-judge the wait on every claim: a stopped claim, or a clock that moved, may end it now.
+      this.wake?.()
       void this.drain()
+    })
+  }
+
+  /** How long the pending claim may still wait for the spacing; 0 writes it now. */
+  private holdMs(claim: RunnerClaim, now: number): number {
+    if (!this.owns || this.lastPushAt === undefined || claim.state === "stopped") return 0
+    let until = this.lastPushAt + this.spacingMs
+    // Readers judge the published claim's own deadline and round due: a newer claim never waits past either.
+    for (const bound of [this.published?.deadline, this.published?.due]) {
+      const at = bound === undefined ? Number.NaN : Date.parse(bound)
+      if (Number.isFinite(at)) until = Math.min(until, at)
+    }
+    return Math.max(0, until - now)
+  }
+
+  private sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = (): void => {
+        clearTimeout(timer)
+        this.wake = undefined
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      this.wake = done
     })
   }
 
@@ -313,11 +374,17 @@ export class RunnerPublisher {
     if (this.running) return
     this.running = true
     try {
-      while (this.pending.length > 0 && this.conflict === undefined) {
-        const next = this.pending.shift()
-        if (next === undefined) break
+      while (this.pending !== undefined && this.conflict === undefined) {
+        const hold = this.holdMs(this.pending.claim, Date.now())
+        if (hold > 0) {
+          // Re-read after the wait: a newer claim, or the stopped one, may have replaced it.
+          await this.sleep(hold)
+          continue
+        }
+        const next = this.pending
+        this.pending = undefined
         try {
-          const wrote = await this.write(next.claim)
+          const wrote = await this.write(next.claim, next.coalesced)
           if (wrote) this.onStatus({ kind: "ok", at: new Date().toISOString() })
           else {
             this.onStatus({
@@ -332,11 +399,13 @@ export class RunnerPublisher {
           this.onNotice(`runner publication failed for ${this.remote}#${this.queue} ${this.ref}: ${cause}`)
           this.onStatus({ kind: "failed", cause, at: new Date().toISOString() })
         } finally {
-          next.resolve()
+          for (const resolve of next.resolves) resolve()
         }
       }
-      if (this.conflict !== undefined) {
-        for (const item of this.pending.splice(0)) item.resolve()
+      if (this.conflict !== undefined && this.pending !== undefined) {
+        const dropped = this.pending
+        this.pending = undefined
+        for (const resolve of dropped.resolves) resolve()
       }
     } finally {
       this.running = false
@@ -434,7 +503,7 @@ export class RunnerPublisher {
     return false
   }
 
-  private async write(claim: RunnerClaim): Promise<boolean> {
+  private async write(claim: RunnerClaim, coalesced: number): Promise<boolean> {
     if (!this.known && !(await this.inspect(claim, await readRemoteCommit(this.git, this.remote, this.ref)))) {
       return false
     }
@@ -446,6 +515,8 @@ export class RunnerPublisher {
     }
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const expected = this.tip ?? "0".repeat(40)
+      const started = Date.now()
+      this.lastPushAt = started
       try {
         await this.git([
           "push",
@@ -454,15 +525,19 @@ export class RunnerPublisher {
           this.remote,
           `${commit}:${this.ref}`,
         ])
+        this.onPush?.({ ms: Date.now() - started, state: claim.state, coalesced, outcome: "ok" })
         this.tip = commit
+        this.published = claim
         this.owns = true
         return true
       } catch (error) {
+        this.onPush?.({ ms: Date.now() - started, state: claim.state, coalesced, outcome: "failed" })
         // The push may have landed despite a lost response. A failed lease may
         // also mean a second writer; re-read before deciding either way.
         const current = await readRemoteCommit(this.git, this.remote, this.ref)
         if (current === commit) {
           this.tip = commit
+          this.published = claim
           this.owns = true
           return true
         }

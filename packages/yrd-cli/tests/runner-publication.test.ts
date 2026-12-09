@@ -11,7 +11,13 @@ import { afterAll, describe, expect, it, vi } from "vitest"
 import { readRemoteCommit, roundHealthDocument, runnerRef, type RunnerClaim } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { processStartIdentity } from "@yrd/process"
-import { readPublishedRunner, readRunnerLiveness, RunnerPublisher } from "../src/runner-publication.ts"
+import {
+  readPublishedRunner,
+  readRunnerLiveness,
+  RunnerPublisher,
+  type RunnerPublisherOptions,
+  type RunnerPush,
+} from "../src/runner-publication.ts"
 import { runnerLine } from "../src/watch-runner.ts"
 
 const roots: string[] = []
@@ -19,7 +25,8 @@ afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
 })
 
-async function fixture() {
+/** Tests before #42229 publish back to back, so their publisher writes every claim: no spacing. */
+async function fixture(options: RunnerPublisherOptions = { spacingMs: 0 }) {
   const root = mkdtempSync(join(tmpdir(), "yrd-runner-ref 'quoted-"))
   roots.push(root)
   const boot = gitIn(root)
@@ -49,6 +56,7 @@ async function fixture() {
     (status) => statuses.push(status.kind),
     (notice) => notices.push(notice),
     work,
+    options,
   )
   const ref = runnerRef("main")
   const remoteTip = () => readRemoteCommit(git, "origin", ref)
@@ -509,6 +517,7 @@ describe("runner ref publication", () => {
         () => {},
         () => {},
         work,
+        { spacingMs: 0 },
       )
       await publisher.publish(claim)
       const ref = runnerRef("main")
@@ -662,6 +671,86 @@ describe("runner ref publication", () => {
         )
       },
     )
+  })
+})
+
+/**
+ * #42229: every runner state transition used to push the lease ref, one 5-7 s push about every 10 s of a round.
+ * Each claim restates the whole state, so transitions coalesce latest-wins with one push per spacing at most.
+ */
+describe("runner ref pushes coalesce (#42229)", () => {
+  const pushed = () => {
+    const pushes: RunnerPush[] = []
+    const starts: number[] = []
+    return {
+      pushes,
+      starts,
+      onPush: (push: RunnerPush) => {
+        pushes.push(push)
+        starts.push(Date.now() - push.ms)
+      },
+    }
+  }
+  /** The claim N ms on: Since and At move together, so Started <= Since <= At holds. */
+  const later = (claim: RunnerClaim, ms: number): RunnerClaim => {
+    const at = new Date(Date.parse(claim.since) + ms).toISOString()
+    return { ...claim, since: at, at }
+  }
+  const publishedState = async (f: Awaited<ReturnType<typeof fixture>>) =>
+    await readPublishedRunner(f.git, f.work, "main", "origin", await f.remoteTip())
+
+  /** @failure Every transition inside a round pushed the runner ref, so the round paid one push per step. @level l2 */
+  it("writes the newest of a burst of transitions in one push, a spacing after the last", async () => {
+    const log = pushed()
+    const spacingMs = 1_500
+    const f = await fixture({ spacingMs, onPush: log.onPush })
+    await f.publisher.publish(f.own)
+    // Four transitions inside one gap; each restates the whole state with its own Since.
+    const burst = [1, 2, 3, 4].map((step) => f.publisher.publish(later(f.own, step)))
+    await Promise.all(burst)
+    expect(log.pushes.map((push) => [push.outcome, push.coalesced])).toEqual([
+      ["ok", 0],
+      ["ok", 3],
+    ])
+    expect(log.starts[1]! - log.starts[0]!, "the second push waited the spacing").toBeGreaterThanOrEqual(spacingMs - 5)
+    expect(await publishedState(f)).toMatchObject({ claim: { State: "idle" } })
+    expect((await publishedState(f)).claim, "the last claim's own Since is what the ref says").toMatchObject({
+      Since: later(f.own, 4).since,
+    })
+  })
+
+  /** @failure A shutdown's stopped claim waited out the spacing, holding the restart behind a 30 s sleep. @level l2 */
+  it("writes the stopped claim at once, replacing a claim that was waiting", async () => {
+    const log = pushed()
+    const f = await fixture({ spacingMs: 60_000, onPush: log.onPush })
+    await f.publisher.publish(f.own)
+    const waiting = f.publisher.publish(later(f.own, 1))
+    const started = Date.now()
+    await f.publisher.publish({ ...later(f.own, 2), state: "stopped" })
+    await waiting
+    expect(Date.now() - started, "far inside the 60 s spacing").toBeLessThan(30_000)
+    expect(log.pushes.map((push) => [push.state, push.coalesced])).toEqual([
+      ["idle", 0],
+      ["stopped", 1],
+    ])
+    expect(await publishedState(f)).toMatchObject({ claim: { State: "stopped" } })
+  })
+
+  /** @failure A coalesced claim waited past the published phase deadline, so status readers saw a healthy step overdue. @level l2 */
+  it("never lets a newer claim wait past the published claim's deadline", async () => {
+    const log = pushed()
+    const f = await fixture({ spacingMs: 60_000, onPush: log.onPush })
+    const checking = later(f.own, 1)
+    const deadline = new Date(Date.now() + 1_000).toISOString()
+    await f.publisher.publish({ ...checking, state: "checking", holding: `task/a@${"a".repeat(40)}`, deadline })
+    const started = Date.now()
+    await f.publisher.publish(later(f.own, 2))
+    expect(Date.now() - started, "written at the deadline, not after the 60 s spacing").toBeLessThan(30_000)
+    expect(
+      log.pushes.map((push) => push.state),
+      f.notices.join("\n"),
+    ).toEqual(["checking", "idle"])
+    expect(await publishedState(f)).toMatchObject({ claim: { State: "idle" } })
   })
 })
 
