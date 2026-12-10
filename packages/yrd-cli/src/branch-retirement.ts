@@ -2666,6 +2666,17 @@ async function captureAuthorRelease(
               proofs: proof === undefined ? [] : [proof],
             })
             const root = await retireMergedRootAuthor({ ...captured, target: freshTarget, actor })
+            // #43544 (@chief f683da08): a close that deletes a branch name says so, with the tip and where it stays.
+            // The withdrawn arm (30683) removes a name whose tip never reached the target; its custody is the event chain.
+            if (root.outcome === "removed") {
+              const kept =
+                root.event !== undefined
+                  ? `tip kept in ${root.event.ref} (event ${root.event.tip.slice(0, 12)})`
+                  : root.archiveRef !== undefined
+                    ? `tip kept in ${root.archiveRef}`
+                    : `tip is on ${queue} at ${freshTarget.slice(0, 12)}`
+              input.io.stderr(`yrd: branch ${branch}@${tip} removed (${root.reason}); ${kept}\n`)
+            }
             if (root.outcome !== "removed" && !(root.outcome === "kept" && root.reason === "unreached")) {
               input.io.stderr(
                 `yrd: ${branch}@${tip} ${root.outcome === "failed" ? "retirement failed; inspect ref and custody" : "kept after release"}: ${root.detail ?? root.reason}\n`,
