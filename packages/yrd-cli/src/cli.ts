@@ -2446,7 +2446,11 @@ function buildProgram(
       // #43200: the verb shares the host's four heavy git slots with drop; the queue's own close round does not wait.
       setExit(
         await withHeavyGitSlot(
-          { root: await hostWorkdirHere(cwd(), env, io.ownLocation), command: "env close", stderr: (text) => io.stderr(text) },
+          {
+            root: await hostWorkdirHere(cwd(), env, io.ownLocation),
+            command: "env close",
+            stderr: (text) => io.stderr(text),
+          },
           () => closeEnvironment(path, options, environmentIO),
         ),
       ),

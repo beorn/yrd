@@ -55,10 +55,13 @@ describe("host-wide heavy git slots (#43200)", () => {
       holders.forEach((holder, index) => holdSlot(dir, index, holder.pid))
       const stderr: string[] = []
       let ran = false
-      const run = withHeavyGitSlot({ root: workdir, command: "drop --local", stderr: (text) => stderr.push(text) }, async () => {
-        ran = true
-        return "done"
-      })
+      const run = withHeavyGitSlot(
+        { root: workdir, command: "drop --local", stderr: (text) => stderr.push(text) },
+        async () => {
+          ran = true
+          return "done"
+        },
+      )
       await new Promise((settle) => setTimeout(settle, 300))
       expect(ran).toBe(false)
       const waiting = stderr.join("")
@@ -117,7 +120,10 @@ describe("host-wide heavy git slots (#43200)", () => {
     }
     const stderr: string[] = []
     await expect(
-      withHeavyGitSlot({ root: workdir, command: "drop --local", stderr: (text) => stderr.push(text) }, async () => "ran"),
+      withHeavyGitSlot(
+        { root: workdir, command: "drop --local", stderr: (text) => stderr.push(text) },
+        async () => "ran",
+      ),
     ).resolves.toBe("ran")
     expect(stderr.join("")).toContain(`reclaimed slot from dead pid ${gone.pid}`)
   })
@@ -133,7 +139,10 @@ describe("host-wide heavy git slots (#43200)", () => {
       for (let index = 0; index < HEAVY_GIT_SLOTS; index++) holdSlot(dir, index, holder.pid, real + 1)
       const stderr: string[] = []
       await expect(
-        withHeavyGitSlot({ root: workdir, command: "env close", stderr: (text) => stderr.push(text) }, async () => "ran"),
+        withHeavyGitSlot(
+          { root: workdir, command: "env close", stderr: (text) => stderr.push(text) },
+          async () => "ran",
+        ),
       ).resolves.toBe("ran")
       expect(stderr.join("")).toContain(`reclaimed slot from reused pid ${holder.pid}`)
     } finally {
@@ -160,7 +169,9 @@ describe("host-wide heavy git slots (#43200)", () => {
       expect(failure).toBeInstanceOf(Error)
       const message = (failure as Error).message
       expect(message).toMatch(/no heavy git slot after/u)
-      for (const holder of holders) expect(message).toMatch(new RegExp(`pid ${holder.pid} \\(drop --local, \\d+s old\\)`, "u"))
+      for (const holder of holders) {
+        expect(message).toMatch(new RegExp(`pid ${holder.pid} \\(drop --local, \\d+s old\\)`, "u"))
+      }
       for (let index = 0; index < HEAVY_GIT_SLOTS; index++) {
         expect(JSON.parse(readFileSync(join(dir, `slot-${index}`), "utf8")).pid).toBe(holders[index]?.pid)
       }

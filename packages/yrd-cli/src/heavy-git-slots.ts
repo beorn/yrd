@@ -10,7 +10,18 @@
  * and start identity. A waiter watches the directory and also rechecks on an interval, because a holder that dies
  * leaves its file behind without any filesystem event.
  */
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync, writeSync } from "node:fs"
+import {
+  closeSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  watch,
+  writeFileSync,
+  writeSync,
+} from "node:fs"
 import { join } from "node:path"
 import { pidPresence, processStartIdentity, type ProcessStartIdentity } from "@yrd/process"
 
@@ -45,7 +56,12 @@ export type HeavyGitSlotInput = {
 export async function withHeavyGitSlot<T>(input: HeavyGitSlotInput, run: () => Promise<T>): Promise<T> {
   const dir = heavyGitSlotDirectory(input.root)
   mkdirSync(dir, { recursive: true })
-  const mine: SlotRecord = { pid: process.pid, ...identityFields(processStartIdentity(process.pid)), command: input.command, startedAt: Date.now() }
+  const mine: SlotRecord = {
+    pid: process.pid,
+    ...identityFields(processStartIdentity(process.pid)),
+    command: input.command,
+    startedAt: Date.now(),
+  }
   const index = await acquire(dir, mine, input)
   try {
     return await run()
@@ -60,35 +76,37 @@ async function acquire(dir: string, mine: SlotRecord, input: HeavyGitSlotInput):
   let waiting: string | undefined
   try {
     for (;;) {
-    const holders: Holder[] = []
-    for (let index = 0; index < HEAVY_GIT_SLOTS; index++) {
-      if (tryCreate(dir, index, mine)) return index
-      const record = readSlot(dir, index)
-      if (record === undefined) continue // released between our create and read: try again next pass
-      const stale = staleness(record)
-      if (stale !== undefined) {
-        if (reclaim(dir, index, record)) input.stderr(`yrd: reclaimed slot from ${stale} pid ${record.pid} (${record.command})\n`)
+      const holders: Holder[] = []
+      for (let index = 0; index < HEAVY_GIT_SLOTS; index++) {
         if (tryCreate(dir, index, mine)) return index
-        continue
+        const record = readSlot(dir, index)
+        if (record === undefined) continue // released between our create and read: try again next pass
+        const stale = staleness(record)
+        if (stale !== undefined) {
+          if (reclaim(dir, index, record)) {
+            input.stderr(`yrd: reclaimed slot from ${stale} pid ${record.pid} (${record.command})\n`)
+          }
+          if (tryCreate(dir, index, mine)) return index
+          continue
+        }
+        holders.push({ index, record })
       }
-      holders.push({ index, record })
-    }
-    if (holders.length < HEAVY_GIT_SLOTS) continue // a slot freed while we looked
-    const waited = Date.now() - started
-    if (waited >= bound) {
-      throw new Error(
-        `yrd: no heavy git slot after ${Math.round(waited / 1000)}s; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}. ` +
-          `Wait for one to finish, or stop a holder that is stuck.`,
-      )
-    }
-    if (waiting === undefined) {
-      waiting = join(dir, `wait-${process.pid}`)
-      writeFileSync(waiting, `${JSON.stringify(mine)}\n`, { mode: 0o600 })
-      input.stderr(
-        `yrd: waiting for a heavy git slot (${ordinal(HEAVY_GIT_SLOTS + 1 + waitersAhead(dir, mine))}; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}); gives up after ${Math.round(bound / 1000)}s\n`,
-      )
-    }
-    await change(dir, Math.min(RECHECK_MS, bound - waited))
+      if (holders.length < HEAVY_GIT_SLOTS) continue // a slot freed while we looked
+      const waited = Date.now() - started
+      if (waited >= bound) {
+        throw new Error(
+          `yrd: no heavy git slot after ${Math.round(waited / 1000)}s; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}. ` +
+            `Wait for one to finish, or stop a holder that is stuck.`,
+        )
+      }
+      if (waiting === undefined) {
+        waiting = join(dir, `wait-${process.pid}`)
+        writeFileSync(waiting, `${JSON.stringify(mine)}\n`, { mode: 0o600 })
+        input.stderr(
+          `yrd: waiting for a heavy git slot (${ordinal(HEAVY_GIT_SLOTS + 1 + waitersAhead(dir, mine))}; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}); gives up after ${Math.round(bound / 1000)}s\n`,
+        )
+      }
+      await change(dir, Math.min(RECHECK_MS, bound - waited))
     }
   } finally {
     if (waiting !== undefined) unlinkQuiet(waiting)
@@ -217,16 +235,24 @@ function release(dir: string, index: number): void {
 
 function describe(holders: Holder[]): string {
   const now = Date.now()
-  return holders.map(({ record }) => `pid ${record.pid} (${record.command}, ${Math.max(0, Math.round((now - record.startedAt) / 1000))}s old)`).join(", ")
+  return holders
+    .map(
+      ({ record }) =>
+        `pid ${record.pid} (${record.command}, ${Math.max(0, Math.round((now - record.startedAt) / 1000))}s old)`,
+    )
+    .join(", ")
 }
 
 function identityFields(identity: ProcessStartIdentity): { boot?: string; tick?: number } {
-  return { ...(identity.boot === undefined ? {} : { boot: identity.boot }), ...(identity.tick === undefined ? {} : { tick: identity.tick }) }
+  return {
+    ...(identity.boot === undefined ? {} : { boot: identity.boot }),
+    ...(identity.tick === undefined ? {} : { tick: identity.tick }),
+  }
 }
 
 /** Resolve when the slot directory changes or after `ms`, whichever comes first. */
 function change(dir: string, ms: number): Promise<void> {
-  return new Promise((settle) => {
+  return new Promise((resolve) => {
     const watcher = watch(dir, () => finish())
     const timer = setTimeout(() => finish(), Math.max(1, ms))
     let done = false
@@ -235,7 +261,7 @@ function change(dir: string, ms: number): Promise<void> {
       done = true
       clearTimeout(timer)
       watcher.close()
-      settle()
+      resolve()
     }
   })
 }
