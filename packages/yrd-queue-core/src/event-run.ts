@@ -28,7 +28,9 @@ import {
   appendNumberedChangeEvents,
   type ChangeWrite,
   archiveRoundChains,
+  ARCHIVE_MIN_AGE_DAYS,
   roundArchiveCandidates,
+  type RoundArchive,
   type RoundChains,
   changesRef,
   enumerateChangeSegments,
@@ -102,6 +104,7 @@ import {
   recentCasRefusals,
   recentPublicationNotLanded,
   recentPublicationRejected,
+  type LogWrite,
   type QueueRunLog,
 } from "./log.ts"
 import {
@@ -534,8 +537,59 @@ type PreparedEventRound = Readonly<{
  */
 type AfterWork = {
   check?: () => Promise<IdleRound | undefined>
-  /** #42230 (@cto 239efcf4): the round's archive, run after its merge and judge writes so no merge waits on it. */
-  archive?: () => Promise<void>
+  /**
+   * #42230 (@cto 239efcf4): the round's archive, run after its merge and judge writes so no merge waits on it. Given a
+   * reason (hh #43238), it moves nothing and records the deferral instead.
+   */
+  archive?: (deferred?: string) => Promise<void>
+}
+
+/** hh #43238 (@cto 34da7a73): how long the archive may owe a chain before a deferral says so as a warning. */
+const ARCHIVE_STARVED_AFTER_MS = 24 * 3_600_000
+/** ...and how often that warning is repeated while it stands. */
+const ARCHIVE_STARVED_EVERY_MS = 3_600_000
+
+/**
+ * hh #43238: each queue's deferrals since its archive last ran in this process (the service runs its rounds
+ * in-process), so the warning can count rounds and say itself once an hour. A restart starts the count again; the
+ * "since" survives it, because it comes from the chains themselves. A by-hand scoped `yrd merge` is its own process:
+ * its count starts empty, so past the 24 h it says the warning once per run (@cto accepted, 12-09).
+ */
+const archiveDeferrals = new Map<string, Readonly<{ rounds: number; warnedAt?: number }>>()
+
+/**
+ * hh #43238 (@cto 34da7a73): the record of one deferred archive. A busy line could defer it for ever while the
+ * backlog grows, so once the oldest chain the archive owes has been owed for {@link ARCHIVE_STARVED_AFTER_MS} it is a
+ * warning, once per {@link ARCHIVE_STARVED_EVERY_MS}: "archive deferred since <ISO>, N rounds; backlog M". The since
+ * is that chain's ending plus the archive's minimum age, from the round's own reading; M is the round's eligible
+ * count. Neither costs a read.
+ */
+function archiveDeferral(key: string, reason: string, owed: RoundArchive, at: Date): LogWrite {
+  const held = archiveDeferrals.get(key)
+  const rounds = (held?.rounds ?? 0) + 1
+  const oldest = owed.moves[0]?.candidate
+  const owedForMs = oldest === undefined ? undefined : oldest.ageMs - ARCHIVE_MIN_AGE_DAYS * 86_400_000
+  const since = owedForMs === undefined ? undefined : new Date(at.getTime() - owedForMs).toISOString()
+  const starved =
+    owedForMs !== undefined &&
+    owedForMs > ARCHIVE_STARVED_AFTER_MS &&
+    (held?.warnedAt === undefined || at.getTime() - held.warnedAt >= ARCHIVE_STARVED_EVERY_MS)
+  const warnedAt = starved ? at.getTime() : held?.warnedAt
+  archiveDeferrals.set(key, { rounds, ...(warnedAt === undefined ? {} : { warnedAt }) })
+  const record = {
+    subject: "round-archive-deferred",
+    reason,
+    rounds,
+    eligible: owed.eligible,
+    ...(since === undefined ? {} : { since }),
+  }
+  return starved
+    ? {
+        kind: "warning",
+        ...record,
+        message: `archive deferred since ${since}, ${String(rounds)} rounds; backlog ${String(owed.eligible)}`,
+      }
+    : { kind: "observation", ...record }
 }
 
 export async function eventQueueRun(options: QueueRunOptions, prepared: PreparedEventRound): Promise<QueueRunOutcome> {
@@ -549,18 +603,15 @@ export async function eventQueueRun(options: QueueRunOptions, prepared: Prepared
     // chains. On hh-dev one archive publish took ~80 s (500 chains), and `yrd merge` on a paused line waited it out.
     if (roundHousekeepingMayRun(outcome)) await afterWork.archive()
     else {
-      prepared.log.write({
-        kind: "observation",
-        subject: "round-archive-deferred",
-        reason:
-          outcome.stopped !== undefined
-            ? `the ${outcome.stopped.ring} ring stopped this round`
-            : outcome.waiting === undefined
-              ? "this round read only its own change"
-              : outcome.exitCode !== 0
-                ? `this round exited ${String(outcome.exitCode)}`
-                : `${String(outcome.waiting.length)} change(s) wait`,
-      })
+      await afterWork.archive(
+        outcome.stopped !== undefined
+          ? `the ${outcome.stopped.ring} ring stopped this round`
+          : outcome.waiting === undefined
+            ? "this round read only its own change"
+            : outcome.exitCode !== 0
+              ? `this round exited ${String(outcome.exitCode)}`
+              : `${String(outcome.waiting.length)} change(s) wait`,
+      )
     }
   }
   if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
@@ -2010,9 +2061,15 @@ async function eventQueueRound(
   // already moved refs it could not confirm, and the hot-only rounds after it never look at them again, so it is
   // recorded with what moved and then fails the run, after the round's own writes are done.
   // The selection and its clock read wait for the after-work too: the round's own clock reads come first.
-  afterWork.archive = async () => {
+  afterWork.archive = async (deferred) => {
     const archiveAt = new Date(options.now?.() ?? Date.now())
     const toArchive = roundArchiveCandidates(histories, queue, archiveAt)
+    const deferralKey = `${store.repo}\0${queue}`
+    if (deferred !== undefined) {
+      log.write(archiveDeferral(deferralKey, deferred, toArchive, archiveAt))
+      return
+    }
+    archiveDeferrals.delete(deferralKey)
     if (toArchive.moves.length === 0) return
     try {
       const moved = await withRemoteSeam("roundArchive", async () => {

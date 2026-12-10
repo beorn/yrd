@@ -4145,7 +4145,8 @@ it("defers its archive while a change waits, so the round lock is not held for i
   await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
   await submitCommit(w, "task/merges-now", "merges-now.txt")
   await submitCommit(w, "task/still-waits", "still-waits.txt")
-  const later = Date.now() + 8 * 86_400_000
+  // Owed for half a day: under the starvation warning, so the deferral is an observation.
+  const later = Date.now() + 7.5 * 86_400_000
   using slow = slowArchive()
   const started = Date.now()
   const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later, train: 1 })
@@ -4178,7 +4179,7 @@ it("defers its archive when a pause lands mid-round (hh #43238)", async () => {
   await submitCommit(w, "task/old-paused", "old-paused.txt")
   await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
   await submitCommit(w, "task/pause-lands", "pause-lands.txt")
-  const later = Date.now() + 8 * 86_400_000
+  const later = Date.now() + 7.5 * 86_400_000
   let paused: string | undefined
   // The pause lands as the round goes to publish its merge: after the round read the line, before its archive.
   using slow = slowArchive(async (updates) => {
@@ -4198,6 +4199,49 @@ it("defers its archive when a pause lands mid-round (hh #43238)", async () => {
   })
   expect(await refAt(origin, changesRef("main", "task/old-paused"))).toEqual(expect.any(String))
 }, 90_000)
+
+/**
+ * @failure hh #43238 review (@cto 34da7a73): with the archive deferred while anything waits, a line busy for days
+ *   would defer it for ever, silently, while the backlog grows (11k chains on hh-dev on 12-09).
+ * @level l3 @consumer the coordination watch, matching the warning line
+ * The deferral tests above see one deferral; only rounds in a row show the warning, its count and its hourly repeat.
+ */
+it("warns once an hour when the archive it defers has owed a chain for over a day (hh #43238)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/old-starved", "old-starved.txt")
+  await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  // Nine days on, the old ending is owed for two days, and every round leaves a change waiting.
+  const later = Date.now() + 9 * 86_400_000
+  await submitCommit(w, "task/busy-one", "busy-one.txt")
+  await submitCommit(w, "task/busy-two", "busy-two.txt")
+  const first = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later, train: 1 })
+  expect(first.waiting?.map(({ branch }) => branch)).toEqual(["task/busy-two"])
+  const warned = logRecords(first).filter((row) => row.subject === "round-archive-deferred")
+  expect(warned).toEqual([
+    expect.objectContaining({
+      kind: "warning",
+      rounds: 1,
+      eligible: 1,
+      message: expect.stringMatching(/^archive deferred since \d{4}-\d\d-\d\dT[\d:.]+Z, 1 rounds; backlog 1$/u),
+    }),
+  ])
+  // The since is when the oldest owed chain came due: two days before the round's clock, not the round's own time.
+  const since = Date.parse(String(warned[0]!.since))
+  expect(later - since).toBeGreaterThan(24 * 3_600_000)
+  // Ten minutes later, still busy: the deferral counts the round and stays an observation until the hour is up.
+  await submitCommit(w, "task/busy-three", "busy-three.txt")
+  const second = await queueRun({
+    ...(await w.options({ exit: 0 })),
+    notify: undefined,
+    now: () => later + 10 * 60_000,
+    train: 1,
+  })
+  expect(second.waiting?.length).toBe(1)
+  expect(logRecords(second).filter((row) => row.subject === "round-archive-deferred")).toEqual([
+    expect.objectContaining({ kind: "observation", rounds: 2, since: warned[0]!.since }),
+  ])
+}, 120_000)
 
 /** @failure 42230 review F3 (@cto 5262b5a3): a read-back failure AFTER the archive publish landed was logged as a
  * warning and the round went on, while the error itself said "stop and page the queue owner": the refs had already

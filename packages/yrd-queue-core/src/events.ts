@@ -180,7 +180,7 @@ export const CHANGE_EVENT_TYPES = [
   "archived",
   "retained",
 ] as const
-const ARCHIVE_MIN_AGE_DAYS = 7
+export const ARCHIVE_MIN_AGE_DAYS = 7
 export type ChangeEventType = (typeof CHANGE_EVENT_TYPES)[number]
 
 function assertChangeEventType(type: string): asserts type is ChangeEventType {
