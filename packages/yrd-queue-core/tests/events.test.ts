@@ -5137,13 +5137,17 @@ describe("the queue-format boundary", () => {
         await store.backend.publish(store.repo, [{ ref: queueRef("lab"), expect: extra, oid: written.head! }], "origin")
       }
       const histories = vi.spyOn(location.backend, "readHistory")
+      const commits = vi.spyOn(location.backend, "readCommit")
       try {
         const current = await readEventQueue(location, "lab", { knownQueue })
         expect(Object.keys(current.issueEffects)).toHaveLength(variant === "reuse descendant" ? 2 : 1)
-        // One first-parent queue read, plus zero old anchors / one new anchor / one rewritten anchor.
-        expect(histories).toHaveBeenCalledTimes(variant === "reuse same" ? 1 : 2)
+        // One first-parent queue read; anchors come from the exact read (#43200): zero old anchors are read again,
+        // and one new or rewritten anchor is read with its first parent (the mem backend reads commits one by one).
+        expect(histories).toHaveBeenCalledTimes(1)
+        expect(commits).toHaveBeenCalledTimes(variant === "reuse same" ? 0 : 2)
       } finally {
         histories.mockRestore()
+        commits.mockRestore()
       }
       return
     }
@@ -5206,6 +5210,60 @@ describe("the queue-format boundary", () => {
    * returns the staged event and the chain carries exactly one append.
    * @level l1 @consumer every yrd CLI and runner that writes a queue event
    */
+  it("reads every retained issue-effect anchor in one exact read, not one chain read each (#43200)", async () => {
+    const { store, location: remoteLocation } = remoteMemStore("yrd-queue-issue-effect-batch")
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const commit = (await target.transact(async (map) => map.set(".yrd.yml", "target: lab"), "declare")).oid
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    let queueTip = await seedEventQueue(remoteLocation, "lab", commit, at)
+    await activateRunIndex(remoteLocation, "lab", at)
+    const location = queueReadWithRunIndex(remoteLocation, "lab").store
+    const queue = await openEvents({ ...store, ref: queueRef("lab"), writer: QUEUE_RUN_WRITER })
+    const effects: { id: string; effect: typeof ISSUE_EFFECT & { mergedEvent: string; mergeSha: string } }[] = []
+    for (const name of ["one", "two", "three"]) {
+      const branch = await openEvents({ ...store, ref: changesRef("lab", `task/${name}`), writer: QUEUE_RUN_WRITER })
+      const opened = await branch.append([changeInput("opened", { queueTip, at, commit, by: "author" })], {
+        expect: null,
+      })
+      const merged = await branch.append([changeInput("merged", { queueTip, at, commit })], { expect: opened.head })
+      const issueKey = `wk/issue/${name}`
+      const effect = {
+        ...ISSUE_EFFECT,
+        issueKey,
+        mergedEvent: merged.head!,
+        mergeSha: commit,
+        providerId: `yrd1-${createHash("sha256")
+          .update(JSON.stringify([commit, "close", "completed", issueKey]))
+          .digest("hex")}`,
+      }
+      const written = await queue.append(
+        [
+          {
+            type: "notified",
+            props: [
+              ["Queue", queueTip],
+              ["Time", at.toISOString()],
+              ["Issue-Effect", JSON.stringify(effect)],
+            ],
+            keeps: [merged.head!],
+          },
+        ],
+        { expect: queueTip },
+      )
+      queueTip = written.head!
+      effects.push({ id: queueTip, effect })
+    }
+    const histories = vi.spyOn(location.backend, "readHistory")
+    try {
+      const reading = await readEventQueue(location, "lab")
+      for (const { id, effect } of effects) expect(reading.issueEffects[effect.providerId]).toEqual({ id, effect })
+      // The queue chain is the one history read; the three anchors come from one exact read, never three more walks.
+      expect(histories).toHaveBeenCalledTimes(1)
+    } finally {
+      histories.mockRestore()
+    }
+  })
+
   it("lands exactly one queue event when the 500 arrives after the push landed", async () => {
     const { store, location, afterNextPublish } = remoteMemStore("yrd-queue-event-5xx-landed")
     const target = await open({ ...store, ref: "refs/heads/lab" })

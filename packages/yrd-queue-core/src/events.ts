@@ -11,6 +11,7 @@ import {
   readEventChain,
   readEventChains,
   readRetainedEvent,
+  readRetainedEvents,
   type AlsoRead,
   type RecentEventReadOptions,
 } from "./event-read.ts"
@@ -1697,6 +1698,7 @@ async function eventQueueFromHistory(
   // The acquired queue ref retains these exact objects through extra parents.
   // Decode only each immutable anchor; never discover or fetch other branch refs.
   const readAnchors = new Map<string, Event>()
+  const checked: { id: string; effect: AppliedIssueEffect; effectPosition: number | undefined }[] = []
   for (const { id, effect } of Object.values(projected.issueEffects)) {
     const effectPosition = positions.get(id)
     // A retained snapshot tip proves an identical immutable prefix. The full fold above still checks duplicates.
@@ -1708,9 +1710,15 @@ async function eventQueueFromHistory(
     ) {
       continue
     }
-    const anchor = readAnchors.get(effect.mergedEvent) ?? (await readRetainedEvent(chain, effect.mergedEvent))
+    checked.push({ id, effect, effectPosition })
+  }
+  // #43200: every anchor still to check comes from ONE exact read, then each is checked as before.
+  const wanted = [...new Set(checked.map(({ effect }) => effect.mergedEvent))]
+  for (const anchor of await readRetainedEvents(chain, wanted)) readAnchors.set(anchor.id, anchor)
+  for (const { id, effect, effectPosition } of checked) {
+    const anchor = readAnchors.get(effect.mergedEvent)
+    if (anchor === undefined) throw new Error(`retained event ${effect.mergedEvent}: exact event was not readable`)
     assertIssueEffectAnchor(ref, id, effect, anchor, positions, effectPosition)
-    readAnchors.set(anchor.id, anchor)
   }
   const result: EventQueue = {
     ...projected,

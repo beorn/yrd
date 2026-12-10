@@ -185,6 +185,18 @@ export async function readEventsAbove(chain: Chain, from: Oid, limit: number): P
   return chain.events({ from, limit, order: "newest-first" })
 }
 
+/**
+ * Decode already-retained immutable parents, in the order named, in one exact read (#43200): a queue read used to
+ * spend one chain read per anchor, 427 git processes on 2026-12-09. Each comes back equal to readRetainedEvent's.
+ */
+export async function readRetainedEvents(chain: Chain, ids: readonly Oid[]): Promise<Event[]> {
+  const events = await chain.eventsExact(ids)
+  events.forEach((event, index) => {
+    if (event.id !== ids[index]) throw new Error(`retained event ${String(ids[index])}: exact event was not readable`)
+  })
+  return events
+}
+
 /** Decode one already-retained immutable parent without walking its branch chain. */
 export async function readRetainedEvent(chain: Chain, id: Oid): Promise<Event> {
   const [event] = await chain.events({ at: id, limit: 1 })
