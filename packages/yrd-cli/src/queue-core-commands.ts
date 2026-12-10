@@ -8663,7 +8663,8 @@ export async function openEventDetail(
     throw new Error(`event detail for ${row.branch} disagrees with the selected table row`)
   }
   const events = await readChangeEvents(
-    createEventStore(repo, config.target.remote, selectionFor(git)),
+    // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+    createEventStore(repo, config.target.remote, selectionFor(git), runnerFor(git).backend),
     label,
     row.branch,
     selected.tip,

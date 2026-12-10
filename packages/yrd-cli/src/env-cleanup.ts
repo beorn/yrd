@@ -14,6 +14,7 @@ import {
   refAt,
   registeredWorktrees,
   remoteUrl,
+  runnerFor,
   selectionFor,
   type Git,
   type GitRunner,
@@ -802,7 +803,13 @@ async function consumeCloseRequests(
         ending === undefined
           ? undefined
           : async () => {
-              const store = createEventStore(registry, ending.remote, selectionFor(worktrees))
+              // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
+              const store = createEventStore(
+                registry,
+                ending.remote,
+                selectionFor(worktrees),
+                runnerFor(worktrees).backend,
+              )
               const current = (await readBranchHistory(store, ending.queue, ending.branch)).history?.state
               if (
                 current?.tip !== ending.event ||
