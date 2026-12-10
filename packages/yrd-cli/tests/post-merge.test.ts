@@ -4600,3 +4600,163 @@ it("reads only post-merge attempts opened inside the listing's horizon, and neve
     "unreadable name kept",
   ])
 })
+
+/**
+ * @failure Startup recovery's settled mark lived only in the running service (hh 41249), so every restart re-asked
+ *   the whole held backlog from its first event: ~650 held events on the dev queue needed ~409 budget passes, and a
+ *   restart started that walk over (#42618).
+ * @level l2 @consumer Yrd post-merge startup recovery across a restart @testonly none
+ */
+it("a restart resumes the startup sweep from the mark it kept, never re-asking a settled event (hh 42618)", async () => {
+  const root = world()
+  const asked = join(root, "receipt-asks.tsv")
+  const receipt =
+    'const fs=require("node:fs");const [status,key,log]=process.argv.slice(-3);fs.appendFileSync(log,key+"\\n");' +
+    'const at=new Date().toISOString();console.log(JSON.stringify({status,key,...(status==="applied"?{at}:{asOf:at})}))'
+  const fixture = await eventQueue((calls) => ({
+    ...eventDeclared(calls),
+    receipt: [process.execPath, "-e", receipt, "applied", "<key>", asked],
+  }))
+  const { repo, workdir, git, store } = fixture
+  const diagnostics: string[] = []
+  const io = { cwd: repo, stdout: () => {}, stderr: (message: string) => diagnostics.push(message), localBranchProtections: null }
+  const options = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
+  const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
+  const expected: string[] = []
+  for (const label of ["one", "two", "three"]) {
+    const branch = `task/${label}`
+    await submitChange(fixture, branch, `issue-${label}`, label, submitter)
+    const head = (await git(["rev-parse", branch])).trim()
+    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+    recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
+    const merged = await mergedIdOf(store, branch)
+    recordStoppedEventWriter(workdir, merged)
+    expected.push(`yrd-submitted-${head}`, merged)
+  }
+  const target = (await git(["rev-parse", "origin/main"])).trim()
+  const context = {
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target,
+    base: target,
+    merged: [],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+    startupEvents: { target, observedAt: Date.now() },
+  }
+  const settledBefore = async (): Promise<Set<string>> =>
+    new Set(
+      eventActionsIn(workdir)
+        .filter((action) => action.recovery === true && action.status === "fulfilled")
+        .map((action) => String(action.providerId)),
+    )
+  // One receipt read a pass, the way the dev queue's timed-out reads spent a pass: the sweep settles a few, then the
+  // service stops. A restart keeps those marks, so the next service resumes instead of walking the backlog again.
+  const stop = new AbortController()
+  await using first = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    stop: stop.signal,
+    launchEvent: testLauncher,
+    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
+    report: (message) => diagnostics.push(message),
+    cleanup: async () => {},
+  })
+  first.nudge(context)
+  try {
+    await vi.waitFor(() => expect(existsSync(asked), diagnostics.join("\n")).toBe(true), { timeout: 30000 })
+    await vi.waitFor(async () => expect((await settledBefore()).size).toBeGreaterThan(0), { timeout: 30000 })
+  } finally {
+    stop.abort()
+  }
+  await first[Symbol.asyncDispose]()
+  const settled = [...(await settledBefore())]
+  expect(settled.length).toBeGreaterThan(0)
+  expect(settled.length).toBeLessThan(expected.length)
+
+  const restartStop = new AbortController()
+  await using restarted = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    stop: restartStop.signal,
+    launchEvent: testLauncher,
+    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
+    report: (message) => diagnostics.push(message),
+    cleanup: async () => {},
+  })
+  restarted.nudge({ ...context, startupEvents: { target, observedAt: Date.now() } })
+  try {
+    await vi.waitFor(async () => expect((await settledBefore()).size).toBe(expected.length), { timeout: 45000 })
+  } finally {
+    restartStop.abort()
+  }
+  await restarted[Symbol.asyncDispose]()
+
+  const counts = new Map<string, number>()
+  for (const key of readFileSync(asked, "utf8").trim().split("\n").filter(Boolean)) {
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  for (const key of settled) expect(counts.get(key), `${key} settled before the restart`).toBe(1)
+}, 120000)
+
+/**
+ * @failure `<workdir>/post-merge/` was never pruned: 13,607 attempt records × 3 files back to 2026-11-19 on the dev
+ *   queue, and every start walked all of them (#42618). A record is evidence only while recovery still owes its
+ *   branch, so records past a stated age whose branches recovery no longer carries must go, and the rule be said.
+ * @level l2 @consumer Yrd post-merge evidence directory growth @testonly none
+ */
+it("prunes post-merge records past the retention age, keeping only what recovery still needs (hh 42618)", async () => {
+  const fixture = await eventQueue((calls) => eventDeclared(calls))
+  const { repo, workdir, git, store } = fixture
+  const directory = join(workdir, "post-merge")
+  mkdirSync(directory, { recursive: true })
+  const record = (status: string, branch: string, row: Record<string, unknown>): string =>
+    JSON.stringify({
+      status,
+      startedAt: "2026-01-02T00:00:00.000Z",
+      target: "old-target",
+      bases: ["old-target"],
+      cwd: repo,
+      issueActions: [{ verb: "close", branch, mergedEvent: "", mergeSha: "a".repeat(40), providerId: "", ...row }],
+    }) + "\n"
+  const old = "2026-01-02T00-00-00.000Z"
+  const goneName = `${old}-gone.json`
+  const owedName = `${old}-owed.json`
+  const freshName = `${new Date().toISOString().replaceAll(":", "-")}-fresh.json`
+  // A settled close recovery no longer owes; a failed close recover() still carries; one inside the window.
+  writeFileSync(join(directory, goneName), record("succeeded", "task/gone", { status: "fulfilled" }))
+  writeFileSync(join(directory, goneName.replace(/\.json$/u, ".stdout.log")), "gone stdout\n")
+  writeFileSync(join(directory, goneName.replace(/\.json$/u, ".stderr.log")), "gone stderr\n")
+  writeFileSync(
+    join(directory, owedName),
+    record("failed", "task/owed", { status: "failed", diagnostic: "issuesProvider: resolve failed: still owed" }),
+  )
+  writeFileSync(join(directory, freshName), record("succeeded", "task/fresh", { status: "fulfilled" }))
+
+  const reports: string[] = []
+  await using runner = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message) => reports.push(message),
+    cleanup: async () => {},
+  })
+  expect(runner.recover()).toEqual([expect.objectContaining({ branch: "task/owed" })])
+  const names = readdirSync(directory)
+  expect(names).not.toContain(goneName)
+  expect(names).not.toContain(goneName.replace(/\.json$/u, ".stdout.log"))
+  expect(names).not.toContain(goneName.replace(/\.json$/u, ".stderr.log"))
+  expect(names).toContain(owedName)
+  expect(names).toContain(freshName)
+  expect(reports.join("\n")).toContain("post-merge evidence pruned: 1 record(s) older than 7 days")
+}, 60000)
