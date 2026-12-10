@@ -343,10 +343,10 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
     estateScan?: { budgetMs?: number }
   }
   expect(report.chunks).toHaveLength(1)
-  // #41781 (@cto 27f7d9a5): GitSuper gets what is left of this command's one budget (3,600 s less the 120 s rank
+  // #41781 (@cto 27f7d9a5): GitSuper gets what is left of this command's one budget (7,200 s since #43136, less the 120 s rank
   // headroom, less the seconds already spent), never its own 960 s default, which the estate scan alone outgrew.
-  expect(report.estateScan?.budgetMs).toBeGreaterThan(3_400_000)
-  expect(report.estateScan?.budgetMs).toBeLessThanOrEqual(3_480_000)
+  expect(report.estateScan?.budgetMs).toBeGreaterThan(7_000_000)
+  expect(report.estateScan?.budgetMs).toBeLessThanOrEqual(7_080_000)
   expect(report.chunks?.[0]).toMatchObject({
     apply: false,
     rows: [{ entry: join(retain, "old"), outcome: "kept" }],
@@ -474,11 +474,18 @@ it.each([
     ),
     run.stderr(),
   ).toBe(0)
-  const report = JSON.parse(run.stdout()) as { rows: { entry: string }[] }
+  const report = JSON.parse(run.stdout()) as {
+    rows: { entry: string }[]
+    stages?: { rankMs?: number; scanMs: number; proofMs: number }
+  }
   expect(report.rows.map((row) => basename(row.entry))).toEqual(planned)
+  // #43136 (@cto e9b97e3e): the run report carries each stage; the rank walk is yrd's own, absent when nothing ranked.
+  expect(report.stages).toEqual(expect.objectContaining({ scanMs: expect.any(Number), proofMs: expect.any(Number) }))
   if (extra.includes("--entry")) {
+    expect(report.stages?.rankMs).toBeUndefined()
     expect(run.stderr()).not.toContain("ranked ")
   } else {
+    expect(report.stages?.rankMs).toEqual(expect.any(Number))
     expect(run.stderr()).toContain("ranked 3 of 3 expired store(s)")
     const plan = run.stderr().slice(run.stderr().indexOf("planned 2"))
     expect(plan.indexOf("c-big")).toBeLessThan(plan.indexOf("a-mid"))
@@ -5573,13 +5580,14 @@ it("names a component that holds no commit instead of asking for a preserve (377
 it("a slow rank walk shrinks the retained batch's deadline: the command has one budget", () => {
   const started = Date.parse("2026-12-07T19:00:00Z")
   const deadlineAt = retainedDeadlineAt(started)
-  expect(deadlineAt - started).toBe(3_600_000)
+  // #43136 (@cto 60c45100): 7,200 s until the rank-walk issue (#43145) cuts rank time.
+  expect(deadlineAt - started).toBe(7_200_000)
   // Fresh: the whole budget less the 120 s rank headroom.
-  expect(retainedBudgetSeconds(deadlineAt, started)).toBe(3_480)
+  expect(retainedBudgetSeconds(deadlineAt, started)).toBe(7_080)
   // The rank walk took 1,000 s, so the batch launched after it gets 1,000 s less.
-  expect(retainedBudgetSeconds(deadlineAt, started + 1_000_000)).toBe(2_480)
+  expect(retainedBudgetSeconds(deadlineAt, started + 1_000_000)).toBe(6_080)
   // A walk that spent it all leaves the batch a token second, which GitSuper reports as kept unknown, never unbounded.
-  expect(retainedBudgetSeconds(deadlineAt, started + 3_600_000)).toBe(1)
+  expect(retainedBudgetSeconds(deadlineAt, started + 7_200_000)).toBe(1)
 })
 
 /**
