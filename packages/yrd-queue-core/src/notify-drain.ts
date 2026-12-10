@@ -44,7 +44,7 @@ export function notifyDrainLogPath(workdir: string): string {
   return join(workdir, "logs", "notify-drain", "journal.log")
 }
 
-/** One row of the drain's log: a delivery (with timing) or a receipt that did not land. */
+/** One row of the drain's log: a delivery (with timing), a receipt that did not land, or receipts a refusal deferred. */
 export type DrainLogRow =
   | Readonly<{
       kind: "delivery"
@@ -86,6 +86,17 @@ export type DrainLogRow =
       receipts: number
       receiptMs: number
       totalMs: number
+    }>
+  | Readonly<{
+      /**
+       * hh #43434: after a credential refusal, the sweep's other owed receipts were not pushed. They stay pending for
+       * the next sweep; `rows` counts them, and `page` is the refusal's page they count under.
+       */
+      kind: "receipt-deferred"
+      at: string
+      cause: string
+      page: string
+      rows: number
     }>
   | Readonly<{
       kind: "drain-failed"
@@ -136,9 +147,20 @@ export function receiptRefusalCause(why: string): string | undefined {
         ? "remote rejected"
         : undefined
   if (kind === undefined) return undefined
+  // keep CREDENTIAL_REFUSALS below in step with these kinds
   const remote = /unable to access '([^']+)'/u.exec(why)?.[1] ?? /\bTo (\S+)/u.exec(why)?.[1] ?? "the remote"
   const lane = /refs\/yrd\/([^/\s]+)\/changes\//u.exec(why)?.[1]
   return `${remote} ${lane === undefined ? "refs" : `refs/yrd/${lane}/changes`} ${kind}`
+}
+
+/**
+ * The refusal kinds that come from the credential, not the ref: one holds for every receipt push to that remote, so a
+ * sweep that meets one stops pushing (hh #43434). A [remote rejected] can be one ref's rule, so it is not here.
+ */
+const CREDENTIAL_REFUSALS = ["403 write access not granted", "permission denied"] as const
+
+function refusedForEveryRef(cause: string): boolean {
+  return CREDENTIAL_REFUSALS.some((kind) => cause.endsWith(kind))
 }
 
 /** Why a receipt that did not land is unrecorded, in the words the drain log carries. */
@@ -278,8 +300,18 @@ export async function drainPendingNotifies(
       settledRows.push(current)
     }
     const fresh = new Map<string, { cause: string; reason: string; ending: string; rows: number }>()
+    // hh #43434: after a credential refusal the sweep's other receipts wait, pending, for the next sweep: each push
+    // would meet the same refusal (~12.7 s each on Hightea, 199 rows a sweep for a day). They count on the cause's page
+    // and get one journal row, so nothing is skipped silently.
+    let deferred: { key: string; cause: string; rows: number } | undefined
     for (const current of settledRows) {
       if (options.record !== undefined && current.receipt !== "recorded" && current.receipt !== "unrecorded") {
+        if (deferred !== undefined) {
+          deferred.rows += 1
+          const counted = fresh.get(deferred.key)
+          if (counted !== undefined) counted.rows += 1
+          continue
+        }
         const recording = performance.now()
         const receipt = await recordOneReceipt(context.workdir, current, options.record)
         receipts++
@@ -300,8 +332,18 @@ export async function drainPendingNotifies(
               rows: 1,
             })
           }
+          if (refusedForEveryRef(page.cause)) deferred = { key: page.key, cause: page.cause, rows: 0 }
         }
       }
+    }
+    if (deferred !== undefined && deferred.rows > 0) {
+      appendDrainLog(context.workdir, {
+        kind: "receipt-deferred",
+        at: new Date().toISOString(),
+        cause: deferred.cause,
+        page: deferred.key,
+        rows: deferred.rows,
+      })
     }
     // hh #43252: one page per cause first refused in this drain, after the receipt pass. A page that reached nobody
     // comes first among the drain's errors: the refusal it carries is the cause of the receipt errors behind it.
