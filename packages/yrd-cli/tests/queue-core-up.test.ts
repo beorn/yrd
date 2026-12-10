@@ -6366,12 +6366,46 @@ describe("yrd queue up, the service", () => {
       const bRoot = (await w.git(["rev-parse", "origin/main"])).trim()
       const bLanding = join(home, bRoot)
       await w.git(["worktree", "add", "--quiet", "--detach", bLanding, bRoot])
-      await gitIn(bLanding)(["submodule", "update", "--init", "--quiet", "--", "submodule"])
+      // hh #27886: B is promoted BEFORE its component checkout is materialized (an empty submodule directory, where
+      // Git answers for B itself). Health must describe this check's source, B, not the landing the wait began on,
+      // and the wait line must name the checkout that is not there yet and the head it must hold.
       symlinkSync(bLanding, join(home, "current.next"), "dir")
       renameSync(join(home, "current.next"), join(home, "current"))
+      const unmaterialized = join(bLanding, "submodule")
+      await vi.waitFor(
+        () => {
+          const waiting = JSON.parse(readFileSync(join(w.workdir, "service-health.json"), "utf8")) as {
+            facts?: { waitingSourceResolved?: string; waitingNotMaterialized?: string[] }
+          }
+          expect(waiting.facts?.waitingSourceResolved).toBe(bLanding)
+          expect(waiting.facts?.waitingNotMaterialized).toEqual([`${unmaterialized} (head ${w.b.slice(0, 12)})`])
+        },
+        { timeout: 8000 },
+      )
+      expect(
+        records(run).some(
+          (record) =>
+            record.reason === "waiting-for-checkout" &&
+            String(record.message).includes(`not materialized yet: ${unmaterialized} (head ${w.b.slice(0, 12)})`),
+        ),
+        run.stdout(),
+      ).toBe(true)
+      expect(rounds).toBe(0)
+      await gitIn(bLanding)(["submodule", "update", "--init", "--quiet", "--", "submodule"])
       await vi.waitFor(() => expect(records(run).some((record) => record.reason === "gitlink-moved")).toBe(true), {
         timeout: 8000,
       })
+      // The target landed but the exit waits for post-merge (held here): health names that step, not the wait.
+      await vi.waitFor(
+        () => {
+          const handing = JSON.parse(readFileSync(join(w.workdir, "service-health.json"), "utf8")) as {
+            facts?: { relaunchHandoff?: { step?: string }; waitingSourceResolved?: string }
+          }
+          expect(handing.facts?.relaunchHandoff?.step).toMatch(/^stopping post-merge/u)
+          expect(handing.facts?.waitingSourceResolved).toBeUndefined()
+        },
+        { timeout: 8000 },
+      )
       let exited: number | undefined
       void service.then((code: number) => {
         exited = code
@@ -6796,7 +6830,8 @@ describe("yrd queue up, the service", () => {
     const checkoutReads = selected
       .readCalls()
       .filter(
-        (call) => call.cwd === join(w.work, "submodule") && call.args.join(" ") === "rev-parse --verify HEAD^{commit}",
+        (call) =>
+          call.cwd === join(w.work, "submodule") && call.args.join(" ") === "rev-parse --show-toplevel HEAD^{commit}",
       )
     expect(checkoutReads.length).toBeGreaterThan(0)
     expect(checkoutReads.every((call) => call.marker === "reload-poll")).toBe(true)
