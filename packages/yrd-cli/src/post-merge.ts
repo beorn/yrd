@@ -2034,6 +2034,9 @@ function clearRecoveryProgress(workdir: string, report: (message: string) => voi
  * give-up, the stale-close rows that resume a branch, or an abandoned marker's end state. An attempt older than
  * {@link POST_MERGE_RETENTION_MS} whose branches are none of those is removed with its own stdout/stderr logs, and the
  * rule is said once, so a queue's evidence directory stops growing without bound.
+ *
+ * Give-up markers (`.abandoned`) are never candidates: recovery must never delete the record that ends a branch, so a
+ * marker's survival does not depend on this keep set (@cto, hh #42618).
  */
 function prunePostMergeEvidence(
   directory: string,

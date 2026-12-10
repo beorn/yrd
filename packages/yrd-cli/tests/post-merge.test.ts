@@ -4781,3 +4781,63 @@ it("prunes post-merge records past the retention age, keeping only what recovery
   expect(names).toContain(freshName)
   expect(reports.join("\n")).toContain("post-merge evidence pruned: 1 record(s) older than 7 days")
 }, 60000)
+
+/**
+ * @failure A give-up marker older than the retention age was pruned, so the next start rebuilt the branch's stale
+ *   close from history and carried it again — the give-up was lost for good (#42618, @cto 04921b4b). The prune never
+ *   weighs markers as candidates (@cto 04921b4b follow-up): this guards that a marker survives beside a pruned attempt.
+ * @level l2 @consumer Yrd post-merge give-up marker across the retention prune @testonly none
+ */
+it("keeps an abandoned marker older than the retention age while pruning the attempt beside it (hh 42618)", async () => {
+  const fixture = await eventQueue((calls) => eventDeclared(calls))
+  const { repo, workdir, git, store } = fixture
+  const directory = join(workdir, "post-merge")
+  mkdirSync(directory, { recursive: true })
+  const attemptName = "2026-01-02T00-00-00.000Z-settled.json"
+  const marker = "2026-01-02T00-00-01.000Z-given-up.abandoned"
+  writeFileSync(
+    join(directory, attemptName),
+    JSON.stringify({
+      status: "succeeded",
+      startedAt: "2026-01-02T00:00:00.000Z",
+      target: "old-target",
+      issueActions: [
+        {
+          verb: "close",
+          branch: "task/gone",
+          mergedEvent: "",
+          mergeSha: "a".repeat(40),
+          providerId: "",
+          status: "fulfilled",
+        },
+      ],
+    }) + "\n",
+  )
+  writeFileSync(
+    join(directory, marker),
+    JSON.stringify({
+      status: "abandoned",
+      abandonedAt: "2026-01-02T00:00:01.000Z",
+      branch: "task/given-up",
+      attempts: 3,
+      reason: "refused three times",
+      evidence: attemptName,
+    }) + "\n",
+  )
+  const reports: string[] = []
+  await using runner = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message) => reports.push(message),
+    cleanup: async () => {},
+  })
+  expect(runner.recover()).toEqual([])
+  const names = readdirSync(directory)
+  expect(names, "a give-up record is never pruned").toContain(marker)
+  expect(names).not.toContain(attemptName)
+  expect(reports.join("\n")).toContain("post-merge evidence pruned: 1 record(s) older than 7 days")
+}, 60000)
