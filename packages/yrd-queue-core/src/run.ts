@@ -152,6 +152,12 @@ export type QueueRunOptions = Readonly<{
   overridesReminded?: readonly OverrideEntry[]
   /** Skip every check declared in .yrd.yml and merge with git machinery only: `yrd merge --no-check`. */
   noCheck?: boolean
+  /**
+   * hh #43233 (@cto bf5a0524, a19c8fd2): while the service defers its relaunch for a runtime pin move, a change that
+   * itself touches one of `paths` stays waiting this round, set aside with `reason`, so nothing on the loaded code
+   * judges it. The outcome names it in `held`, and the service relaunches before the next round.
+   */
+  hold?: Readonly<{ paths: readonly string[]; reason: string }>
   /** Recipients for event ending and direct-merge notices. */
   notify?: readonly Notifier[]
   /** An explicit foreground round may work under the observed operator pause. */
@@ -206,6 +212,8 @@ export type QueueRunOutcome = Readonly<{
   line?: RoundLine
   /** Present and true when this round ran with --no-check. */
   noCheck?: boolean
+  /** hh #43233: the changes this round left waiting under `hold`, in line order. */
+  held?: readonly string[]
   /**
    * hh #41283 phase 0(k): the changes this round itself merged, in order, without the ones it only observed already
    * on the target (`merged` holds both). Absent on a round that ended before it read the line.

@@ -497,6 +497,12 @@ const RELAUNCH_WAIT_CAP_MS = ROUND_BUDGET_MS
  */
 const RELAUNCH_DRAIN_WAIT_CAP_MS = 60_000
 
+/**
+ * How long a runtime pin move may wait for an empty line before the runner relaunches between rounds anyway (hh #43233,
+ * @cto bf5a0524). Until then rounds go on on the loaded code; a busy line still gets the new code within this bound.
+ */
+const RELAUNCH_DEFER_CAP_MS = 30 * 60_000
+
 // Observe this module's checkout when it loads, before declaration fetching or
 // any later queue call. A later disk HEAD is projection state, not loaded code.
 const sourceDirectory = dirname(fileURLToPath(import.meta.url))
@@ -736,6 +742,11 @@ export type CoreQueueCommand =
        * a test names it for the reason it names `relaunchWaitCapMs`.
        */
       relaunchDrainWaitCapMs?: number
+      /**
+       * How long a runtime pin move defers its relaunch while changes wait. Defaults to {@link RELAUNCH_DEFER_CAP_MS};
+       * a test names it for the reason it names `relaunchWaitCapMs`.
+       */
+      relaunchDeferCapMs?: number
       /**
        * How long the loop waits on another round's lock before it logs the wait
        * as long. Defaults to `ROUND_BUDGET_MS`. A test names it for the reason
@@ -2051,6 +2062,8 @@ export async function coreQueueCommand(
   void conflictNoticesDrained
   // #41727 (@cto 29227969): the last automatic round's empty reading, in memory only; a restart reads in full.
   let idleRound: IdleRound | undefined
+  /** hh #43233: while a runtime pin move defers its relaunch, the paths a round must not judge a change touching. */
+  let relaunchHold: Readonly<{ paths: readonly string[]; reason: string }> | undefined
   const oneRound = async (
     declared: CapturedDeclaration,
     only?: Change,
@@ -2098,6 +2111,7 @@ export async function coreQueueCommand(
         ...(noCheck === undefined ? {} : { noCheck }),
         ...(onLineStop === undefined ? {} : { onLineStop }),
         ...(only === undefined && handed !== undefined ? { idle: handed } : {}),
+        ...(only === undefined && relaunchHold !== undefined ? { hold: relaunchHold } : {}),
       })
       if (only === undefined) idleRound = outcome.idle
       roundCleanup = async (merged) => {
@@ -4877,7 +4891,18 @@ export async function coreQueueCommand(
       // restart budget one round at a time. One wait, one cap, keyed to each
       // moved path; a declared path the target no longer records is the
       // absent-gitlink terminal, named for that path.
-      const reload = async (targetOid: string): Promise<YrdCliExitCode | undefined> => {
+      /**
+       * hh #43233 (@cto bf5a0524, a19c8fd2): a runtime pin move no longer stops the rounds behind it. Rounds go on on
+       * the loaded code, and the runner relaunches between rounds once the relaunch source holds the target: at the
+       * first round that leaves the line empty, or once the move has waited `relaunchDeferCapMs`. A change that touches
+       * a moved pin is held by the round (`hold`), and a round that held one relaunches first, waiting as before.
+       */
+      type Deferral = Readonly<{ lineEmpty: boolean; held: boolean; wakeSeen?: ReturnType<typeof readWakeMark> }>
+      let deferredMove: { key: string; seenAt: number } | undefined
+      let deferralSaid: string | undefined
+      /** Set when a reload let rounds go on: the next round's opening reload does not wait again. */
+      let roundAllowed = false
+      const reload = async (targetOid: string, defer?: Deferral): Promise<YrdCliExitCode | undefined> => {
         if (gitlink === undefined) return undefined
         const ownPath = gitlink.path
         const loadedOf = (path: string): string | undefined =>
@@ -5013,7 +5038,11 @@ export async function coreQueueCommand(
         if (initialTarget === undefined) return undefined
         const entry = await classify(initialTarget)
         if (entry !== undefined) return entry
-        if (moved.length === 0) return undefined
+        if (moved.length === 0) {
+          deferredMove = undefined
+          relaunchHold = undefined
+          return undefined
+        }
         const targetPin = (path: string): string => targetPins.get(path) as string
         /** A target pin for display in the MOVED set: a retired dependency has none. */
         const pinValue = (path: string): string => targetPins.get(path) ?? "absent"
@@ -5024,6 +5053,32 @@ export async function coreQueueCommand(
         // follow-up, bfc715c5).
         const primaryComponent = (): RuntimeComponentPin =>
           moved.find((component) => component.path === ownPath) ?? (moved[0] as RuntimeComponentPin)
+        const deferKey = moved.map((component) => `${component.path}@${pinValue(component.path)}`).join(" ")
+        if (deferredMove?.key !== deferKey) deferredMove = { key: deferKey, seenAt: Date.now() }
+        relaunchHold = {
+          paths: moved.map((component) => component.path),
+          reason: `held this round: runner relaunch pending (target ${pinValue(primaryComponent().path).slice(0, 12)})`,
+        }
+        const deferCapMs = request.relaunchDeferCapMs ?? RELAUNCH_DEFER_CAP_MS
+        const sayDeferral = (why: string): void => {
+          if (deferralSaid === `${deferKey}:${why}`) return
+          deferralSaid = `${deferKey}:${why}`
+          log?.info?.(
+            `runtime pins moved (${deferKey}); rounds go on on the loaded code: ${why}; a change touching a moved pin waits for the relaunch`,
+          )
+        }
+        // Changes still wait and none touches a moved pin: they merge on the loaded code, until the cap.
+        if (defer !== undefined && !defer.held && !defer.lineEmpty && Date.now() - deferredMove.seenAt < deferCapMs) {
+          roundAllowed = true
+          sayDeferral(
+            `the relaunch waits for an empty line, or ${String(Math.round(deferCapMs / 60_000))} min after the move was seen`,
+          )
+          return undefined
+        }
+        // An empty line waits for the relaunch source as before, but a change submitted during the wait (the wake file)
+        // gets a round now, on the loaded code under the hold, instead of waiting out the promotion.
+        // The mark the round before saw: a change submitted after its line read, even before this wait, gets a round.
+        const wakeAtWait = defer !== undefined && "wakeSeen" in defer ? defer.wakeSeen : readWakeMark(workdir, io)
         // A promoted tree's component checkout, or why it is not materialized yet (hh #27886). An unmaterialized
         // submodule is an empty directory, where Git answers for the superproject instead: its toplevel must be the
         // checkout itself, or the head read is the landing's, not the component's.
@@ -5322,6 +5377,11 @@ export async function coreQueueCommand(
           } catch (error) {
             if (stopped()) return 0
             throw error
+          }
+          if (wakeAtWait !== WAKE_UNREAD && readWakeMark(workdir, io) !== wakeAtWait) {
+            roundAllowed = true
+            sayDeferral("a change was submitted while the relaunch source catches up")
+            return undefined
           }
           if (!deploymentTarget) {
             const latest = await declaration()
@@ -5832,7 +5892,10 @@ export async function coreQueueCommand(
                 lockWaitStated = false
                 writeHealth(lineDocument(lastStop, 0))
               }
-              return reload(declared.oid)
+              // A round a reload let go on opens without waiting again; any other opening waits as before.
+              const opening = roundAllowed ? { lineEmpty: false, held: false } : undefined
+              roundAllowed = false
+              return reload(declared.oid, opening)
             },
             stallMs: request.roundLockStallMs,
             stop: request.stop,
@@ -6042,7 +6105,11 @@ export async function coreQueueCommand(
           }
           // The gitlink, at the target as this round left it: the round that merged
           // the change moving this yrd's own gitlink is the last one this code runs.
-          const after = await reload(outcome.target)
+          const after = await reload(outcome.target, {
+            lineEmpty: (outcome.waiting?.length ?? 0) === 0,
+            held: (outcome.held?.length ?? 0) > 0,
+            wakeSeen,
+          })
           if (after !== undefined) return after
           if (stopped()) return 0
           // hh #42637: an outbox filled during the sleep is handed over when due, not after the next round. Measured
@@ -8570,7 +8637,8 @@ export async function sleepUntilWoken(
 }
 
 export function sleepAfter(
-  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> & Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
+  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> &
+    Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
   intervalMs: number,
 ): number {
   const waiting = (outcome.waiting?.length ?? 0) > 0

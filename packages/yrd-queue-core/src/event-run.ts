@@ -1129,6 +1129,7 @@ async function eventQueueRound(
   })
   let directMerges: readonly string[] = []
   const deferredChanges: string[] = []
+  const heldChanges: string[] = []
   /** The line as this round read it (25669), stated on every outcome once the line is read. */
   const read: { line?: RoundLine } = {}
   const branches: string[] = []
@@ -1415,6 +1416,7 @@ async function eventQueueRound(
     stuck,
     deferred: [...new Set([...deferredChanges, ...deferred])],
     directMerges,
+    ...(heldChanges.length === 0 ? {} : { held: [...heldChanges] }),
     ...(read.line === undefined ? {} : { line: read.line }),
     ...(roundRead === undefined ? {} : { roundMerged: [...roundMerges] }),
     ...(roundRead === undefined || options.only !== undefined
@@ -2871,6 +2873,37 @@ async function eventQueueRound(
     })
     return false
   })
+  // hh #43233 (@cto bf5a0524, a19c8fd2): while the service defers its relaunch for a runtime pin move, a change whose
+  // own commits touch one of those pins stays waiting: the code that would judge it is older than the queue code
+  // already on the target. It is set aside with the hold's reason (the train's own row), and the service relaunches
+  // before the next round, where the new code merges it. Its own commits are the merge base with the target to its
+  // head, so a change cut before the move is not held for the move itself.
+  const hold = options.hold
+  if (hold !== undefined && hold.paths.length > 0 && target !== undefined) {
+    const kept: typeof markedFirst = []
+    for (const change of markedFirst) {
+      const head = change.commit
+      if (head !== undefined) {
+        const base = (await git(["merge-base", target, head])).trim()
+        const touched = (await git(["diff", "--name-only", "--no-renames", base, head, "--", ...hold.paths])).trim()
+        if (touched !== "") {
+          heldChanges.push(change.branch)
+          deferredChanges.push(change.branch)
+          log.write({
+            kind: "observation",
+            subject: "train-member-set-aside",
+            branch: change.branch,
+            head,
+            reason: hold.reason,
+            movesTo: "next round",
+          })
+          continue
+        }
+      }
+      kept.push(change)
+    }
+    markedFirst = kept
+  }
   const line =
     standing === undefined
       ? markedFirst

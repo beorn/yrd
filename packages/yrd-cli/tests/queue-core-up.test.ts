@@ -705,6 +705,19 @@ async function submitGitlink(w: GitlinkWorld, branch: string, sha: string): Prom
   await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
 }
 
+/** A change that touches no runtime pin, only a root file, submitted to the queue (hh #43233). */
+async function submitPlain(w: GitlinkWorld, branch: string): Promise<void> {
+  await w.git(["checkout", "--quiet", "-b", branch, "main"])
+  const file = `${branch.replaceAll("/", "-")}.txt`
+  writeFileSync(join(w.work, file), `${branch}\n`)
+  // Only its own file: a submodule checkout another fixture left moved must not ride along.
+  await w.git(["add", file])
+  await w.git(["commit", "--quiet", "-m", `${branch}: a root file only`])
+  await w.git(["checkout", "--quiet", "main"])
+  await submit(w.git, "origin", { branch, submitter: "@dev/2", target: { branch: "main", remote: "origin" } })
+  queueCore.wakeQueue(w.workdir)
+}
+
 const STUCK = { exitCode: 2, failed: [], merged: [], stuck: [] }
 
 type GitlinkVectorWorld = GitlinkWorld &
@@ -5367,6 +5380,131 @@ describe("yrd queue up, the service", () => {
     expect(written[1]).toEqual({ exitCode: 0, from: w.a, gitlink: "submodule", reason: "gitlink-moved", to: w.b })
     // The target really moved the gitlink: the exit reports the world, not the request.
     expect((await w.git(["ls-tree", "origin/main", "--", "submodule"])).trim()).toBe(`160000 commit ${w.b}\tsubmodule`)
+  })
+
+  /**
+   * @failure  hh #43233 (2026-12-09 16:12:47-16:17:38 PST, the dev runner's log): a merge that moved vendor/yrd stopped
+   *           every round for ~4 min — ~2 min waiting for dev-rev promotion, a 60 s notify drain, ~2 min of restart —
+   *           though the next heads touched no queue code. @cto bf5a0524: rounds keep running on the loaded code while
+   *           the promotion lands, and the runner relaunches between rounds once the source holds the target: at the
+   *           first empty line, or 30 min after the target was seen; a head that itself touches the runtime pin
+   *           relaunches first.
+   * @level    l2 (a real remote, the real CLI loaded from the world's submodule)
+   * @consumer every merge waiting behind a runtime-pin move
+   */
+  describe("a runtime-pin move defers its relaunch to the line (43233)", () => {
+    /** Run `up` until it ends, or until `boundMs` passes; then its records and the merge order. */
+    const runUp = async (
+      w: GitlinkWorld,
+      afterRound: (outcome: QueueRunOutcome, round: number) => Promise<void>,
+      extra: Readonly<{ relaunchDeferCapMs?: number }> = {},
+      boundMs = 30_000,
+    ) => {
+      const run = capture(w.work)
+      const stop = new AbortController()
+      const bound = setTimeout(() => stop.abort(), boundMs)
+      let round = 0
+      try {
+        const exit = await w.command(
+          w.work,
+          run.io,
+          {
+            command: "up",
+            intervalSeconds: 0,
+            stop: stop.signal,
+            ...extra,
+            afterRound: async (outcome) => {
+              round += 1
+              await afterRound(outcome, round)
+            },
+          },
+          { json: true, workdir: w.workdir },
+        )
+        return { exit, stopped: stop.signal.aborted, written: records(run), run }
+      } finally {
+        clearTimeout(bound)
+      }
+    }
+    const promote = async (w: GitlinkWorld): Promise<void> => {
+      await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
+    }
+    const mergedInOrder = (written: readonly Record<string, unknown>[]): string[] =>
+      written.flatMap((row) => (Array.isArray(row.merged) ? (row.merged as string[]) : []))
+    const MOVED = (w: GitlinkWorld) => ({
+      exitCode: 0,
+      from: w.a,
+      gitlink: "submodule",
+      reason: "gitlink-moved",
+      to: w.b,
+    })
+
+    // A round takes the whole line it reads, so the heads that wait behind a pin move are the ones submitted after
+    // the round that merged it: these tests submit them from that round's afterRound.
+    it("merges a later head that moves no runtime pin while the target is unpromoted, then relaunches", async () => {
+      const w = await gitlinkWorld()
+      await submitGitlink(w, "task/gitlink", w.b)
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+      const result = await runUp(w, async (outcome, round) => {
+        if (round === 1) await submitPlain(w, "task/plain")
+        // Promotion lands only after the plain head merged: until then the target is unpromoted.
+        if (outcome.merged.includes("task/plain")) await promote(w)
+      })
+      const detail = `${result.run.stdout()}\n${result.run.stderr()}`
+      expect(result.stopped, `no relaunch and no second round within the bound\n${detail}`).toBe(false)
+      expect(result.exit, detail).toBe(0)
+      expect(mergedInOrder(result.written), detail).toEqual(["task/gitlink", "task/plain"])
+      expect(result.written.at(-1), detail).toEqual(MOVED(w))
+    })
+
+    it("relaunches before the round of a later head that itself moves the runtime pin", async () => {
+      const w = await gitlinkWorld()
+      await submitGitlink(w, "task/gitlink", w.b)
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+      const result = await runUp(w, async (_outcome, round) => {
+        if (round !== 1) return
+        // Cut from the root's main before the first merge, so it moves the pin itself.
+        await submitGitlink(w, "task/gitlink-again", w.b)
+        queueCore.wakeQueue(w.workdir)
+        setTimeout(() => void promote(w), 2000)
+      })
+      const detail = `${result.run.stdout()}\n${result.run.stderr()}`
+      expect(result.exit, detail).toBe(0)
+      expect(mergedInOrder(result.written), detail).toEqual(["task/gitlink"])
+      expect(result.written.at(-1), detail).toEqual(MOVED(w))
+    })
+
+    it("with a relaunch pending, merges the plain head and holds the pin move, queued, for the next runner", async () => {
+      const w = await gitlinkWorld()
+      await submitGitlink(w, "task/gitlink", w.b)
+      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+      const result = await runUp(w, async (outcome, round) => {
+        if (round === 1) {
+          await submitGitlink(w, "task/gitlink-again", w.b)
+          await submitPlain(w, "task/plain")
+        }
+        if (outcome.held?.includes("task/gitlink-again") === true) await promote(w)
+      })
+      const detail = `${result.run.stdout()}\n${result.run.stderr()}`
+      expect(result.exit, detail).toBe(0)
+      expect(mergedInOrder(result.written), detail).toEqual(["task/gitlink", "task/plain"])
+      const holding = result.written.find((row) => Array.isArray(row.held))
+      expect(holding?.held, detail).toEqual(["task/gitlink-again"])
+      const journal = readFileSync(holding?.log as string, "utf8")
+      expect(journal, detail).toContain('"subject":"train-member-set-aside"')
+      expect(journal, detail).toContain(`held this round: runner relaunch pending (target ${w.b.slice(0, 12)})`)
+      expect(result.written.at(-1), detail).toEqual(MOVED(w))
+      // Held, never judged: it stays queued for the relaunched runner, which takes it like any waiting change. (The
+      // relaunch itself cannot be run in this process: the module stays loaded at `a`.)
+      expect(
+        result.written.flatMap((row) => (Array.isArray(row.failed) ? row.failed : [])),
+        detail,
+      ).toEqual([])
+      expect(
+        result.written.flatMap((row) => (Array.isArray(row.stuck) ? row.stuck : [])),
+        detail,
+      ).toEqual([])
+    })
   })
 
   /**
