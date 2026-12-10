@@ -75,7 +75,7 @@ import {
 } from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
-import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
+import { createEventStore, selectionFor, listRefs, seamProcess, withWorkflowPublication, type Event } from "./git.ts"
 import {
   boundKilledWithoutVerdict,
   CHECK_RESULT_MARKER,
@@ -3320,6 +3320,18 @@ async function eventQueueRound(
       return result(1, observedMerged, failed)
     }
     if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
+    const workflowApproval =
+      review?.kind === "go" && review.workflows !== undefined
+        ? {
+            remote: options.target.remote,
+            ref: `refs/heads/${queue}`,
+            head,
+            candidate,
+            base: parent,
+            expect: parent,
+            receipt: review.receipt,
+          }
+        : undefined
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
     const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
@@ -3433,21 +3445,23 @@ async function eventQueueRound(
         (prepared) =>
           seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
             publishOverNotifications(branch, head, (queueTip) =>
-              appendOwnedMergeOnce(
-                (staged) => {
-                  preparedMerge = staged
-                  prepared(staged)
-                },
-                branch,
-                marker,
-                {
-                  at: new Date(),
-                  commit: candidate,
-                  targetExpect: parent,
-                  queueTip,
-                  run: log.id,
-                  ...(reason === undefined ? {} : { reason }),
-                },
+              withWorkflowPublication(workflowApproval, () =>
+                appendOwnedMergeOnce(
+                  (staged) => {
+                    preparedMerge = staged
+                    prepared(staged)
+                  },
+                  branch,
+                  marker,
+                  {
+                    at: new Date(),
+                    commit: candidate,
+                    targetExpect: parent,
+                    queueTip,
+                    run: log.id,
+                    ...(reason === undefined ? {} : { reason }),
+                  },
+                ),
               ),
             ),
           ),
@@ -5077,7 +5091,10 @@ async function eventQueueRound(
             log.write({ kind: "observation", subject: "batch-verdict-refused", branch, head, reason: review.reason })
             return judgeSerialPrefix(prepared, submissions)
           }
-          if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
+          if (review?.kind === "go") {
+            if (review.workflows !== undefined) return judgeSerialPrefix(prepared, submissions)
+            noteVerifiedVerdict(branch, head, review)
+          }
         }
       }
       for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {

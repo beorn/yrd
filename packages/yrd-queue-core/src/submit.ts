@@ -33,6 +33,7 @@ import {
   openEvents,
   selectionFor,
   runnerFor,
+  withWorkflowPublication,
   type Appended,
   type Event,
 } from "./git.ts"
@@ -78,6 +79,7 @@ import { conflictingFiles } from "./conflict-notice.ts"
 import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
 import type { SubmitIntent } from "./withdraw-intents.ts"
+import { reviewPublication } from "./publication-review.ts"
 
 /** Outward submission evidence observes the candidate rather than relabelling the producer's claims. */
 /**
@@ -282,6 +284,7 @@ export type SubmitRequest = Readonly<{
   submitter: string
   submitterProvenance?: SubmitterProvenance
   ctoVerdict?: string
+  workflowReview?: Parameters<typeof reviewPublication>[1]
   issue?: string
   /** The host's judgment whether two differing raw issue keys name one issue (31060); absent, keys compare exactly. */
   sameIssue?: SameIssue
@@ -1368,9 +1371,37 @@ export async function submit(
   )
   const composed = await withRemoteSeam("composeSubmit", () => composeSubmit(git, request, admitted, ended))
   const receipt = await submissionReceipt(git, admitted.root, composed)
+  const workflowReview =
+    request.workflowReview === undefined || receipt.state !== "verified"
+      ? undefined
+      : await reviewPublication(
+          git,
+          {
+            ...request.workflowReview,
+            target: { ...request.target, remote: await remoteUrl(git, remote) },
+            workflowOnly: true,
+          },
+          {
+            head: admitted.head,
+            candidate: receipt.candidate,
+            targetParent: admitted.targetHead,
+            receipt: request.ctoVerdict,
+          },
+        )
+  if (workflowReview?.kind === "refuse") throw new Error(`${workflowReview.reason}; nothing was submitted`)
   const { root, bases: _bases, operational, ...inspection } = admitted
   return withRemoteSeam("submitEvent", () =>
-    submitEvent(git, remote, request, root, { ...inspection, verifying: receipt }, operational, published, selected),
+    submitEvent(
+      git,
+      remote,
+      request,
+      root,
+      { ...inspection, verifying: receipt },
+      operational,
+      published,
+      selected,
+      workflowReview?.receipt,
+    ),
   )
 }
 
@@ -1383,6 +1414,7 @@ async function submitEvent(
   admittedOps: SubmitOps,
   published: readonly PublishedGitlink[],
   preRead: BranchHistoryRead | undefined,
+  workflowReceipt: string | undefined,
 ): Promise<Submitted> {
   const head = inspected.head
   const store = createEventStore(root, remote, selectionFor(git), runnerFor(git).backend)
@@ -1582,18 +1614,32 @@ async function submitEvent(
       { ref: branchRef, expect: branchAt, oid: head },
       { ref: queueRef(request.target.branch), expect: ops.queue.tip, oid: ops.queue.tip },
     ]
+    const workflowApproval =
+      workflowReceipt === undefined || branchAt === head
+        ? undefined
+        : {
+            remote,
+            ref: branchRef,
+            head,
+            candidate: head,
+            base: inspected.targetHead,
+            expect: branchAt,
+            receipt: workflowReceipt,
+          }
     let result
     try {
       if (archived === undefined) {
         result = await publishWithTransientRetry<Appended>(
           (prepared) =>
-            chain.transact(decideSubmit, `submit ${request.branch}`, {
-              also,
-              afterStage: (staged) => {
-                prepared({ head: staged.next, events: staged.events, retries: 0 })
-                return Promise.resolve()
-              },
-            }),
+            withWorkflowPublication(workflowApproval, () =>
+              chain.transact(decideSubmit, `submit ${request.branch}`, {
+                also,
+                afterStage: (staged) => {
+                  prepared({ head: staged.next, events: staged.events, retries: 0 })
+                  return Promise.resolve()
+                },
+              }),
+            ),
           {
             repository: remote,
             ref,
@@ -1610,14 +1656,16 @@ async function submitEvent(
         result = await publishWithTransientRetry<Appended>(
           (prepared) => {
             prepared(archivedResult)
-            return publishCustody(
-              root,
-              [
-                { ref, expect: "0".repeat(staged.head.length), oid: staged.head },
-                { ref: coldRef, expect: tip, oid: null },
-                ...also.map((update) => ({ ...update, expect: update.expect ?? "0".repeat(staged.head.length) })),
-              ],
-              remote,
+            return withWorkflowPublication(workflowApproval, () =>
+              publishCustody(
+                root,
+                [
+                  { ref, expect: "0".repeat(staged.head.length), oid: staged.head },
+                  { ref: coldRef, expect: tip, oid: null },
+                  ...also.map((update) => ({ ...update, expect: update.expect ?? "0".repeat(staged.head.length) })),
+                ],
+                remote,
+              ),
             ).then(() => archivedResult)
           },
           {

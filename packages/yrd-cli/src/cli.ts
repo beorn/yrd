@@ -3141,6 +3141,7 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
+    | "withWorkflowPush"
     | "reportGitAuthCure"
     | "callerCwd"
   >,

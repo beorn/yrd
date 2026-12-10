@@ -660,7 +660,7 @@ export async function reviewPublication(
     QueueRunOptions,
     "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict" | "deriveRootPaths"
   > &
-    Partial<Pick<QueueRunOptions, "target">>,
+    Partial<Pick<QueueRunOptions, "target">> & { workflowOnly?: boolean },
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   const paths = verdictGatedPaths(options)
@@ -671,6 +671,7 @@ export async function reviewPublication(
       options.target?.remote === "https://github.com/hallohuman/hightea.git"
         ? (matched[0] ?? []).filter((path) => path.startsWith(".github/workflows/"))
         : []
+    if (options.workflowOnly === true && workflows.length === 0) return undefined
     const match = workflows[0] ?? matched.flat()[0]
     if (match === undefined) return undefined
     if (change.receipt === undefined) {

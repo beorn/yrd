@@ -1073,7 +1073,10 @@ export async function coreQueueCommand(
   }
   if (options.populateReference === true) await preflightQueueGitConfig(repo, env, io.reportGitAuthCure)
   const selection = options.selection ?? (await resolveGitSelection(repo, { env }))
-  const git = gitIn(repo, undefined, selection, { env })
+  const git = gitIn(repo, undefined, selection, {
+    env,
+    ...(io.withWorkflowPush === undefined ? {} : { withWorkflowPush: io.withWorkflowPush }),
+  })
   const log = options.log?.child("queue")
   const remote = options.remote ?? "origin"
   const queue = options.queue ?? (await withRemoteSeam("originHead", () => originHead(git)))
@@ -2196,6 +2199,7 @@ export async function coreQueueCommand(
         ...baseOptions,
         reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
+        ...(io.withWorkflowPush === undefined ? {} : { withWorkflowPush: io.withWorkflowPush }),
         ...(onRecord === undefined
           ? {}
           : {
@@ -2331,7 +2335,20 @@ export async function coreQueueCommand(
     imported?: Parameters<typeof submit>[3],
   ): Promise<Submitted> => {
     try {
-      return await submit(author, remote, submission, imported)
+      const workflowReview =
+        config.verdictPaths?.includes(".github/workflows/**") === true
+          ? {
+              verdictPaths: config.verdictPaths,
+              ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
+              ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
+            }
+          : undefined
+      return await submit(
+        author,
+        remote,
+        { ...submission, ...(workflowReview === undefined ? {} : { workflowReview }) },
+        imported,
+      )
     } catch (error) {
       if (transientPush5xxOf(error) !== undefined) {
         const queue = formatStoredQueueAddress(queueName(submission.target, await remoteUrl(author, remote)))
