@@ -2882,9 +2882,11 @@ async function refuseUnreadableCarry(
   }
   try {
     await gitIn(queue.clone, undefined, queue.selection, { env: queue.env })(["cat-file", "-e", `${approved}^{commit}`])
-  } catch {
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause)
     throw new Error(
-      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history and not readable in this host's queue clone ${queue.clone}, so the merge cannot prove the carry; nothing was submitted. Cure: ask for a GO of the exact head ${head}`,
+      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history and not readable in this host's queue clone ${queue.clone}. Nothing was submitted.\n${detail}\nAsk for a GO for the exact head ${head}.`,
+      { cause },
     )
   }
 }

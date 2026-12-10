@@ -254,8 +254,15 @@ describe("local submit request (hh 40878)", () => {
       expect(refused.stderr).toContain(`no queue clone at ${join(w.workdir, "repo")}`)
       expect(listQueueIntents(w.workdir)).toEqual([])
 
-      git(w.root, "clone", "-q", "--no-local", w.clone, join(w.workdir, "repo"))
-      git(join(w.workdir, "repo"), "fetch", "-q", w.clone, "side")
+      const queueClone = join(w.workdir, "repo")
+      git(w.root, "clone", "-q", "--no-local", "--single-branch", "--branch", "main", w.clone, queueClone)
+      const unreadable = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(unreadable.exitCode, unreadable.stderr).toBe(2)
+      expect(unreadable.stderr).toContain(`not readable in this host's queue clone ${queueClone}`)
+      expect(unreadable.stderr).toContain(`git cat-file -e ${side}^{commit}`)
+      expect(listQueueIntents(w.workdir)).toEqual([])
+
+      git(queueClone, "fetch", "-q", w.clone, "side")
       const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
       expect(filed.exitCode, filed.stderr).toBe(0)
       expect(filed.stderr).toContain("judged again at merge")
