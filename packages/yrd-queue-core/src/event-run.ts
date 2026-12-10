@@ -586,6 +586,8 @@ async function eventQueueRound(
 ): Promise<QueueRunOutcome> {
   assertPlainEventQueueRun(options, options)
   const queue = options.target.branch
+  /** #43240: `yrd merge <branch>`, the one round a line stop does not hold (@cto 9043a868). */
+  const namedRound = options.foreground === true && options.only !== undefined
   // #42942 (8de2c40b part 2): every queue read the round makes brings the run index along (heldRunIndexRead), so the
   // round's one numbered append stages on the index and queue tips it already holds and makes no read of its own.
   // The round keeps ONE store object, wrapped once here: a queue projection remembers the backend it was read through
@@ -2408,7 +2410,9 @@ async function eventQueueRound(
   // the service's page states the stop in force rather than the one its sleep
   // carried in. A resume lands here: this read says none, and the page clears.
   await options.onLineStop?.(operational.stop)
-  if (operational.stop !== undefined && options.foreground !== true) {
+  // #43240 (@cto 9043a868): a stop holds every round but a NAMED one. Only `yrd merge <branch>` (a foreground round
+  // with `only`) lands under it; a bare foreground `queue run` takes its intake above and picks nothing here.
+  if (operational.stop !== undefined && !namedRound) {
     log.write({ kind: "pause", reason: operational.stop.reason, by: operational.stop.by, sha: operational.stop.sha })
     const pendingStuck: string[] = []
     for (const [branch, history] of histories) {
@@ -2419,10 +2423,19 @@ async function eventQueueRound(
         pendingStuck.push(branch)
       }
     }
-    return {
-      ...result(0, [], [], [], [], { ring: "pause", says: operational.stop.reason, what: operational.stop }),
-      pendingStuck,
-    }
+    // @cto f00a7624: every round-level hold says "held this round: <reason>", so one reader counts them all.
+    const stop = operational.stop
+    const line = stop.change === undefined ? `paused by ${stop.by}` : `stuck on ${changeName(stop.change)}`
+    const says =
+      `held this round: line ${line} at ${stop.at.toISOString()}: ${stop.reason}; ` +
+      "land one change with `yrd merge <branch>`"
+    return { ...result(0, [], [], [], [], { ring: "pause", says, what: stop }), pendingStuck }
+  }
+  // #43240: a round already past its stop time (--stop-after / --stop-at) took its intake above and picks nothing;
+  // every change it did not pick stays queued for the next round.
+  if (options.stopAtMs !== undefined && (options.now?.() ?? Date.now()) >= options.stopAtMs) {
+    const says = "held this round: past the stop time (--stop-after/--stop-at)"
+    return result(0, [], [], [], [], { ring: "stop-time", says, what: { stopAtMs: options.stopAtMs } })
   }
   const observedMerged: string[] = []
   // Failed submissions remain observable when their exact tip lands on target.
@@ -3320,7 +3333,7 @@ async function eventQueueRound(
           actual: fresh.queue.tip,
           reason: `${queueRef(queue)} advanced from ${publishQueueTip} to ${fresh.queue.tip} while judging ${branch}: ${error.message}`,
         })
-        if (fresh.stop !== undefined && options.foreground !== true) {
+        if (fresh.stop !== undefined && !namedRound) {
           log.write({ kind: "pause", reason: fresh.stop.reason, by: fresh.stop.by, sha: fresh.stop.sha })
           return result(0, observedMerged, failed, [], [branch], {
             ring: "pause",
