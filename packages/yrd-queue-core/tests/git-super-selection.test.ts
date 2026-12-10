@@ -91,7 +91,7 @@ describe("27098: the queue's frozen git-super selection", () => {
   // names the form that works from any cwd, and why the others fail.
   it("names the working command when a bare yrd bin was run, from any cwd", () => {
     expect(() => requireFrozenGitSuper({}, "git-super push")).toThrow(
-      /Run Yrd as `@in main -- bun yrd <same arguments>`, which works from any directory.*node_modules\/\.bin\/yrd.*is not a launcher.*no `yrd` script/u,
+      /Run Yrd as `@in main -- bun yrd <same arguments>`, which works from any directory.*reads shared main.*to submit a branch from your own checkout.*node_modules\/\.bin\/yrd.*is not a launcher.*no `yrd` script/u,
     )
   })
 
