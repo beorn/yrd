@@ -234,6 +234,27 @@ export type IdleRound = Readonly<{ run: string; fingerprint: string; overrides: 
 /** One change a round left waiting, as the conflict notice needs it (hh #41283 phase 0(k)). */
 export type WaitingChange = Readonly<{ branch: string; head: string; submitter?: string; issue?: string }>
 
+/**
+ * #42230 (@cto 0a4fcd77, f5ca1873): THE one question every piece of after-merge housekeeping asks before it runs — the
+ * round's archive, the retire-request intake, the post-merge close pass and the held-event recovery (#43238). It runs
+ * only when nothing waits and the line is not paused: a round with changes merges, publishes and exits, and a paused
+ * line holds no lock for housekeeping. A pass that runs for a while asks again between steps, with a fresh reading.
+ */
+export type HousekeepingReading = Readonly<{ paused: boolean; waiting: number }>
+
+export function housekeepingMayRun(reading: HousekeepingReading): boolean {
+  return !reading.paused && reading.waiting === 0
+}
+
+/**
+ * The same question over a finished round. A round that failed, was stopped (a pause included), or never read the
+ * line (a round scoped to one change reads only its own, so `waiting` is absent) does not qualify.
+ */
+export function roundHousekeepingMayRun(outcome: Pick<QueueRunOutcome, "exitCode" | "stopped" | "waiting">): boolean {
+  if (outcome.exitCode !== 0 || outcome.waiting === undefined) return false
+  return housekeepingMayRun({ paused: outcome.stopped !== undefined, waiting: outcome.waiting.length })
+}
+
 /** True when every declared check is off (--no-check, or all checks declared run "true") (25716 row 5). When no checks are declared, returns false so any declared setup can still run. */
 export function allDeclaredChecksOff(options: QueueRunOptions): boolean {
   if (options.noCheck === true) return true
