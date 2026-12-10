@@ -1761,7 +1761,8 @@ export type EnvRetainedOptions = Readonly<{
 // One budget for the whole retained batch (#41781, @cto 27f7d9a5): the custody adapters' deadline, and GitSuper's proof
 // and batch deadlines below, less the rank headroom. On 12-07 the estate scan alone read 264,981 alternates files in
 // 960 s, GitSuper's own default, so every entry was kept unknown; 3,600 s leaves the proofs the rest.
-const RETAINED_BATCH_TIMEOUT_MS = 3_600_000
+// #43136: raised from 3,600 until the rank-walk issue (#43145) cuts rank time; then re-size from the stage timings.
+const RETAINED_BATCH_TIMEOUT_MS = 7_200_000
 /**
  * 34127 (@cto 2026-11-24): entries per chunk, small enough that one chunk's proofs fit a share of the batch budget.
  * The cursor advances inside the artifact directory, so each pass starts after the entry the last one stopped at.
@@ -1879,7 +1880,8 @@ function isRankingReply(value: unknown): value is RetainedRankingReply {
  * Size-ranked selection for `--retire-expired` without `--entry` (#34920, @cto 34920-ranking-and-bare-r2 §1): GitSuper
  * measures every expired store with its own byte walker (`retire-batch --rank-only`) and this keeps the `limit` stores
  * holding the most bytes alone. The names are frozen and printed so a later `--apply --entry ...` names exactly this
- * plan. A rank that fails, times out or returns nothing plans nothing: there is no lexical fallback.
+ * plan. A rank that fails, times out or returns nothing plans nothing: there is no lexical fallback. `ms` is GitSuper's own
+ * walk time, the run report's rank stage (#43136).
  */
 async function planLargestExpired(
   batch: SuperRun,
@@ -1889,7 +1891,7 @@ async function planLargestExpired(
   expired: readonly string[],
   limit: number,
   io: YrdCliIO,
-): Promise<string[] | undefined> {
+): Promise<Readonly<{ names: string[]; ms: number }> | undefined> {
   const deadlineSeconds = retainedBudgetSeconds(deadlineAt)
   let reply: unknown
   let result: Awaited<ReturnType<SuperRun>> | undefined
@@ -1942,7 +1944,27 @@ async function planLargestExpired(
         "\n",
     )
   }
-  return planned.map((row) => basename(row.entry))
+  return { names: planned.map((row) => basename(row.entry)), ms: reply.ms }
+}
+
+/**
+ * #43136 (@cto e9b97e3e): GitSuper's chunked report sums its own scan and proof stages; the rank walk ran here, before
+ * it, so its time joins the same `stages` object. A document that is not one JSON object is printed unchanged: its
+ * reader (host-store-cleanup) already refuses an unreadable report loudly, and the batch's own exit code still rules.
+ */
+function withRankStage(stdout: string, rankMs: number | undefined): string {
+  if (rankMs === undefined) return stdout
+  let document: unknown
+  try {
+    document = JSON.parse(stdout)
+  } catch {
+    // silent-fallback-allow: an unparseable document is passed through byte for byte to the reader that refuses it.
+    return stdout
+  }
+  if (typeof document !== "object" || document === null || Array.isArray(document)) return stdout
+  const stages = (document as { stages?: unknown }).stages
+  const merged = { ...(typeof stages === "object" && stages !== null ? stages : {}), rankMs }
+  return `${JSON.stringify({ ...document, stages: merged })}\n`
 }
 
 /**
@@ -2039,6 +2061,7 @@ export async function retainedEnvironments(
       resolve(io.cwd, options.artifactDir as string),
     ]
     let names: string[] = []
+    let rankMs: number | undefined
     if (options.entry?.length) {
       // An explicit list is the granted list: never reranked, truncated or measured.
       names = [...options.entry]
@@ -2053,7 +2076,8 @@ export async function retainedEnvironments(
         io,
       )
       if (planned === undefined) return 2
-      names = planned
+      names = planned.names
+      rankMs = planned.ms
     }
     for (const name of names) {
       if (basename(name) !== name || name === "." || name === "..") {
@@ -2105,7 +2129,7 @@ export async function retainedEnvironments(
     let exit: YrdCliExitCode
     try {
       result = await batch(args)
-      io.stdout(result.stdout)
+      io.stdout(options.json === true ? withRankStage(result.stdout, rankMs) : result.stdout)
       if (result.stderr) io.stderr(result.stderr)
       if (result.code !== 0) throw new Error(`GitSuper retained batch exited ${result.code}`)
       exit = 0
