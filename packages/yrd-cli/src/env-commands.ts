@@ -394,11 +394,13 @@ async function implicitIssueName(
     /** #42729: read every key compareAlias will be asked about in one provider child first (`resolve-each`). */
     primeAliases?: (raws: readonly string[]) => Promise<void>
     sameIssue: SameIssue
+    /** hh #43243: the opening seat's declared name; a branch another seat holds is refused, never adopted. */
+    seat?: string
   }>,
   /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
   unread: string[],
 ): Promise<string> {
-  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue } = input
+  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue, seat } = input
   const prefix = "refs/heads/task/"
   const trackingPrefix = "refs/remotes/origin/task/"
   const local = createLocalEventStore(root, git.selection)
@@ -491,10 +493,47 @@ async function implicitIssueName(
           .join(", ")}; select the intended branch with --bay <name> --issue ${issue}`,
       )
     }
-    if (matches[0] !== undefined) return matches[0]
+    const adopted = matches[0]
+    if (adopted !== undefined) {
+      const adoptedHead = branches.get(prefix + adopted)
+      if (seat !== undefined && adoptedHead !== undefined) {
+        await refuseAnotherSeatsBranch(git, `task/${adopted}`, adoptedHead, base, issue, seat)
+      }
+      return adopted
+    }
   }
   // Preserve the old full-path branch if one predates explicit bindings.
   return branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
+}
+
+/**
+ * hh #43243: `--issue` alone adopts the branch bound to the issue, which may be another seat's unlanded work
+ * (2026-12-09: @dev/23's open landed on @dev/fixer's task/fixer-sfb). The branch's holder is the author of its
+ * newest own commit past the base, on its first-parent line, skipping Yrd's `Bind work to` commits. A branch held
+ * by another seat (an `@…` author) is refused before anything is provisioned; taking it over is a deliberate
+ * `--bay <name>`.
+ */
+async function refuseAnotherSeatsBranch(
+  git: GitRunner,
+  branch: string,
+  head: string,
+  base: string,
+  issue: string,
+  seat: string,
+): Promise<void> {
+  const log = await git(["log", "--first-parent", "--format=%an%x00%s", head, `^${base}`, "--"])
+  const holder = log
+    .split("\n")
+    .map((row) => row.split("\0"))
+    .find(([author, subject]) => author !== undefined && author !== "" && !subject?.startsWith("Bind work to "))?.[0]
+  // Only a seat holds a branch: a seat's declared name is its `@…` sigil. The repository's shared identity (`yrd`)
+  // and any other non-seat author stake no claim.
+  if (holder === undefined || holder === seat || !holder.startsWith("@")) return
+  throw new Error(
+    `yrd env open: issue ${issue} is bound to ${branch} at ${head.slice(0, 12)}, whose newest work is by ${holder}, ` +
+      `not ${seat}; nothing was opened. To work beside it, open a new branch with --bay <name> --issue ${issue}; ` +
+      `to take that branch over, agree it with ${holder} first, then name it: --bay ${branch.slice("task/".length)} --issue ${issue}`,
+  )
 }
 
 /**
@@ -1425,6 +1464,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
             originUnreachable: resolvedBase.originUnreachable,
             ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen, primeAliases: sameIssue.prime } : {}),
             sameIssue,
+            ...(declaredIdentity === undefined ? {} : { seat: declaredIdentity.name }),
           },
           skippedIssueKeys,
         )) ??
