@@ -587,6 +587,14 @@ describe("a refused receipt push pages once per cause (hh #43252)", () => {
     }).catch(() => undefined)
   }
 
+  function deferralRows(workdir: string): Record<string, unknown>[] {
+    return readFileSync(notifyDrainLogPath(workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row.kind === "receipt-deferred")
+  }
+
   function receiptRows(workdir: string): Record<string, unknown>[] {
     return readFileSync(notifyDrainLogPath(workdir), "utf8")
       .trim()
@@ -603,11 +611,16 @@ describe("a refused receipt push pages once per cause (hh #43252)", () => {
     expect(pages).toHaveLength(1)
     expect(pages[0]).toMatchObject({ record: "receipt-refused" })
     expect(String(pages[0]?.reason)).toContain("403")
+    expect(pages[0]).toMatchObject({ rows: 50 })
+    // hh #43434: the first refusal defers the other 49, so the journal holds one refused row and one deferral row,
+    // and both name the one page.
     const rows = receiptRows(f.workdir)
-    expect(rows).toHaveLength(50)
-    expect(rows.filter((row) => row.paged === true)).toHaveLength(1)
-    expect(new Set(rows.map((row) => row.page)).size).toBe(1)
-    expect(rows.every((row) => typeof row.page === "string" && row.page.startsWith("receipt-refused:"))).toBe(true)
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ paged: true })
+    const deferred = deferralRows(f.workdir)
+    expect(deferred).toHaveLength(1)
+    expect(deferred[0]).toMatchObject({ rows: 49, page: rows[0]?.page })
+    expect(String(rows[0]?.page)).toMatch(/^receipt-refused:/u)
   })
 
   it("a cause that clears (a receipt records) and comes back pages a second time", async () => {
@@ -624,6 +637,63 @@ describe("a refused receipt push pages once per cause (hh #43252)", () => {
     await drainPendingNotifies(f.context, { record: async () => "conflict" })
     await drainRefusing(f, ["k2:recorder"], () => new Error("ENOSPC: no space left on device, write"))
     expect(f.pages()).toHaveLength(0)
+  })
+
+  // @failure hh #43434: GitHub refused every Hightea receipt push for a day; each sweep still pushed all 199 pending rows
+  // at ~12.7 s each (95.9% of sweep time, one sweep 78 min). A credential refusal holds for every ref, so after the
+  // first one the rest of the sweep's receipts wait for the next sweep: pending, counted on the page, one journal row.
+  it("a credential refusal tries one push per sweep and leaves the rest pending for the next (hh #43434)", async () => {
+    const f = await pagerFixture()
+    const keys = Array.from({ length: 20 }, (_, i) => `d${String(i)}:recorder`)
+    let pushes = 0
+    await drainRefusing(f, keys, () => {
+      pushes++
+      return new Error(refused403)
+    })
+    expect(pushes).toBe(1)
+    const owed = readPendingNotifies(f.workdir).filter(
+      (row) => row.receipt !== "recorded" && row.receipt !== "unrecorded",
+    )
+    expect(owed).toHaveLength(20)
+    expect(deferralRows(f.workdir)[0]).toMatchObject({ rows: 19, cause: expect.stringContaining("403") })
+    // The next sweep, with the grant back, records every one of them.
+    pushes = 0
+    await drainRefusing(f, [], () => {
+      pushes++
+      return "ok"
+    })
+    expect(pushes).toBe(20)
+    expect(readPendingNotifies(f.workdir).every((row) => row.receipt === "recorded")).toBe(true)
+  })
+
+  it("a refusal that lasts across sweeps defers again without a second page (hh #43434)", async () => {
+    const f = await pagerFixture()
+    const keys = Array.from({ length: 20 }, (_, i) => `g${String(i)}:recorder`)
+    await drainRefusing(f, keys, () => new Error(refused403))
+    expect(f.pages()).toHaveLength(1)
+    let pushes = 0
+    await drainRefusing(f, [], () => {
+      pushes++
+      return new Error(refused403)
+    })
+    expect(pushes).toBe(1)
+    expect(f.pages()).toHaveLength(1)
+    const deferred = deferralRows(f.workdir)
+    expect(deferred).toHaveLength(2)
+    expect(deferred[1]).toMatchObject({ rows: 19, page: deferred[0]?.page })
+  })
+
+  it("a remote rejection may be one ref's rule, so every row is still tried (hh #43434)", async () => {
+    const f = await pagerFixture()
+    const rejected =
+      "git push failed (1): To https://github.com/hallohuman/hightea.git\n ! [remote rejected] refs/yrd/main/changes/x (hook declined)"
+    let pushes = 0
+    await drainRefusing(f, ["e1:recorder", "e2:recorder", "e3:recorder"], () => {
+      pushes++
+      return new Error(rejected)
+    })
+    expect(pushes).toBe(3)
+    expect(deferralRows(f.workdir)).toHaveLength(0)
   })
 
   it("a workflow page and a receipt refusal with the same error text never share a key", async () => {
