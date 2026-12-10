@@ -2513,7 +2513,7 @@ function buildProgram(
   )
   for (const verb of ISSUES_VERB_NAMES) {
     // The queue reads a receipt as part of automatic recovery, using the pinned event provider declaration.
-    if (verb === "receipt") continue
+    if (verb === "receipt" || verb === "receipt-each") continue
     const operands: readonly string[] = ISSUES_VERBS[verb]
     const write = ISSUES_WRITE_VERBS.has(verb)
     const command = issues
