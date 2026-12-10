@@ -551,7 +551,10 @@ it("a default-tier queue run past its stop time takes intake and merges nothing"
   ).toBe(0)
 
   const run = capture(w.work)
-  expect(await queueCommand(w.work, run.io, { command: "run", stopAtMs: 1 }, { workdir: w.workdir }), run.stderr()).toBe(0)
+  expect(
+    await queueCommand(w.work, run.io, { command: "run", stopAtMs: 1 }, { workdir: w.workdir }),
+    run.stderr(),
+  ).toBe(0)
 
   expect(run.stderr()).toContain("stop time reached")
   expect(run.stdout()).toContain("held this round: past the stop time (--stop-after/--stop-at)")
@@ -570,7 +573,12 @@ async function submitTask(w: World, branch: string, file: string): Promise<strin
   await w.git(["checkout", "--quiet", "main"])
   const submitted = capture(w.work)
   expect(
-    await queueCommand(w.work, submitted.io, { branch, command: "submit", submitter: "@dev/2" }, { workdir: w.workdir }),
+    await queueCommand(
+      w.work,
+      submitted.io,
+      { branch, command: "submit", submitter: "@dev/2" },
+      { workdir: w.workdir },
+    ),
     submitted.stderr(),
   ).toBe(0)
   return head

@@ -8591,7 +8591,8 @@ export async function sleepUntilWoken(
 }
 
 export function sleepAfter(
-  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> & Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
+  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> &
+    Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
   intervalMs: number,
 ): number {
   const waiting = (outcome.waiting?.length ?? 0) > 0

@@ -3980,7 +3980,10 @@ it("refuses a numbered append staged at open when the queue moved since, and ret
   // The push leased the queue ref at the tip read at open, so it refused, and the retry read both refs afresh.
   expect(split).toMatchObject({ site: "verifyingWrite", prepares: 2 })
   const events = await (await openEvents({ ...store, ref: queueRef("main") })).events()
-  expect(events.some((event) => event.id === foreign), "the foreign queue append survived").toBe(true)
+  expect(
+    events.some((event) => event.id === foreign),
+    "the foreign queue append survived",
+  ).toBe(true)
   const run = await lookupRunIndex(store, "main", 1)
   expect(run.kind === "known" ? run.record.firstQueueTip : undefined, "the retried entry records the fresh tip").toBe(
     foreign,
@@ -7134,7 +7137,12 @@ it("bounds an observed upper stack by a lower merge whose chain is archived (422
   expect(outcome.exitCode).toBe(0)
   expect(outcome.merged).toEqual([upperBranch])
   const events = await (await openEvents({ ...store, ref: changesRef("main", upperBranch) })).events()
-  expect(trailer(events.findLast((event) => event.type === "merged")!, "Base")).toBe(lower)
+  expect(
+    trailer(
+      events.findLast((event) => event.type === "merged")!,
+      "Base",
+    ),
+  ).toBe(lower)
 })
 
 /** @failure A prior observed merged event did not account for the direct commit it kept.
