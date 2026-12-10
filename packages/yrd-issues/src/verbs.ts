@@ -84,5 +84,7 @@ export function isIssuesVerb(value: string): value is IssuesVerb {
 export function allowedPlaceholders(verb: IssuesVerb): readonly string[] {
   if (verb === "assign" || verb === "unassign") return [...ISSUES_VERBS[verb], "id", "expected-owner", "requester"]
   if (verb === "event") return [...ISSUES_VERBS.event, "id", "submitter"]
+  // hh #43347 (@cto 435ad658): a board move is guarded like an assign, by the state its caller saw, and audited.
+  if (verb === "state") return [...ISSUES_VERBS.state, "id", "expected-state", "requester"]
   return ISSUES_WRITE_VERBS.has(verb) ? [...ISSUES_VERBS[verb], "id"] : ISSUES_VERBS[verb]
 }

@@ -2547,6 +2547,12 @@ function buildProgram(
         .option("--expected-owner <json>", "owner observed before assignment, as a JSON string or null")
         .option("--requested-by <json>", "requester audit identity as a JSON object with authority and subject")
     }
+    if (verb === "state") {
+      // hh #43347 (@cto 435ad658): a move is refused when the issue left the state its caller saw.
+      command
+        .option("--expected-state <json>", "state observed before the move, as a JSON string")
+        .option("--requested-by <json>", "requester audit identity as a JSON object with authority and subject")
+    }
     if (verb === "create") {
       command
         .option("--status <id>", "initial status when declared by the provider")
@@ -2571,6 +2577,7 @@ function buildProgram(
         id?: string
         timeoutMs?: number
         expectedOwner?: string
+        expectedState?: string
         requestedBy?: string
         status?: string
         assignee?: string
@@ -2602,7 +2609,7 @@ function buildProgram(
       const providerEnv = writerPath === undefined ? env : { ...env, [ISSUE_EVENT_WRITER_ENV]: undefined }
       let assignmentAudit: ReturnType<typeof parseIssuesAssignmentAudit>
       try {
-        assignmentAudit = parseIssuesAssignmentAudit(options.expectedOwner, options.requestedBy)
+        assignmentAudit = parseIssuesAssignmentAudit(options.expectedOwner, options.requestedBy, options.expectedState)
       } catch (error) {
         io.stderr(
           `yrd issues: ${ISSUES_CODES.badArguments}: ${verb}: ${error instanceof Error ? error.message : String(error)}\n`,

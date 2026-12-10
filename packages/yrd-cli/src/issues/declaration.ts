@@ -75,6 +75,11 @@ export const RETIRED_ISSUES_KEYS: Readonly<Record<string, string>> = {
 export type IssuesDeclaration = Readonly<
   Partial<Record<IssuesVerb, readonly string[]>> & {
     createOptional?: readonly CreateField[]
+    /**
+     * The states a `state` write may set (hh #43347, @cto 435ad658): the project's own move policy, so a state outside
+     * it (a closing one, say) is refused by name before any provider runs. Absent, the provider alone decides.
+     */
+    stateStates?: readonly string[]
     /** The declared `event-timeout-ms`: the bound Yrd gives an event write and the window its receipt proves over. */
     eventTimeoutMs?: number
   }
@@ -108,6 +113,7 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
   }
   const declaration: Partial<Record<IssuesVerb, readonly string[]>> & {
     createOptional?: CreateField[]
+    stateStates?: string[]
     eventTimeoutMs?: number
   } = {}
   for (const [key, value] of Object.entries(raw)) {
@@ -137,6 +143,22 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
         }
         declaration.createOptional.push(field)
       }
+      args = value.argv
+    }
+    if (key === "state" && isMapping(value)) {
+      if (Object.keys(value).some((name) => name !== "argv" && name !== "states")) {
+        throw refuse("state must declare argv and the states a move may set")
+      }
+      const states = value.states
+      if (
+        !Array.isArray(states) ||
+        states.length === 0 ||
+        !states.every((state) => typeof state === "string" && state !== "") ||
+        new Set(states).size !== states.length
+      ) {
+        throw refuse("state.states must be a non-empty list of distinct state names")
+      }
+      declaration.stateStates = states as string[]
       args = value.argv
     }
     if (!Array.isArray(args) || args.length === 0 || !args.every((word) => typeof word === "string")) {

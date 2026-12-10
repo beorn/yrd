@@ -78,7 +78,11 @@ export type IssuesServedOutcome = Readonly<{ ok: true; served: Readonly<{ exitCo
 export type IssuesCommandOutcome = IssuesOutcome | IssuesServedOutcome
 
 type IssuesRequester = Readonly<{ authority: string; subject: string }>
-type IssuesAssignmentAudit = Readonly<{ expectedOwner?: string | null; requestedBy?: IssuesRequester }>
+type IssuesAssignmentAudit = Readonly<{
+  expectedOwner?: string | null
+  expectedState?: string
+  requestedBy?: IssuesRequester
+}>
 
 export type RunIssuesVerbOptions = Readonly<{
   verb: string
@@ -90,6 +94,8 @@ export type RunIssuesVerbOptions = Readonly<{
   createFields?: CreateFields
   /** Owner observed by the assign caller. Explicit null means no owner was present. */
   expectedOwner?: IssuesAssignmentAudit["expectedOwner"]
+  /** The state the `state` caller saw (hh #43347): the provider refuses the move when the issue holds another. */
+  expectedState?: IssuesAssignmentAudit["expectedState"]
   /** Provider-neutral requester audit data. The provider validates its own authority policy. */
   requestedBy?: IssuesAssignmentAudit["requestedBy"]
   /** Optional submitter provenance for event declarations using <submitter>. */
@@ -293,6 +299,7 @@ function isIssuesRequester(value: unknown): value is IssuesRequester {
 }
 
 const EXPECTED_OWNER_JSON = "--expected-owner requires a JSON string or null"
+const EXPECTED_STATE_JSON = "--expected-state requires a JSON string naming a state"
 const REQUESTED_BY_JSON = "--requested-by requires a JSON object with authority and subject strings"
 
 function parseAssignJson(text: string, error: string): unknown {
@@ -307,7 +314,13 @@ function parseAssignJson(text: string, error: string): unknown {
 export function parseIssuesAssignmentAudit(
   expectedOwnerJson?: string,
   requestedByJson?: string,
+  expectedStateJson?: string,
 ): IssuesAssignmentAudit {
+  const expectedState =
+    expectedStateJson === undefined ? undefined : parseAssignJson(expectedStateJson, EXPECTED_STATE_JSON)
+  if (expectedState !== undefined && (typeof expectedState !== "string" || expectedState === "")) {
+    throw new TypeError(EXPECTED_STATE_JSON)
+  }
   const expectedOwner =
     expectedOwnerJson === undefined ? undefined : parseAssignJson(expectedOwnerJson, EXPECTED_OWNER_JSON)
   const requestedBy = requestedByJson === undefined ? undefined : parseAssignJson(requestedByJson, REQUESTED_BY_JSON)
@@ -315,6 +328,7 @@ export function parseIssuesAssignmentAudit(
   if (requestedBy !== undefined && !isIssuesRequester(requestedBy)) throw new TypeError(REQUESTED_BY_JSON)
   return {
     ...(expectedOwner === undefined ? {} : { expectedOwner }),
+    ...(expectedState === undefined ? {} : { expectedState: expectedState as string }),
     ...(requestedBy === undefined ? {} : { requestedBy }),
   }
 }
@@ -400,14 +414,21 @@ function checkRequest(
     }
     values.submitter = submitter ?? "null"
   }
-  const { expectedOwner, requestedBy } = options
-  if ((expectedOwner !== undefined || requestedBy !== undefined) && verb !== "assign" && verb !== "unassign") {
-    return fail(
-      2,
-      ISSUES_CODES.badArguments,
-      verb,
-      "--expected-owner and --requested-by apply only to assign and unassign",
-    )
+  const { expectedOwner, expectedState, requestedBy } = options
+  if (expectedOwner !== undefined && verb !== "assign" && verb !== "unassign") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner applies only to assign and unassign")
+  }
+  if (expectedState !== undefined && verb !== "state") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--expected-state applies only to state")
+  }
+  if (requestedBy !== undefined && verb !== "assign" && verb !== "unassign" && verb !== "state") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--requested-by applies only to assign, unassign and state")
+  }
+  if (expectedState !== undefined) {
+    if (typeof expectedState !== "string" || expectedState === "") {
+      return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_STATE_JSON)
+    }
+    values["expected-state"] = expectedState
   }
   if (expectedOwner !== undefined) {
     if (!isExpectedOwner(expectedOwner)) return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_OWNER_JSON)
@@ -1002,9 +1023,24 @@ export async function runIssuesVerb(
     return serveDeclared(substituteArgv(declared, request.values), options, env)
   }
 
-  if (verb === "assign" || verb === "unassign") {
+  // hh #43347 (@cto 435ad658): the declaration's move policy, before any provider runs; done and dropped are not moves.
+  if (verb === "state" && declaration.stateStates !== undefined) {
+    const state = request.values.state as string
+    if (!declaration.stateStates.includes(state)) {
+      return fail(
+        1,
+        ISSUES_CODES.unsupported,
+        verb,
+        `${where} does not let a move set state ${JSON.stringify(state)}; it declares ${declaration.stateStates.join(", ")}`,
+      )
+    }
+  }
+  if (verb === "assign" || verb === "unassign" || verb === "state") {
     for (const [key, flag] of [
-      ["expected-owner", "--expected-owner"],
+      [
+        verb === "state" ? "expected-state" : "expected-owner",
+        verb === "state" ? "--expected-state" : "--expected-owner",
+      ],
       ["requester", "--requested-by"],
     ] as const) {
       const token = `<${key}>`

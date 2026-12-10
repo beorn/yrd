@@ -658,6 +658,57 @@ describe("yrd issues", () => {
     },
   )
 
+  // @failure A board move drops the state its caller saw or who asked, so it overwrites a newer move unaudited; or a
+  //          move sets a state the project keeps out of moves (done, dropped), which needs evidence on its own page.
+  // @level l2 @consumer Hightea's Issues board drop (hh #43347, @cto 435ad658); the assign test above never runs state.
+  it("forwards a guarded state move and refuses a state its declaration keeps out of moves", async () => {
+    const guarded = provider("json", "<key>", "<state>", "<expected-state>", "<requester>", "<id>")
+    const root = project({ "issues.yml": declare({ state: { argv: guarded, states: ["todo", "wip", "blocked"] } }) })
+    const requester = JSON.stringify({ authority: "hightea:workspace-a", subject: "member-a" })
+    const move = (state: string, ...extra: string[]) =>
+      yrd(root, "issues", "state", "key", state, "--id", "intent", ...extra)
+    const ran = await move("wip", "--expected-state", JSON.stringify("todo"), "--requested-by", requester)
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(envelopeOf(ran).result, "the plain state, as the provider's flag takes it").toEqual({
+      argv: ["key", "wip", "todo", requester, "intent"],
+    })
+    const closing = await move("done", "--expected-state", JSON.stringify("wip"), "--requested-by", requester)
+    expect(closing.exitCode).toBe(1)
+    expect(closing.stderr).toContain('does not let a move set state "done"; it declares todo, wip, blocked')
+    const missing = await move("wip")
+    expect(missing.exitCode).toBe(2)
+    expect(missing.stderr).toContain("<expected-state>")
+    const malformed = await move("wip", "--expected-state", "null", "--requested-by", requester)
+    expect(malformed.exitCode).toBe(2)
+    expect(malformed.stderr).toContain("--expected-state requires a JSON string")
+    const wrongVerb = await yrd(
+      root,
+      "issues",
+      "assign",
+      "key",
+      "@dev/4",
+      "--id",
+      "intent",
+      "--expected-state",
+      '"todo"',
+    )
+    expect(wrongVerb.exitCode).not.toBe(0)
+
+    // A declaration of argv alone takes any state and no guard, as before; asked for a guard it can't carry, it says so.
+    const legacy = project({ "issues.yml": declare({ state: provider("json", "<key>", "<state>", "<id>") }) })
+    const unguarded = await yrd(legacy, "issues", "state", "key", "done", "--id", "intent")
+    expect(unguarded.exitCode, unguarded.stderr).toBe(0)
+    expect(envelopeOf(unguarded).result).toEqual({ argv: ["key", "done", "intent"] })
+    const unused = await yrd(legacy, "issues", "state", "key", "wip", "--id", "intent", "--expected-state", '"todo"')
+    expect(unused.exitCode).toBe(1)
+    expect(unused.stderr).toContain("yrd-issues-verb-unsupported")
+
+    const badStates = project({ "issues.yml": declare({ state: { argv: guarded, states: [] } }) })
+    const refused = await yrd(badStates, "issues", "state", "key", "wip", "--id", "intent")
+    expect(refused.exitCode).not.toBe(0)
+    expect(refused.stderr).toContain("state.states must be a non-empty list of distinct state names")
+  })
+
   // CTO 6ef56c77: the provider owns key grammar; both input and returned identities stay opaque here.
   it("resolve preserves the raw operand and opaque provider keys without a replay id", async () => {
     const raw = " -one.md, two / 三\nnext "
