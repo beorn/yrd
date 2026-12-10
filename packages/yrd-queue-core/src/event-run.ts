@@ -3302,12 +3302,11 @@ async function eventQueueRound(
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
-    const review = await reviewPublication(git, options, {
-      head,
-      candidate,
-      targetParent: parent,
-      receipt: current.ctoVerdict,
-    })
+    const review = await reviewPublication(
+      git,
+      { ...options, target: { ...options.target, remote: url } },
+      { head, candidate, targetParent: parent, receipt: current.ctoVerdict },
+    )
     if (review?.kind === "refuse") {
       const refusal = `${branch}@${head}: @gate/yrd-cto-verdict ${review.reason.replace(/\s+/gu, " ")}`
       const ended = await appendOwnedChange("publicationReviewRefused", store, queue, branch, marker, {
@@ -5069,7 +5068,11 @@ async function eventQueueRound(
         for (const { selectedChange, candidate, base: targetParent } of prepared) {
           const { branch, commit: head } = selectedChange
           const receipt = changes.get(branch)?.ctoVerdict
-          const review = await reviewPublication(git, options, { head, candidate, targetParent, receipt })
+          const review = await reviewPublication(
+            git,
+            { ...options, target: { ...options.target, remote: url } },
+            { head, candidate, targetParent, receipt },
+          )
           if (review?.kind === "refuse") {
             log.write({ kind: "observation", subject: "batch-verdict-refused", branch, head, reason: review.reason })
             return judgeSerialPrefix(prepared, submissions)
