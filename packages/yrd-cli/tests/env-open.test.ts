@@ -1396,28 +1396,92 @@ describe("yrd env open refuses a base foreign to the root (27165)", () => {
  * @consumer every seat opening a fresh environment through `yrd env open`
  * @reach   fs-walk <fixture-only: reads the temp fixture bay's own worktree config and the shared config beside it>
  */
-describe("yrd env open pins the caller's declared seat identity (#27299)", () => {
-  async function withDeclaredIdentity<T>(
-    name: string | undefined,
-    email: string | undefined,
-    body: () => Promise<T>,
-  ): Promise<T> {
-    const savedName = process.env.GIT_AUTHOR_NAME
-    const savedEmail = process.env.GIT_AUTHOR_EMAIL
-    if (name === undefined) delete process.env.GIT_AUTHOR_NAME
-    else process.env.GIT_AUTHOR_NAME = name
-    if (email === undefined) delete process.env.GIT_AUTHOR_EMAIL
-    else process.env.GIT_AUTHOR_EMAIL = email
-    try {
-      return await body()
-    } finally {
-      if (savedName === undefined) delete process.env.GIT_AUTHOR_NAME
-      else process.env.GIT_AUTHOR_NAME = savedName
-      if (savedEmail === undefined) delete process.env.GIT_AUTHOR_EMAIL
-      else process.env.GIT_AUTHOR_EMAIL = savedEmail
-    }
+async function withDeclaredIdentity<T>(
+  name: string | undefined,
+  email: string | undefined,
+  body: () => Promise<T>,
+): Promise<T> {
+  const savedName = process.env.GIT_AUTHOR_NAME
+  const savedEmail = process.env.GIT_AUTHOR_EMAIL
+  if (name === undefined) delete process.env.GIT_AUTHOR_NAME
+  else process.env.GIT_AUTHOR_NAME = name
+  if (email === undefined) delete process.env.GIT_AUTHOR_EMAIL
+  else process.env.GIT_AUTHOR_EMAIL = email
+  try {
+    return await body()
+  } finally {
+    if (savedName === undefined) delete process.env.GIT_AUTHOR_NAME
+    else process.env.GIT_AUTHOR_NAME = savedName
+    if (savedEmail === undefined) delete process.env.GIT_AUTHOR_EMAIL
+    else process.env.GIT_AUTHOR_EMAIL = savedEmail
+  }
+}
+
+describe("yrd env open --issue adopts only the opening seat's own branch (hh #43243)", () => {
+  const OTHER = "@dev/fixer-fixture <dev-fixer-fixture@main.hh.invalid>"
+
+  /** A task branch bound to `issue` whose one commit is authored by `author`; returns its tip. */
+  async function boundBranch(
+    w: Awaited<ReturnType<typeof world>>,
+    branch: string,
+    issue: string,
+    author: string,
+  ): Promise<string> {
+    await w.git(["checkout", "--quiet", "-b", branch])
+    writeFileSync(join(w.work, "owned.txt"), `work on ${branch}\n`)
+    await w.git(["add", "owned.txt"])
+    await w.git(["commit", "--quiet", "--author", author, "-m", `owned work\n\nRefs: ${issue}`])
+    const tip = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    return tip
   }
 
+  /**
+   * @failure `yrd env open --issue X` with no --bay adopted ANY task branch carrying `Refs: X`, so a seat got a
+   *          worktree on another seat's unlanded branch with no word (2026-12-09 18:42 PST: @dev/23 opened
+   *          @dev/fixer's task/fixer-sfb), ready to commit into it and to delete its name at env close.
+   * @level   l2 (real repository, real bound branch, real env open process)
+   * @consumer every seat opening an issue's environment by --issue alone
+   * @testonly none
+   */
+  it("refuses another seat's bound branch before provisioning, naming the branch, tip, owner and --bay", async () => {
+    const w = await world("touch setup-ran.txt")
+    const tip = await boundBranch(w, "task/fixer-sfb", "fixture/43243", OTHER)
+    await withDeclaredIdentity("@dev/opener-fixture", "dev-opener-fixture@main.hh.invalid", async () => {
+      const run = capture(w.work)
+      expect(await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "fixture/43243"], run.io)).toBe(2)
+      expect(run.stderr()).toContain("task/fixer-sfb")
+      expect(run.stderr()).toContain(tip.slice(0, 12))
+      expect(run.stderr()).toContain("@dev/fixer-fixture")
+      expect(run.stderr()).toContain("@dev/opener-fixture")
+      expect(run.stderr()).toContain("--bay <name> --issue fixture/43243")
+    })
+    expect(existsSync(join(w.work, ".bays", "fixer-sfb"))).toBe(false)
+    expect((await w.git(["rev-parse", "task/fixer-sfb"])).trim()).toBe(tip)
+    expect((await w.git(["worktree", "list", "--porcelain"])).trim()).not.toContain("fixer-sfb")
+  })
+
+  it("still adopts the opening seat's own bound branch (#26715)", async () => {
+    const w = await world(":")
+    const tip = await boundBranch(
+      w,
+      "task/mine",
+      "fixture/43243",
+      "@dev/opener-fixture <dev-opener-fixture@main.hh.invalid>",
+    )
+    await withDeclaredIdentity("@dev/opener-fixture", "dev-opener-fixture@main.hh.invalid", async () => {
+      const run = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "open", "--issue", "fixture/43243", "--json"], run.io),
+        run.stderr(),
+      ).toBe(0)
+      expect(JSON.parse(run.stdout())).toMatchObject({ branch: "task/mine" })
+    })
+    expect((await w.git(["rev-parse", "task/mine"])).trim()).toBe(tip)
+  })
+})
+
+describe("yrd env open pins the caller's declared seat identity (#27299)", () => {
   it("writes --worktree user.name/user.email and leaves the shared config alone", async () => {
     const w = await world(":")
     await w.git(["config", "extensions.worktreeConfig", "true"])
@@ -1761,7 +1825,9 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
     expect(refusedBody.branch).toBe("task/other-issue")
     expect(refusedBody.skippedIssueKeys).toHaveLength(1)
     expect(refusedBody.skippedIssueKeys[0]).toContain("unanswered")
-    expect(refused.stderr()).toContain("skipped 1 recorded issue key(s) the issues store could not resolve for other-issue: unanswered")
+    expect(refused.stderr()).toContain(
+      "skipped 1 recorded issue key(s) the issues store could not resolve for other-issue: unanswered",
+    )
   })
 
   // #42029 (@chief): the live repro (41996-open.log) refused fleet-wide with "No environment was created" because
