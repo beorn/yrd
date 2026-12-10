@@ -3221,8 +3221,15 @@ async function appendDecision(
 ): Promise<Readonly<{ event: string; events: readonly string[]; number?: number; chain: HeldChain }>> {
   for (const later of then) {
     // #42228: a later write rides the first write's push and lease; it adds no ref and no fence of its own.
-    if (later.type === "stuck" || later.also !== undefined || later.prepareAlso !== undefined || later.writer !== write.writer) {
-      throw new TypeError(`${changesRef(queue, branch)}: a ${later.type} after ${write.type} in one push must be a plain event`)
+    if (
+      later.type === "stuck" ||
+      later.also !== undefined ||
+      later.prepareAlso !== undefined ||
+      later.writer !== write.writer
+    ) {
+      throw new TypeError(
+        `${changesRef(queue, branch)}: a ${later.type} after ${write.type} in one push must be a plain event`,
+      )
     }
   }
   // #42942 (8de2c40b part 2, @cto 728bafae): a numbered append on a held chain whose round fetched the run index at
@@ -3268,7 +3275,9 @@ async function appendDecision(
     ) {
       throw new TypeError(`${indexRef}: run identity needs id, startedAt, host and actor`)
     }
-    if (indexRead === undefined && heldIndex === undefined) throw new Error(`${indexRef}: numbered queue read was absent`)
+    if (indexRead === undefined && heldIndex === undefined) {
+      throw new Error(`${indexRef}: numbered queue read was absent`)
+    }
     const indexTip = heldIndex ?? indexRead!.tip()
     const staged = await chain.stage(planned, { expect: selectedTip })
     const updates = [...(also ?? []), ...((await write.prepareAlso?.(staged.head)) ?? [])]
@@ -3281,7 +3290,11 @@ async function appendDecision(
     const index = await stageRunIndexEntry(store, queue, indexTip, numbered, queueTip, write.at)
     // The staged head AND the run number it consumed are one atomic push; a
     // caller probing a transport failure needs both (28793).
-    onPrepared?.(staged.head, index.number, staged.events.map((event) => event.id))
+    onPrepared?.(
+      staged.head,
+      index.number,
+      staged.events.map((event) => event.id),
+    )
     try {
       await staged.publish({ also: [{ ref: indexRef, expect: indexTip, oid: index.next }, ...fence, ...updates] })
     } catch (error) {
@@ -3322,7 +3335,11 @@ async function appendDecision(
       : await (async () => {
           const staged = await chain.stage(planned, { expect: selectedTip })
           const prepared = await write.prepareAlso?.(staged.head)
-          onPrepared?.(staged.head, undefined, staged.events.map((event) => event.id))
+          onPrepared?.(
+            staged.head,
+            undefined,
+            staged.events.map((event) => event.id),
+          )
           const updates = [...(also ?? []), ...(prepared ?? [])]
           return staged.publish(updates.length === 0 ? {} : { also: updates })
         })()
@@ -4079,8 +4096,9 @@ export async function archiveQueue(
   const readbacks: ArchiveReadback[] = []
   if (!request.dryRun) {
     if (store.backend.listRefs === undefined) throw new TypeError(`${queue}: backend cannot read back archive custody`)
-    if (store.backend.publish === undefined)
+    if (store.backend.publish === undefined) {
       throw new TypeError(`${queue}: backend cannot publish atomic archive custody`)
+    }
     for (const candidate of candidates) {
       const history = histories.get(candidate.branch)
       if (history === undefined) throw new Error(`${candidate.ref}: selected archive history disappeared`)
@@ -4241,8 +4259,9 @@ export async function listChangeHistories(
     const chains = await readEventChains(read, store, undefined, options.also, options.listed)
     return { branches: "all", ...projectChangeHistories(chains, read, store.repo), errors }
   }
-  if (options.hotOnly === true)
+  if (options.hotOnly === true) {
     throw new TypeError('listChangeHistories reads the live prefix alone only for an "all" read')
+  }
   const branches = [...new Set<string>(options.branches)]
   const refs = branches.flatMap((branch) => [changesRef(queue, branch), `${archivedChangesPrefix(queue)}${branch}`])
   // An empty exact cohort must never turn into a prefix read. Acquire once, before isolating projections.

@@ -3465,7 +3465,10 @@ describe("the queue-format boundary", () => {
       expect(events.map((event) => event.type)).toEqual(["opened", "verifying", "checking"])
       expect(events.slice(1).map((event) => event.id)).toEqual([verifying, checking])
       expect(prepared).toEqual([[verifying, checking]])
-      expect(held.chains.get("task/42")).toEqual({ ref, events: await readChangeEvents(location, "lab", "task/42", checking) })
+      expect(held.chains.get("task/42")).toEqual({
+        ref,
+        events: await readChangeEvents(location, "lab", "task/42", checking),
+      })
       expect((await readStatus(location, "lab", "task/42")).status).toBe("checking")
 
       // A pair the change's states do not allow is refused before anything is pushed.
@@ -3845,7 +3848,14 @@ describe("the queue-format boundary", () => {
       const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
       const rivalChain = await openEvents({ ...local, ref: changesRef("lab", "task/43") })
       const rivalOpened = await rivalChain.append(
-        [changeInput("opened", { queueTip: round.queueTip, at: new Date("2026-09-22T14:01:00Z"), commit: rivalHead, by: "@dev/3" })],
+        [
+          changeInput("opened", {
+            queueTip: round.queueTip,
+            at: new Date("2026-09-22T14:01:00Z"),
+            commit: rivalHead,
+            by: "@dev/3",
+          }),
+        ],
         { expect: null },
       )
       if (rivalOpened.head === null) throw new Error("fixture rival has no tip")
