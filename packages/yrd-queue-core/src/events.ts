@@ -3789,8 +3789,11 @@ type ArchiveCandidate = Readonly<{
  * size that keeps the round's archive step well under a minute: on a scratch copy of hh-dev's queue refs (12-09) one
  * publish plus read-back took 2.5 s for 50, 17.5 s for 500 and 33.9 s for 1000 (about 34 ms a chain), and the live
  * remote adds about 19 s a publish (50 took 21.9 s live). At 50 the 11,000-chain backlog took ~17 h of rounds.
+ * Back to 50 (@cto ac5ff821, b478fb93): live, 500 cost the round 76-95 s, not the predicted ~37 s, and the round does
+ * not end until the archive does, so every merge waited on it. 50 costs 12-20 s. This stays the cap until the archive
+ * runs only in rounds where nothing waits (#42230); the backlog then drains in those rounds.
  */
-export const ROUND_ARCHIVE_CAP = 500
+export const ROUND_ARCHIVE_CAP = 50
 
 type ArchiveReadback = Readonly<{
   branch: string
