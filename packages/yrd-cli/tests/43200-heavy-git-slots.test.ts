@@ -5,6 +5,7 @@
  * @level l1 (slot files under a temporary workdir root; real pids)
  * @consumer `yrd drop` (every form) and `yrd env close`
  * @testonly none
+ * @reach fs-walk <fixture-only: readdirSync lists only the slot directory under the test's own mkdtemp workdir>
  */
 import { spawn } from "node:child_process"
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
