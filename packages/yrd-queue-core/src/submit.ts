@@ -1623,7 +1623,7 @@ async function submitEvent(
             head,
             candidate: head,
             base: inspected.targetHead,
-            expect: branchAt,
+            expect: branchAt ?? "0".repeat(head.length),
             receipt: workflowReceipt,
           }
     let result
