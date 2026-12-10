@@ -283,6 +283,24 @@ export type RunnerPush = Readonly<{
   outcome: "ok" | "failed"
 }>
 
+/**
+ * #42229: one runner-ref push, recorded where it can be counted. The INFO line stays, but the live runner logs at warn,
+ * so the row also goes to the always-written housekeeping journal (logs/post-merge) as an `observation`.
+ */
+export function recordRunnerPush(
+  push: RunnerPush,
+  ref: string,
+  sinks: Readonly<{
+    journal: () => {
+      write: (row: { kind: "observation" } & Record<string, string | number | boolean | undefined>) => unknown
+    }
+    info: ((line: string, fields: Record<string, unknown>) => void) | undefined
+  }>,
+): void {
+  sinks.journal().write({ kind: "observation", subject: "runner-push", ...push, ref })
+  sinks.info?.(`runner push ${push.outcome} ${String(push.ms)} ms`, { ...push, ref })
+}
+
 export type RunnerPublisherOptions = Readonly<{
   /** Least gap between pushes; default {@link RUNNER_PUBLISH_SPACING_MS}. */
   spacingMs?: number

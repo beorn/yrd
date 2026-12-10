@@ -16,6 +16,7 @@ import {
   readRunnerLiveness,
   RunnerPublisher,
   type RunnerPublisherOptions,
+  recordRunnerPush,
   type RunnerPush,
 } from "../src/runner-publication.ts"
 import { runnerLine } from "../src/watch-runner.ts"
@@ -829,5 +830,35 @@ describe("the runner's liveness, for the terminality probe", () => {
       kind: "unknown",
       why: `runner ${hostname()}/${String(process.pid)}: claim records no start identity to compare`,
     })
+  })
+})
+
+describe("runner push rows reach the always-written journal (#42229)", () => {
+  /**
+   * @failure #42229: the push timing was logged at INFO only, and the live runner's default level is warn, so 10,607
+   *          runner.log entries since 21:09 PST held none of it and the coalescing could not be measured. The row now
+   *          also goes to the housekeeping journal (logs/post-merge), which is written at every level.
+   * @level   l1 @consumer #42229 runner push coalescing measurement
+   */
+  it("writes one observation row per push with its timing, and still logs the INFO line", () => {
+    const rows: Record<string, unknown>[] = []
+    const lines: string[] = []
+    const push: RunnerPush = { ms: 812, state: "merging", coalesced: 3, outcome: "ok" }
+    recordRunnerPush(push, "refs/yrd/runner/x", {
+      journal: () => ({ write: (row) => rows.push(row) }),
+      info: (line) => lines.push(line),
+    })
+    expect(rows).toEqual([
+      {
+        kind: "observation",
+        subject: "runner-push",
+        ms: 812,
+        state: "merging",
+        coalesced: 3,
+        outcome: "ok",
+        ref: "refs/yrd/runner/x",
+      },
+    ])
+    expect(lines).toEqual(["runner push ok 812 ms"])
   })
 })

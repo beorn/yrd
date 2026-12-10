@@ -364,7 +364,13 @@ import {
   type RunnerFacts,
 } from "./watch-runner.ts"
 import { runnerOf } from "./watch-runner-reading.ts"
-import { readPublishedRunner, readRunnerLiveness, RunnerPublisher, type RunnerLiveness } from "./runner-publication.ts"
+import {
+  readPublishedRunner,
+  readRunnerLiveness,
+  recordRunnerPush,
+  RunnerPublisher,
+  type RunnerLiveness,
+} from "./runner-publication.ts"
 import { decisionsOfRows, type RunDecision } from "./watch-stats.ts"
 import { formatQueueStats, parseSince, queueStats, type SinceOrigin, type StatsBy } from "./queue-stats.ts"
 import { formatQueueLs, groupOfRow, queueLs, filterLsRows, LS_FILTER_FIELDS } from "./queue-ls.ts"
@@ -4757,7 +4763,10 @@ export async function coreQueueCommand(
         {
           // #42229: the runner-ref pushes run outside every round's journal; this row is how they are counted.
           onPush: (push) =>
-            log?.info?.(`runner push ${push.outcome} ${String(push.ms)} ms`, { ...push, ref: publisher.ref }),
+            recordRunnerPush(push, publisher.ref, {
+              journal: housekeepingFor,
+              info: log?.info === undefined ? undefined : (line, fields) => log.info?.(line, fields),
+            }),
         },
       )
       const setRunnerState = (
