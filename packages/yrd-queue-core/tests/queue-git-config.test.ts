@@ -15,7 +15,7 @@ import { createProcess, gitTransportEnvironment } from "@yrd/process"
 import { shellQuote } from "git-super/shell-command"
 import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "../src/remote.ts"
 import { preflightGitProcess } from "../src/preflight-git-process.ts"
-import { createLegacyBackend, gitIn, withWorkflowPublication } from "../src/git.ts"
+import { createLegacyBackend, gitIn } from "../src/git.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 
 const roots: string[] = []
@@ -25,40 +25,6 @@ afterAll(() => {
   }
 })
 const env = { ...process.env, YRD_GITHUB_CREDENTIAL_HELPER: "!printf 'quit=1\\n'; exit 1" }
-
-it("dispatches only the reviewed Hightea branch transaction to the scoped token provider", async () => {
-  const { root } = fixture()
-  const head = "1".repeat(40)
-  const base = "2".repeat(40)
-  const authorization = {
-    remote: "origin",
-    ref: "refs/heads/main",
-    head,
-    candidate: head,
-    base,
-    expect: base,
-    receipt: "f3776248-c2be-41ce-b9c0-ca9d3df10c2b",
-  }
-  const update = { ref: authorization.ref, oid: head, expect: base }
-  const calls = vi.fn(async () => {
-    throw new Error("fixture token provider called")
-  })
-  const backend = createLegacyBackend("git", env, undefined, { withWorkflowPush: calls })
-  await expect(
-    withWorkflowPublication(authorization, () => backend.publish!(root, [update], "elsewhere")),
-  ).rejects.toThrow(/workflow.*origin/u)
-  await expect(
-    withWorkflowPublication(authorization, () =>
-      backend.publish!(root, [update, { ...update, ref: "refs/heads/unreviewed" }], "origin"),
-    ),
-  ).rejects.toThrow(/workflow.*unreviewed/u)
-  expect(calls).not.toHaveBeenCalled()
-  await expect(
-    withWorkflowPublication(authorization, () => backend.publish!(root, [update], "origin")),
-  ).rejects.toThrow("fixture token provider called")
-  expect(calls).toHaveBeenCalledExactlyOnceWith(authorization, expect.any(Function))
-})
-
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "yrd-queue-auth-config-"))
   roots.push(root)

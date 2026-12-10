@@ -75,7 +75,7 @@ import {
 } from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
-import { createEventStore, selectionFor, listRefs, seamProcess, withWorkflowPublication, type Event } from "./git.ts"
+import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
 import {
   boundKilledWithoutVerdict,
   CHECK_RESULT_MARKER,
@@ -3302,11 +3302,12 @@ async function eventQueueRound(
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
-    const review = await reviewPublication(
-      git,
-      { ...options, target: { ...options.target, remote: url } },
-      { head, candidate, targetParent: parent, receipt: current.ctoVerdict },
-    )
+    const review = await reviewPublication(git, options, {
+      head,
+      candidate,
+      targetParent: parent,
+      receipt: current.ctoVerdict,
+    })
     if (review?.kind === "refuse") {
       const refusal = `${branch}@${head}: @gate/yrd-cto-verdict ${review.reason.replace(/\s+/gu, " ")}`
       const ended = await appendOwnedChange("publicationReviewRefused", store, queue, branch, marker, {
@@ -3320,18 +3321,6 @@ async function eventQueueRound(
       return result(1, observedMerged, failed)
     }
     if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
-    const workflowApproval =
-      review?.kind === "go" && review.workflows !== undefined
-        ? {
-            remote: options.target.remote,
-            ref: `refs/heads/${queue}`,
-            head,
-            candidate,
-            base: parent,
-            expect: parent,
-            receipt: review.receipt,
-          }
-        : undefined
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
     const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
@@ -3445,23 +3434,21 @@ async function eventQueueRound(
         (prepared) =>
           seamStep({ branch, head, name: "merge", phase: "merge" }, () =>
             publishOverNotifications(branch, head, (queueTip) =>
-              withWorkflowPublication(workflowApproval, () =>
-                appendOwnedMergeOnce(
-                  (staged) => {
-                    preparedMerge = staged
-                    prepared(staged)
-                  },
-                  branch,
-                  marker,
-                  {
-                    at: new Date(),
-                    commit: candidate,
-                    targetExpect: parent,
-                    queueTip,
-                    run: log.id,
-                    ...(reason === undefined ? {} : { reason }),
-                  },
-                ),
+              appendOwnedMergeOnce(
+                (staged) => {
+                  preparedMerge = staged
+                  prepared(staged)
+                },
+                branch,
+                marker,
+                {
+                  at: new Date(),
+                  commit: candidate,
+                  targetExpect: parent,
+                  queueTip,
+                  run: log.id,
+                  ...(reason === undefined ? {} : { reason }),
+                },
               ),
             ),
           ),
@@ -5082,19 +5069,12 @@ async function eventQueueRound(
         for (const { selectedChange, candidate, base: targetParent } of prepared) {
           const { branch, commit: head } = selectedChange
           const receipt = changes.get(branch)?.ctoVerdict
-          const review = await reviewPublication(
-            git,
-            { ...options, target: { ...options.target, remote: url } },
-            { head, candidate, targetParent, receipt },
-          )
+          const review = await reviewPublication(git, options, { head, candidate, targetParent, receipt })
           if (review?.kind === "refuse") {
             log.write({ kind: "observation", subject: "batch-verdict-refused", branch, head, reason: review.reason })
             return judgeSerialPrefix(prepared, submissions)
           }
-          if (review?.kind === "go") {
-            if (review.workflows !== undefined) return judgeSerialPrefix(prepared, submissions)
-            noteVerifiedVerdict(branch, head, review)
-          }
+          if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
         }
       }
       for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {

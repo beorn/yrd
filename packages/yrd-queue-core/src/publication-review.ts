@@ -71,14 +71,7 @@ type ReviewInput = Readonly<{
 }>
 
 type PublicationReview =
-  | {
-      kind: "go"
-      receipt: string
-      journalPath: string
-      approvedHead: string
-      readerRevision?: string
-      workflows?: readonly string[]
-    }
+  | { kind: "go"; receipt: string; journalPath: string; approvedHead: string; readerRevision?: string }
   | { kind: "refuse"; reason: string }
 
 type ProveEquivalent = Parameters<NonNullable<QueueRunOptions["readPublicationVerdict"]>>[2]
@@ -558,14 +551,14 @@ export async function singletonPublicationPath(
   paths: readonly string[],
   change: Omit<ReviewInput, "receipt">,
 ): Promise<string | undefined> {
-  return (await publicationPaths(git, [...paths, ...singletonPaths], change)).flat()[0]
+  return publicationPath(git, [...paths, ...singletonPaths], change)
 }
 
-async function publicationPaths(
+async function publicationPath(
   git: Git,
   paths: readonly string[],
   change: Omit<ReviewInput, "receipt">,
-): Promise<readonly string[][]> {
+): Promise<string | undefined> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
   const bases = await mergeBases(git, change.head, change.targetParent)
   if (bases.length === 0) throw new Error("the submitted head has no readable merge base for review scope")
@@ -573,7 +566,7 @@ async function publicationPaths(
     readCompleteGitSuperDiff(git, change.targetParent, change.candidate),
     ...bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)),
   ])
-  return diffs.map((diff) => matchedPaths(diff, globs))
+  return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
 }
 
 /** The gate's own words for a protected path that arrives with no verdict; submit says the same, earlier. */
@@ -659,29 +652,16 @@ export async function reviewPublication(
   options: Pick<
     QueueRunOptions,
     "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict" | "deriveRootPaths"
-  > &
-    Partial<Pick<QueueRunOptions, "target">> & { workflowOnly?: boolean },
+  >,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   const paths = verdictGatedPaths(options)
   if (paths === undefined) return undefined
   try {
-    const matched = await publicationPaths(git, paths, change)
-    const workflows =
-      options.target?.remote === "https://github.com/hallohuman/hightea.git"
-        ? (matched[0] ?? []).filter((path) => path.startsWith(".github/workflows/"))
-        : []
-    if (options.workflowOnly === true && workflows.length === 0) return undefined
-    const match = workflows[0] ?? matched.flat()[0]
+    const match = await publicationPath(git, paths, change)
     if (match === undefined) return undefined
     if (change.receipt === undefined) {
-      return {
-        kind: "refuse",
-        reason:
-          workflows.length > 0
-            ? `${match} requires an exact-head CTO GO; submit with --cto-verdict <message-id>`
-            : missingVerdictReason(match),
-      }
+      return { kind: "refuse", reason: missingVerdictReason(match) }
     }
     if (options.readPublicationVerdict === undefined) {
       return { kind: "refuse", reason: `${match}: the local Tribe verdict reader is unavailable` }
@@ -696,32 +676,6 @@ export async function reviewPublication(
       ...(options.verdictSeat === undefined ? [] : [options.verdictSeat]),
     )
     if (verdict.kind === "refuse") return { kind: "refuse", reason: `${match}: ${verdict.reason}` }
-    if (workflows.length > 0) {
-      if (verdict.approvedHead !== change.head)
-        return { kind: "refuse", reason: `${match} requires a verdict on the exact author head ${change.head}` }
-      const moved = (
-        await git([
-          ...localObjects,
-          "diff",
-          "--no-ext-diff",
-          "--no-renames",
-          "--name-only",
-          "-z",
-          change.head,
-          change.candidate,
-          "--",
-          ".github/workflows/",
-        ])
-      )
-        .split("\0")
-        .filter(Boolean)
-      if (moved.length > 0)
-        return {
-          kind: "refuse",
-          reason: `${moved.join(", ")} differ from the reviewed workflows after composition; submit a new verdict`,
-        }
-      return { ...verdict, receipt: change.receipt, workflows }
-    }
     if (verdict.approvedHead !== change.head) {
       const carried = await carriedReviewClass(git, paths, change)
       if (carried.kind === "refuse") return { kind: "refuse", reason: `${match}: ${carried.reason}` }

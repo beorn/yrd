@@ -14,7 +14,6 @@
  * merge or skip the wrong change (NO SILENT ERRORS).
  */
 
-import { AsyncLocalStorage } from "node:async_hooks"
 import { hostname, tmpdir } from "node:os"
 import { randomUUID } from "node:crypto"
 import { accessSync, constants, statSync } from "node:fs"
@@ -31,7 +30,7 @@ import {
   type ProcessRequest,
   type ProcessResult,
 } from "@yrd/process"
-import { createShellBackend, GitSignaled, GitTimeout, type GitomicBackend, type PublishResult } from "gitomic"
+import { createShellBackend, GitSignaled, GitTimeout, type GitomicBackend } from "gitomic"
 import type { Event } from "gitomic/events"
 import { GIT_REPOSITORY_LOCAL_ENV_VARS } from "removely"
 import { requireFrozenGitSuper, withGitConfig } from "./git-super-selection.ts"
@@ -147,10 +146,6 @@ export type GitOutputSink = Readonly<{
 export type GitInvocationOptions = Readonly<{
   env?: NodeJS.ProcessEnv
   reportGitAuthCure?: (event: GitAuthCure) => void
-  withWorkflowPush?: (
-    publication: WorkflowPublication,
-    push: (transport: Readonly<{ executable: string; env: NodeJS.ProcessEnv }>) => Promise<PublishResult>,
-  ) => Promise<PublishResult>
   /**
    * The identity a caller DELIBERATELY authors as (fixtures, a tool asked to write as a person). Omitted
    * always means yrd: an identity the process merely inherited never names a commit (@cto 0b3f0f06).
@@ -177,26 +172,6 @@ export type GitInvocationOptions = Readonly<{
     }>,
   ) => void
 }>
-
-export type WorkflowPublication = Readonly<{
-  remote: string
-  ref: string
-  head: string
-  candidate: string
-  base: string
-  expect: string
-  receipt: string
-}>
-
-const workflowPublication = new AsyncLocalStorage<WorkflowPublication>()
-
-/** Attach a verified workflow approval to one publication without changing the queue process's credentials. */
-export async function withWorkflowPublication<T>(
-  approval: WorkflowPublication | undefined,
-  publish: () => Promise<T>,
-): Promise<T> {
-  return approval === undefined ? publish() : workflowPublication.run(approval, publish)
-}
 
 export type GitRunner = Git &
   Readonly<{
@@ -934,13 +909,13 @@ export function createLegacyBackend(
   gitExecutable = "git",
   source: NodeJS.ProcessEnv = globalThis.process.env,
   objects?: GitInvocationOptions["objects"],
-  options: Pick<GitInvocationOptions, "onReadRetry" | "signal" | "reportGitAuthCure" | "withWorkflowPush"> = {},
+  options: Pick<GitInvocationOptions, "onReadRetry" | "signal" | "reportGitAuthCure"> = {},
 ): GitomicBackend {
   const baseEnv = gitEnvironment(source, objects)
-  const makeReader = (env: NodeJS.ProcessEnv, executable = gitExecutable) => {
+  const makeReader = (env: NodeJS.ProcessEnv) => {
     const backend = createShellBackend({
       baseEnv: env,
-      gitExecutable: executable,
+      gitExecutable,
       remoteTimeoutMs: GIT_ROOT_INVOCATION_MS,
     })
     const { fetchRefs, fetchedTip, listRefs, fetchRemote, compareAndSwapRemote, publish } = backend
@@ -1029,30 +1004,8 @@ export function createLegacyBackend(
     fetchRemote: (repo, ref, remote) => readerForCall().reader.fetchRemote(repo, ref, remote),
     compareAndSwapRemote: (repo, ref, next, expected, remote) =>
       readerForCall().reader.compareAndSwapRemote(repo, ref, next, expected, remote),
-    publish: async (repo, updates, remote) => {
-      if (remote === undefined) return first.publish(repo, updates)
-      const { env, reader } = readerForCall()
-      const scope = workflowPublication.getStore()
-      if (scope === undefined || updates.every(({ ref }) => ref.startsWith("refs/yrd/"))) {
-        return reader.publish(repo, updates, remote)
-      }
-      if (scope.remote !== remote)
-        throw new Error(`workflow publication expected remote ${scope.remote}, received ${remote}`)
-      const outside = updates.find(({ ref }) => ref !== scope.ref && !ref.startsWith("refs/yrd/"))
-      if (outside !== undefined) throw new Error(`workflow publication for ${scope.ref} cannot update ${outside.ref}`)
-      const branches = updates.filter(({ ref }) => ref === scope.ref)
-      if (branches.length !== 1 || branches[0]?.oid !== scope.candidate || branches[0]?.expect !== scope.expect)
-        throw new Error(`workflow publication is missing the reviewed update of ${scope.ref} to ${scope.candidate}`)
-      if (options.withWorkflowPush === undefined)
-        throw new Error(`workflow publication of ${scope.ref}: this Yrd runner has no scoped GitHub App publisher`)
-      return options.withWorkflowPush(scope, (transport) =>
-        makeReader({ ...env, ...transport.env }, transport.executable).publish(
-          repo,
-          updates,
-          "https://github.com/hallohuman/hightea.git",
-        ),
-      )
-    },
+    publish: (repo, updates, remote) =>
+      remote === undefined ? first.publish(repo, updates) : readerForCall().reader.publish(repo, updates, remote),
   }
 }
 

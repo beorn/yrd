@@ -29,7 +29,6 @@ export { readSuperMergeResult } from "./verifying.ts"
 
 export type QueueRunOptions = Readonly<{
   reportGitAuthCure?: (event: GitAuthCure) => void
-  withWorkflowPush?: GitInvocationOptions["withWorkflowPush"]
   /** The declaration resolved once by the command/service entry. */
   selection?: GitSelection
   /** The working repository the run reads and writes through. */
@@ -292,7 +291,6 @@ export class QueueAuthorityUnreadable extends Error {
 function gitInvocationOptions(options: QueueRunOptions, log: QueueRunLog): GitInvocationOptions {
   return {
     ...(options.env === undefined ? {} : { env: options.env }),
-    ...(options.withWorkflowPush === undefined ? {} : { withWorkflowPush: options.withWorkflowPush }),
     openOutput: log.openGitOutput,
     onInvocation: log.writeGitInvocation,
     onReadRetry: (notice) => log.write({ kind: "warning", reason: "retried", ...notice }),
