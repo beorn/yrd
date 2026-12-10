@@ -93,6 +93,7 @@ it("a round that deferred work with changes waiting goes again at once, unless i
 
 const io = (dir: string, notes: string[]): YrdCliIO => ({
   cwd: dir,
+  localBranchProtections: null,
   stdout() {},
   stderr(text) {
     notes.push(text)
