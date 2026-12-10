@@ -106,6 +106,7 @@ import {
   type QueueLocation,
   type WorkdirResolution,
 } from "./queue-location.ts"
+import { withHeavyGitSlot } from "./heavy-git-slots.ts"
 import { retireRetiredRoot } from "./retire-root.ts"
 import { formatQueueAddress, parseQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
@@ -2145,7 +2146,16 @@ function buildProgram(
         "To keep the tip with that event and detach the branch while keeping checkout bytes: yrd drop <branch> --local --release-checkout --tip <full-oid> --issue <id> --reason <why> [--apply]\n" +
         "For a queue-backed draft, --retire writes an ending event that keeps the exact tip as a Git parent; it creates no separate branch archive under refs/archive/. The event chain is retained, including after a manual move to refs/yrd-archive.\n",
     )
-    .action(async (branch, options) => queueEnd(branch as string, options as PauseOptions, "drop"))
+    .action(async (branch, options) =>
+      withHeavyGitSlot(
+        {
+          root: await hostWorkdirHere(cwd(), env, io.ownLocation),
+          command: (options as PauseOptions).local ? "drop --local" : "drop",
+          stderr: (text) => io.stderr(text),
+        },
+        () => queueEnd(branch as string, options as PauseOptions, "drop"),
+      ),
+    )
 
   program
     .command("ignore <branch>")
@@ -2432,7 +2442,15 @@ function buildProgram(
     )
     .option("--dry-run", "preview admission and intended preservation/teardown without changing refs or files")
     .option("--json", "emit stable JSON")
-    .action(async (path, options) => setExit(await closeEnvironment(path, options, environmentIO)))
+    .action(async (path, options) =>
+      // #43200: the verb shares the host's four heavy git slots with drop; the queue's own close round does not wait.
+      setExit(
+        await withHeavyGitSlot(
+          { root: await hostWorkdirHere(cwd(), env, io.ownLocation), command: "env close", stderr: (text) => io.stderr(text) },
+          () => closeEnvironment(path, options, environmentIO),
+        ),
+      ),
+    )
   env_
     .command("bind <path>")
     .description(

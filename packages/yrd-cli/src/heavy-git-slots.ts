@@ -10,7 +10,7 @@
  * and start identity. A waiter watches the directory and also rechecks on an interval, because a holder that dies
  * leaves its file behind without any filesystem event.
  */
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, watch, writeSync } from "node:fs"
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, watch, writeFileSync, writeSync } from "node:fs"
 import { join } from "node:path"
 import { pidPresence, processStartIdentity, type ProcessStartIdentity } from "@yrd/process"
 
@@ -57,8 +57,9 @@ export async function withHeavyGitSlot<T>(input: HeavyGitSlotInput, run: () => P
 async function acquire(dir: string, mine: SlotRecord, input: HeavyGitSlotInput): Promise<number> {
   const bound = input.waitMs ?? HEAVY_GIT_SLOT_WAIT_MS
   const started = Date.now()
-  let announced = false
-  for (;;) {
+  let waiting: string | undefined
+  try {
+    for (;;) {
     const holders: Holder[] = []
     for (let index = 0; index < HEAVY_GIT_SLOTS; index++) {
       if (tryCreate(dir, index, mine)) return index
@@ -80,13 +81,51 @@ async function acquire(dir: string, mine: SlotRecord, input: HeavyGitSlotInput):
           `Wait for one to finish, or stop a holder that is stuck.`,
       )
     }
-    if (!announced) {
+    if (waiting === undefined) {
+      waiting = join(dir, `wait-${process.pid}`)
+      writeFileSync(waiting, `${JSON.stringify(mine)}\n`, { mode: 0o600 })
       input.stderr(
-        `yrd: waiting for a heavy git slot (${HEAVY_GIT_SLOTS + 1}th; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}); gives up after ${Math.round(bound / 1000)}s\n`,
+        `yrd: waiting for a heavy git slot (${ordinal(HEAVY_GIT_SLOTS + 1 + waitersAhead(dir, mine))}; ${HEAVY_GIT_SLOTS} running: ${describe(holders)}); gives up after ${Math.round(bound / 1000)}s\n`,
       )
-      announced = true
     }
     await change(dir, Math.min(RECHECK_MS, bound - waited))
+    }
+  } finally {
+    if (waiting !== undefined) unlinkQuiet(waiting)
+  }
+}
+
+/** Live waiters that started before this one; a dead waiter's file is removed on sight. */
+function waitersAhead(dir: string, mine: SlotRecord): number {
+  let ahead = 0
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith("wait-") || name === `wait-${process.pid}`) continue
+    let record: SlotRecord
+    try {
+      record = JSON.parse(readFileSync(join(dir, name), "utf8")) as SlotRecord
+    } catch {
+      continue // released or half-written between listing and reading: it is not ahead of us
+    }
+    if (staleness(record) !== undefined) {
+      unlinkQuiet(join(dir, name))
+      continue
+    }
+    if (record.startedAt < mine.startedAt || (record.startedAt === mine.startedAt && record.pid < mine.pid)) ahead++
+  }
+  return ahead
+}
+
+function ordinal(n: number): string {
+  const tens = n % 100
+  if (tens >= 11 && tens <= 13) return `${n}th`
+  return `${n}${n % 10 === 1 ? "st" : n % 10 === 2 ? "nd" : n % 10 === 3 ? "rd" : "th"}`
+}
+
+function unlinkQuiet(path: string): void {
+  try {
+    unlinkSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
   }
 }
 

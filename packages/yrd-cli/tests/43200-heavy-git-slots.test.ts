@@ -73,6 +73,33 @@ describe("host-wide heavy git slots (#43200)", () => {
     }
   }, 20_000)
 
+  it("a second waiter names its own place behind the first, and both leave no waiter file", async () => {
+    const workdir = root()
+    const dir = heavyGitSlotDirectory(workdir)
+    const holders = [liveHolder(), liveHolder(), liveHolder(), liveHolder()]
+    try {
+      const { mkdirSync } = await import("node:fs")
+      mkdirSync(dir, { recursive: true })
+      holders.forEach((holder, index) => holdSlot(dir, index, holder.pid))
+      const ahead = liveHolder()
+      writeFileSync(
+        join(dir, `wait-${ahead.pid}`),
+        `${JSON.stringify({ pid: ahead.pid, ...processStartIdentity(ahead.pid), command: "env close", startedAt: Date.now() - 5_000 })}\n`,
+      )
+      const stderr: string[] = []
+      const failure = await withHeavyGitSlot(
+        { root: workdir, command: "drop --local", stderr: (text) => stderr.push(text), waitMs: 300 },
+        async () => {},
+      ).catch((error: unknown) => error)
+      ahead.stop()
+      expect(failure).toBeInstanceOf(Error)
+      expect(stderr.join("")).toMatch(/waiting for a heavy git slot \(6th; 4 running/u)
+      expect(readdirSync(dir).filter((name) => name === `wait-${process.pid}`)).toHaveLength(0)
+    } finally {
+      for (const holder of holders) holder.stop()
+    }
+  })
+
   it("reclaims a slot whose pid is dead, naming it, and never leaves the cap wedged", async () => {
     const workdir = root()
     const dir = heavyGitSlotDirectory(workdir)
