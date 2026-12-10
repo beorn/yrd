@@ -2426,6 +2426,8 @@ export function createPostMerge<C extends Context>(
           const retained = await record([], context.startupEvents)
           return [...own, ...retained.outcomes, ...(await retained.recover())]
         } catch (error) {
+          // silent-fallback-allow: the failure is reported first through options.report, naming the error; the round
+          // carries on with no recovered events, and the held events stay owed for the next round.
           options.report("held issue events not recovered: " + String(error))
           return []
         }
