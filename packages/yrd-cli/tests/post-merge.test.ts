@@ -4653,6 +4653,13 @@ it("a restart resumes the startup sweep from the mark it kept, never re-asking a
         .filter((action) => action.recovery === true && action.status === "fulfilled")
         .map((action) => String(action.providerId)),
     )
+  // The mark a completed pass wrote is exactly what a restart resumes from.
+  const savedMark = (): Set<string> => {
+    const path = join(workdir, "post-merge", "recovery.progress")
+    if (!existsSync(path)) return new Set()
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { settled?: unknown }
+    return new Set(Array.isArray(parsed.settled) ? parsed.settled.filter((key) => typeof key === "string") : [])
+  }
   // One receipt read a pass, the way the dev queue's timed-out reads spent a pass: the sweep settles a few, then the
   // service stops. A restart keeps those marks, so the next service resumes instead of walking the backlog again.
   const stop = new AbortController()
@@ -4670,12 +4677,12 @@ it("a restart resumes the startup sweep from the mark it kept, never re-asking a
   first.nudge(context)
   try {
     await vi.waitFor(() => expect(existsSync(asked), diagnostics.join("\n")).toBe(true), { timeout: 30000 })
-    await vi.waitFor(async () => expect((await settledBefore()).size).toBeGreaterThan(0), { timeout: 30000 })
+    await vi.waitFor(() => expect(savedMark().size).toBeGreaterThan(0), { timeout: 30000 })
   } finally {
     stop.abort()
   }
   await first[Symbol.asyncDispose]()
-  const settled = [...(await settledBefore())]
+  const settled = [...savedMark()]
   expect(settled.length).toBeGreaterThan(0)
   expect(settled.length).toBeLessThan(expected.length)
 
@@ -4703,7 +4710,21 @@ it("a restart resumes the startup sweep from the mark it kept, never re-asking a
   for (const key of readFileSync(asked, "utf8").trim().split("\n").filter(Boolean)) {
     counts.set(key, (counts.get(key) ?? 0) + 1)
   }
-  for (const key of settled) expect(counts.get(key), `${key} settled before the restart`).toBe(1)
+  // A saved mark key names the opening (`submitted:<branch>:<opening>`) or the merged event (`merged:<opId>`); the
+  // attempt rows it settled carry the provider op id the receipt log records.
+  const opIdOf = new Map<string, string>()
+  for (const action of eventActionsIn(workdir).filter((row) => row.recovery === true)) {
+    const submitted = action.submitted as { event?: string } | undefined
+    if (submitted?.event !== undefined) {
+      opIdOf.set(`submitted:${String(action.branch)}:${submitted.event}`, String(action.providerId))
+    }
+    opIdOf.set(`merged:${String(action.providerId)}`, String(action.providerId))
+  }
+  for (const key of settled) {
+    const opId = opIdOf.get(key)
+    expect(opId, `the settled mark ${key} names an op id the record kept`).toBeDefined()
+    expect(counts.get(opId!), `${key} settled before the restart`).toBe(1)
+  }
 }, 120000)
 
 /**

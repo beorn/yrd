@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { atomicWriteFileSync } from "@bearly/durable-file"
@@ -75,6 +75,20 @@ const abandonedRecord = (each: AbandonedPostMerge): AbandonedRecord => ({
 
 /** Not `.json`: every reader of the attempts lists `.json` files, and a give-up is not an attempt. */
 const ABANDONED_SUFFIX = ".abandoned"
+
+/**
+ * How long an attempt record stays evidence once recovery no longer carries its branch (hh #42618). A record is read
+ * only to count a carried branch's failed attempts, to resume a stale close, or to hold a give-up; a settled branch's
+ * record is history nobody re-reads. The dev queue kept every record since 2026-11-19 — 13,607 attempts, three files
+ * each — and every start walked them all, so the start that reads them removes the ones past this age.
+ */
+const POST_MERGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * A startup sweep's mark, beside the attempts so it survives a restart (hh #42618). Not `.json`: every attempt reader
+ * lists `.json` files and would refuse this one as malformed, and not `.abandoned`, which names a give-up.
+ */
+const RECOVERY_PROGRESS_FILE = "recovery.progress"
 
 const isAbandonedRecord = (value: unknown): value is AbandonedRecord =>
   typeof value === "object" &&
@@ -1658,6 +1672,8 @@ async function recordMergedEvents(
   const liveBranches = new Set(input.branches)
   const retained = new Map<string, ReturnType<typeof enumerateChangeSegments>>()
   const startup = input.startupEvents
+  /** Whether this walk read the retained history at all: a walk that could not never prunes or clears the mark. */
+  let retainedRead = startup === undefined
   if (startup !== undefined) {
     try {
       await using metadataProcess = createProcess({ cwd: input.store.repo, env: input.env })
@@ -1675,7 +1691,9 @@ async function recordMergedEvents(
       for (const [branch, history] of reading.histories) {
         retained.set(branch, enumerateChangeSegments(history.events, changesRef(input.queue, branch), input.store.repo))
       }
+      retainedRead = true
     } catch (error) {
+      retainedRead = false
       input.report(`startup issue events held: cannot read retained history for ${input.queue}: ${String(error)}`)
     }
   }
@@ -1835,11 +1853,7 @@ async function recordMergedEvents(
   const walked = outcomes.length
   return { outcomes: outcomes.slice(), recover: async () => (await recoverHeld(), outcomes.slice(walked)) }
   async function recoverHeld(): Promise<void> {
-    const progress = input.recovery ?? {
-      settled: new Set<string>(),
-      asked: new Map<string, number>(),
-      unreachableSince: new Map<string, number>(),
-    }
+    const progress = input.recovery ?? emptyRecoveryProgress()
     const asked = (key: string): number => progress.asked.get(key) ?? 0
     const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
     const tick = input.issueEventClock?.now ?? Date.now
@@ -1861,6 +1875,8 @@ async function recordMergedEvents(
       progress.asked.set(item.key, asked(item.key) + 1)
       // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
       if (action?.status !== "unavailable") progress.settled.add(item.key)
+      // Only a provider answer is durable: a launch's outcome is its child's, and a stop may have killed it (hh #42618).
+      if (action?.status === "fulfilled" || action?.status === "ended") progress.answered.add(item.key)
       if (action === undefined) continue
       if (action.status === "fulfilled") {
         if (item.merged) recorded++
@@ -1874,6 +1890,28 @@ async function recordMergedEvents(
     }
     const held = heldIssueEvents(outcomes)
     if (held.count > 0) input.report(heldIssueEventsLine(held))
+    // hh #42618: the mark outlives this service. Only a walk that read the retained history owns the durable copy: a
+    // live round's set is that round's own events, and pruning the startup mark to them would re-ask every settled
+    // event after the next restart. A stop or restart mid-pass is normal, so a walk it cut short keeps every key —
+    // it never saw the branches it did not reach.
+    if (startup !== undefined) {
+      if (input.stop?.aborted === true) {
+        // A stopped pass proves nothing the next service can rely on — its in-flight read may have been killed, and a
+        // launch's custody is not ours to assume — so it leaves the last saved mark alone (hh #42618).
+      } else if (!retainedRead) {
+        // The walk could not read the history it resumes from: leave the mark exactly as the last good walk left it.
+      } else if (recoveries.every(({ key }) => progress.answered.has(key))) {
+        clearRecoveryProgress(input.workdir, input.report)
+      } else {
+        writeRecoveryProgress({
+          workdir: input.workdir,
+          queue: input.queue,
+          progress,
+          keys: new Set(recoveries.map(({ key }) => key)),
+          report: input.report,
+        })
+      }
+    }
   }
 }
 
@@ -1888,12 +1926,141 @@ type RecordedEvents = Readonly<{
 
 const nothingToRecover = async (): Promise<Array<Record<string, unknown>>> => []
 
-/** One service's recovery progress across its post-merge passes (hh 41249). A restart starts it again. */
+/**
+ * A recovery sweep's progress across post-merge passes (hh 41249). The startup walk keeps it across restarts
+ * (hh #42618): a settled event is never asked again, so a restart resumes from that mark instead of re-reading the
+ * whole held backlog.
+ */
 export type IssueEventRecoveryProgress = {
   settled: Set<string>
   asked: Map<string, number>
   /** When this service first saw the provider unreachable for an event that is still held for it (hh 41283). */
   unreachableSince: Map<string, number>
+  /**
+   * Keys the provider itself answered (`fulfilled` or `ended`). Only these may outlive the service (hh #42618): a
+   * `launched` write belongs to its detached child, and a stop mid-write leaves its outcome unknown, so a restart
+   * must ask it again rather than read the launch as the service's last word.
+   */
+  answered: Set<string>
+}
+
+type RecoveryProgressFile = Readonly<{
+  version: 1
+  queue: string
+  sweptAt: string
+  settled: readonly string[]
+  asked: Readonly<Record<string, number>>
+  unreachableSince: Readonly<Record<string, number>>
+}>
+
+const emptyRecoveryProgress = (): IssueEventRecoveryProgress => ({
+  settled: new Set(),
+  asked: new Map(),
+  unreachableSince: new Map(),
+  answered: new Set(),
+})
+
+const numberEntries = (value: unknown): Map<string, number> =>
+  new Map(
+    Object.entries(value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {}).filter(
+      (entry): entry is [string, number] => typeof entry[1] === "number",
+    ),
+  )
+
+/** The mark an earlier service left, or an empty one when none was written. An unreadable mark is said, never guessed. */
+function readRecoveryProgress(workdir: string, report: (message: string) => void): IssueEventRecoveryProgress {
+  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
+  if (!existsSync(path)) return emptyRecoveryProgress()
+  try {
+    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<RecoveryProgressFile> | null
+    if (raw === null || typeof raw !== "object" || raw.version !== 1) return emptyRecoveryProgress()
+    const answered = new Set((Array.isArray(raw.settled) ? raw.settled : []).filter((key) => typeof key === "string"))
+    return {
+      settled: new Set(answered),
+      asked: numberEntries(raw.asked),
+      unreachableSince: numberEntries(raw.unreachableSince),
+      answered,
+    }
+  } catch (error) {
+    report(`post-merge recovery progress unreadable at ${path}: ${String(error)}; the sweep starts over`)
+    return emptyRecoveryProgress()
+  }
+}
+
+/**
+ * Keep the mark a restart resumes from. `keys` is what the walk that just ran still owes: anything else is pruned, so
+ * the file holds only what recovery needs. Undefined keeps every key — a walk a stop cut short did not see them all.
+ */
+function writeRecoveryProgress(
+  input: Readonly<{
+    workdir: string
+    queue: string
+    progress: IssueEventRecoveryProgress
+    keys?: ReadonlySet<string>
+    report: (message: string) => void
+  }>,
+): void {
+  const { workdir, queue, progress, keys, report } = input
+  const keep = (key: string): boolean => keys === undefined || keys.has(key)
+  const record: RecoveryProgressFile = {
+    version: 1,
+    queue,
+    sweptAt: new Date().toISOString(),
+    settled: [...progress.answered].filter(keep),
+    asked: Object.fromEntries([...progress.asked].filter(([key]) => keep(key))),
+    unreachableSince: Object.fromEntries([...progress.unreachableSince].filter(([key]) => keep(key))),
+  }
+  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
+  try {
+    mkdirSync(join(workdir, "post-merge"), { recursive: true })
+    atomicWriteFileSync(path, JSON.stringify(record) + "\n")
+  } catch (error) {
+    report(`post-merge recovery progress unwritable at ${path}: ${String(error)}; a restart asks these events again`)
+  }
+}
+
+/** Nothing is owed any more: drop the mark, so the next start does not read a stale one. */
+function clearRecoveryProgress(workdir: string, report: (message: string) => void): void {
+  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
+  try {
+    if (existsSync(path)) unlinkSync(path)
+  } catch (error) {
+    report(`post-merge recovery progress not removed at ${path}: ${String(error)}`)
+  }
+}
+
+/**
+ * hh #42618: a record is evidence only while recovery still owes its branch — the failed attempts that decide a
+ * give-up, the stale-close rows that resume a branch, or an abandoned marker's end state. An attempt older than
+ * {@link POST_MERGE_RETENTION_MS} whose branches are none of those is removed with its own stdout/stderr logs, and the
+ * rule is said once, so a queue's evidence directory stops growing without bound.
+ */
+function prunePostMergeEvidence(
+  directory: string,
+  attempts: ReadonlyArray<Readonly<{ name: string; at: Date; branches: readonly string[] }>>,
+  keep: ReadonlySet<string>,
+  report: (message: string) => void,
+): void {
+  const cutoff = Date.now() - POST_MERGE_RETENTION_MS
+  let removed = 0
+  for (const { name, at, branches } of attempts) {
+    if (at.getTime() >= cutoff) continue
+    if (branches.some((branch) => keep.has(branch))) continue
+    for (const suffix of ["", ".stdout.log", ".stderr.log"]) {
+      const path = join(directory, suffix === "" ? name : name.replace(/\.json$/u, suffix))
+      try {
+        if (existsSync(path)) unlinkSync(path)
+      } catch (error) {
+        report(`post-merge evidence not removed at ${path}: ${String(error)}`)
+      }
+    }
+    removed++
+  }
+  if (removed > 0) {
+    report(
+      `post-merge evidence pruned: ${removed} record(s) older than ${String(Math.round(POST_MERGE_RETENTION_MS / 86_400_000))} days whose branches recovery no longer needs`,
+    )
+  }
 }
 
 /** What a retained segment must show to be compared: its head and its events' types and properties. */
@@ -2101,6 +2268,10 @@ export function createPostMerge<C extends Context>(
      */
     const attempts = new Map<string, number>()
     const since = new Map<string, string>()
+    /** Attempt records read here, with the branches they name: the prune keeps only those recovery still owes (#42618). */
+    const read: Array<Readonly<{ name: string; at: Date; branches: readonly string[] }>> = []
+    /** Branches a give-up marker ended (hh 41733): its record is what stops a later start carrying them again. */
+    const ended = new Set<string>()
     for (const name of previousNames) {
       const abandoned = name.endsWith(ABANDONED_SUFFIX)
       if (!name.endsWith(".json") && !abandoned) continue
@@ -2109,12 +2280,17 @@ export function createPostMerge<C extends Context>(
         const raw: unknown = JSON.parse(readFileSync(path, "utf8"))
         // An abandoned branch is an end state shown by name (hh 41733): never carried again by a later start.
         if (abandoned && isAbandonedRecord(raw)) {
+          ended.add(raw.branch)
           for (const [identity, row] of stale) if (row.branch === raw.branch) stale.delete(identity)
           attempts.delete(raw.branch)
           since.delete(raw.branch)
           continue
         }
         const { value: previous, actions } = readPostMergeAttempt(path)
+        const openedAt = postMergeAttemptOpenedAt(name)
+        if (openedAt !== undefined) {
+          read.push({ name, at: openedAt, branches: [...new Set(actions.map(({ branch }) => branch))] })
+        }
         const failedHere = new Set<string>()
         const closedHere = new Set<string>()
         if (previous.status === "running") {
@@ -2192,6 +2368,9 @@ export function createPostMerge<C extends Context>(
     }
     // settle() counts on from here, so a close that keeps failing across restarts still reaches the abandoned notice.
     const carriedBranches = new Set([...stale.values()].map(({ branch }) => branch))
+    // hh #42618: the records just read are the only place a carried branch's attempt count lives, and a give-up marker
+    // is an end state; every other record past the retention age is walked by no one again.
+    prunePostMergeEvidence(directory, read, new Set([...carriedBranches, ...ended]), options.report)
     for (const [branch, count] of attempts) {
       if (carriedBranches.has(branch)) failures.set(branch, Math.max(failures.get(branch) ?? 0, count))
     }
@@ -2225,11 +2404,8 @@ export function createPostMerge<C extends Context>(
    * skipping an earlier delivery of a branch merged again (@dev/4).
    */
   const baseOf = new Map<string, string | undefined>()
-  const recoveryProgress: IssueEventRecoveryProgress = {
-    settled: new Set(),
-    asked: new Map(),
-    unreachableSince: new Map(),
-  }
+  // hh #42618: a restart resumes from the mark the last startup walk kept, instead of asking every settled event again.
+  const recoveryProgress: IssueEventRecoveryProgress = readRecoveryProgress(options.workdir, options.report)
   /** The startup recovery still owed: set while a pass held any retained event, cleared by the pass that holds none. */
   let recoveryOpen: C["startupEvents"]
   let recoveryContinues = false
