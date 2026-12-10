@@ -114,8 +114,8 @@ export const STATE_WORDS: Record<DisplayState | RunnerState | "waiting" | "took"
   },
   deferred: {
     color: "$fg-accent",
-    means: "checks exceeded the normal bound; waits for the long check",
-    next: "runs in the long tier",
+    means: "a check did not judge it yet; the next round or the long tier runs it",
+    next: "next round or long tier",
     word: "deferred",
   },
   stuck: {

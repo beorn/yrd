@@ -355,7 +355,10 @@ export function checkTrailer(
     occurrence === undefined
       ? ""
       : ` result=${result.result} attempt=${String(occurrence.attempt)} phase=${occurrence.phase}${occurrence.tier === undefined ? "" : ` tier=${occurrence.tier}`}`
-  return `${result.name} exit=${String(result.exit)} ms=${String(result.durationMs)}${evidence} log=${result.log}`
+  // A run that never started has no log: the row says so by carrying no `log=`
+  // at all, rather than an empty one a reader could take for a lost path (#43659).
+  const logPart = result.log === "" ? "" : ` log=${result.log}`
+  return `${result.name} exit=${String(result.exit)} ms=${String(result.durationMs)}${evidence}${logPart}`
 }
 
 /**

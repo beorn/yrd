@@ -1700,7 +1700,13 @@ async function eventQueueRound(
       head,
       subject: change.reason ?? kind,
       ...(kind === "merged" ? { merge } : {}),
-      ...(kind === "deferred" ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs } : {}),
+      ...(kind === "deferred"
+        ? {
+            projectedMs: change.deferred?.projectedMs,
+            boundMs: change.deferred?.boundMs,
+            stopTime: change.deferred?.stopTime,
+          }
+        : {}),
     })
     // A resubmission that lands while a notice is being delivered opens a new change above this ending (26989).
     // Its `opened` clears the ending's notices, so no `notified` can be recorded above it any more: the notice is
@@ -1760,7 +1766,11 @@ async function eventQueueRound(
                   }
                 : {}),
               ...(kind === "deferred"
-                ? { projectedMs: change.deferred?.projectedMs, boundMs: change.deferred?.boundMs }
+                ? {
+                    projectedMs: change.deferred?.projectedMs,
+                    boundMs: change.deferred?.boundMs,
+                    stopTime: change.deferred?.stopTime,
+                  }
                 : {}),
             },
             { about: branch, branch, head, id: eventId, text },
@@ -2735,7 +2745,14 @@ async function eventQueueRound(
     if (options.only !== undefined && (options.only.branch !== branch || options.only.head !== row.head)) continue
     const change = changes.get(branch)
     if (change === undefined) throw new Error(`event queue ${url}#${queue}: missing projected change ${branch}`)
-    if (options.tier === "long" ? change.deferred === undefined : change.deferred !== undefined) continue
+    // #43659: only a deferral the LONG tier owns waits for it. A stop-time
+    // deferral is a change no check judged, so the plain normal tier must run
+    // it again in the next round instead of stranding it.
+    if (options.tier === "long") {
+      if (change.deferred === undefined) continue
+    } else if (change.deferred !== undefined && change.deferred.stopTime !== true) {
+      continue
+    }
     if (change.since === undefined || change.commit === undefined || change.tip === undefined) {
       throw new Error(`event queue ${url}#${queue}: open change ${branch} lacks its opening time, commit or tip`)
     }
@@ -4252,7 +4269,10 @@ async function eventQueueRound(
                     durationMs: 0,
                     log: "",
                     why: "stop-time",
-                    projectedMs: effectiveCheckTimeoutMs(check, options.tier),
+                    // Nothing ran, so there is no bound spent. A normal-tier stop-time deferral has no
+                    // projection at all (#43659); a long-tier one stays long-owned, so its long bound is the
+                    // one thing that still holds (see the deferred write below).
+                    projectedMs: options.tier === "long" ? effectiveCheckTimeoutMs(check, "long") : 0,
                     boundMs: 0,
                   },
                   attempt,
@@ -4717,7 +4737,19 @@ async function eventQueueRound(
         return result(2, observedMerged, failed, [branch])
       }
       if (stoppedCheck?.result === "deferred") {
-        const reason = `${stoppedCheck.name} deferred (${stoppedCheck.why ?? "outside normal window"}; log ${stoppedCheck.log})`
+        // #43659: a round that ran out of time did not defer to the long tier;
+        // nothing ran and no projection exists. Its record is marked stop-time
+        // so the plain wording names the next round, the normal tier takes it
+        // again, and the check's absent log is never written as an empty
+        // `log ` fragment.
+        // A stop-time inside a LONG-tier round keeps the change long-owned (@cto 61d044ca): marking it
+        // stop-time would hand a long-owned change to the next normal round, which would only project it over
+        // the normal bound and bounce it back — one wasted round and a second notice.
+        const stopTime = stoppedCheck.why === "stop-time" && options.tier !== "long"
+        const logPart = stoppedCheck.log === "" ? "" : `; log ${stoppedCheck.log}`
+        const reason = stopTime
+          ? "the round ran out of time before this check started; the next round runs it"
+          : `${stoppedCheck.name} deferred (${stoppedCheck.why ?? "outside normal window"}${logPart})`
         const ended = await appendOwnedChange("deferredWrite", store, queue, branch, tip, {
           type: "deferred",
           at: new Date(),
@@ -4729,6 +4761,7 @@ async function eventQueueRound(
             reason,
             projectedMs: stoppedCheck.projectedMs ?? 0,
             boundMs: stoppedCheck.boundMs ?? 0,
+            ...(stopTime ? { stopTime: true as const } : {}),
           },
         })
         await tell(branch, "deferred", ended)

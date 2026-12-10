@@ -97,6 +97,7 @@ export const EVENT_TRAILERS = {
   config: "Config",
   retried: "Retried",
   retryReason: "Retry-Reason",
+  stopTime: "Stop-Time",
   checkName: "Check-Name",
   phase: "Phase",
   projectedMs: "ProjectedMs",
@@ -249,6 +250,13 @@ export type EventChange = Readonly<{
     reason: string
     projectedMs: number
     boundMs: number
+    /**
+     * The round reached its stop time before the check started, so nothing ran
+     * and there is no projection (#43659). Kept on the record because the next
+     * normal round must pick it up again: only a deferral that a check itself
+     * projected waits for the long tier.
+     */
+    stopTime?: true
     at: Date
   }>
   /** Historical phase instants exist only on an adopted old ending. */
@@ -274,6 +282,8 @@ export type DeferredWrite = Readonly<{
   reason: string
   projectedMs: number
   boundMs: number
+  /** The check never started: the round ran out of time before it (#43659). */
+  stopTime?: true
 }>
 export type NoticeWrite = Readonly<{
   for: string
@@ -518,6 +528,9 @@ function evidenceProps(type: ChangeEventType, details: ChangeInputDetails): [str
     if (![details.deferred.projectedMs, details.deferred.boundMs].every((ms) => Number.isSafeInteger(ms) && ms >= 0)) {
       throw new TypeError("deferred needs nonnegative window milliseconds")
     }
+    if (details.deferred.stopTime !== undefined && details.deferred.stopTime !== true) {
+      throw new TypeError("deferred Stop-Time: is written as 1 or not at all")
+    }
   }
   if (details.notice !== undefined) {
     if (type !== "notified" || details.issueEffect !== undefined) {
@@ -567,6 +580,7 @@ function evidenceProps(type: ChangeEventType, details: ChangeInputDetails): [str
       [EVENT_TRAILERS.projectedMs, String(detail.projectedMs)],
       [EVENT_TRAILERS.boundMs, String(detail.boundMs)],
     )
+    if (detail.stopTime === true) props.push([EVENT_TRAILERS.stopTime, "1"])
   }
   if (details.notice !== undefined) {
     const notice = details.notice
@@ -1076,6 +1090,10 @@ function deferChange(state: EventChange, event: EventShape, next: EventChange, a
     throw new Error(`event ${event.id} has invalid Phase:`)
   }
   const reason = requiredProp(event, EVENT_TRAILERS.reason)
+  const stopTime = prop(event, EVENT_TRAILERS.stopTime)
+  if (stopTime !== undefined && stopTime !== "1") {
+    throw new Error(`event ${event.id} has invalid Stop-Time: ${stopTime}`)
+  }
   return {
     ...next,
     status: "queued",
@@ -1088,6 +1106,7 @@ function deferChange(state: EventChange, event: EventShape, next: EventChange, a
       reason,
       projectedMs: positiveMs(event, EVENT_TRAILERS.projectedMs),
       boundMs: positiveMs(event, EVENT_TRAILERS.boundMs),
+      ...(stopTime === "1" ? { stopTime: true as const } : {}),
       at,
     },
   }
