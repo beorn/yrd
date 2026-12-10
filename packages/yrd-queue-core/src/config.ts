@@ -119,6 +119,9 @@ export const ENDINGS = [
   // hh #42032 (@cto 7e1b8acc): a workflow run paged: exit 4, or a hold (exit 5, any other exit, a timeout, a run cut
   // off). Not a change ending: the merge stands. Only an entry that names it hears it.
   "workflow-page",
+  // hh #43252 (@cto a6352573): the notify drain's receipt publication was refused (403, denied). Queue-level, paged
+  // once per cause until a receipt records again. Only an entry that names it hears it.
+  "receipt-refused",
 ] as const
 const DEFAULT_ENDINGS = ["merged", "failed", "stuck", "merged-direct", "cancelled"] as const
 

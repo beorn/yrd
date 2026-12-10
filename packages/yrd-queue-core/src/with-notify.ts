@@ -77,6 +77,7 @@ export type NotifyRecord =
   | OutboxNotice
   | ConflictNotice
   | WorkflowPageNotice
+  | ReceiptRefusedNotice
   | Readonly<{
       record: Exclude<
         Ending,
@@ -88,6 +89,7 @@ export type NotifyRecord =
         | "outbox"
         | "conflict"
         | "workflow-page"
+        | "receipt-refused"
       >
       change: string
       endingId: string
@@ -799,6 +801,26 @@ export type WorkflowPageNotice = Readonly<{
   reason: string
   exit?: number
   timedOut?: boolean
+  endingId: string
+  endedAt: string
+}>
+
+/**
+ * The receipt-refused occasion (hh #43252, @cto a6352573): the notify drain's receipt publication was refused (a push
+ * GitHub answered 403 or denied), not lost to a CAS race. Queue-level, not a change ending: only an entry that names
+ * it hears it. One page per cause (queue-pages.ts) until a receipt records again. `endingId` is the page key plus the
+ * first refused ending, so a redelivery of one page is one notice.
+ */
+export type ReceiptRefusedNotice = Readonly<{
+  record: "receipt-refused"
+  /** The normalized cause: remote, ref family and error class. */
+  cause: string
+  /** The first refused receipt's own words, one line. */
+  reason: string
+  /** The drain journal that carries every refused row. */
+  log: string
+  /** How many rows this drain refused under this cause. */
+  rows: number
   endingId: string
   endedAt: string
 }>
