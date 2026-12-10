@@ -848,6 +848,31 @@ function buildProgram(
     refuseTarget(requestedBranch, queue)
     const head = await refAt(git, `refs/heads/${requestedBranch}`)
     if (head === undefined || !/^[0-9a-f]{40}$/u.test(head)) {
+      // #43649: @in may have moved this run to another checkout than the one the caller stood in. When the caller's
+      // directory holds the branch, say which checkout this run read and the command that selects the owning one,
+      // instead of asking for a commit that already exists.
+      const callerRepo = io.callerCwd === undefined ? undefined : repositoryHere(io.callerCwd)
+      if (callerRepo !== undefined && realpathSync(callerRepo) !== authorPath) {
+        const callerHead = await refAt(
+          gitIn(callerRepo, undefined, location.selection, { env: localEnv }),
+          `refs/heads/${requestedBranch}`,
+        )
+        if (callerHead !== undefined && /^[0-9a-f]{40}$/u.test(callerHead)) {
+          throw new Error(
+            `local branch ${requestedBranch} in ${authorPath} has no full commit head: this run selected ${authorPath}, and ${callerRepo} is the checkout that holds the branch at ${callerHead.slice(0, 8)}. Submit from the owning checkout:\n  ${formatYrdCommand(
+              io,
+              [
+                "submit",
+                requestedBranch,
+                ...(options.submitter === undefined ? [] : ["--submitter", options.submitter]),
+                ...(options.issue === undefined ? [] : ["--issue", options.issue]),
+                ...(options.ctoVerdict === undefined ? [] : ["--cto-verdict", options.ctoVerdict]),
+              ],
+              callerRepo,
+            )}`,
+          )
+        }
+      }
       throw new Error(
         `local branch ${requestedBranch} in ${authorPath} has no full commit head; commit it before submitting`,
       )
