@@ -43,7 +43,7 @@ describe("@yrd/issues contract", () => {
 
   it("makes state a write verb that carries its replay key", () => {
     expect(ISSUES_WRITE_VERBS.has("state")).toBe(true)
-    expect(allowedPlaceholders("state")).toEqual(["key", "state", "id"])
+    expect(allowedPlaceholders("state")).toEqual(["key", "state", "id", "expected-state", "requester"])
   })
 
   it("refuses a write verb that does not carry its replay key", () => {

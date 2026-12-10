@@ -4211,7 +4211,9 @@ describe("yrd queue up, the service", () => {
         expect(settled, run.stderr()).toBe(false)
         expect(rounds).toBe(0)
         const logs = join(w.workdir, "logs")
-        expect(existsSync(logs) ? readdirSync(logs) : []).toEqual([])
+        // No round ran: the only log may be the housekeeping journal, written at every start and carrying the runner
+        // ref push timing (hh #42229) before any round.
+        expect((existsSync(logs) ? readdirSync(logs) : []).filter((entry) => entry !== "post-merge")).toEqual([])
         await delay(700)
         expect((await readQueueHealth(w.workdir, SERVICE)).error?.code).toBe("queue-remote-precondition-missing")
 

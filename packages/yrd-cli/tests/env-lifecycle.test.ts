@@ -5238,7 +5238,8 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     )
 
     const { path: registered } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
-    removely.safeRemoveSync(registered, { within: dirname(registered) })
+    // The fixture keeps environments under its own state dir, not under TMPDIR: name that root explicitly (#43594).
+    removely.safeRemoveSync(registered, { within: dirname(registered), allowedRoots: [dirname(registered)] })
     expect(existsSync(registered)).toBe(false)
     const refused = capture(w.work)
     await expect(closeEnvironment(registered, { json: true }, refused.io)).rejects.toThrow(
