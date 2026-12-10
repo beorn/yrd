@@ -5140,6 +5140,39 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
   })
 
   /**
+   * @failure #43135: the 2026-12-09 13:04 PST host-store-cleanup run exited 1 because `env close` refused
+   *          fixer-ar-g4 and fixer-hua, environments already gone from disk and from git's worktree list. The
+   *          close's whole goal was already true, so the refusal failed the run for nothing.
+   * @level   l1 (operand resolution at the existing close admission, real git worktree list)
+   * @consumer host-store-cleanup's env-close arm, and any seat closing an environment a peer already removed
+   */
+  it("reports an environment already gone and unregistered as closed, and still refuses one git still registers", async () => {
+    const w = await world(":")
+    const { path: gone } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    await w.git(["worktree", "remove", "--force", gone])
+    expect(existsSync(gone)).toBe(false)
+    const closed = capture(w.work)
+    expect(await closeEnvironment(gone, { json: true }, closed.io), closed.stderr()).toBe(0)
+    expect(JSON.parse(closed.stdout())).toEqual({ closed: gone, already: "gone" })
+    const said = capture(w.work)
+    expect(await closeEnvironment(gone, {}, said.io), said.stderr()).toBe(0)
+    expect(said.stdout()).toBe(`environment ${gone} is already gone and unregistered; nothing to close\n`)
+    // @cto 22e97a82: only a direct child of a root was ever an environment; a deeper gone path keeps the refusal.
+    const deeper = join(gone, "vendor")
+    await expect(closeEnvironment(deeper, { json: true }, capture(w.work).io)).rejects.toThrow(
+      `environment ${deeper} is not registered at an existing path`,
+    )
+
+    const { path: registered } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    removely.safeRemoveSync(registered, { within: dirname(registered) })
+    expect(existsSync(registered)).toBe(false)
+    const refused = capture(w.work)
+    await expect(closeEnvironment(registered, { json: true }, refused.io)).rejects.toThrow(
+      `environment ${registered} is gone from disk but git still registers it; run git worktree prune, then retry`,
+    )
+  })
+
+  /**
    * @failure 22894: a caller whose own same-UID CWD census cannot read every pid
    *          may neither certify the close nor state an intent: it refuses, and
    *          the environment waits for a human. A real close may file intent,

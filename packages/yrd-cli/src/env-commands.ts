@@ -2968,6 +2968,45 @@ export async function checkEnvironmentPreserve(
 }
 
 /**
+ * #43135: a close whose goal is already true. An operand directly inside an environment root, gone from disk AND
+ * from git's worktree list has nothing left to close, so `env close` reports it instead of failing the caller
+ * (host-store-cleanup exited 1 on fixer-ar-g4 and fixer-hua, 2026-12-09). A path git still registers is refused
+ * by name: its admin entry is not ours to drop silently. Anything outside the roots, or present on disk, returns
+ * undefined and takes the normal resolution and its refusals.
+ */
+async function goneEnvironment(
+  operand: string,
+  io: YrdCliIO,
+  git: Git,
+  roots: readonly string[],
+): Promise<string | undefined> {
+  const requested = resolve(io.cwd, operand)
+  if (existsSync(requested)) return undefined
+  // The leaf is gone, so canonicalize through its parent when that still exists (a symlinked tmp, a bay root).
+  const parent = dirname(requested)
+  const canonical = existsSync(parent) ? join(realpathSync(parent), basename(requested)) : requested
+  const inside = roots.some((directory) => {
+    const bases = existsSync(directory) ? [directory, realpathSync(directory)] : [directory]
+    return bases.some((base) => {
+      const within = relative(base, canonical)
+      // @cto 22e97a82: an environment is a DIRECT child of its root; anything deeper was never one.
+      return within !== "" && within !== ".." && !within.includes(sep) && !isAbsolute(within)
+    })
+  })
+  if (!inside) return undefined
+  const listed = (await registeredWorktrees(git)).some((entry) => {
+    const at = resolve(entry.path)
+    return at === requested || at === canonical
+  })
+  if (listed) {
+    throw new Error(
+      `environment ${requested} is gone from disk but git still registers it; run git worktree prune, then retry`,
+    )
+  }
+  return requested
+}
+
+/**
  * The registered environment an operand names (`env close` and `env bind` share it). 34404: every operand
  * refusal names the operand as the caller typed it, and shows the cwd resolution only when the two differ.
  * `env close 34056-peer` (2026-11-14) otherwise reported /hh/dev/34056-peer — a path nobody typed, in the
@@ -3185,6 +3224,15 @@ export async function closeEnvironment(
     throw new Error(
       `--retain ${options.retain} is not an absolute directory, so it would resolve against the caller's cwd and write a retention tree there; pass an absolute path (e.g. ${join(workdir, "retained-modules")})`,
     )
+  }
+  const gone = await goneEnvironment(operand, io, git, roots)
+  if (gone !== undefined) {
+    io.stdout(
+      options.json === true
+        ? `${JSON.stringify({ closed: gone, already: "gone" })}\n`
+        : `environment ${gone} is already gone and unregistered; nothing to close\n`,
+    )
+    return 0
   }
   const { path, registered } = await resolveEnvironmentOperand(operand, io, git, root, roots, "close")
   // #42467: a close that lost git's delete leaves an admin dir without HEAD; restore it from that close's verified
