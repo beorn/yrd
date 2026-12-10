@@ -1478,6 +1478,31 @@ export async function coreQueueCommand(
     // its refs and 60-second stamp behind, so its next read must fetch once.
     await invalidateMirrorStamp(join(workdir, "repo"), await remoteUrl(git, config.target.remote))
   }
+  // The queue-owned store is what every reader answers from (@cto b9269c70): the service's tick and `yrd merge`, which
+  // already hold this queue's credential route, keep it true through the same refresh, lock and stamp a reader used to
+  // take. A store inside the window costs no fetch; a refresh that cannot reach the remote is said out loud and never
+  // stops the line or the merge.
+  const refreshStatusStore = async (target: Readonly<{ remote: string; branch: string }>): Promise<void> => {
+    const storePath = join(workdir, "repo")
+    try {
+      await refreshQueueStatusStore({
+        storePath,
+        url: await remoteUrl(git, target.remote),
+        queue: target.branch,
+        gitIn: (cwd) => gitIn(cwd, undefined, selection, { env, timeoutMs: 60_000 }),
+        maxAgeMs: 60_000,
+        onWait: ({ lock, holder }) => {
+          io.stderr(`yrd: ${lock}: waiting for mirror refresh; recorded holder: ${holder}\n`)
+        },
+      })
+    } catch (cause) {
+      io.stderr(
+        `yrd: queue status store ${storePath} not refreshed this round; readers answer from its last ` +
+          `refresh: ${String(cause)}\n`,
+      )
+      log?.warn?.(`queue status store not refreshed: ${String(cause)}`)
+    }
+  }
   const directWriter =
     request.command === "pause" ||
     request.command === "resume" ||
@@ -4275,6 +4300,14 @@ export async function coreQueueCommand(
       const state = after.entry.reading.state
       const ending = endingCode([state])
       const landing = after.landing
+      // hh #43242: the close pass after this command's own result can run for minutes, and a stop inside it must not
+      // leave `queue list` reading this change as it stood before the round (a merge as queued). The service's tick is
+      // the store's only other refresher, and a stopped line has none.
+      await refreshStatusStore(config.target)
+      const said = `${changeName(change)} ${state}${state === "merged" && landing !== undefined ? ` at ${landing.slice(0, 12)}` : ""}${request.noCheck === true ? " (checks skipped: --no-check)" : ""}`
+      // hh #43242: under --json the result is on stdout, so stderr, the stream a watcher of a long merge reads, names
+      // the change's own ending once, environment or none; the plain form already prints this line.
+      if (options.json === true) io.stderr(`yrd: ${said}\n`)
       emit(
         io,
         options.json,
@@ -4287,7 +4320,7 @@ export async function coreQueueCommand(
           ...(landing === undefined ? {} : { landing }),
           ...(request.noCheck === true ? { noCheck: true } : {}),
         },
-        `${changeName(change)} ${state}${state === "merged" && landing !== undefined ? ` at ${landing.slice(0, 12)}` : ""}${request.noCheck === true ? " (checks skipped: --no-check)" : ""}`,
+        said,
       )
       if (ending !== undefined) return ending
       // Still in line: checked and not merged, or never reached. Exit 2 and no
@@ -5769,31 +5802,6 @@ export async function coreQueueCommand(
           // correct edit at the target is the next round's, never a restart's.
           if (lastStop === undefined) {
             setRunnerState("provisioning", undefined, "prepare", new Date().toISOString(), STEP_BOUNDS_MS.prepare)
-          }
-          // The queue-owned store is what every reader answers from (@cto b9269c70): the tick that already
-          // holds this queue's credential route keeps it true, through the same refresh, lock and stamp a
-          // reader used to take. A store inside the window costs no fetch; a refresh that cannot reach the
-          // remote is said out loud and never stops the line.
-          const refreshStatusStore = async (target: Readonly<{ remote: string; branch: string }>): Promise<void> => {
-            const storePath = join(workdir, "repo")
-            try {
-              await refreshQueueStatusStore({
-                storePath,
-                url: await remoteUrl(git, target.remote),
-                queue: target.branch,
-                gitIn: (cwd) => gitIn(cwd, undefined, selection, { env, timeoutMs: 60_000 }),
-                maxAgeMs: 60_000,
-                onWait: ({ lock, holder }) => {
-                  io.stderr(`yrd: ${lock}: waiting for mirror refresh; recorded holder: ${holder}\n`)
-                },
-              })
-            } catch (cause) {
-              io.stderr(
-                `yrd: queue status store ${storePath} not refreshed this round; readers answer from its last ` +
-                  `refresh: ${String(cause)}\n`,
-              )
-              log?.warn?.(`queue status store not refreshed: ${String(cause)}`)
-            }
           }
           const ran = await lockedRound({
             tier: upRoundTier,
@@ -8570,7 +8578,8 @@ export async function sleepUntilWoken(
 }
 
 export function sleepAfter(
-  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> & Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
+  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> &
+    Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
   intervalMs: number,
 ): number {
   const waiting = (outcome.waiting?.length ?? 0) > 0
