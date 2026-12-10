@@ -2493,6 +2493,73 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
   }, 60_000)
 
   /**
+   * @failure #43544 (@chief f683da08): env close retires a withdrawn change's branch whose tip never reached main
+   *          (by design, 30683: the withdrawal event keeps the tip), but it printed nothing about that branch, only the
+   *          environment's own custody ref. A seat read the silence as data loss. The close must name the branch it
+   *          removes and where its tip is kept, and that ref must hold the tip.
+   * @level l3 @consumer a seat closing the environment of a change it withdrew
+   */
+  it("names the withdrawn author branch it removes and where its tip is kept", async () => {
+    const w = await world(":")
+    await birthEventQueue(w.work, "main", { localStore: false })
+    const opened = capture(w.work)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "env", "open", "--bay", "withdrawn-tip", "--keep", "--json", "--expires", "1d"],
+        opened.io,
+      ),
+      opened.stderr(),
+    ).toBe(0)
+    const author = (JSON.parse(opened.stdout()) as { path: string }).path
+    const authorGit = gitIn(author)
+    const branch = "task/withdrawn-tip"
+    await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/43544-withdrawn-tip"])
+    const tip = (await authorGit(["rev-parse", "HEAD"])).trim()
+    const submitted = capture(author)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+      submitted.stderr(),
+    ).toBe(0)
+    // Admit the submission without merging it: a paused queue takes the request in but runs no merge.
+    const paused = capture(w.work)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "withdraw before merge"],
+        paused.io,
+      ),
+      paused.stderr(),
+    ).toBe(0)
+    const admitted = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], admitted.io),
+      admitted.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(admitted.stdout())).not.toMatchObject({ merged: [branch] })
+    const withdrawn = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "queue", "withdraw", branch, "--queue", "main"], withdrawn.io),
+      withdrawn.stderr(),
+    ).toBe(0)
+    expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
+    const closed = capture(w.work)
+    const code = await runYrdProcess(["bun", "yrd", "env", "close", author, "--json"], closed.io)
+    expect({ code, stderr: closed.stderr() }).toMatchObject({ code: 0 })
+    expect(existsSync(author)).toBe(false)
+    expect((await w.git(["rev-parse", "--verify", "-q", `refs/heads/${branch}`]).catch(() => "")).trim()).toBe("")
+    const custody = `refs/yrd/main/changes/${branch}`
+    expect(closed.stderr()).toContain(
+      `yrd: branch ${branch}@${tip} removed (withdrawn); tip kept in ${custody} (event `,
+    )
+    await w.git(["fetch", "--quiet", "origin", `${custody}:refs/probe/custody`])
+    expect(
+      await w.git(["merge-base", "--is-ancestor", tip, "refs/probe/custody"]).then(
+        () => true,
+        () => false,
+      ),
+    ).toBe(true)
+  }, 60_000)
+
+  /**
    * @failure 29406: bearly's receipt names the repositories it consulted and skipped (a child shared
    *          main has no primary store for, clean on its recorded pin — 29392), and yrd dropped that
    *          list at its boundary: the operator was never told vendor/brain8 was skipped.
