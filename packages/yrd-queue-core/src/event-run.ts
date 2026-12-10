@@ -4642,6 +4642,20 @@ async function eventQueueRound(
     deferredChanges.push(...branches)
     log.write({ kind: "observation", subject: "train-suffix-deferred", branch, branches, reason })
   }
+  // hh #43226 (@cto a7436d4a, 4063bd3a): a member after the first that must land alone is set aside, and the members
+  // behind it go on composing on the last passing candidate. Nothing in it lands this round, so it leads the next
+  // round, where it lands alone; it cannot starve behind a stream of trains.
+  const setAside = (slot: SelectedChange, reason: string): void => {
+    deferredChanges.push(slot.branch)
+    log.write({
+      kind: "observation",
+      subject: "train-member-set-aside",
+      branch: slot.branch,
+      head: slot.commit,
+      reason,
+      movesTo: "next round",
+    })
+  }
   const judgeSerialPrefix = async (
     prefix: readonly PreparedChange[],
     submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
@@ -4744,7 +4758,14 @@ async function eventQueueRound(
       const verdict = changes.get(branch)?.ctoVerdict
       // A change that carries a verdict lands alone, unless the target declares `verdict-paths`: there every
       // change carries one, and the batch reads each member's verdict itself before it lands (below).
-      if (slot.status === "merging" || (verdict !== undefined && options.verdictPaths === undefined)) {
+      const verdictAlone = verdict !== undefined && options.verdictPaths === undefined
+      if (verdictAlone && !leading && slot.status !== "merging") {
+        setAside(slot, "verdict-carrying change, target declares no verdict-paths")
+        continue
+      }
+      // A member still merging keeps the suffix behind it: its marker names the base it finishes on, and a train
+      // landing first would move that base (the serial loop refuses "existing merging marker needs its recorded base").
+      if (slot.status === "merging" || verdictAlone) {
         // hh #41357 (@cto a43ebe23): the reason names which of the two causes it is, so a measurement can count them.
         deferSuffix(
           branch,
@@ -4774,9 +4795,12 @@ async function eventQueueRound(
       }
       if (current.singletonReason !== undefined) {
         log.write({ kind: "observation", subject: "batch-singleton", branch, head, reason: current.singletonReason })
-        deferSuffix(branch, slots.slice(leading ? index + 1 : index), current.singletonReason)
-        if (leading) return judgeSerialPrefix([current], new Map())
-        break
+        if (!leading) {
+          setAside(slot, current.singletonReason)
+          continue
+        }
+        deferSuffix(branch, slots.slice(index + 1), current.singletonReason)
+        return judgeSerialPrefix([current], new Map())
       }
       // Preparing the next slot writes its checking marker. Settle this submit phase first so a stop leaves the suffix untouched.
       const checked = await judgeWithEarlierBatch(prepared.length > 0, () =>

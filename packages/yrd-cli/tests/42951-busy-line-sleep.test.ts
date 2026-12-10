@@ -33,3 +33,15 @@ it("a read that lost a ref race retries within the race bound, never longer than
   expect(RACE_RETRY_MS).toBeLessThanOrEqual(15_000)
   expect(sleepAfterRace(5_000)).toBe(5_000)
 })
+
+/**
+ * @failure hh 43226 (@cto 4063bd3a): round q-20261210T010128350Z-95bfa710 (dev, 17:01 PST) set the rest of its train aside
+ *          behind a batch-singleton with 18 changes waiting; a deferring round slept the 120 s interval. A round that set work aside
+ *          left that work ready, so it goes again at once. A round stopped by a pause or a stop still waits the interval.
+ */
+it("a round that deferred work with changes waiting goes again at once, unless it was stopped", () => {
+  const deferring = (over: Partial<Round>): Round => ({ merged: [], failed: [], ...over })
+  expect(sleepAfter(deferring({ deferred: ["task/singleton"], waiting }), INTERVAL)).toBe(READY_SLEEP_MS)
+  expect(sleepAfter(deferring({ deferred: ["task/singleton"], waiting: [] }), INTERVAL)).toBe(INTERVAL)
+  expect(sleepAfter(deferring({ deferred: ["task/a"], waiting, stopped: { ring: "pause", says: "hold", what: undefined } }), INTERVAL)).toBe(INTERVAL)
+})

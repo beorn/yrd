@@ -4562,17 +4562,18 @@ it.each([
     await submitCommit(w, protectedBranch, path, verdict)
     await submitCommit(w, tail, "normal-tail.txt")
 
+    // hh #43226 (@cto a7436d4a, 4063bd3a): the member that lands alone is set aside, and the ordinary member behind it
+    // still rides this round's train; the set-aside member leads the next round, alone.
     const first = await queueRun({ ...(await w.options({})), train: 4 })
-    expect(first).toMatchObject({ exitCode: 0, merged: prefix })
+    expect(first).toMatchObject({ exitCode: 0, merged: [...prefix, tail], deferred: [protectedBranch] })
+    expect(logRecords(first)).toContainEqual(
+      expect.objectContaining({ subject: "train-member-set-aside", branch: protectedBranch, movesTo: "next round" }),
+    )
+    expect(logRecords(first).map((record) => record.subject)).not.toContain("train-suffix-deferred")
     expect((await readStatus(store, "main", protectedBranch)).status).not.toBe("merged")
-    expect((await readStatus(store, "main", tail)).status).toBe("queued")
 
     const second = await queueRun({ ...(await w.options({})), train: 4 })
-    expect(second).toMatchObject({ exitCode: 0, merged: [protectedBranch], deferred: [tail] })
-    expect(logRecords(second)).toContainEqual(
-      expect.objectContaining({ subject: "train-suffix-deferred", branch: protectedBranch, branches: [tail] }),
-    )
-    expect((await readStatus(store, "main", tail)).status).toBe("queued")
+    expect(second).toMatchObject({ exitCode: 0, merged: [protectedBranch], deferred: [] })
     expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toEqual([
       expect.stringContaining(`candidate=${first.target} base=${w.target}`),
       expect.stringContaining(`candidate=${second.target} base=${first.target}`),

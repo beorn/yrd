@@ -8570,12 +8570,15 @@ export async function sleepUntilWoken(
 }
 
 export function sleepAfter(
-  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting">,
+  outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> & Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
   intervalMs: number,
 ): number {
+  const waiting = (outcome.waiting?.length ?? 0) > 0
   // hh #42951: a round that only failed changes moved the line too; with changes still waiting it goes again at once.
-  const moved = outcome.failed.length > 0 && (outcome.waiting?.length ?? 0) > 0
-  const ready = outcome.merged.length > 0 || moved
+  const moved = outcome.failed.length > 0 && waiting
+  // hh #43226 (@cto 4063bd3a): work a round set aside for the next round is ready now, unless a ring stopped the round.
+  const setAside = (outcome.deferred?.length ?? 0) > 0 && waiting && outcome.stopped === undefined
+  const ready = outcome.merged.length > 0 || moved || setAside
   return ready ? Math.min(intervalMs, READY_SLEEP_MS) : intervalMs
 }
 
