@@ -653,6 +653,48 @@ export function fingerprintMoves(before: string, after: string): string[] {
   return moves.sort()
 }
 
+async function readRoundOpeningChains(
+  store: QueueLocation,
+  queue: string,
+  also: AlsoRead,
+  listed: ReadonlyMap<string, string> | undefined,
+  timing: { fetchMs?: number; walkMs?: number },
+) {
+  const backend = store.backend
+  const fetchRefs = backend.fetchRefs?.bind(backend)
+  if (fetchRefs === undefined) throw new TypeError("remote event reading requires a fetch-capable backend")
+  let fetchMs = 0
+  let acquiredAt: number | undefined
+  const openingStore = {
+    ...store,
+    backend: {
+      ...backend,
+      fetchRefs: async (...args: Parameters<typeof fetchRefs>) => {
+        const start = performance.now()
+        try {
+          const tips = await fetchRefs(...args)
+          acquiredAt = performance.now()
+          return tips
+        } finally {
+          fetchMs += performance.now() - start
+        }
+      },
+    },
+  }
+  const chains = await listChangeHistories(openingStore, queue, {
+    branches: "all",
+    hotOnly: true,
+    also,
+    ...(listed === undefined ? {} : { listed }),
+  })
+  // The last successful fetch leaves the tips in the local store. Queue ops are read after this walk.
+  if (acquiredAt !== undefined) {
+    timing.fetchMs = Math.round(fetchMs)
+    timing.walkMs = Math.round(performance.now() - acquiredAt)
+  }
+  return chains
+}
+
 async function eventQueueRound(
   options: QueueRunOptions,
   prepared: PreparedEventRound,
@@ -686,11 +728,8 @@ async function eventQueueRound(
    * call, so it holds for every transport: the closing `remote-calls` row counts ssh children from git's trace
    * and reads 0 on an HTTPS remote, where each call waits seconds on a credential helper that no row named.
    */
-  const timedRemote = async <T>(
-    site: string,
-    work: () => T | Promise<T>,
-    about: Readonly<{ branch?: string }> = {},
-  ): Promise<T> => {
+  type RemoteTiming = Readonly<{ branch?: string; fetchMs?: number; walkMs?: number }>
+  const timedRemote = async <T>(site: string, work: () => T | Promise<T>, about: RemoteTiming = {}): Promise<T> => {
     const start = new Date().toISOString()
     const began = performance.now()
     const ended = (threw: boolean): void => {
@@ -707,9 +746,9 @@ async function eventQueueRound(
     }
   }
   /** Label a remote call with its site and time it, unless a step already names and times it. */
-  const withRemoteSeam = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
+  const withRemoteSeam = <T>(site: string, work: () => T | Promise<T>, about?: RemoteTiming): Promise<T> =>
     remoteSeam() === undefined
-      ? timedRemote(site, () => labelRemoteSeam(site, work))
+      ? timedRemote(site, () => labelRemoteSeam(site, work), about)
       : Promise.resolve(labelRemoteSeam(site, work))
   /** The gap filler of remote-calls.ts, timed: a step's own name and timing win wherever one is current. */
   const withRemoteSeamGap = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
@@ -1969,18 +2008,24 @@ async function eventQueueRound(
   // and the chains were two calls (roundOpen 6.0 s, prePick 12.2 s medians over 264 hh-dev rounds), and only the
   // override clock ran between them, which writes the queue ref alone and re-reads the ops itself (below).
   const openingRefs: AlsoRead = { refs: [queueRef(queue), pauseRef(queue)], seen: new Map() }
-  const opened = await withRemoteSeam("roundOpen", async () => {
-    const chains = await listChangeHistories(store, queue, {
-      branches: "all",
-      hotOnly: true,
-      also: openingRefs,
-      ...(changeRefWrittenThisRound ? {} : { listed: listedAtOpen }),
-    })
-    const fetched = new Map<string, string>()
-    for (const [ref, oid] of openingRefs.seen) if (oid !== null) fetched.set(ref, oid)
-    const { ops } = await readEventOpsWithRefs(store, git, queue, target, undefined, { fetched })
-    return { chains, ops }
-  })
+  const openingTiming: { fetchMs?: number; walkMs?: number } = {}
+  const opened = await withRemoteSeam(
+    "roundOpen",
+    async () => {
+      const chains = await readRoundOpeningChains(
+        store,
+        queue,
+        openingRefs,
+        changeRefWrittenThisRound ? undefined : listedAtOpen,
+        openingTiming,
+      )
+      const fetched = new Map<string, string>()
+      for (const [ref, oid] of openingRefs.seen) if (oid !== null) fetched.set(ref, oid)
+      const { ops } = await readEventOpsWithRefs(store, git, queue, target, undefined, { fetched })
+      return { chains, ops }
+    },
+    openingTiming,
+  )
   let operational = opened.ops
   // No override can expire or need a reminder when the table is empty. Keep
   // the round's injected clock for its stop window until a clock act is due.

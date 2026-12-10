@@ -4040,11 +4040,12 @@ it("fetches the queue ref beside the change chains in one call at round open (42
   expect(calls.indexOf(opening!), JSON.stringify(calls)).toBe(
     calls.findIndex((refs) => refs.includes(changesRef("main", "task/one-open"))),
   )
-  const sites = logRecords(outcome)
-    .filter((row) => row.kind === "remote")
-    .map((row) => row.site)
-  expect(sites.filter((site) => site === "roundOpen")).toHaveLength(1)
-  expect(sites).not.toContain("prePick")
+  const remote = logRecords(outcome).filter((row) => row.kind === "remote")
+  const openingTimings = remote.filter((row) => row.site === "roundOpen")
+  expect(openingTimings).toEqual([expect.objectContaining({ fetchMs: expect.any(Number), walkMs: expect.any(Number) })])
+  expect(openingTimings[0]?.fetchMs).toBeGreaterThanOrEqual(0)
+  expect(openingTimings[0]?.walkMs).toBeGreaterThanOrEqual(0)
+  expect(remote.map((row) => row.site)).not.toContain("prePick")
 })
 
 /** @failure 42230 (@cto 29b0cf3a): every round walked every change chain ever submitted, hot and archived: 16,976 on
