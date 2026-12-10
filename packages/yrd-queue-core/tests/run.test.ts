@@ -4107,6 +4107,98 @@ it("goes on with its merge when its archive move is refused, and says so once (4
   expect(await refAt(origin, "refs/yrd-archive/main/task/old-refused")).toBeUndefined()
 })
 
+/**
+ * How long the fixtures below make one archive publish take: the round lock is held until a round returns, so a round
+ * that waits this out holds the next lock taker (`yrd merge`, the service's next round) for as long.
+ */
+const SLOW_ARCHIVE_MS = 20_000
+
+/**
+ * A publish hook that makes every archive publish wait {@link SLOW_ARCHIVE_MS} and counts it; `also` sees every
+ * other publish first.
+ */
+function slowArchive(also?: (updates: readonly RefUpdate[]) => Promise<void>): { archives: () => number } & Disposable {
+  let archives = 0
+  const hook = beforeGitomicPublish(async (_repo, updates) => {
+    if (updates.some(({ ref }) => ref.startsWith("refs/yrd-archive/"))) {
+      archives++
+      await new Promise((resolve) => setTimeout(resolve, SLOW_ARCHIVE_MS))
+      return
+    }
+    await also?.(updates)
+  })
+  return { archives: () => archives, [Symbol.dispose]: () => hook[Symbol.dispose]() }
+}
+
+/**
+ * @failure hh #43238: on hh-dev every round that merged ran its #42230 archive under the round lock, ~80 s for 500
+ *   chains, with changes still waiting; a by-hand `yrd merge` on the paused line (12-09 17:13 PST) waited 47 s for
+ *   the service round's archive, then ran 83 s of archive in its own round.
+ * @level l3 @consumer an operator's `yrd merge`, and the service's next round, waiting for the round lock
+ * The other archive tests merge their last waiting change, so their rounds are idle and must archive.
+ */
+it("defers its archive while a change waits, so the round lock is not held for it (hh #43238)", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const origin = gitIn(w.remote)
+  await submitCommit(w, "task/old-waiting", "old-waiting.txt")
+  await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  await submitCommit(w, "task/merges-now", "merges-now.txt")
+  await submitCommit(w, "task/still-waits", "still-waits.txt")
+  const later = Date.now() + 8 * 86_400_000
+  using slow = slowArchive()
+  const started = Date.now()
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later, train: 1 })
+  const tookMs = Date.now() - started
+  // The instrument: this round merged one change and left one waiting.
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/merges-now"] })
+  expect(outcome.waiting?.map(({ branch }) => branch)).toEqual(["task/still-waits"])
+  expect(slow.archives(), `round took ${String(tookMs)} ms`).toBe(0)
+  expect(tookMs).toBeLessThan(SLOW_ARCHIVE_MS)
+  expect(logRecords(outcome).find((row) => row.subject === "round-archive-deferred")).toMatchObject({
+    kind: "observation",
+    reason: "1 change(s) wait",
+  })
+  expect(logRecords(outcome).some((row) => row.subject === "round-archived")).toBe(false)
+  // Deferred, not dropped: the ended chain is still live for the next idle round to archive.
+  expect(await refAt(origin, changesRef("main", "task/old-waiting"))).toEqual(expect.any(String))
+}, 90_000)
+
+/**
+ * @failure hh #43238: the dev queue was paused at 17:13:00 while a service round ran; the round went on to its ~80 s
+ *   archive under the round lock, and the paused line's `yrd merge` waited it out.
+ * @level l3 @consumer an operator's `yrd merge` on a paused line
+ * The pause tests above assert what a pause does to the merge; none has an archive due in that round.
+ */
+it("defers its archive when a pause lands mid-round (hh #43238)", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const origin = gitIn(w.remote)
+  await submitCommit(w, "task/old-paused", "old-paused.txt")
+  await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined })
+  await submitCommit(w, "task/pause-lands", "pause-lands.txt")
+  const later = Date.now() + 8 * 86_400_000
+  let paused: string | undefined
+  // The pause lands as the round goes to publish its merge: after the round read the line, before its archive.
+  using slow = slowArchive(async (updates) => {
+    if (paused !== undefined || !updates.some(({ ref }) => ref === "refs/heads/main")) return
+    paused = await writeQueueEvent(store, "main", { type: "paused", by: "operator", reason: "hold", at: new Date() })
+  })
+  const started = Date.now()
+  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, now: () => later })
+  const tookMs = Date.now() - started
+  expect(paused).toBeDefined()
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [], stopped: { ring: "pause" } })
+  expect(slow.archives(), `round took ${String(tookMs)} ms`).toBe(0)
+  expect(tookMs).toBeLessThan(SLOW_ARCHIVE_MS)
+  expect(logRecords(outcome).find((row) => row.subject === "round-archive-deferred")).toMatchObject({
+    kind: "observation",
+    reason: "the pause ring stopped this round",
+  })
+  expect(await refAt(origin, changesRef("main", "task/old-paused"))).toEqual(expect.any(String))
+}, 90_000)
+
 /** @failure 42230 review F3 (@cto 5262b5a3): a read-back failure AFTER the archive publish landed was logged as a
  * warning and the round went on, while the error itself said "stop and page the queue owner": the refs had already
  * moved, and the hot-only rounds after it never look at them again.

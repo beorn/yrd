@@ -128,6 +128,7 @@ import {
   allDeclaredChecksOff,
   QueueAuthorityUnreadable,
   restoreScripts,
+  roundHousekeepingMayRun,
   short,
   timedStep,
   type IdleRound,
@@ -541,7 +542,27 @@ export async function eventQueueRun(options: QueueRunOptions, prepared: Prepared
   const afterWork: AfterWork = {}
   const outcome = await eventQueueRound(options, prepared, afterWork)
   // Before the idle check: that check lists the queue afresh, so the archive's moves are in the reading it hands on.
-  if (afterWork.archive !== undefined && outcome.exitCode !== 2) await afterWork.archive()
+  if (afterWork.archive !== undefined && outcome.exitCode !== 2) {
+    // hh #43238 (@cto 99101295, 0a4fcd77): the archive is housekeeping, and the round lock is held until this returns.
+    // It runs only in a round that leaves nothing waiting on an unpaused line, judged from the round's own reading with
+    // no read of its own; a waiting change or a pause defers it to the next such round, whose selection finds the same
+    // chains. On hh-dev one archive publish took ~80 s (500 chains), and `yrd merge` on a paused line waited it out.
+    if (roundHousekeepingMayRun(outcome)) await afterWork.archive()
+    else {
+      prepared.log.write({
+        kind: "observation",
+        subject: "round-archive-deferred",
+        reason:
+          outcome.stopped !== undefined
+            ? `the ${outcome.stopped.ring} ring stopped this round`
+            : outcome.waiting === undefined
+              ? "this round read only its own change"
+              : outcome.exitCode !== 0
+                ? `this round exited ${String(outcome.exitCode)}`
+                : `${String(outcome.waiting.length)} change(s) wait`,
+      })
+    }
+  }
   if (outcome.idle !== undefined || afterWork.check === undefined) return outcome
   const idle = await afterWork.check()
   return idle === undefined ? outcome : { ...outcome, idle }
