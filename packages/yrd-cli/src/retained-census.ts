@@ -20,8 +20,13 @@ export type RetainedCensus =
       expiredLegacy: number
       /** Expired non-legacy manifests missing notCompared: named separately and never retired. */
       expiredMissingNotCompared: readonly string[]
-      /** Expired non-legacy entries with notCompared recorded; retirement still re-verifies every gate. */
+      /**
+       * Expired non-legacy entries with notCompared recorded; retirement still re-verifies every gate. Oldest
+       * `retainUntil` first, then by name (#43145): the rank walk measures a window of this order.
+       */
       expiredEntries: readonly string[]
+      /** Each expired entry's own `retainUntil`, as its manifest wrote it (#43145). */
+      expiredUntil: Readonly<Record<string, string>>
       oldestExpired: string | null
       /** A manifest with no, or an unparseable, `retainUntil`, or one that is not JSON: never a candidate. */
       malformed: readonly Readonly<{ name: string; reason: string }>[]
@@ -55,6 +60,8 @@ export function censusRetainedStores(root: string, now: number): RetainedCensus 
   let expiredLegacy = 0
   const expiredMissingNotCompared: string[] = []
   const expiredEntries: string[] = []
+  const expiredRows: { name: string; at: number }[] = []
+  const expiredUntil: Record<string, string> = {}
   let oldest: { at: number; text: string } | null = null
   const malformed: { name: string; reason: string }[] = []
   const noManifest: string[] = []
@@ -133,9 +140,14 @@ export function censusRetainedStores(root: string, now: number): RetainedCensus 
     expired++
     if (!("writerLocks" in record)) expiredLegacy++
     else if (!("notCompared" in record)) expiredMissingNotCompared.push(name)
-    else expiredEntries.push(name)
+    else {
+      expiredRows.push({ name, at })
+      expiredUntil[name] = retainUntil
+    }
     if (oldest === null || at < oldest.at) oldest = { at, text: retainUntil }
   }
+  expiredRows.sort((a, b) => a.at - b.at || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  for (const row of expiredRows) expiredEntries.push(row.name)
   return {
     root,
     state: "read",
@@ -145,6 +157,7 @@ export function censusRetainedStores(root: string, now: number): RetainedCensus 
     expiredLegacy,
     expiredMissingNotCompared,
     expiredEntries,
+    expiredUntil,
     oldestExpired: oldest?.text ?? null,
     malformed,
     noManifest,
