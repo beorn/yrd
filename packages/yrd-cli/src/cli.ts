@@ -2150,7 +2150,7 @@ function buildProgram(
       withHeavyGitSlot(
         {
           root: await hostWorkdirHere(cwd(), env, io.ownLocation),
-          command: (options as PauseOptions).local ? "drop --local" : "drop",
+          command: (options as { local?: boolean }).local === true ? "drop --local" : "drop",
           stderr: (text) => io.stderr(text),
         },
         () => queueEnd(branch as string, options as PauseOptions, "drop"),

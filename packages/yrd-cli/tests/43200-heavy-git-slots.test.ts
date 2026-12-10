@@ -173,7 +173,9 @@ describe("host-wide heavy git slots (#43200)", () => {
         expect(message).toMatch(new RegExp(`pid ${holder.pid} \\(drop --local, \\d+s old\\)`, "u"))
       }
       for (let index = 0; index < HEAVY_GIT_SLOTS; index++) {
-        expect(JSON.parse(readFileSync(join(dir, `slot-${index}`), "utf8")).pid).toBe(holders[index]?.pid)
+        expect((JSON.parse(readFileSync(join(dir, `slot-${index}`), "utf8")) as { pid: number }).pid).toBe(
+          holders[index]?.pid,
+        )
       }
     } finally {
       for (const holder of holders) holder.stop()

@@ -5229,7 +5229,7 @@ describe("the queue-format boundary", () => {
     await activateRunIndex(remoteLocation, "lab", at)
     const location = queueReadWithRunIndex(remoteLocation, "lab").store
     const queue = await openEvents({ ...store, ref: queueRef("lab"), writer: QUEUE_RUN_WRITER })
-    const effects: { id: string; effect: typeof ISSUE_EFFECT & { mergedEvent: string; mergeSha: string } }[] = []
+    const effects: { id: string; providerId: string; effect: unknown }[] = []
     for (const name of ["one", "two", "three"]) {
       const branch = await openEvents({ ...store, ref: changesRef("lab", `task/${name}`), writer: QUEUE_RUN_WRITER })
       const opened = await branch.append([changeInput("opened", { queueTip, at, commit, by: "author" })], {
@@ -5261,12 +5261,12 @@ describe("the queue-format boundary", () => {
         { expect: queueTip },
       )
       queueTip = written.head!
-      effects.push({ id: queueTip, effect })
+      effects.push({ id: queueTip, providerId: effect.providerId, effect })
     }
     const histories = vi.spyOn(location.backend, "readHistory")
     try {
       const reading = await readEventQueue(location, "lab")
-      for (const { id, effect } of effects) expect(reading.issueEffects[effect.providerId]).toEqual({ id, effect })
+      for (const { id, providerId, effect } of effects) expect(reading.issueEffects[providerId]).toEqual({ id, effect })
       // The queue chain is the one history read; the three anchors come from one exact read, never three more walks.
       expect(histories).toHaveBeenCalledTimes(1)
     } finally {
