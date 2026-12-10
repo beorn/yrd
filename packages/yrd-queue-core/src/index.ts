@@ -638,6 +638,7 @@ export {
   queueWorkflowMerge,
   readWorkflowState,
   runWorkflowByHand,
+  runWorkflowPending,
   WORKFLOW_EXIT,
   workflowLockPath,
   workflowStateNames,

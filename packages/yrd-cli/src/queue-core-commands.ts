@@ -2046,6 +2046,36 @@ export async function coreQueueCommand(
     workflowLog ??= openLog(join(workdir, "logs", "workflows"))
     workflowLog.write(row)
   }
+  /**
+   * hh #43303 (@cto 61e5ad8d): the merge's `yrd.queue.merged` event, appended to the habitat's inbox. Its id is the
+   * merge sha — the 40-hex the inbox accepts — so a repeat hands over a duplicate, never a second fire.
+   */
+  const emitWorkflowMerge = (merge: Readonly<{ repo: string; mergeSha: string; mergedAt: string }>): void => {
+    const root = (env ?? process.env)["HAB_SESSION_HABITAT_ROOT"]
+    if (root === undefined || root === "") {
+      io.stderr("yrd: workflow event: HAB_SESSION_HABITAT_ROOT is unset; the pending merge waits for its next event\n")
+      return
+    }
+    const event = {
+      specversion: "1.0",
+      id: merge.mergeSha,
+      source: "yrd",
+      type: "yrd.queue.merged",
+      subject: merge.repo,
+      time: merge.mergedAt,
+      data: merge,
+    }
+    const appended = Bun.spawnSync(["hab", "--hab-dir", root, "inbox", "append", "--source", "yrd"], {
+      stdin: new TextEncoder().encode(JSON.stringify(event)),
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    if (appended.exitCode !== 0) {
+      io.stderr(
+        `yrd: workflow event: hab inbox append exited ${String(appended.exitCode)}: ${appended.stderr.toString().trim()}\n`,
+      )
+    }
+  }
   await using workflows =
     request.command === "up"
       ? createWorkflows({
@@ -2053,6 +2083,7 @@ export async function coreQueueCommand(
           cwd: repo,
           workflows: () => workflowConfig.workflows ?? [],
           ...(env === undefined ? {} : { env }),
+          emit: emitWorkflowMerge,
           stop: postMergeSignal,
           journal: workflowJournal,
           page: (page) =>
