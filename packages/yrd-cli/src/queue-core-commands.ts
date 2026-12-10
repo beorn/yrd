@@ -2057,7 +2057,7 @@ export async function coreQueueCommand(
    * it and wakes the supervisor rather than only printing stderr. The cause names why, never prose a page would have
    * to parse.
    */
-  const emitWorkflowMerge = (merge: WorkflowMerge): EmitOutcome => {
+  const emitWorkflowMerge = (merge: WorkflowMerge, eventId?: string): EmitOutcome => {
     const root = (env ?? process.env)["HAB_SESSION_HABITAT_ROOT"]
     if (root === undefined || root === "") {
       return {
@@ -2068,7 +2068,9 @@ export async function coreQueueCommand(
     }
     const event = {
       specversion: "1.0",
-      id: merge.mergeSha,
+      // #43303 (@cto 740d14ea): a resume after a cleared hold carries that clear's id, so a second
+      // hold-and-clear of the same merge is a new event; a merge's own emit keeps the merge sha.
+      id: eventId ?? merge.mergeSha,
       source: "yrd",
       type: "yrd.queue.merged",
       subject: merge.repo,

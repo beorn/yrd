@@ -53,7 +53,7 @@ function workflow(root: string, script: string, timeoutMs = 10_000, name = "rele
 }
 
 type HarnessOverrides = Readonly<{
-  emit?: (merge: WorkflowMerge) => EmitOutcome
+  emit?: (merge: WorkflowMerge, eventId?: string) => EmitOutcome
   wake?: (refusal: WorkflowEmitRefusal) => Promise<boolean>
 }>
 
@@ -62,11 +62,13 @@ function harness(root: string, workflows: readonly Workflow[], overrides: Harnes
   const pages: WorkflowPage[] = []
   const reports: string[] = []
   const emits: WorkflowMerge[] = []
+  const emitIds: (string | undefined)[] = []
   const wakes: WorkflowEmitRefusal[] = []
   const emit =
     overrides.emit ??
-    ((merge: WorkflowMerge): EmitOutcome => {
+    ((merge: WorkflowMerge, eventId?: string): EmitOutcome => {
       emits.push(merge)
+      emitIds.push(eventId)
       return { ok: true }
     })
   const wake =
@@ -92,6 +94,7 @@ function harness(root: string, workflows: readonly Workflow[], overrides: Harnes
     pages,
     reports,
     emits,
+    emitIds,
     wakes,
     options,
     runner: createWorkflows({ ...options, workflows: () => workflows }),
@@ -374,7 +377,7 @@ describe("a workflow run", () => {
    */
   it("emits for a pending merge behind a cleared hold on the next pass, and runs none in the service (#43303)", async () => {
     const root = workdir()
-    const { runner, emits } = harness(root, [workflow(root, "exit 0")])
+    const { runner, emits, emitIds } = harness(root, [workflow(root, "exit 0")])
     mkdirSync(join(root, "workflows"), { recursive: true })
     writeFileSync(
       join(root, "workflows", "release.json"),
@@ -387,12 +390,57 @@ describe("a workflow run", () => {
     await runner.recover()
     // One emit on the pass; the run is the occurrence's, so nothing ran in the service's process.
     expect(emits.map((each) => each.mergeSha)).toEqual([merge(2).mergeSha])
+    expect(emitIds[0]?.startsWith(`${merge(2).mergeSha}-resume-`)).toBe(true)
     expect(ran(root)).toEqual([])
     expect(readWorkflowState(root, "release").pending).toMatchObject({ mergeSha: merge(2).mergeSha })
-    // The next pass emits again with the same id (the merge sha), so `hab inbox append` stores the first and calls
-    // the second a duplicate: one fire. hab proves that edge in ag/packages/hab-cli/tests/hab-inbox-append.test.ts.
+    // The next pass emits again with the same clear's id, so `hab inbox append` stores the first and calls the second
+    // a duplicate: one fire per clear. hab proves that edge in ag/packages/hab-cli/tests/hab-inbox-append.test.ts.
     await runner.recover()
     expect(emits.map((each) => each.mergeSha)).toEqual([merge(2).mergeSha, merge(2).mergeSha])
+    expect(emitIds).toEqual([emitIds[0], emitIds[0]])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  /**
+   * @failure (#43303) A second hold-and-clear of the same pending merge reuses the first clear's event id, so
+   * `hab inbox append` calls its resume a duplicate and the merge never runs (the hole one level below the merge sha).
+   */
+  it("names each clear's resume with that clear's own id, so a second clear fires again with no new merge (#43303)", async () => {
+    const root = workdir()
+    const release = workflow(root, "exit 0")
+    const { runner, emitIds, pump } = harness(root, [release])
+    mkdirSync(join(root, "workflows"), { recursive: true })
+    const statePath = join(root, "workflows", "release.json")
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({
+        hold: { since: "2026-12-08T05:01:01.000Z", reason: "manual", mergeSha: merge(1).mergeSha },
+        pending: { ...merge(2), queuedAt: "2026-12-08T05:02:00.000Z" },
+      })}\n`,
+    )
+    const journal: WorkflowJournalRow[] = []
+    clearWorkflowHold(root, "release", "@cto/hightea", (row) => journal.push(row), () => new Date("2026-12-08T05:10:00.000Z"))
+    await runner.recover()
+    await runner.recover()
+    const first = `${merge(2).mergeSha}-resume-20261208T051000000Z`
+    expect(emitIds).toEqual([first, first])
+    // Held again with the same pending merge and no new merge; the second clear names its own event.
+    const stored = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({
+        ...stored,
+        hold: { since: "2026-12-08T05:20:00.000Z", reason: "manual again", mergeSha: merge(1).mergeSha },
+      })}\n`,
+    )
+    clearWorkflowHold(root, "release", "@cto/hightea", (row) => journal.push(row), () => new Date("2026-12-08T05:30:00.000Z"))
+    await runner.recover()
+    const second = `${merge(2).mergeSha}-resume-20261208T053000000Z`
+    expect(emitIds).toEqual([first, first, second])
+    // The occurrence's fire runs the merge that has waited through both clears; no new merge arrived.
+    expect(await pump(release)).toBe("done")
+    expect(ran(root)).toEqual([merge(2).mergeSha])
+    expect(journal.filter((row) => row.kind === "workflow-hold-cleared")).toHaveLength(2)
     await runner[Symbol.asyncDispose]()
   })
 

@@ -59,7 +59,21 @@ export type WorkflowState = Readonly<{
   pending?: WorkflowMerge & Readonly<{ queuedAt: string }>
   running?: WorkflowMerge & Readonly<{ startedAt: string; by: WorkflowStarter; startedBy?: string; pid?: number }>
   hold?: WorkflowHold
+  /**
+   * The last clear of this workflow's hold (#43303, @cto 740d14ea). It names the resume event: one id per clear, so a
+   * second hold-and-clear of the same pending merge fires again instead of colliding with the first clear's disposed row.
+   */
+  lastClear?: Readonly<{ at: string; by: string }>
 }>
+
+/**
+ * The resume event id one clear owns (#43303, @cto 740d14ea): the pending merge's sha plus the clear's instant,
+ * compacted to 20 characters so the 40-char sha leaves the whole id under the inbox's 80-byte bound. Two clears of the
+ * same pending merge therefore name two events; passes within one clear share one and dedupe.
+ */
+function resumeEventId(mergeSha: string, clearedAt: string): string {
+  return `${mergeSha}-resume-${clearedAt.replace(/[-:.]/gu, "")}`
+}
 
 export type WorkflowOutcome = "done" | "page" | "hold" | "page-and-hold"
 
@@ -386,8 +400,11 @@ export type WorkflowsOptions = Readonly<{
    *
    * @cto verdict on a4f71eb5: returns whether the event was appended. A refusal is journaled and wakes the
    * supervisor once per cause; the next pass re-emits by itself.
+   *
+   * @cto verdict 740d14ea (#43303): `eventId` overrides the event's id. Merges use the merge sha; a resume after a
+   * cleared hold names that clear, so two clears of one pending merge are two events.
    */
-  emit?: (merge: WorkflowMerge) => EmitOutcome
+  emit?: (merge: WorkflowMerge, eventId?: string) => EmitOutcome
   /**
    * @cto verdict on a4f71eb5: the route that wakes the supervisor for one refused emit (the receipt-refused
    * shape). Returns true when the page was handed to a notify entry, false so the next pass pages again.
@@ -425,8 +442,8 @@ export function createWorkflows(options: WorkflowsOptions) {
    * supervisor once per cause (queue-pages.ts); a success is the clearing edge, so the same cause pages again only
    * after it has cleared. The journal keeps every attempt; only the page is deduped.
    */
-  const tellMerge = async (merge: WorkflowMerge, workflows: readonly string[]): Promise<void> => {
-    const outcome = options.emit?.(merge) ?? ({ ok: true } as const)
+  const tellMerge = async (merge: WorkflowMerge, workflows: readonly string[], eventId?: string): Promise<void> => {
+    const outcome = options.emit?.(merge, eventId) ?? ({ ok: true } as const)
     if (outcome.ok) {
       clearPages(options.workdir, "workflow-emit-refused")
       return
@@ -473,6 +490,11 @@ export function createWorkflows(options: WorkflowsOptions) {
    * @cto verdict on a4f71eb5: service start and every pass re-emit for each unheld pending merge with no running
    * row. The merge-sha id makes a repeat a duplicate, so per-pass emits are free, and a cleared hold (or a lost
    * event) resumes without waiting for the next merge.
+   *
+   * @cto verdict 740d14ea (#43303): a resume after a cleared hold carries the CLEAR's identity, not only the merge's.
+   * A plain `${mergeSha}-resume` collides with the first clear's disposed row when the same merge is held and cleared
+   * twice, the same duplicate one level down. Per-pass emits within one clear share one id and dedupe; each clear
+   * fires once. A merge with no clear behind it (or a lost event) keeps the plain merge sha.
    */
   const recover = async (): Promise<void> => {
     if (closing) return
@@ -481,7 +503,8 @@ export function createWorkflows(options: WorkflowsOptions) {
       const state = readWorkflowState(options.workdir, workflow.name)
       if (state.hold !== undefined || state.running !== undefined || state.pending === undefined) continue
       const { queuedAt: _queuedAt, ...merge } = state.pending
-      await tellMerge(merge, [workflow.name])
+      const clearedAt = state.lastClear?.at
+      await tellMerge(merge, [workflow.name], clearedAt === undefined ? undefined : resumeEventId(merge.mergeSha, clearedAt))
     }
   }
 
@@ -657,7 +680,9 @@ export function clearWorkflowHold(
   const state = readWorkflowState(workdir, name)
   if (state.hold === undefined) throw new Error(`workflow ${name} is not held; nothing to clear`)
   const { hold: cleared, ...rest } = state
-  writeWorkflowState(workdir, name, rest)
+  // #43303 (@cto 740d14ea): the clear's own instant names its resume event, so a later hold-and-clear of the same
+  // pending merge is a new event rather than a duplicate of this one's.
+  writeWorkflowState(workdir, name, { ...rest, lastClear: { at: now().toISOString(), by } })
   journal({
     kind: "workflow-hold-cleared",
     workflow: name,
