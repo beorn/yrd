@@ -847,6 +847,7 @@ describe("runner push rows reach the always-written journal (#42229)", () => {
     recordRunnerPush(push, "refs/yrd/runner/x", {
       journal: () => ({ write: (row) => rows.push(row) }),
       info: (line) => lines.push(line),
+      warn: () => {},
     })
     expect(rows).toEqual([
       {
@@ -860,5 +861,29 @@ describe("runner push rows reach the always-written journal (#42229)", () => {
       },
     ])
     expect(lines).toEqual(["runner push ok 812 ms"])
+  })
+
+  /**
+   * @failure the publisher calls onPush inside the push's try: a journal write that threw turned a landed push into
+   *          the failed path, and the second onPush then threw out of the catch. The row is evidence, never the push.
+   * @level   l1 @consumer #42229 runner push coalescing measurement (@cto a2fd8eab assumed it contained)
+   */
+  it("a journal write that throws is reported at warn and never throws into the push", () => {
+    const lines: string[] = []
+    const warnings: string[] = []
+    const push: RunnerPush = { ms: 5, state: "idle", coalesced: 0, outcome: "ok" }
+    expect(() =>
+      recordRunnerPush(push, "refs/yrd/runner/x", {
+        journal: () => {
+          throw new Error("ENOSPC: no space left on device")
+        },
+        info: (line) => lines.push(line),
+        warn: (line) => warnings.push(line),
+      }),
+    ).not.toThrow()
+    expect(warnings).toEqual([
+      "runner push journal row not written (ENOSPC: no space left on device); the push itself is unaffected",
+    ])
+    expect(lines).toEqual(["runner push ok 5 ms"])
   })
 })

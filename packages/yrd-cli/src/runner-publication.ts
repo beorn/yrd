@@ -295,9 +295,17 @@ export function recordRunnerPush(
       write: (row: { kind: "observation" } & Record<string, string | number | boolean | undefined>) => unknown
     }
     info: ((line: string, fields: Record<string, unknown>) => void) | undefined
+    warn: (line: string) => void
   }>,
 ): void {
-  sinks.journal().write({ kind: "observation", subject: "runner-push", ...push, ref })
+  // The publisher calls onPush inside the push's try: a throw here would turn a landed push into the failed path.
+  try {
+    sinks.journal().write({ kind: "observation", subject: "runner-push", ...push, ref })
+  } catch (error) {
+    sinks.warn(
+      `runner push journal row not written (${error instanceof Error ? error.message : String(error)}); the push itself is unaffected`,
+    )
+  }
   sinks.info?.(`runner push ${push.outcome} ${String(push.ms)} ms`, { ...push, ref })
 }
 

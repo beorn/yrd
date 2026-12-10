@@ -4766,6 +4766,10 @@ export async function coreQueueCommand(
             recordRunnerPush(push, publisher.ref, {
               journal: housekeepingFor,
               info: log?.info === undefined ? undefined : (line, fields) => log.info?.(line, fields),
+              warn: (line) => {
+                log?.warn?.(line)
+                io.stderr(`yrd: ${line}\n`)
+              },
             }),
         },
       )
