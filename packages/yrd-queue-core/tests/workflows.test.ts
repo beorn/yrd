@@ -17,6 +17,8 @@ import {
   runWorkflowByHand,
   runWorkflowPending,
   workflowLockPath,
+  type EmitOutcome,
+  type WorkflowEmitRefusal,
   type WorkflowJournalRow,
   type WorkflowMerge,
   type WorkflowPage,
@@ -49,10 +51,29 @@ function workflow(root: string, script: string, timeoutMs = 10_000, name = "rele
   return { name, on: ["merged"], run: `sh '${body}'`, timeoutMs }
 }
 
-function harness(root: string, workflows: readonly Workflow[]) {
+type HarnessOverrides = Readonly<{
+  emit?: (merge: WorkflowMerge) => EmitOutcome
+  wake?: (refusal: WorkflowEmitRefusal) => Promise<boolean>
+}>
+
+function harness(root: string, workflows: readonly Workflow[], overrides: HarnessOverrides = {}) {
   const journal: WorkflowJournalRow[] = []
   const pages: WorkflowPage[] = []
   const reports: string[] = []
+  const emits: WorkflowMerge[] = []
+  const wakes: WorkflowEmitRefusal[] = []
+  const emit =
+    overrides.emit ??
+    ((merge: WorkflowMerge): EmitOutcome => {
+      emits.push(merge)
+      return { ok: true }
+    })
+  const wake =
+    overrides.wake ??
+    (async (refusal: WorkflowEmitRefusal): Promise<boolean> => {
+      wakes.push(refusal)
+      return true
+    })
   const options = {
     workdir: root,
     cwd: root,
@@ -62,11 +83,15 @@ function harness(root: string, workflows: readonly Workflow[]) {
     },
     report: (message: string) => reports.push(message),
     lockPollMs: 20,
+    emit,
+    wake,
   }
   return {
     journal,
     pages,
     reports,
+    emits,
+    wakes,
     options,
     runner: createWorkflows({ ...options, workflows: () => workflows }),
     /** The habitat occurrence's fire (hh #43303): the run is this call's child, never the queue service's. */
@@ -340,6 +365,71 @@ describe("a workflow run", () => {
     expect(ran(root)).toEqual([])
     expect(readWorkflowState(root, "release").pending).toMatchObject({ mergeSha: merge(1).mergeSha })
     expect(journal.filter((row) => row.kind === "workflow-started")).toEqual([])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  /**
+   * @failure (#43303) A cleared hold strands its pending merge until the next merge brings a new event, maybe hours.
+   */
+  it("emits for a pending merge behind a cleared hold on the next pass, and runs none in the service (#43303)", async () => {
+    const root = workdir()
+    const { runner, emits } = harness(root, [workflow(root, "exit 0")])
+    mkdirSync(join(root, "workflows"), { recursive: true })
+    writeFileSync(
+      join(root, "workflows", "release.json"),
+      `${JSON.stringify({
+        hold: { since: "2026-12-08T05:01:01.000Z", reason: "manual", mergeSha: merge(1).mergeSha },
+        pending: { ...merge(2), queuedAt: "2026-12-08T05:02:00.000Z" },
+      })}\n`,
+    )
+    clearWorkflowHold(root, "release", "@cto/hightea", () => undefined)
+    await runner.recover()
+    // One emit on the pass; the run is the occurrence's, so nothing ran in the service's process.
+    expect(emits.map((each) => each.mergeSha)).toEqual([merge(2).mergeSha])
+    expect(ran(root)).toEqual([])
+    expect(readWorkflowState(root, "release").pending).toMatchObject({ mergeSha: merge(2).mergeSha })
+    // The next pass emits again with the same id (the merge sha), so `hab inbox append` stores the first and calls
+    // the second a duplicate: one fire. hab proves that edge in ag/packages/hab-cli/tests/hab-inbox-append.test.ts.
+    await runner.recover()
+    expect(emits.map((each) => each.mergeSha)).toEqual([merge(2).mergeSha, merge(2).mergeSha])
+    await runner[Symbol.asyncDispose]()
+  })
+
+  /**
+   * @failure (#43303) A refused emit prints stderr only: nothing journals it, and the supervisor is never woken.
+   */
+  it("journals a refused emit and wakes the supervisor once per cause, naming the workflow and merge sha (#43303)", async () => {
+    const root = workdir()
+    const wakes: WorkflowEmitRefusal[] = []
+    let refuse: EmitOutcome = {
+      ok: false,
+      cause: "habitat-root-unset",
+      reason: "HAB_SESSION_HABITAT_ROOT is unset",
+    }
+    const { runner, journal } = harness(root, [workflow(root, "exit 0")], {
+      emit: () => refuse,
+      wake: async (refusal) => {
+        wakes.push(refusal)
+        return true
+      },
+    })
+    mkdirSync(join(root, "workflows"), { recursive: true })
+    writeFileSync(
+      join(root, "workflows", "release.json"),
+      `${JSON.stringify({ pending: { ...merge(1), queuedAt: "2026-12-08T05:01:00.000Z" } })}\n`,
+    )
+    await runner.recover()
+    await runner.recover()
+    // Every attempt is journaled; the page goes out once for the cause, naming the workflow and merge sha.
+    expect(journal.filter((row) => row.kind === "workflow-emit-refused")).toHaveLength(2)
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]).toMatchObject({ workflows: ["release"], mergeSha: merge(1).mergeSha, cause: "habitat-root-unset" })
+    // An emit that succeeds clears the cause, so a later refusal pages again.
+    refuse = { ok: true }
+    await runner.recover()
+    refuse = { ok: false, cause: "habitat-root-unset", reason: "HAB_SESSION_HABITAT_ROOT is unset" }
+    await runner.recover()
+    expect(wakes).toHaveLength(2)
     await runner[Symbol.asyncDispose]()
   })
 })

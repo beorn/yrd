@@ -17,12 +17,29 @@ import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
 import { createProcess, shellCommand, type Process } from "@yrd/process"
 import { assertWorkflowName, type Workflow } from "./config.ts"
+import { clearPages, notePage, unnotePage } from "./queue-pages.ts"
 
 /** The exits a workflow chooses from. Any other exit, and a timeout, pages and holds (@cto 7e1b8acc). */
 export const WORKFLOW_EXIT = { done: 0, page: 4, hold: 5 } as const
 
 /** The merge a run is for, as the run gets it on stdin. The product computes its own delta from what it serves. */
 export type WorkflowMerge = Readonly<{ repo: string; mergeSha: string; mergedAt: string }>
+
+/**
+ * hh #43303 (@cto verdict on a4f71eb5): what a merge's emit returned. `ok: false` names the cause (a normalized
+ * token, not prose) and the reason a reader needs; the runner journals it and wakes the supervisor once per cause.
+ */
+export type EmitOutcome = Readonly<{ ok: true }> | Readonly<{ ok: false; cause: string; reason: string }>
+
+/** One emit refusal as the supervisor is told it: which workflows were waiting on which merge, and why. */
+export type WorkflowEmitRefusal = Readonly<{
+  workflows: readonly string[]
+  repo: string
+  mergeSha: string
+  mergedAt: string
+  cause: string
+  reason: string
+}>
 
 /** Who started a run: the queue on a merge, or a person through `yrd workflow run`. */
 export type WorkflowStarter = "merge" | "hand"
@@ -79,6 +96,20 @@ export type WorkflowJournalRow =
   | Readonly<{ kind: "workflow-held"; workflow: string; repo: string; mergeSha: string; reason: string }>
   | Readonly<{ kind: "workflow-hold-cleared"; workflow: string; by: string; heldMs: number; mergeSha: string }>
   | Readonly<{ kind: "workflow-page-failed"; workflow: string; mergeSha: string; error: string }>
+  /**
+   * hh #43303 (@cto verdict on a4f71eb5): the merge's `yrd.queue.merged` event could not be appended to the
+   * habitat's inbox. Named for every workflow waiting on that merge; the page that wakes the supervisor goes out
+   * once per cause (queue-pages.ts), and the next pass re-emits by itself.
+   */
+  | Readonly<{
+      kind: "workflow-emit-refused"
+      workflows: readonly string[]
+      repo: string
+      mergeSha: string
+      mergedAt: string
+      cause: string
+      reason: string
+    }>
 
 /** What a page says: which workflow, for which merge, and why. Delivered through the declaration's notify entries. */
 export type WorkflowPage = Readonly<{
@@ -352,8 +383,16 @@ export type WorkflowsOptions = Readonly<{
    * hh #43303 (@cto 61e5ad8d): a merge any workflow took is told to the habitat once, as its `yrd.queue.merged`
    * event, and the occurrence that hears it carries the run. Yrd never runs the command in the service's own
    * process group, so a runner relaunch cannot kill a run or hold the repository.
+   *
+   * @cto verdict on a4f71eb5: returns whether the event was appended. A refusal is journaled and wakes the
+   * supervisor once per cause; the next pass re-emits by itself.
    */
-  emit?: (merge: WorkflowMerge) => void
+  emit?: (merge: WorkflowMerge) => EmitOutcome
+  /**
+   * @cto verdict on a4f71eb5: the route that wakes the supervisor for one refused emit (the receipt-refused
+   * shape). Returns true when the page was handed to a notify entry, false so the next pass pages again.
+   */
+  wake?: (refusal: WorkflowEmitRefusal) => Promise<boolean>
 }>
 
 function contextOf(options: Omit<WorkflowsOptions, "workflows">, runner: Process): RunContext {
@@ -382,10 +421,39 @@ export function createWorkflows(options: WorkflowsOptions) {
   let closing = false
 
   /**
+   * Tell the habitat a merge is waiting, then judge what came back. A refusal is journaled and wakes the
+   * supervisor once per cause (queue-pages.ts); a success is the clearing edge, so the same cause pages again only
+   * after it has cleared. The journal keeps every attempt; only the page is deduped.
+   */
+  const tellMerge = async (merge: WorkflowMerge, workflows: readonly string[]): Promise<void> => {
+    const outcome = options.emit?.(merge) ?? ({ ok: true } as const)
+    if (outcome.ok) {
+      clearPages(options.workdir, "workflow-emit-refused")
+      return
+    }
+    const refusal: WorkflowEmitRefusal = { workflows, ...merge, cause: outcome.cause, reason: outcome.reason }
+    context.journal({ kind: "workflow-emit-refused", ...refusal })
+    context.report(
+      `workflow event for ${merge.mergeSha} was refused (${outcome.cause}): ${outcome.reason}; the next pass retries`,
+    )
+    if (options.wake === undefined) return
+    const { key, fresh } = notePage(options.workdir, "workflow-emit-refused", outcome.cause)
+    if (!fresh) return
+    let handed = false
+    try {
+      handed = await options.wake(refusal)
+    } catch (error) {
+      context.report(`workflow event refusal wake failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    // A page nobody took is not out: clear its key so the next pass tries again.
+    if (!handed) unnotePage(options.workdir, key)
+  }
+
+  /**
    * A merge landed: every workflow on `merged` takes it as its newest pending merge, and — hh #43303 — the merge is
    * told to the habitat once. The run itself is the occurrence's, never this service's.
    */
-  const nudge = (merge: WorkflowMerge): void => {
+  const nudge = async (merge: WorkflowMerge): Promise<void> => {
     if (closing) return
     const taken = queueWorkflowMerge(
       options.workdir,
@@ -394,15 +462,28 @@ export function createWorkflows(options: WorkflowsOptions) {
       options.journal,
       context.now,
     )
-    if (taken.length > 0) options.emit?.(merge)
+    if (taken.length > 0) await tellMerge(merge, taken.map((each) => each.name))
   }
 
   /**
    * hh #43303 (@cto 61e5ad8d): the queue no longer carries a run, so a queue start is no evidence that a run died.
    * A `running` row belongs to the occurrence that runs it; the queue leaves it alone, and the occurrence judges a
-   * stale row by its recorded pid. Nothing starts here: a pending merge waits for its `yrd.queue.merged` event.
+   * stale row by its recorded pid. Nothing runs here: a pending merge waits for its `yrd.queue.merged` event.
+   *
+   * @cto verdict on a4f71eb5: service start and every pass re-emit for each unheld pending merge with no running
+   * row. The merge-sha id makes a repeat a duplicate, so per-pass emits are free, and a cleared hold (or a lost
+   * event) resumes without waiting for the next merge.
    */
-  const recover = async (): Promise<void> => undefined
+  const recover = async (): Promise<void> => {
+    if (closing) return
+    for (const workflow of options.workflows()) {
+      if (closing) return
+      const state = readWorkflowState(options.workdir, workflow.name)
+      if (state.hold !== undefined || state.running !== undefined || state.pending === undefined) continue
+      const { queuedAt: _queuedAt, ...merge } = state.pending
+      await tellMerge(merge, [workflow.name])
+    }
+  }
 
   /** Nothing runs in this service any more (hh #43303): a pass has nothing of its own to wait for. */
   const drain = async (): Promise<void> => undefined

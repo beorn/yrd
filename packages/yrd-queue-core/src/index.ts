@@ -645,7 +645,9 @@ export {
   workflowsDirectory,
 } from "./workflows.ts"
 export type {
+  EmitOutcome,
   WorkflowHold,
+  WorkflowEmitRefusal,
   WorkflowJournalRow,
   WorkflowMerge,
   WorkflowOutcome,
