@@ -7,7 +7,7 @@
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 
-export type PageKind = "receipt-refused" | "workflow-page"
+export type PageKind = "receipt-refused" | "workflow-page" | "workflow-emit-refused"
 
 type PageRow = Readonly<{ key: string; state: "paged" | "cleared"; at: string }>
 

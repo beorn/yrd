@@ -238,6 +238,9 @@ export const LOG_KINDS = [
   "workflow-held",
   "workflow-hold-cleared",
   "workflow-page-failed",
+  // hh #43303 (@cto verdict on a4f71eb5): the merge's `yrd.queue.merged` event could not be appended to the
+  // habitat's inbox; the page that wakes the supervisor goes out once per cause, and the next pass re-emits.
+  "workflow-emit-refused",
 ] as const
 
 export type LogKind = (typeof LOG_KINDS)[number]

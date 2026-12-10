@@ -295,7 +295,10 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
+  type EmitOutcome,
+  type WorkflowEmitRefusal,
   type WorkflowJournalRow,
+  type WorkflowMerge,
   createWorkflows,
   queueWorkflowMerge,
   type HeldIssueEventsFact,
@@ -2046,6 +2049,70 @@ export async function coreQueueCommand(
     workflowLog ??= openLog(join(workdir, "logs", "workflows"))
     workflowLog.write(row)
   }
+  /**
+   * hh #43303 (@cto 61e5ad8d): the merge's `yrd.queue.merged` event, appended to the habitat's inbox. Its id is the
+   * merge sha — the 40-hex the inbox accepts — so a repeat hands over a duplicate, never a second fire.
+   *
+   * @cto verdict on a4f71eb5: a refused append returns `ok: false` with a normalized cause, so the runner journals
+   * it and wakes the supervisor rather than only printing stderr. The cause names why, never prose a page would have
+   * to parse.
+   */
+  const emitWorkflowMerge = (merge: WorkflowMerge): EmitOutcome => {
+    const root = (env ?? process.env)["HAB_SESSION_HABITAT_ROOT"]
+    if (root === undefined || root === "") {
+      return {
+        ok: false,
+        cause: "habitat-root-unset",
+        reason: "HAB_SESSION_HABITAT_ROOT is unset, so the event has nowhere to go",
+      }
+    }
+    const event = {
+      specversion: "1.0",
+      id: merge.mergeSha,
+      source: "yrd",
+      type: "yrd.queue.merged",
+      subject: merge.repo,
+      time: merge.mergedAt,
+      data: merge,
+    }
+    const appended = Bun.spawnSync(["hab", "--hab-dir", root, "inbox", "append", "--source", "yrd"], {
+      stdin: new TextEncoder().encode(JSON.stringify(event)),
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    if (appended.exitCode !== 0) {
+      const said = appended.stderr.toString().trim()
+      return {
+        ok: false,
+        cause: `hab-inbox-append:${String(appended.exitCode)}`,
+        reason: said === "" ? `hab inbox append exited ${String(appended.exitCode)}` : said,
+      }
+    }
+    return { ok: true }
+  }
+  /**
+   * @cto verdict on a4f71eb5 (the receipt-refused shape from #43304): one refused emit pages the queue's supervisor
+   * once per cause, naming the workflows and merge sha. It rides the `receipt-refused` ending, which #43304's
+   * supervisor entry names, so no new .yrd.yml ending is needed here. True when an entry took the page.
+   */
+  const wakeWorkflowEmitRefused = async (refusal: WorkflowEmitRefusal): Promise<boolean> => {
+    const handed = await dispatchNotifications(
+      outsideRoundOf({ config: workflowConfig, git, repo, targetSha: refusal.mergeSha, workdir, tempRoot, env }),
+      "receipt-refused",
+      [
+        {
+          record: "receipt-refused",
+          cause: refusal.cause,
+          reason: `workflow ${refusal.workflows.join(", ")} on merge ${refusal.mergeSha}: ${refusal.reason}`,
+          log: join(workdir, "logs", "workflows"),
+          rows: 1,
+          endingId: `receipt-refused:${refusal.cause}:${refusal.mergeSha}`,
+          endedAt: new Date().toISOString(),
+        },
+      ],
+    )
+    return handed.some((each) => each.delivery === "sent")
+  }
   await using workflows =
     request.command === "up"
       ? createWorkflows({
@@ -2053,6 +2120,8 @@ export async function coreQueueCommand(
           cwd: repo,
           workflows: () => workflowConfig.workflows ?? [],
           ...(env === undefined ? {} : { env }),
+          emit: emitWorkflowMerge,
+          wake: wakeWorkflowEmitRefused,
           stop: postMergeSignal,
           journal: workflowJournal,
           page: (page) =>
@@ -2069,7 +2138,7 @@ export async function coreQueueCommand(
     const declaredWorkflows = declared.workflows ?? []
     if (declaredWorkflows.length === 0) return
     const merge = { repo: await workflowRepoOf(), mergeSha, mergedAt: new Date().toISOString() }
-    if (workflows !== undefined) workflows.nudge(merge)
+    if (workflows !== undefined) await workflows.nudge(merge)
     else queueWorkflowMerge(workdir, declaredWorkflows, merge, workflowJournal)
   }
   /**
