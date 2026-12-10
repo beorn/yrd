@@ -114,6 +114,18 @@ it("a failed wake read retries, and a later mark wakes well inside the idle wait
   rmSync(dir, { recursive: true })
 })
 
+it("the first readable mark after an unreadable spell wakes once, even when it is unchanged", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "yrd-wake-same-"))
+  mkdirSync(join(dir, "wake"))
+  const pending = sleepUntilWoken(dir, undefined, IDLE_UNTIL_WAKE_MS, io(dir, []))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  rmSync(join(dir, "wake"), { recursive: true })
+  await expect(pending).resolves.toBe("woken")
+  const healthy = sleepUntilWoken(dir, undefined, 300, io(dir, []))
+  await expect(healthy).resolves.toBe("interval")
+  rmSync(dir, { recursive: true })
+})
+
 it("an override wake ends an idle sleep, and the runner then waits the new duty", async () => {
   const dir = mkdtempSync(join(tmpdir(), "yrd-override-wake-"))
   const pending = sleepUntilWoken(dir, undefined, IDLE_UNTIL_WAKE_MS, io(dir, []))

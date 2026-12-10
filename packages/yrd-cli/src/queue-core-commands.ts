@@ -3783,6 +3783,12 @@ export async function coreQueueCommand(
               } as const)
             : ({ actor, check: request.check ?? "", kind: "clear", reason: request.reason ?? "" } as const)
         const written = await writeQueueOverride(eventStore, config.target.branch, write, declaredMerge, new Date(now))
+        try {
+          wakeQueue(workdir)
+        } catch (cause) {
+          const why = cause instanceof Error ? cause.message : String(cause)
+          io.stderr(`yrd: override ${request.check ?? ""} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
+        }
         const standing = written.record.entries.find((entry) => entry.check === request.check)
         // The page is the override's side effect, never its condition (@cto
         // ccd8dfa8): a notifier that fails is said on stderr and journaled, and
@@ -3837,12 +3843,6 @@ export async function coreQueueCommand(
               : `merge check ${request.check ?? ""} override cleared for ${targetLabel}; check is no longer declared (record ${String(written.record.sha).slice(0, 12)})`
             : `${overrideLine(standing, now)} on ${targetLabel} (record ${String(written.record.sha).slice(0, 12)})${replaced}`,
         )
-        try {
-          wakeQueue(workdir)
-        } catch (cause) {
-          const why = cause instanceof Error ? cause.message : String(cause)
-          io.stderr(`yrd: override ${request.check ?? ""} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
-        }
         return 0
       } catch (error) {
         if (error instanceof OverrideRefused) {
@@ -8709,12 +8709,15 @@ export async function sleepUntilWoken(
 ): Promise<"woken" | "interval" | "stopped" | "outbox"> {
   const until = Date.now() + ms
   let said = false
+  let blind = false
   for (;;) {
     if (stop?.aborted === true) return "stopped"
     if (outboxDue?.() === true) return "outbox"
     const mark = readWakeMark(workdir, io, !said)
-    if (mark === WAKE_UNREAD) said = true
-    else if (mark !== seen) return "woken"
+    if (mark === WAKE_UNREAD) {
+      said = true
+      blind = true
+    } else if (blind || mark !== seen) return "woken"
     const left = until - Date.now()
     if (left <= 0) return "interval"
     await delay(Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch((error: unknown) => {
