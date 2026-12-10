@@ -154,7 +154,10 @@ export type QueueRunOptions = Readonly<{
   noCheck?: boolean
   /** Recipients for event ending and direct-merge notices. */
   notify?: readonly Notifier[]
-  /** An explicit foreground round may work under the observed operator pause. */
+  /**
+   * A foreground round, started by a person (`queue run`, `yrd merge`). Under a line stop only a foreground round that
+   * also names `only` (`yrd merge <branch>`) may pick; a bare `queue run` takes intake and picks nothing (#43240).
+   */
   foreground?: boolean
   /**
    * The standing stop this round read from the line's ops record, reported

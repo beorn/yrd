@@ -527,6 +527,146 @@ it("settles a local submit refused by a non-owned checkout and completes the que
   expect((await w.git(["rev-parse", "HEAD"])).trim()).toBe(head)
 })
 
+/** @failure #43240: a hand `yrd queue run --stop-after` past its budget still picked and merged (17:40 PST 12-09).
+ * @level l2 @consumer queue operator draining by hand
+ * The stop-window tests drive the round directly with stopAtMs; none goes through the CLI's default-tier run.
+ */
+it("a default-tier queue run past its stop time takes intake and merges nothing", async () => {
+  const w = await world()
+  await w.git(["checkout", "--quiet", "-b", "task/one", "main"])
+  writeFileSync(join(w.work, "one.txt"), "one\n")
+  await w.git(["add", "one.txt"])
+  await w.git(["commit", "--quiet", "-m", "one"])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  const submitted = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      submitted.io,
+      { branch: "task/one", command: "submit", submitter: "@dev/2" },
+      { workdir: w.workdir },
+    ),
+    submitted.stderr(),
+  ).toBe(0)
+
+  const run = capture(w.work)
+  expect(
+    await queueCommand(w.work, run.io, { command: "run", stopAtMs: 1 }, { workdir: w.workdir }),
+    run.stderr(),
+  ).toBe(0)
+
+  expect(run.stderr()).toContain("stop time reached")
+  expect(run.stdout()).toContain("held this round: past the stop time (--stop-after/--stop-at)")
+  expect((await w.git(["ls-remote", "origin", "refs/heads/main"])).split("\t")[0]).not.toBe(head)
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  await expect(w.git(["merge-base", "--is-ancestor", head, "FETCH_HEAD"])).rejects.toThrow()
+})
+
+/** One committed task branch off main in the world's checkout, submitted to the queue; answers its head. */
+async function submitTask(w: World, branch: string, file: string): Promise<string> {
+  await w.git(["checkout", "--quiet", "-b", branch, "main"])
+  writeFileSync(join(w.work, file), `${file}\n`)
+  await w.git(["add", file])
+  await w.git(["commit", "--quiet", "-m", file])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  const submitted = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      submitted.io,
+      { branch, command: "submit", submitter: "@dev/2" },
+      { workdir: w.workdir },
+    ),
+    submitted.stderr(),
+  ).toBe(0)
+  return head
+}
+
+/** Whether `head` is on origin's main. */
+async function landed(w: World, head: string): Promise<boolean> {
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  return w.git(["merge-base", "--is-ancestor", head, "FETCH_HEAD"]).then(
+    () => true,
+    () => false,
+  )
+}
+
+/** @failure #43240: a hand `yrd queue run` merged changes while the line was paused (@cto 9043a868).
+ * @level l2 @consumer queue operator draining by hand under a pause
+ * The pause tests drive `up` (which honored the pause) or resume before running; none ran a bare foreground round.
+ */
+it("a bare queue run on a paused line takes intake, picks nothing, and says who paused and how to land one", async () => {
+  const w = await world()
+  const paused = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      paused.io,
+      { by: "@chief", command: "pause", reason: "main is red" },
+      { workdir: w.workdir },
+    ),
+    paused.stderr(),
+  ).toBe(0)
+  const head = await submitTask(w, "task/one", "one.txt")
+
+  const run = capture(w.work)
+  run.io.formatYrdCommand = (argv) => `host-yrd ${argv.join(" ")}`
+  expect(await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir }), run.stderr()).toBe(0)
+
+  expect(await landed(w, head)).toBe(false)
+  // @cto f00a7624: the round-level hold reads "held this round: <reason>", one shape for every hold.
+  expect(run.stderr()).toMatch(
+    /yrd: held this round: line paused by @chief at \S+: main is red; land one change with `yrd merge <branch>`/u,
+  )
+  expect(run.stderr()).toContain("host-yrd merge <branch>")
+})
+
+/** @failure #43240: under a pause only a NAMED round may land, and it lands that change and no other (@cto 9043a868).
+ * @level l2 @consumer operator landing one change with `yrd merge` on a stopped line
+ * The paused-run test proves a bare run picks nothing; this proves the named exemption survives and stays one change.
+ */
+it("yrd merge on a paused line lands the named change and leaves the rest queued", async () => {
+  const w = await world()
+  const paused = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      paused.io,
+      { by: "@chief", command: "pause", reason: "main is red" },
+      { workdir: w.workdir },
+    ),
+    paused.stderr(),
+  ).toBe(0)
+  const one = await submitTask(w, "task/one", "one.txt")
+  const two = await submitTask(w, "task/two", "two.txt")
+
+  const merged = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      merged.io,
+      { branch: "task/one", command: "merge", submitter: "@dev/2" },
+      { workdir: w.workdir },
+    ),
+    merged.stderr(),
+  ).toBe(0)
+
+  expect(await landed(w, one)).toBe(true)
+  expect(await landed(w, two)).toBe(false)
+  const listed = capture(w.work)
+  expect(await queueCommand(w.work, listed.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+  expect(records(listed)[0]).toMatchObject({
+    published: {
+      changes: expect.arrayContaining([
+        expect.objectContaining({ branch: "task/two", state: "queued" }),
+        expect.objectContaining({ branch: "task/one", state: "merged" }),
+      ]),
+    },
+  })
+})
+
 /** The target's declaration taken away at the remote: a queue that is no longer there. */
 async function undeclare(w: World): Promise<void> {
   await w.git(["rm", "--quiet", ".yrd.yml"])
@@ -7492,8 +7632,11 @@ describe("a stuck change stops the line; the service stays up and pages (the and
     expect(await queueCommand(w.work, first.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(2)
     const pause = (await readEventOps(store, gitIn(w.work), "main", target)).stop
     expect(pause).toMatchObject({ cause: "stuck", change: { branch, head }, reason: "repair needed" })
+    // #43240 (@cto 9043a868): a bare `queue run` no longer crosses the stop to re-judge the stuck change; the stop
+    // holds it, as it holds the service, and the round says so. The repaired stop is still not written twice.
     const second = capture(w.work)
-    expect(await queueCommand(w.work, second.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(2)
+    expect(await queueCommand(w.work, second.io, { command: "run" }, { json: true, workdir: w.workdir })).toBe(0)
+    expect(second.stderr()).toContain(`held this round: line stuck on ${branch}`)
     expect((await readEventOps(store, gitIn(w.work), "main", target)).stop?.sha).toBe(pause?.sha)
   })
 
