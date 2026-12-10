@@ -4619,7 +4619,12 @@ it("a restart resumes the startup sweep from the mark it kept, never re-asking a
   }))
   const { repo, workdir, git, store } = fixture
   const diagnostics: string[] = []
-  const io = { cwd: repo, stdout: () => {}, stderr: (message: string) => diagnostics.push(message), localBranchProtections: null }
+  const io = {
+    cwd: repo,
+    stdout: () => {},
+    stderr: (message: string) => diagnostics.push(message),
+    localBranchProtections: null,
+  }
   const options = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
   const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
   const expected: string[] = []
@@ -4840,4 +4845,55 @@ it("keeps an abandoned marker older than the retention age while pruning the att
   expect(names, "a give-up record is never pruned").toContain(marker)
   expect(names).not.toContain(attemptName)
   expect(reports.join("\n")).toContain("post-merge evidence pruned: 1 record(s) older than 7 days")
+}, 60000)
+
+/**
+ * @failure A record the start could not read was left out of the keep-set, so the retention prune could delete an
+ *   older record of a branch that unreadable record still carried: recovery's evidence lost on a read error (hh 43532,
+ *   no-silent-fallbacks 26031 red on main since e1eade55db57).
+ * @level l2 @consumer Yrd post-merge retention prune after a failed record read @testonly none
+ */
+it("prunes nothing on a start where any record read failed, and says so (hh 43532)", async () => {
+  const fixture = await eventQueue((calls) => eventDeclared(calls))
+  const { repo, workdir, git, store } = fixture
+  const directory = join(workdir, "post-merge")
+  mkdirSync(directory, { recursive: true })
+  const attemptName = "2026-01-02T00-00-00.000Z-settled.json"
+  const unreadable = "2026-01-03T00-00-00.000Z-torn.json"
+  writeFileSync(
+    join(directory, attemptName),
+    JSON.stringify({
+      status: "succeeded",
+      startedAt: "2026-01-02T00:00:00.000Z",
+      target: "old-target",
+      issueActions: [
+        {
+          verb: "close",
+          branch: "task/gone",
+          mergedEvent: "",
+          mergeSha: "a".repeat(40),
+          providerId: "",
+          status: "fulfilled",
+        },
+      ],
+    }) + "\n",
+  )
+  writeFileSync(join(directory, unreadable), "{ torn")
+  const reports: string[] = []
+  await using runner = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message) => reports.push(message),
+    cleanup: async () => {},
+  })
+  expect(runner.recover()).toEqual([])
+  const names = readdirSync(directory)
+  expect(names, "an old record survives a start that could not read every record").toContain(attemptName)
+  expect(reports.join("\n")).toContain(`post-merge evidence unavailable at ${join(directory, unreadable)}`)
+  expect(reports.join("\n")).toContain("post-merge evidence not pruned: 1 record(s) could not be read")
+  expect(reports.join("\n")).not.toContain("post-merge evidence pruned")
 }, 60000)

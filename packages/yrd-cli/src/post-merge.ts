@@ -2275,6 +2275,8 @@ export function createPostMerge<C extends Context>(
     const read: Array<Readonly<{ name: string; at: Date; branches: readonly string[] }>> = []
     /** Branches a give-up marker ended (hh 41733): its record is what stops a later start carrying them again. */
     const ended = new Set<string>()
+    /** Records whose read failed (hh 43532): any one of them withholds this start's prune. */
+    let unreadable = 0
     for (const name of previousNames) {
       const abandoned = name.endsWith(ABANDONED_SUFFIX)
       if (!name.endsWith(".json") && !abandoned) continue
@@ -2366,6 +2368,9 @@ export function createPostMerge<C extends Context>(
         }
         for (const branch of failedHere) attempts.set(branch, (attempts.get(branch) ?? 0) + 1)
       } catch (error) {
+        // delete-fallback-allow: a record this catch cannot read counts in `unreadable`, and any count above 0 skips
+        // prunePostMergeEvidence for this start, so a failed read can only shrink what is deleted, to nothing (hh 43532).
+        unreadable++
         options.report("post-merge evidence unavailable at " + path + ": " + String(error))
       }
     }
@@ -2373,7 +2378,15 @@ export function createPostMerge<C extends Context>(
     const carriedBranches = new Set([...stale.values()].map(({ branch }) => branch))
     // hh #42618: the records just read are the only place a carried branch's attempt count lives, and a give-up marker
     // is an end state; every other record past the retention age is walked by no one again.
-    prunePostMergeEvidence(directory, read, new Set([...carriedBranches, ...ended]), options.report)
+    // hh 43532: a record that could not be read may carry a branch the keep-set below then lacks, so a start with any
+    // unreadable record prunes nothing and says so; the next start that reads every record prunes as usual.
+    if (unreadable > 0) {
+      options.report(
+        `post-merge evidence not pruned: ${String(unreadable)} record(s) could not be read, so the branches recovery still needs are not known`,
+      )
+    } else {
+      prunePostMergeEvidence(directory, read, new Set([...carriedBranches, ...ended]), options.report)
+    }
     for (const [branch, count] of attempts) {
       if (carriedBranches.has(branch)) failures.set(branch, Math.max(failures.get(branch) ?? 0, count))
     }
