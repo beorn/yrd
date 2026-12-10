@@ -4185,8 +4185,13 @@ export async function coreQueueCommand(
       // the moment anything comes back stuck, never 0). A run that could not
       // even judge answers 2 from the locked round, that same stuck, already
       // said by `stuck()` above (@i/10-yrd/24141 AC1).
-      const ran = await lockedRound()
+      // #43240: --stop-after / --stop-at bind this round too, not only the long-tier loop above; without it a hand
+      // drain past its budget still picked and merged (12-09 17:40 PST).
+      const ran = await lockedRound(request.stopAtMs === undefined ? undefined : { stopAtMs: request.stopAtMs })
       if (typeof ran === "number") return ran
+      if (request.stopAtMs !== undefined && Date.now() >= request.stopAtMs) {
+        io.stderr("yrd: stop time reached; leaving remaining changes deferred\n")
+      }
       return "kind" in ran ? 2 : ran.outcome.exitCode
     }
     case "merge": {

@@ -527,6 +527,38 @@ it("settles a local submit refused by a non-owned checkout and completes the que
   expect((await w.git(["rev-parse", "HEAD"])).trim()).toBe(head)
 })
 
+/** @failure #43240: a hand `yrd queue run --stop-after` past its budget still picked and merged (17:40 PST 12-09).
+ * @level l2 @consumer queue operator draining by hand
+ * The stop-window tests drive the round directly with stopAtMs; none goes through the CLI's default-tier run.
+ */
+it("a default-tier queue run past its stop time takes intake and merges nothing", async () => {
+  const w = await world()
+  await w.git(["checkout", "--quiet", "-b", "task/one", "main"])
+  writeFileSync(join(w.work, "one.txt"), "one\n")
+  await w.git(["add", "one.txt"])
+  await w.git(["commit", "--quiet", "-m", "one"])
+  const head = (await w.git(["rev-parse", "HEAD"])).trim()
+  await w.git(["checkout", "--quiet", "main"])
+  const submitted = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      submitted.io,
+      { branch: "task/one", command: "submit", submitter: "@dev/2" },
+      { workdir: w.workdir },
+    ),
+    submitted.stderr(),
+  ).toBe(0)
+
+  const run = capture(w.work)
+  expect(await queueCommand(w.work, run.io, { command: "run", stopAtMs: 1 }, { workdir: w.workdir }), run.stderr()).toBe(0)
+
+  expect(run.stderr()).toContain("stop time reached")
+  expect((await w.git(["ls-remote", "origin", "refs/heads/main"])).split("\t")[0]).not.toBe(head)
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  await expect(w.git(["merge-base", "--is-ancestor", head, "FETCH_HEAD"])).rejects.toThrow()
+})
+
 /** The target's declaration taken away at the remote: a queue that is no longer there. */
 async function undeclare(w: World): Promise<void> {
   await w.git(["rm", "--quiet", ".yrd.yml"])
