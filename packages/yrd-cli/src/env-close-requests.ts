@@ -39,14 +39,9 @@ export const ENV_CLOSE_REQUEST_DIRNAME = "env-close-requests"
 /** How many rounds a coverage refusal may be retried before the request is retired. */
 export const MAX_COVERAGE_ATTEMPTS = 3
 
-/**
- * #42304 (@cto 79874972): how long a close request may stand on a custody proof that could not be MADE before one page
- * names it. Measured from the first unknown; past it the request still stands, because unknown is not a refusal.
- */
-export const UNKNOWN_CUSTODY_STANDING_MS = 6 * 60 * 60 * 1000
-
+/** #42304: a request standing on an unprovable custody check (#43911: no page; the request simply stands). */
 /** #42304: a request standing on an unprovable custody check: since when, and whether its one page was sent. */
-export type CustodyUnknownStanding = Readonly<{ since: string; paged?: boolean }>
+export type CustodyUnknownStanding = Readonly<{ since: string }>
 
 export type EnvCloseRequestOptions = Readonly<{ retain?: string; noRehome?: boolean; preserve?: boolean }>
 
@@ -463,10 +458,7 @@ function parseCloseRequest(parsed: unknown, file: string): StoredEnvRequest {
     ) {
       throw bad("custodyUnknown.since must be an ISO time")
     }
-    if (value.paged !== undefined && typeof value.paged !== "boolean") {
-      throw bad("custodyUnknown.paged must be a boolean")
-    }
-    custodyUnknown = { since: value.since, ...(value.paged === undefined ? {} : { paged: value.paged }) }
+    custodyUnknown = { since: value.since }
   }
   if (releaseKeyed) {
     if (typeof raw.release !== "object" || raw.release === null) throw bad("release must be an object")

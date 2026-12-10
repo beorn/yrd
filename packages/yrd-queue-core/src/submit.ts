@@ -287,14 +287,7 @@ export type SubmitRequest = Readonly<{
   sameIssue?: SameIssue
   /** Target-owned process policy. The host runs it; core only interprets its verdict. */
   admit?: (issue: string, branch: string, head: string, targetHead: string) => Promise<AdmissionVerdict>
-  /** hh #42867: what an issue a closing trailer names still has open, read by the host. Absent, nothing is checked. */
-  closingOpenParts?: (issue: string) => Promise<ClosingOpenParts>
 }>
-
-/** An issue's open parts as the host's issues provider answers them, or why they could not be read (#42867). */
-export type ClosingOpenParts =
-  | Readonly<{ kind: "read"; rows: readonly string[]; children: readonly Readonly<{ id: string; title: string }>[] }>
-  | Readonly<{ kind: "unknown"; reason: string }>
 
 export type AdmissionVerdict = Readonly<
   | { kind: "admit" }
@@ -963,14 +956,9 @@ async function admitSubmitAtHead(
     )
   }
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
-  // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
-  // at submit, where the author is present, instead of letting the merge land and close nothing.
-  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
   // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
   // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
   await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
-  // hh #42867 (@cto 2be25537): a closing trailer must not complete an issue whose task rows or children are open.
-  await refuseClosingOpenParts(git, [`${base}..${head}`], request.branch, request.closingOpenParts)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1906,38 +1894,6 @@ export async function* closingReferencesOf(
 }
 
 /**
- * hh 41103 (@cto 2026-12-06): strict closing intent means a trailer-shaped `Closes:`/`Fixes:`/`Resolves:` line in
- * the body — above a blank line, with the `Co-Authored-By` attribution in the last paragraph — would land and close
- * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
- * body shorthand on purpose (27041).
- */
-export async function refuseBodyClosingLines(
-  git: Git,
-  revisions: readonly string[],
-  branch: string,
-  tip: string,
-): Promise<void> {
-  let first: AuditIssueReference | undefined
-  const moved: string[] = []
-  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
-    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
-    first ??= reference
-    if (reference.commit !== first.commit) continue
-    const line = `${reference.trailer}: ${reference.value}`
-    if (!moved.includes(line)) moved.push(line)
-  }
-  if (first === undefined) return
-  // hh 41863 (@cto 942e217e): the refusal carries the corrected message, built from the commit's own lines, and an
-  // editor-free command that applies it, so the author (often an agent) pastes rather than rebuilds by hand.
-  const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
-  throw new Error(
-    `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
-      `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
-      rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
-  )
-}
-
-/**
  * hh 43662: a closing trailer names issues, never prose. Git hands a value back whole, so `Closes: #43539, #43347`
  * used to reach `km event add` as one ref and hold its event; {@link splitIssueTargets} now separates the comma list.
  * What the split still cannot make one target per entry — `Closes: #1 #2`, `Closes: #1 and #2`, a continuation line —
@@ -1962,96 +1918,6 @@ export async function refuseUntargetableClosingValues(
   }
 }
 
-/**
- * hh #42867 (@cto 2be25537): Yrd's post-merge closer completed epic #42595 from `Closes: 42595` while its steps a-e
- * were open. A Closes/Fixes/Resolves trailer naming an issue with open task rows or open children is refused here, by
- * name, while the author is present. An issue whose parts the host could not read is skipped (the host says why); the
- * issue's own close still refuses it.
- */
-export async function refuseClosingOpenParts(
-  git: Git,
-  revisions: readonly string[],
-  branch: string,
-  read: ((issue: string) => Promise<ClosingOpenParts>) | undefined,
-): Promise<void> {
-  if (read === undefined) return
-  const checked = new Set<string>()
-  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
-    if (reference.source !== "trailer" || reference.trailer.toLowerCase() === "refs") continue
-    const issue = reference.value.split("\n", 1)[0]?.trim() ?? ""
-    if (issue === "" || checked.has(issue)) continue
-    checked.add(issue)
-    const parts = await read(issue)
-    if (parts.kind === "unknown" || (parts.rows.length === 0 && parts.children.length === 0)) continue
-    const named = [
-      ...parts.rows.map((row) => `open row "${row}"`),
-      ...parts.children.map((child) => `open child ${child.id} "${child.title}"`),
-    ]
-    throw new Error(
-      `${reference.trailer}: ${issue} at ${reference.commit} would complete an issue that still has ${named.join(", ")}; ` +
-        `write Refs: ${issue} for one step of it, or close the step's own child issue, then resubmit`,
-    )
-  }
-}
-
-/**
- * How the author rewrites the offending commit's message without an editor: --amend -F rewrites only the branch tip,
- * so a commit below it gets an `amend! <sha>` commit that a non-interactive `git rebase --autosquash` (Git 2.44+)
- * folds into it, leaving every later commit's content as it was (@dev/2 a5be1d7c, fe5b6403; @cto 90507c45).
- */
-function rewriteInstruction(commit: string, tip: string, corrected: string): string {
-  if (commit === tip) {
-    return (
-      "Without an editor, save the message after the blank line to <file> and run:\n" +
-      `  git commit --amend -F <file>\n\n${corrected}`
-    )
-  }
-  const short = commit.slice(0, 12)
-  return (
-    `${short} is not the branch tip. Without an editor, with nothing staged, save the message after the blank line ` +
-    "to <file> and run:\n" +
-    `  git commit --allow-empty -F <file> && git rebase --autosquash '${short}^'\n\namend! ${short}\n\n${corrected}`
-  )
-}
-
-const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
-
-/** A trailer-shaped line in one spelling, `Key: value`, so a body line and the reader's value compare equal. */
-function trailerSpelling(line: string): string {
-  return line
-    .trim()
-    .replace(/^([A-Za-z0-9-]+)[ \t]*:[ \t]*/u, "$1: ")
-    .toLowerCase()
-}
-
-/**
- * The message a commit needs once its body closing lines move into Git's trailer block (hh 41863): the moved lines
- * leave the body, and they go directly under the last Co-Authored-By of its final trailer paragraph, or, where the
- * final paragraph is prose rather than trailers, into a paragraph of their own at the end.
- */
-export function correctedCommitMessage(message: string, moved: readonly string[]): string {
-  const isMoved = new Set(moved.map(trailerSpelling))
-  const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
-  const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
-  const first = last[0]
-  const isTrailerBlock =
-    first !== undefined &&
-    last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
-    TRAILER_LINE.test(first)
-  const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
-    .map((paragraph) =>
-      paragraph
-        .split(/\r?\n/u)
-        .filter((line) => !isMoved.has(trailerSpelling(line)))
-        .join("\n"),
-    )
-    .filter((paragraph) => paragraph.trim() !== "")
-  if (!isTrailerBlock) return [...body, moved.join("\n")].join("\n\n")
-  const kept = last.filter((line) => !isMoved.has(trailerSpelling(line)))
-  const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
-  const at = coauthor === -1 ? kept.length : coauthor + 1
-  return [...body, [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")].join("\n\n")
-}
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
 const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu

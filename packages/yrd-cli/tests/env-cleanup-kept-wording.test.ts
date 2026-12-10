@@ -682,60 +682,6 @@ it("keeps a custody-unknown close request standing past the bound, counting no a
   }
 })
 
-// @cto 79874972 addition 1: unknown is not forever. A request kept standing for an unprovable custody check gets its
-// own named time bound (UNKNOWN_CUSTODY_STANDING_MS); past it the request STAYS and a single page names the
-// environment, its component and the cause, so a credential that never recovers is loud instead of a silent 78 s
-// walk on every startup. Only the journal row is pinned here; the loud part must reach an operator parent.
-it("pages once, by name, when a custody-unknown close stays unprovable past its bound", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] })
-  try {
-    const start = Date.now()
-    const w = await world(new Date(start).toISOString())
-    const uid = process.getuid?.()
-    if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
-    const file = writeCloseRequest(w.workdir, {
-      name: "env-fresh",
-      path: w.env,
-      requester: "requester",
-      uid,
-      at: new Date().toISOString(),
-      intent: "close",
-      predicate: "direct-admission",
-      options: { noRehome: true },
-      head: w.head,
-    }).file
-    const detail =
-      "witness store /hh/dev/.git/modules/km: its remote origin did not answer ls-remote (push credential: cached, expires 16:20Z)"
-    const output = JSON.stringify({
-      kept: w.env,
-      reason: "component-custody",
-      custody: {
-        component: "km",
-        source: "surviving primary Git graph",
-        status: "unknown",
-        detail,
-      },
-    })
-    const rows: Record<string, unknown>[] = []
-    const hour = 60 * 60 * 1000
-    for (const hours of [0, 2, 4, 7]) {
-      vi.setSystemTime(new Date(start + hours * hour))
-      vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
-        io.stdout(output)
-        return 0
-      })
-      rows.push(...(await runRound(w, createEnvironmentCleanup(), `custody-bound-${hours}h`, [])))
-      expect(existsSync(file), "past the bound the request still stands; the page is the loud part").toBe(true)
-      expect(existsSync(w.env), "no removal was certified").toBe(true)
-    }
-    const named = rows.filter((row) => String(row.why).includes(`custody of ${w.env} unprovable for`))
-    expect(named.length, JSON.stringify(rows)).toBe(1)
-    expect(String(named[0]?.why)).toContain("km")
-    expect(String(named[0]?.why)).toContain("did not answer ls-remote")
-  } finally {
-    vi.useRealTimers()
-  }
-})
 
 /**
  * Add a real submodule `packages/alpha` to `w.repo` and `w.env` so `inspectComponentCustodyFreshness`

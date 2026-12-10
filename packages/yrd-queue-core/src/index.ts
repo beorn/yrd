@@ -302,10 +302,7 @@ export {
   issueBindingsOf,
   auditIssueReferencesOf,
   closingReferencesOf,
-  refuseBodyClosingLines,
   refuseUntargetableClosingValues,
-  refuseClosingOpenParts,
-  type ClosingOpenParts,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"
