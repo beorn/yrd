@@ -624,6 +624,28 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** One workflow's answer to the occurrence's fire, in declaration order. */
+export type WorkflowPendingOutcome = Readonly<{
+  name: string
+  outcome: WorkflowOutcome | "idle" | "stopped"
+}>
+
+/**
+ * hh #43303 (@cto verdict on e584aab5): the occurrence's fire with no workflow named. The event data carries no
+ * workflow, so this runs each declared workflow's pending merge, in declaration order, each under the same repository
+ * lock and pid rules as `runWorkflowPending`. A named fire still runs just that one.
+ */
+export async function runWorkflowsPending(
+  options: Omit<WorkflowsOptions, "workflows" | "emit" | "stop">,
+  workflows: readonly Workflow[],
+): Promise<readonly WorkflowPendingOutcome[]> {
+  const outcomes: WorkflowPendingOutcome[] = []
+  for (const workflow of workflows) {
+    outcomes.push({ name: workflow.name, outcome: await runWorkflowPending(options, workflow) })
+  }
+  return outcomes
+}
+
 /** `yrd workflow clear-hold <name>`: the one way a hold ends. Journals who cleared it and how long it held. */
 export function clearWorkflowHold(
   workdir: string,

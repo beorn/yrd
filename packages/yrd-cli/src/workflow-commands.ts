@@ -19,7 +19,7 @@ import {
   readWorkflowState,
   remoteUrl,
   runWorkflowByHand,
-  runWorkflowPending,
+  runWorkflowsPending,
   workflowStateNames,
   type WorkflowJournalRow,
   type WorkflowState,
@@ -222,11 +222,13 @@ export function registerWorkflowCommands(program: CliCommand, deps: WorkflowComm
     })
 
   workflow
-    .command("run-pending <name>")
-    .description("hh #43303: the occurrence's route — run the newest pending merge, or leave it while held or live")
+    .command("run-pending [name]")
+    .description(
+      "hh #43303: the occurrence's route — run every declared workflow's pending merge (or just <name>'s), leaving it while held or live",
+    )
     .option("--queue <value>", deps.queueHelp)
-    .action(async (name: string, options) => {
-      if (!slugOf(deps, "run-pending", name)) return
+    .action(async (name: string | undefined, options) => {
+      if (name !== undefined && !slugOf(deps, "run-pending", name)) return
       const { queue } = options as { queue?: string }
       const location = await deps.resolveQueueLocation(deps.cwd(), queue, deps.env)
       const git = gitIn(location.repo, undefined, location.selection, { env: deps.env })
@@ -234,17 +236,20 @@ export function registerWorkflowCommands(program: CliCommand, deps: WorkflowComm
       const branch = location.queue ?? (await originHead(git, remote))
       const oid = (await readRemoteCommits(git, remote, [`refs/heads/${branch}`])).get(`refs/heads/${branch}`)
       const config = oid === undefined ? undefined : await readConfig(git, oid, { branch, remote })
-      const chosen = config?.workflows?.find((each) => each.name === name)
-      if (config === undefined || oid === undefined || chosen === undefined) {
+      // hh #43303 (@cto verdict on e584aab5): the event data names no workflow, so no name runs every declared one;
+      // a named fire still runs just that one.
+      const declared = config?.workflows ?? []
+      const chosen = name === undefined ? declared : declared.filter((each) => each.name === name)
+      if (config === undefined || oid === undefined || chosen.length === 0) {
         // The run's declaration is read when the merge lands; a repo that no longer declares it has nothing to run.
-        io.stdout(`${name}: no declaration at ${remote}/${branch}; nothing run\n`)
+        io.stdout(`${name ?? "workflows"}: no declaration at ${remote}/${branch}; nothing run\n`)
         return
       }
       const { tellWorkflowPage } = await import("./queue-core-commands.ts")
       const tempRoot = queueTempRoot(location.workdir, deps.env)
-      let outcome
+      let outcomes
       try {
-        outcome = await runWorkflowPending(
+        outcomes = await runWorkflowsPending(
           {
             workdir: location.workdir,
             cwd: location.repo,
@@ -273,7 +278,7 @@ export function registerWorkflowCommands(program: CliCommand, deps: WorkflowComm
         deps.setExit(1)
         return
       }
-      io.stdout(`${name}: ${outcome}\n`)
-      deps.setExit(outcome === "done" || outcome === "idle" ? 0 : 1)
+      for (const each of outcomes) io.stdout(`${each.name}: ${each.outcome}\n`)
+      deps.setExit(outcomes.every((each) => each.outcome === "done" || each.outcome === "idle") ? 0 : 1)
     })
 }

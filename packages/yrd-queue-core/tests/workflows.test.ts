@@ -16,6 +16,7 @@ import {
   readWorkflowState,
   runWorkflowByHand,
   runWorkflowPending,
+  runWorkflowsPending,
   workflowLockPath,
   type EmitOutcome,
   type WorkflowEmitRefusal,
@@ -430,6 +431,27 @@ describe("a workflow run", () => {
     refuse = { ok: false, cause: "habitat-root-unset", reason: "HAB_SESSION_HABITAT_ROOT is unset" }
     await runner.recover()
     expect(wakes).toHaveLength(2)
+    await runner[Symbol.asyncDispose]()
+  })
+
+  /**
+   * @failure (#43303) An occurrence fired by an event that names no workflow runs nothing, so the route is inert.
+   */
+  it("runs every declared workflow's pending merge in declaration order when no name is given (#43303)", async () => {
+    const root = workdir()
+    const release = workflow(root, "exit 0", 10_000, "release")
+    const canary = workflow(root, "exit 0", 10_000, "canary")
+    const { options, runner } = harness(root, [release, canary])
+    queueWorkflowMerge(root, [release, canary], merge(1), () => undefined)
+    const outcomes = await runWorkflowsPending(options, [release, canary])
+    expect(outcomes).toEqual([
+      { name: "release", outcome: "done" },
+      { name: "canary", outcome: "done" },
+    ])
+    // Both ran, in declaration order: each appends the merge it got to the shared `ran` file.
+    expect(ran(root)).toEqual([merge(1).mergeSha, merge(1).mergeSha])
+    expect(readWorkflowState(root, "release").pending).toBeUndefined()
+    expect(readWorkflowState(root, "canary").pending).toBeUndefined()
     await runner[Symbol.asyncDispose]()
   })
 })
