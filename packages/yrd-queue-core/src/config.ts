@@ -229,11 +229,6 @@ export type QueueConfig = Readonly<{
   /** Host authentication command read from the installed landing's committed declaration. */
   githubCredentialHelper?: readonly string[]
   /**
-   * `fixes-main-markers:` the seats that may mark a change `fixes-main` (fixes-main-mark.ts). Absent, nobody can.
-   * The seat is self-declared, so this is an ordering rule whose journal line is the audit record, not access control.
-   */
-  fixesMainMarkers?: readonly string[]
-  /**
    * `verdict-seat:` the one seat whose verified GO also approves a verdict-gated publication (@cto d22c6eab), read
    * like every key from the target's main tip, so a head cannot name its own approver. @cto stays the fallback and
    * a NO-GO from either seat blocks. Absent, @cto alone.
@@ -375,7 +370,6 @@ export function parseConfig(
   const publicationReviewPaths = readReviewPaths("publication-review-paths", declared["publication-review-paths"])
   const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
-  const fixesMainMarkers = readFixesMainMarkers(declared["fixes-main-markers"])
   const verdictSeat = readVerdictSeat(declared["verdict-seat"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
@@ -402,7 +396,6 @@ export function parseConfig(
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
-    ...(fixesMainMarkers === undefined ? {} : { fixesMainMarkers }),
     ...(verdictSeat === undefined ? {} : { verdictSeat }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
@@ -415,17 +408,6 @@ export function parseConfig(
     target,
     train: readTrainWidth(declared.train),
   }
-}
-
-function readFixesMainMarkers(value: unknown): readonly string[] | undefined {
-  if (value === undefined) return undefined
-  if (
-    !Array.isArray(value) ||
-    value.some((seat) => typeof seat !== "string" || seat.trim() === "" || /[\s\0]/u.test(seat))
-  ) {
-    throw new Error(`.yrd.yml fixes-main-markers: expected a list of seat names, received ${JSON.stringify(value)}`)
-  }
-  return value as readonly string[]
 }
 
 /** One Tribe seat name ("@cto/hightea"); a list, an empty string or a name without its @ is refused by name. */
@@ -788,7 +770,6 @@ const TOP_KEYS = [
   "dev-env",
   "environments",
   "event-actor",
-  "fixes-main-markers",
   "github-credential-helper",
   "health",
   "ignore",

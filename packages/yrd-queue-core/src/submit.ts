@@ -56,7 +56,6 @@ import {
   changesRef,
   createEventQueue,
   decide,
-  decidedState,
   initial,
   isOpen,
   project,
@@ -68,13 +67,11 @@ import {
   readSubmitterProvenance,
   readCtoVerdict,
   type ComponentAuthor,
-  type EventChange,
   type SubmitterProvenance,
 } from "./events.ts"
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
-import { conflictingFiles } from "./conflict-notice.ts"
 import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
 import type { SubmitIntent } from "./withdraw-intents.ts"
@@ -370,45 +367,9 @@ export type Submitted = Readonly<{
   }>
   /** The stop the line stood under when this was accepted: the change waits behind it. */
   stop?: PauseRecord
-  /**
-   * Present when this submit replaced an open change's queued head (41358, @cto 9c98d98e): kept, with the place
-   * in line it kept, when the new head merges main onto that head; otherwise why it went to the back as new.
-   */
-  place?: SubmitPlace
 }>
 
-export type SubmitPlace = Readonly<
-  { replaces: string; kept: true; since: Date } | { replaces: string; kept: false; why: string }
->
-
 /** Why a replaced head's place was not kept when the new head is not a merge of main onto it (41358). */
-const NOT_A_MERGE_OF_MAIN = "not a merge of main onto it; queued as new"
-
-/**
- * Why `head` does not keep `queued`'s place, or undefined when it does: it merges the target onto `queued` (exactly
- * two parents, the first `queued`, the other on `target`; 41358), and its tree differs from Git's standard merge of
- * those two parents only in the paths that merge leaves conflicted (42336, @cto c02d579b). Parents alone cannot tell a
- * conflict resolution from new content written inside the merge commit; any other difference is new content, so the
- * change goes to the back, naming the first such path. A merge that cannot be read sends it to the back with the error.
- */
-async function placeRefusal(git: Git, head: string, queued: string, target: string): Promise<string | undefined> {
-  const [first, other, ...more] = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u)
-  if (first !== queued || other === undefined || more.length !== 0 || !(await isAncestor(git, other, target))) {
-    return NOT_A_MERGE_OF_MAIN
-  }
-  let outside: string | undefined
-  try {
-    const merged = await conflictingFiles(git, queued, other)
-    const conflicted = new Set([...merged.files, ...merged.gitlinks])
-    const changed = await git(["diff-tree", "-r", "-z", "--no-renames", "--name-only", merged.tree, `${head}^{tree}`])
-    outside = changed.split("\0").find((path) => path !== "" && !conflicted.has(path))
-  } catch (error) {
-    return `a merge of main onto it whose difference from Git's merge of the two could not be read (${(error as Error).message}); queued as new`
-  }
-  return outside === undefined
-    ? undefined
-    : `a merge of main onto it that also changes ${outside}, which Git's merge of the two left unconflicted; queued as new`
-}
 
 export type PublishedGitlink = Readonly<{
   /** Root-relative, nested paths joined: `km`, `km/apps/maddoc`. */
@@ -1447,12 +1408,8 @@ async function submitEvent(
       before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
         ? before.commit
         : undefined
-    const refusal = replacing === undefined ? undefined : await placeRefusal(git, head, replacing, inspected.targetHead)
-    const replaces = replacing !== undefined && refusal === undefined ? replacing : undefined
-    const placeLine =
-      replacing === undefined
-        ? ""
-        : `; replaces ${replacing.slice(0, 12)}${refusal === undefined ? ", a merge of main onto it" : `: ${refusal}`}`
+    const replaces = replacing
+    const placeLine = replacing === undefined ? "" : `; replaces ${replacing.slice(0, 12)}`
     const input = changeInput("opened", {
       queueTip: ops.queue.tip,
       base: inspected.targetHead,
@@ -1522,15 +1479,12 @@ async function submitEvent(
     let written: readonly PendingWarning[] = []
     // Lease the authoritative queue tip beside this change. A new maintenance
     // event between the read and publish makes the whole atomic push fail.
-    // The state this submit's append leaves, as the fold reads it: whether a replaced head kept its place.
-    let reopened: EventChange | undefined
     const decideSubmit = (events: readonly Event[]) => {
       // A chain selected hot may move to cold while transact refreshes. Never replay it as a new branch.
       if (selected.ref === ref && selected.history !== undefined && events.length === 0) {
         throw new Conflict(`${ref} moved after submit selected its history; retry submit`, { refs: [ref] })
       }
       written = []
-      reopened = undefined
       const current = projectChain(events)
       refuseMergedSubmit(events, ref, root, request.branch, head)
       retry =
@@ -1563,7 +1517,6 @@ async function submitEvent(
       }
       written = warningInputs
       const decided = [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
-      reopened = decidedState(current, decided)
       return decided
     }
     const also = [
@@ -1659,17 +1612,6 @@ async function submitEvent(
     })
     const policyWarning = warningEvents.find((warning) => warning.kind !== "reverted-paths")
     const revertWarning = warningEvents.find((warning) => warning.kind === "reverted-paths")
-    const replaced = reopened?.replaced
-    const place: SubmitPlace | undefined =
-      replacing === undefined || retry
-        ? undefined
-        : replaced?.kept === true && reopened?.since !== undefined
-          ? { replaces: replacing, kept: true, since: reopened.since }
-          : {
-              replaces: replacing,
-              kept: false,
-              why: replaced?.kept === false ? replaced.why : (refusal ?? NOT_A_MERGE_OF_MAIN),
-            }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)
@@ -1707,7 +1649,6 @@ async function submitEvent(
         : {}),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue }),
       ...(ops.stop === undefined ? {} : { stop: ops.stop }),
-      ...(place === undefined ? {} : { place }),
     }
   }
   throw new Error(`${remote}#${request.target.branch} queue tip moved twice during submit; resubmit`)

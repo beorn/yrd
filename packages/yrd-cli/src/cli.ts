@@ -42,7 +42,6 @@ import {
   isQueueEventShapeUnreadable,
   lookupRunIndex,
   missingVerdictReason,
-  parseDuration,
   readConfig,
   readRemoteCommits,
   resolveGitSelection,
@@ -59,7 +58,6 @@ import {
   unreadableQueueHealthDocument,
   verdictGatedPaths,
   wakeQueue,
-  FIXES_MAIN_MARKERS_KEY,
   fixesMainMarkLine,
   appendFixesMainMarkJournal,
   readFixesMainMark,
@@ -317,9 +315,8 @@ function buildProgram(
     "reports whether Yrd removed the remote branch. After withdrawal, resubmitting the branch re-opens it. " +
     "Withdrawing the change a stuck stop names lifts that stop, and the line behind it runs again. The " +
     "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
-    "content sticks on the same ground. On a queue the installed Yrd service runs, withdraw files a request " +
-    "instead (as a local submit does) and says 'withdraw requested locally': the queue's next round ends the change " +
-    "under its own credential, so the caller needs none; `yrd queue show <branch>` reads the outcome."
+    "content sticks on the same ground. On a queue the installed Yrd service runs, the request is filed for the " +
+    "queue's next round (as a local submit is) and says 'retire requested locally'."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -327,10 +324,6 @@ function buildProgram(
       .option("--notify <seat>", "the coordination seat recorded as Recipient:; no notice is sent (27262)")
       .option("--queue <value>", QUEUE_HELP)
       .option("--reason <text>", "why the change leaves the line, written on the record")
-      .option(
-        "--head <sha>",
-        "on a queue the service runs: the full submitted commit this request ends; a newer head settles it as superseded, naming both",
-      )
   const queueEnd = async (
     branch: string | undefined,
     options: PauseOptions & {
@@ -564,31 +557,23 @@ function buildProgram(
     // resolved from it; the drop is aimed at the store itself (30094).
     const retainedStore =
       options.queue === undefined && command === "drop" ? retainedComponentStoreHere(cwd()) : undefined
-    // hh 41034 (@cto b9d987b0): a withdraw addressed to the installed service's own queue is a REQUEST, as a local
-    // submit is: the queue round ends the change under its own credential, so a seat needs none. A queue under a
-    // caller-selected root (no service there) is withdrawn directly, as before. An unwritable intake refuses by name;
-    // it never falls back to the direct path, which would need the GitHub credential this removes.
+    // An unwritable intake refuses by name; it never falls back to the direct path.
     // Resolved offline (no clone, no remote read): a seat without a GitHub credential reaches its answer.
     // When a service is declared but the queue cannot be named offline, the direct path runs and its failure names
     // why the request rule did not apply (@cto 54a950bb), so a credential refusal there never reads as a mystery.
     let unnamedOffline: string | undefined
-    if (options.head !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(options.head)) {
-      throw new Error(`withdraw: --head ${options.head} is not a full commit id; name the submitted head in full`)
-    }
-    // hh 41081 (@cto 26ed4b36, 4286f8d5): `drop --retire` follows the same rule. Its request carries the exact tip and
-    // the reason; the service runs the one drop --retire path with the requester as By:. A dry run stays direct.
+    // hh 41081 (@cto 26ed4b36, 4286f8d5): `drop --retire` filed against the installed service's own queue is a
+    // REQUEST: it carries the exact tip and the reason, and the service runs the one drop --retire path with the
+    // requester as By:. A dry run stays direct.
     const requestKind =
-      retainedStore !== undefined
-        ? undefined
-        : subject.command === "withdraw" && subject.retire === undefined
-          ? ("withdraw" as const)
-          : subject.command === "drop" &&
-              subject.retire !== undefined &&
-              subject.retire.dryRun !== true &&
-              subject.retire.discard !== true
-            ? ("retire" as const)
-            : undefined
-    if (requestKind !== undefined && (subject.command === "withdraw" || subject.command === "drop")) {
+      retainedStore === undefined &&
+      subject.command === "drop" &&
+      subject.retire !== undefined &&
+      subject.retire.dryRun !== true &&
+      subject.retire.discard !== true
+        ? ("retire" as const)
+        : undefined
+    if (requestKind !== undefined && subject.command === "drop") {
       const verb = requestKind
       const service = await installedServiceRoot(env, io.ownLocation)
       // A queue that cannot be named offline (a clone with no recorded origin/HEAD and no --queue) is not provably the
@@ -615,36 +600,24 @@ function buildProgram(
         const requester = resolveSubmitter(options.submitter, env)
         const at = new Date().toISOString()
         const retire = subject.retire
-        if (verb === "retire" && (options.reason === undefined || options.reason.trim() === "")) {
+        if (retire === undefined || options.reason === undefined || options.reason.trim() === "") {
           throw new Error(
             `drop ${subject.branch} --retire needs --reason <why>: the request records why the branch goes`,
           )
         }
-        const intent =
-          verb === "retire" && retire !== undefined && options.reason !== undefined
-            ? {
-                intent: "retire" as const,
-                queue,
-                branch: subject.branch,
-                head: retire.tip,
-                requester,
-                uid: process.getuid(),
-                at,
-                reason: options.reason,
-                ...(retire.issue === undefined ? {} : { issue: retire.issue }),
-                ...(retire.supersededBy === undefined ? {} : { supersededBy: retire.supersededBy }),
-              }
-            : {
-                intent: "withdraw" as const,
-                queue,
-                branch: subject.branch,
-                ...(options.head === undefined ? {} : { head: options.head }),
-                requester,
-                uid: process.getuid(),
-                at,
-                ...(options.reason === undefined ? {} : { reason: options.reason }),
-              }
-        const done = verb === "retire" ? "retired" : "withdrawn"
+        const intent = {
+          intent: "retire" as const,
+          queue,
+          branch: subject.branch,
+          head: retire.tip,
+          requester,
+          uid: process.getuid(),
+          at,
+          reason: options.reason,
+          ...(retire.issue === undefined ? {} : { issue: retire.issue }),
+          ...(retire.supersededBy === undefined ? {} : { supersededBy: retire.supersededBy }),
+        }
+        const done = "retired"
         let filed: ReturnType<typeof writeQueueIntent>
         try {
           filed = writeQueueIntent(location.workdir, intent)
@@ -654,7 +627,7 @@ function buildProgram(
             { cause },
           )
         }
-        const id = verb === "retire" ? `retire-${basename(filed.file, ".json")}` : basename(filed.file, ".json")
+        const id = `retire-${basename(filed.file, ".json")}`
         // Like a submit, the request wakes the running queue rather than waiting for its next interval (queue-30s
         // phase 0(a), @dev/5 residual 1). It already stands, so a failed wake is said and costs one interval.
         try {
@@ -1169,10 +1142,9 @@ function buildProgram(
     .description(
       "mark one change fixes-main so the next round takes it first among the waiting changes (a round already " +
         "running finishes first). Only for a change that cures a broken main: a red, a Worker that will not boot, a " +
-        "failed deploy. At most one stands at a time, bound to the exact --head: a new head clears it. Only a seat the " +
-        "target's .yrd.yml lists under fixes-main-markers may mark; absent, nobody can. The seat is self-declared " +
-        "(--submitter or the launch identity), so the journal line naming it is the audit record, not an access " +
-        "control. With no branch it shows the standing mark; --clear withdraws it",
+        "failed deploy. At most one stands at a time, bound to the exact --head: a new head clears it. The seat is " +
+        "self-declared (--submitter or the launch identity), and the journal line naming it is the audit record. " +
+        "With no branch it shows the standing mark; --clear withdraws it",
     )
     .option("--json", "emit stable JSON")
     .option("--queue <value>", QUEUE_HELP)
@@ -1393,23 +1365,6 @@ function buildProgram(
         ),
       )
     })
-  function parseStopAt(value: string): number | undefined {
-    const parsed = Date.parse(value)
-    if (!Number.isNaN(parsed)) return parsed
-    const match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim())
-    if (!match) return undefined
-    const hours = Number(match[1])
-    const minutes = Number(match[2])
-    const seconds = Number(match[3] ?? 0)
-    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59 || seconds < 0 || seconds > 59) return undefined
-    const target = new Date()
-    target.setHours(hours, minutes, seconds, 0)
-    if (target.getTime() <= Date.now()) {
-      target.setDate(target.getDate() + 1)
-    }
-    return target.getTime()
-  }
-
   queue
     .command("run")
     .description(
@@ -1419,23 +1374,17 @@ function buildProgram(
     .option("--json", "emit stable JSON")
     .option("--queue <value>", QUEUE_HELP)
     .option("--tier <value>", "which check tier to run: normal (default) or long")
-    .option("--stop-at <value>", "stop starting new checks after ISO timestamp or HH:MM time")
-    .option("--stop-after <value>", "stop starting new checks after duration, e.g. 2h, 30m, 90s")
     .option("--project-root <path>", "enable automatic issue closing using this repository's committed issues.yml")
     .action(async (options) => {
       const {
         json,
         queue,
         tier: tierOpt,
-        stopAt: stopAtOpt,
-        stopAfter: stopAfterOpt,
         projectRoot,
       } = options as {
         json?: boolean
         queue?: string
         tier?: string
-        stopAt?: string
-        stopAfter?: string
         projectRoot?: string
       }
       let tier: "normal" | "long" | undefined
@@ -1446,24 +1395,6 @@ function buildProgram(
           return
         }
         tier = tierOpt
-      }
-      let stopAtMs: number | undefined
-      if (stopAfterOpt !== undefined) {
-        const ms = parseDuration(stopAfterOpt)
-        if (ms === undefined) {
-          io.stderr(`yrd: --stop-after must be a valid duration like 2h, 30m, 90s (got ${stopAfterOpt})\n`)
-          setExit(1)
-          return
-        }
-        stopAtMs = Date.now() + ms
-      } else if (stopAtOpt !== undefined) {
-        const parsed = parseStopAt(stopAtOpt)
-        if (parsed === undefined) {
-          io.stderr(`yrd: --stop-at must be a valid ISO timestamp or HH:MM time (got ${stopAtOpt})\n`)
-          setExit(1)
-          return
-        }
-        stopAtMs = parsed
       }
       const globalOptions = program.opts() as GlobalOptions
       const location = await resolveQueueLocation(cwd(), queue, env, "runner", (workdir, resolution) => {
@@ -1476,7 +1407,7 @@ function buildProgram(
       const taken = await coreQueueCommand(
         location.repo,
         io,
-        { command: "run", ...(tier === undefined ? {} : { tier }), ...(stopAtMs === undefined ? {} : { stopAtMs }) },
+        { command: "run", ...(tier === undefined ? {} : { tier }) },
         {
           ...(projectRoot === undefined ? {} : { projectRoot }),
           json,
@@ -2818,9 +2749,8 @@ type QueueMarkOptions = Readonly<{
 
 /**
  * `yrd queue mark` (queue-30s phase 0(e), @cto d3797538): files, shows or clears the one `fixes-main` mark in the queue
- * workdir (fixes-main-mark.ts) and wakes the running queue. Who may mark is read from the local copy of the target
- * branch's `.yrd.yml`, so a refusal is immediate; the round checks the declaration it runs again and settles an
- * unlisted mark as refused, so a stale local copy can delay a refusal but never grant one.
+ * workdir (fixes-main-mark.ts) and wakes the running queue. #43911: any seat may mark; the journal line is the audit
+ * record, and a mark on another branch never names a different seat than the one that filed it.
  */
 /**
  * hh 42762 (@cto 7be111d9): a --cto-verdict on a gated change is judged at submit by the merge gate's own judge,
@@ -3009,20 +2939,6 @@ async function queueMarkCommand(
   if (options.fixesMain === undefined || options.fixesMain.trim() === "") {
     throw new Error(`queue mark ${branch}: --fixes-main "<the red or outage it cures>" is required; nothing was marked`)
   }
-  const declared = await localFixesMainMarkers(here, queue, env, io)
-  if (declared !== undefined) {
-    const at = declared.at.slice(0, 12)
-    if (declared.markers === undefined) {
-      throw new Error(
-        `queue mark ${branch}: the target's .yrd.yml at ${at} declares no ${FIXES_MAIN_MARKERS_KEY}, so nobody can mark; nothing was marked`,
-      )
-    }
-    if (!declared.markers.includes(by)) {
-      throw new Error(
-        `queue mark ${branch}: ${by} is not in the target's .yrd.yml ${FIXES_MAIN_MARKERS_KEY} (${declared.markers.join(", ") || "empty"}) at ${at}; nothing was marked`,
-      )
-    }
-  }
   const filed = writeFixesMainMark(workdir, {
     kind: "fixes-main",
     queue,
@@ -3048,31 +2964,6 @@ async function queueMarkCommand(
     `${filed.alreadyStood ? "already marked" : "marked"}: ${fixesMainMarkLine(filed.mark)}; the next round takes it first among the waiting changes`,
   )
   return 0
-}
-
-/** The target's `fixes-main-markers` from the local copy of the target branch, or undefined (said) when there is none. */
-async function localFixesMainMarkers(
-  here: string,
-  queue: string,
-  env: NodeJS.ProcessEnv,
-  io: YrdCliIO,
-): Promise<Readonly<{ at: string; markers?: readonly string[] }> | undefined> {
-  const repo = repositoryHere(here)
-  if (repo !== undefined) {
-    const selection = await resolveGitSelection(repo, { env })
-    const git = gitIn(repo, undefined, selection, { env })
-    for (const ref of [`refs/remotes/origin/${queue}`, `refs/heads/${queue}`]) {
-      const at = await refAt(git, ref)
-      if (at === undefined) continue
-      const config = await readConfig(git, at, { branch: queue, remote: "origin" })
-      return { at, ...(config?.fixesMainMarkers === undefined ? {} : { markers: config.fixesMainMarkers }) }
-    }
-  }
-  io.stderr(
-    `yrd: ${here} holds no local ${queue} (origin/${queue} or ${queue}), so who may mark was not checked here; ` +
-      `the round checks the target's ${FIXES_MAIN_MARKERS_KEY} and settles an unlisted mark as refused\n`,
-  )
-  return undefined
 }
 
 export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Promise<YrdCliExitCode> {

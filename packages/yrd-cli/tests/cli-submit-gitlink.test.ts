@@ -828,34 +828,6 @@ describe("local gitlink submission and queue publication", () => {
     }
   }, 90_000)
 
-  // @cto a44f5c7d (keeping ad1865f6): a withdraw nobody can read may have withdrawn its branch, so that branch's merge
-  // waits until the file is removed; intake goes on. Control: the same round merges it once the file is gone.
-  it("holds only the merge of the branch an unreadable withdraw names, until it is removed", async () => {
-    const w = await world()
-    const branch = "task/withdrawn-unreadably"
-    await authorPins(w, branch)
-    const requested = await requestLocal(w, branch)
-    // The withdraw for this branch has the submit file's name without its "submit-" prefix (withdrawIntentFile).
-    const corrupt = join(dirname(requested.file), basename(requested.file).slice("submit-".length))
-    writeFileSync(corrupt, "{ not json")
-    const aside = join(dirname(requested.file), ".unreadable", basename(corrupt))
-
-    const held = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
-    expect(held.exitCode, held.report).toBe(0)
-    expect(held.stderr, held.report).toContain(`set aside unreadable withdraw request ${corrupt} as ${aside}`)
-    expect(settlement(requested), held.report).toMatchObject({ outcome: { kind: "submitted" } })
-    expect((JSON.parse(held.stdout) as { merged: string[] }).merged, held.report).toEqual([])
-    const listed = await yrd(w.work, "ls", "--queue", "main", "--fresh")
-    expect(listed.stdout, listed.report).toContain(`unreadable request ${aside}: set aside `)
-    expect(listed.stdout, listed.report).toContain("merges held: unreadable withdraw request")
-
-    // "Removed from .unreadable" is what lifts the hold; a rename out of the requests directory is that, deleting nothing.
-    moveOutOfRequests(join(dirname(requested.file), ".unreadable"))
-    const landed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
-    expect(landed.exitCode, landed.report).toBe(0)
-    expect((JSON.parse(landed.stdout) as { merged: string[] }).merged, landed.report).toEqual([branch])
-  }, 90_000)
-
   it("refuses a remote-held child when the requested author's checkout does not hold that head", async () => {
     const w = await world()
     const one = w.components[0]!

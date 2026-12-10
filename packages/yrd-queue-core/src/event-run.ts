@@ -60,19 +60,6 @@ import {
 } from "./events.ts"
 import { eventRows } from "./event-table.ts"
 import { NothingToWithdraw, withdraw } from "./withdraw.ts"
-import {
-  listStagedWithdrawIntents,
-  listWithdrawIntents,
-  readWithdrawIntent,
-  settleWithdrawIntent,
-  stageWithdrawIntent,
-  unstageWithdrawIntent,
-  withdrawIntentFile,
-  type WithdrawIntent,
-  withdrawIntentFor,
-  unreadableWithdrawFor,
-  type WithdrawOutcome,
-} from "./withdraw-intents.ts"
 import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
 import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
@@ -222,8 +209,6 @@ import { decideOverrideClock, isActive, type OverrideTable } from "./override.ts
 import { QueuePaused, stuckCures } from "./pause.ts"
 
 const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
-/** How old an untouched Equal component main's refresh may be and still be reused by a round's compose (#43222). */
-export const COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES = 60
 // A merge republishes over queue-ref movers that are only `notified` rows at most this many times per publish.
 const NOTIFIED_PUBLISH_RETRIES = 3
 const COMPONENT_RECOMPOSE_LIMIT = 3
@@ -1983,9 +1968,7 @@ async function eventQueueRound(
           ? "an override is due to expire or be reminded"
           : readFixesMainMark(options.workdir, queue) !== undefined
             ? "a fixes-main mark stands"
-            : listWithdrawIntents(options.workdir).length + listStagedWithdrawIntents(options.workdir).length > 0
-              ? "a withdraw intent is filed"
-              : options.closeRequestsStanding?.() === true
+            : options.closeRequestsStanding?.() === true
                 ? "a standing env-close request"
                 : undefined
     if (owed === undefined) {
@@ -2242,223 +2225,11 @@ async function eventQueueRound(
   }
   const changes = new Map([...histories].map(([branch, history]) => [branch, history.state]))
 
-  /**
-   * Consume the durable withdraw intents (@cto ad1865f6).
-   *
-   * A caller that could not hold the round's credential files its INTENT under
-   * the queue workdir; this is the only consumer. It runs the EXISTING withdraw
-   * lifecycle — the same one a credentialed `yrd queue withdraw` runs — so a
-   * withdrawn change is cancelled, its refs retired, by one code path. It reads
-   * at round start and again immediately before a merge is published, so a
-   * change that was about to land is stopped instead.
-   *
-   * A file a dead round left in `.processing` is restored and retried. When the
-   * lifecycle cannot reach the remote, the intent STAYS and the journal names
-   * the ref it could not retire, so the next round retries. A change already
-   * merged settles "too late" with its merge commit; an incomplete origin-branch
-   * retirement settles the leftover ref. Nothing is ever dropped silently.
-   */
-  const settleWithdrawIntents = async (only?: string): Promise<void> => {
-    for (const staged of listStagedWithdrawIntents(options.workdir)) {
-      let intent
-      try {
-        intent = readWithdrawIntent(staged)
-      } catch (error) {
-        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file: staged, error: messageOf(error) })
-        continue
-      }
-      if (intent === undefined || intent.queue !== queue) continue
-      if (only !== undefined && only !== intent.branch) continue
-      unstageWithdrawIntent(staged, withdrawIntentFile(options.workdir, intent.queue, intent.branch))
-      log.write({ kind: "observation", subject: "withdraw-intent-restored", branch: intent.branch, file: staged })
-    }
-    for (const file of listWithdrawIntents(options.workdir)) {
-      let intent
-      try {
-        intent = readWithdrawIntent(file)
-      } catch (error) {
-        log.write({ kind: "observation", subject: "withdraw-intent-unreadable", file, error: messageOf(error) })
-        continue
-      }
-      if (intent === undefined || intent.queue !== queue) continue
-      const branch = intent.branch
-      if (only !== undefined && only !== branch) continue
-      const ref = changesRef(queue, branch)
-      const staged = stageWithdrawIntent(file)
-      const settle = (outcome: WithdrawOutcome): void => {
-        settleWithdrawIntent(staged, outcome)
-        log.write({
-          kind: "observation",
-          subject: "withdraw-intent",
-          branch,
-          head: intent.head,
-          outcome: outcome.kind,
-          ...(outcome.kind === "too-late" ? { mergedAs: outcome.mergedAs } : {}),
-          ...(outcome.kind === "leftover-ref" ? { ref: outcome.ref, reason: outcome.reason } : {}),
-          ...(outcome.kind === "refused" ? { reason: outcome.reason } : {}),
-        })
-        // A withdrawn head gives up its fixes-main mark (@dev/fixer 528a64ad): the queue holds one mark, and a mark
-        // left on a head its author took back refused every other cure until the 2 h expiry. "too-late" (it merged)
-        // and "superseded" (a new head) are left to the round's own mark decision, which names them.
-        if (outcome.kind !== "too-late" && outcome.kind !== "superseded") releaseWithdrawnMark(intent)
-      }
-      // P0 @chief 86e06524: a branch with no change chain is no change to withdraw. Reading its status throws
-      // "missing event chain", which aborted the round with the intent staged, and the next round restored and
-      // retried it forever: one mistaken request stopped the whole line. It settles as refused, by name.
-      let chain: string | undefined
-      try {
-        chain = (await refsList(ref)).get(ref)
-      } catch (error) {
-        unstageWithdrawIntent(staged, file)
-        log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
-        continue
-      }
-      if (chain === undefined) {
-        settle({ kind: "refused", reason: `no such change ${branch}`, at: new Date().toISOString() })
-        continue
-      }
-      if (intent.head !== undefined) {
-        // A NEW head is a NEW submission (@cto 9cab4601): the intent named one head, and
-        // leaving it standing would refuse the replacement every round — a wedge.
-        const seen = await readChange(branch, "withdrawIntentHead")
-        if (seen.commit !== intent.head) {
-          settle({
-            kind: "superseded",
-            intentHead: intent.head,
-            queueHead: seen.commit ?? "(no submitted commit)",
-            at: new Date().toISOString(),
-          })
-          changes.set(branch, seen)
-          continue
-        }
-      }
-      try {
-        const taken = await withdraw(git, options.target.remote, {
-          branch,
-          by: intent.requester,
-          target: { remote: options.target.remote, branch: queue },
-          ...(intent.reason === undefined ? {} : { reason: intent.reason }),
-        })
-        const one = taken.withdrawn[0]
-        if (one === undefined) throw new Error(`withdrawal of ${branch} reported no withdrawn change`)
-        const at = new Date().toISOString()
-        if (one.remoteRemoved) {
-          settle({ kind: "withdrawn", head: one.head, remoteRemoved: true, at })
-        } else {
-          settle({
-            kind: "leftover-ref",
-            ref: `refs/heads/${branch}`,
-            reason: one.retirementError ?? "origin branch not proven removed",
-            at,
-          })
-        }
-      } catch (error) {
-        if (!(error instanceof NothingToWithdraw)) {
-          // Unreachable or refusing remote: the change was not touched, so the intent stays
-          // open and the journal names what the round could not reach.
-          unstageWithdrawIntent(staged, file)
-          log.write({ kind: "observation", subject: "withdraw-intent-held", branch, ref, error: messageOf(error) })
-          continue
-        }
-        const current = await readChange(branch, "withdrawIntentStatus")
-        const at = new Date().toISOString()
-        if (current.status === "merged" && current.merge !== undefined) {
-          settle({ kind: "too-late", mergedAs: current.merge, at })
-        } else if (current.status === "merged") {
-          unstageWithdrawIntent(staged, file)
-          log.write({
-            kind: "observation",
-            subject: "withdraw-intent-held",
-            branch,
-            ref,
-            reason: "the change reads merged but records no merge commit; the intent is kept",
-          })
-          continue
-        } else {
-          settle({ kind: "already-ended", status: current.status, at })
-        }
-      }
-      changes.set(branch, await readChange(branch, "withdrawIntentStatus"))
-    }
-  }
-
-  /** Settles the standing fixes-main mark as cleared when the withdrawal names its branch and head; never stalls a round. */
-  function releaseWithdrawnMark(intent: WithdrawIntent): void {
-    try {
-      const mark = readFixesMainMark(options.workdir, queue)
-      if (mark === undefined || mark.branch !== intent.branch) return
-      if (intent.head !== undefined && intent.head !== mark.head) return
-      const detail = `${mark.branch} was withdrawn by ${intent.requester}${intent.reason === undefined ? "" : `: ${intent.reason}`}`
-      const file = settleFixesMainMark(options.workdir, mark, "cleared", detail)
-      if (file === undefined) return
-      log.write({
-        kind: "observation",
-        subject: "fixes-main-settled",
-        branch: mark.branch,
-        head: mark.head,
-        by: mark.by,
-        cures: mark.cures,
-        markedAt: mark.at,
-        outcome: "cleared",
-        detail,
-        file,
-      })
-    } catch (error) {
-      log.write({
-        kind: "warning",
-        subject: "fixes-main-settle-failed",
-        branch: intent.branch,
-        outcome: "cleared",
-        error: messageOf(error),
-        next: "the mark stands; `yrd queue mark --clear` withdraws it",
-      })
-    }
-  }
-
-  /**
-   * The one pre-landing gate (@cto 9cab4601): an intent standing against this branch stops
-   * the landing of a NEW head until the lifecycle settles it, and blocks the landing
-   * outright when the lifecycle could not complete.
-   */
-  const stopIfWithdrawn = async (
-    branch: string,
-    head: string,
-    subject: string,
-  ): Promise<QueueRunOutcome | undefined> => {
-    const unreadable = unreadableWithdrawFor(options.workdir, queue, branch)
-    if (unreadable !== undefined) {
-      // A change already in flight when its withdraw was set aside: it stops here, as a standing withdraw would.
-      log.write({
-        kind: "warning",
-        subject,
-        branch,
-        head,
-        file: unreadable.file,
-        reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
-      })
-      return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
-    }
-    if (withdrawIntentFor(options.workdir, queue, branch) === undefined) return undefined
-    await settleWithdrawIntents(branch)
-    const after = changes.get(branch) ?? (await readChange(branch, "withdrawIntentStatus"))
-    changes.set(branch, after)
-    // An intent the lifecycle could not complete still blocks the merge: an unreachable
-    // remote must never be a reason to land the change the caller withdrew.
-    const stillStanding = withdrawIntentFor(options.workdir, queue, branch) !== undefined
-    log.write({ kind: "observation", subject, branch, head, status: after.status, stillStanding })
-    return after.status === "cancelled" || stillStanding
-      ? result(failed.length > 0 ? 1 : 0, observedMerged, failed)
-      : undefined
-  }
-
   // #38855: settle a change whose merging round died BEFORE this round picks
   // anything. The lock is already held here (every round-runner takes it), and
   // the test is the runner's own; a foreground `yrd merge` names one change and
   // picks nothing, so it leaves the rest of the line alone.
   if (options.only === undefined) await settleOrphanedMerging(changes)
-  // @cto ad1865f6: an intent filed before the round starts is acted on BEFORE this round
-  // picks anything, so a withdrawn change is never judged. Single-change runs leave the rest alone.
-  if (options.only === undefined) await settleWithdrawIntents()
   // #24052: stop a check group a SIGKILLed runner left behind BEFORE this round starts checks of its own. Only a
   // group whose writer is gone and whose identity still proves it is signalled; a live runner's checks are kept.
   await stopOrphanedCheckGroups()
@@ -2567,12 +2338,6 @@ async function eventQueueRound(
       `held this round: line ${line} at ${stop.at.toISOString()}: ${stop.reason}; ` +
       "land one change with `yrd merge <branch>`"
     return { ...result(0, [], [], [], [], { ring: "pause", says, what: stop }), pendingStuck }
-  }
-  // #43240: a round already past its stop time (--stop-after / --stop-at) took its intake above and picks nothing;
-  // every change it did not pick stays queued for the next round.
-  if (options.stopAtMs !== undefined && (options.now?.() ?? Date.now()) >= options.stopAtMs) {
-    const says = "held this round: past the stop time (--stop-after/--stop-at)"
-    return result(0, [], [], [], [], { ring: "stop-time", says, what: { stopAtMs: options.stopAtMs } })
   }
   const observedMerged: string[] = []
   // Failed submissions remain observable when their exact tip lands on target.
@@ -2961,7 +2726,6 @@ async function eventQueueRound(
       const waiting = remaining.find((change) => change.branch === marked.branch)
       const decision = decideFixesMainMark(
         marked,
-        options.fixesMainMarkers,
         changes.get(marked.branch),
         waiting !== undefined,
       )
@@ -3014,20 +2778,6 @@ async function eventQueueRound(
       }
     }
   }
-  // hh 42589 (@cto a44f5c7d): a withdraw request set aside unread may have withdrawn this branch, so its merge waits
-  // until someone removes or repairs it; the rest of the line goes on. Said every round it holds.
-  markedFirst = markedFirst.filter((change) => {
-    const unreadable = unreadableWithdrawFor(options.workdir, queue, change.branch)
-    if (unreadable === undefined) return true
-    log.write({
-      kind: "warning",
-      subject: "merge-held-unreadable-withdraw",
-      branch: change.branch,
-      file: unreadable.file,
-      reason: `merges held: unreadable withdraw request ${unreadable.file}; remove or repair it`,
-    })
-    return false
-  })
   // hh #43233 (@cto bf5a0524, a19c8fd2): while the service defers its relaunch for a runtime pin move, a change whose
   // own commits touch one of those pins stays waiting: the code that would judge it is older than the queue code
   // already on the target. It is set aside with the hold's reason (the train's own row), and the service relaunches
@@ -3295,10 +3045,6 @@ async function eventQueueRound(
       })
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed)
     }
-    // @cto ad1865f6: the intent is read AGAIN here, immediately before this merge would be
-    // published, so a change withdrawn while its checks ran is stopped instead of landing.
-    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-publish")
-    if (stopped !== undefined) return stopped
     const parent = (await git(["show", "-s", "--format=%P", candidate])).trim().split(/\s+/u)[0]
     if (parent === undefined || parent === "") throw new Error(`candidate ${candidate} has no target parent`)
     const ref = changesRef(queue, branch)
@@ -3796,9 +3542,6 @@ async function eventQueueRound(
       return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [branch])
     }
     let tip = selectedChange.tip
-    if (options.stopAtMs !== undefined && (options.now?.() ?? Date.now()) >= options.stopAtMs) {
-      return result(0, observedMerged, [], [], [branch])
-    }
     const branchRef = `refs/heads/${branch}`
     // The round already holds this branch's head (its opening listing, or the exact probe that repaired it), so a
     // branch it saw is not listed again per member (queue-30s phase 0(g)). One it did not see is probed live.
@@ -3834,10 +3577,6 @@ async function eventQueueRound(
           // A verifying event with a reason records a lost publication lease.
           // Re-judgment must observe current component mains even when the old pin was cached.
           noFetch: selectedChange.status !== "verifying" || selectedChange.reason === undefined,
-          // An untouched Equal component main refreshed within the hour is reused: the 10-minute default expired
-          // between rounds and refetched every component's main, 13 of a round's 14 compose fetches (#43222, @cto
-          // 896b6d32). A main moved outside this queue is still raised, within an hour; git-super names each reuse.
-          mainRefreshMaxAgeMinutes: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES,
           targetHead: base,
           ...(base === target ? {} : { predecessor: base }),
           head,
@@ -4260,27 +3999,6 @@ async function eventQueueRound(
           try {
             for (const check of checks) {
               const evidencePhase = phase
-              if (options.stopAtMs !== undefined && (options.now?.() ?? Date.now()) >= options.stopAtMs) {
-                results.push({
-                  run: {
-                    name: check.name,
-                    result: "deferred",
-                    exit: 0,
-                    durationMs: 0,
-                    log: "",
-                    why: "stop-time",
-                    // Nothing ran, so there is no bound spent. A normal-tier stop-time deferral has no
-                    // projection at all (#43659); a long-tier one stays long-owned, so its long bound is the
-                    // one thing that still holds (see the deferred write below).
-                    projectedMs: options.tier === "long" ? effectiveCheckTimeoutMs(check, "long") : 0,
-                    boundMs: 0,
-                  },
-                  attempt,
-                  phase: evidencePhase,
-                  ...(options.tier === "long" ? { tier: "long" as const } : {}),
-                })
-                break
-              }
               let checked: CheckResult
               if (check.programRoot === true) {
                 try {
@@ -4737,19 +4455,8 @@ async function eventQueueRound(
         return result(2, observedMerged, failed, [branch])
       }
       if (stoppedCheck?.result === "deferred") {
-        // #43659: a round that ran out of time did not defer to the long tier;
-        // nothing ran and no projection exists. Its record is marked stop-time
-        // so the plain wording names the next round, the normal tier takes it
-        // again, and the check's absent log is never written as an empty
-        // `log ` fragment.
-        // A stop-time inside a LONG-tier round keeps the change long-owned (@cto 61d044ca): marking it
-        // stop-time would hand a long-owned change to the next normal round, which would only project it over
-        // the normal bound and bounce it back — one wasted round and a second notice.
-        const stopTime = stoppedCheck.why === "stop-time" && options.tier !== "long"
         const logPart = stoppedCheck.log === "" ? "" : `; log ${stoppedCheck.log}`
-        const reason = stopTime
-          ? "the round ran out of time before this check started; the next round runs it"
-          : `${stoppedCheck.name} deferred (${stoppedCheck.why ?? "outside normal window"}${logPart})`
+        const reason = `${stoppedCheck.name} deferred (${stoppedCheck.why ?? "outside normal window"}${logPart})`
         const ended = await appendOwnedChange("deferredWrite", store, queue, branch, tip, {
           type: "deferred",
           at: new Date(),
@@ -4761,7 +4468,6 @@ async function eventQueueRound(
             reason,
             projectedMs: stoppedCheck.projectedMs ?? 0,
             boundMs: stoppedCheck.boundMs ?? 0,
-            ...(stopTime ? { stopTime: true as const } : {}),
           },
         })
         await tell(branch, "deferred", ended)
@@ -4825,10 +4531,6 @@ async function eventQueueRound(
     reason,
   }: PassingChange): Promise<QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
-    // @cto ad1865f6: the intent is read before the merging marker is written, so a change
-    // withdrawn while its checks ran is cancelled instead of being left mid-landing.
-    const stopped = await stopIfWithdrawn(branch, head, "withdraw-intent-before-merge")
-    if (stopped !== undefined) return stopped
     let tip = checkedTip
     try {
       tip = await appendOwnedChange("mergingWrite", store, queue, branch, tip, {
