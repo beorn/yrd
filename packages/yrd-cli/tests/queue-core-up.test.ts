@@ -10057,6 +10057,33 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     expect(await onMain(w, head)).toBe(true)
   })
 
+  // hh 43062: `yrd submit` prints "submit requested locally (request <id>)", and a seat handed that id to merge.
+  // Merge refused with "run yrd submit '<id>'", a command that reads the id as a branch and fails. A request id the
+  // queue's intake records resolves to the branch it names, and merge proceeds on that branch.
+  it("merges by a local submit request id, resolving it to the branch the request names (#43062)", async () => {
+    const w = await verbWorld()
+    const head = await submitted(w, "task/43062", "request-id.txt")
+    const { file } = writeQueueIntent(await workdirOf(w.git, { cwd: w.work }), {
+      intent: "submit",
+      queue: "main",
+      branch: "task/43062",
+      head,
+      authorPath: w.work,
+      submitter: "@dev/4",
+      uid: process.getuid?.() ?? 0,
+      at: new Date().toISOString(),
+    })
+    const id = basename(file, ".json")
+    expect(id).toMatch(/^submit-43062-[0-9a-f]{8}$/)
+
+    const merged = await yrd(w, "merge", id)
+
+    expect(merged.stderr, merged.report).not.toContain(`run yrd submit ${shellQuote(id)}`)
+    expect(merged.stderr, merged.report).toContain(`request ${id} names task/43062`)
+    expect(merged.exitCode, merged.report).toBe(0)
+    expect(await onMain(w, head), merged.report).toBe(true)
+  })
+
   /** The same branch, submitted. */
   async function submitted(w: World, branch: string, file: string): Promise<string> {
     const head = await branchWith(w, branch, file)
