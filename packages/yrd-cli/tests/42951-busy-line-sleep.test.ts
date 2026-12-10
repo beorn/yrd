@@ -9,7 +9,7 @@
  * @testonly none
  */
 import { expect, it } from "vitest"
-import { READY_SLEEP_MS, RACE_RETRY_MS, sleepAfter, sleepAfterRace } from "../src/queue-core-commands.ts"
+import { IDLE_UNTIL_WAKE_MS, READY_SLEEP_MS, RACE_RETRY_MS, sleepAfter, sleepAfterRace } from "../src/queue-core-commands.ts"
 
 const INTERVAL = 120_000
 const waiting = [{ branch: "task/next", head: "a".repeat(40) }]
@@ -23,6 +23,39 @@ it("a round that failed changes and left others waiting goes again at once", () 
 it("a round that merged still goes again at once, and an idle or unmoved line waits the interval", () => {
   expect(sleepAfter(outcome({ merged: ["task/good"] }), INTERVAL)).toBe(READY_SLEEP_MS)
   expect(sleepAfter(outcome({ waiting: [] }), INTERVAL)).toBe(INTERVAL)
+  // #43969: an empty round already read the line. The interval must not start another one.
+  const now = 1_700_000_000_000
+  const entry = {
+    check: "one-way",
+    state: "active" as const,
+    until: new Date(now + 60_000),
+    by: "@dev/luna3",
+    verified: true,
+    reason: "hold",
+    record: "abc",
+    setAt: new Date(now - 10_000),
+  }
+  const idle = {
+    run: "q-idle",
+    fingerprint: "same",
+    overrides: { sha: undefined, entries: [entry] },
+    line: { waiting: 0 },
+  }
+  // Halfway from setAt to until is 25s ahead, and that reminder has not been sent.
+  expect(sleepAfter(outcome({ waiting: [], idle }), INTERVAL, now)).toBe(25_000)
+  expect(
+    sleepAfter(
+      outcome({ waiting: [], idle: { ...idle, overrides: { sha: undefined, entries: [{ ...entry, remindedAt: new Date(now) }] } } }),
+      INTERVAL,
+      now,
+    ),
+  ).toBe(60_000)
+  expect(
+    sleepAfter(outcome({ waiting: [], idle: { ...idle, overrides: { sha: undefined, entries: [] } } }), INTERVAL, now),
+  ).toBe(IDLE_UNTIL_WAKE_MS)
+  expect(
+    sleepAfter(outcome({ waiting: [], idle: { ...idle, overrides: { sha: undefined, entries: [] } } }), 0, now),
+  ).toBe(0)
   // Nothing moved: waiting changes that a stuck or deferred round could not pick wait the interval, never a hot loop.
   expect(sleepAfter(outcome({ stuck: ["task/stuck"], waiting }), INTERVAL)).toBe(INTERVAL)
   expect(sleepAfter(outcome({ failed: ["task/bad"], waiting: [] }), INTERVAL)).toBe(INTERVAL)

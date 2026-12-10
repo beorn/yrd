@@ -662,7 +662,7 @@ function buildProgram(
         } catch (cause) {
           io.stderr(
             `yrd: ${verb} ${subject.branch} is requested (${id}) but the queue at ${location.workdir} could not be woken: ` +
-              `${cause instanceof Error ? cause.message : String(cause)}; its next interval round runs the request\n`,
+              `${cause instanceof Error ? cause.message : String(cause)}; its next woken round runs the request\n`,
           )
         }
         const show = `yrd queue show ${subject.branch}`
@@ -984,7 +984,7 @@ function buildProgram(
     } catch (cause) {
       io.stderr(
         `yrd: submit ${requestedBranch} is requested (${id}) but the queue at ${location.workdir} could not be woken: ` +
-          `${cause instanceof Error ? cause.message : String(cause)}; its next interval round picks the request up\n`,
+          `${cause instanceof Error ? cause.message : String(cause)}; its next woken round picks the request up\n`,
       )
     }
     if (earlierOutcome !== undefined) {
@@ -3040,7 +3040,7 @@ async function queueMarkCommand(
   } catch (cause) {
     io.stderr(
       `yrd: the mark on ${branch} stands (${filed.file}) but the queue at ${workdir} could not be woken: ` +
-        `${cause instanceof Error ? cause.message : String(cause)}; its next interval round reads it\n`,
+        `${cause instanceof Error ? cause.message : String(cause)}; its next woken round reads it\n`,
     )
   }
   say(

@@ -23,6 +23,7 @@ import { createHash } from "node:crypto"
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
+import { wakeQueue } from "@yrd/queue-core"
 
 /** The one predicate a delegated close runs under: the direct verb's own admission. */
 export const ENV_CLOSE_PREDICATE = "direct-admission"
@@ -35,6 +36,16 @@ const RELEASE_REQUEST_SUFFIX = ".release.json"
 
 /** The request directory under the run's existing state dir, never a new config key. */
 export const ENV_CLOSE_REQUEST_DIRNAME = "env-close-requests"
+
+/** A filed request starts the next round. A failed wake leaves the file and is said. */
+function wakeCloseQueue(workdir: string, file: string): void {
+  try {
+    wakeQueue(workdir)
+  } catch (cause) {
+    const why = cause instanceof Error ? cause.message : String(cause)
+    process.stderr.write(`yrd: request ${file} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
+  }
+}
 
 /** How many rounds a coverage refusal may be retried before the request is retired. */
 export const MAX_COVERAGE_ATTEMPTS = 3
@@ -204,6 +215,7 @@ export function writeCloseRequest(
           `resolve the standing request before filing another`,
       )
     }
+    wakeCloseQueue(workdir, file)
     return { file, alreadyStood: true, standing }
   }
   try {
@@ -217,6 +229,7 @@ export function writeCloseRequest(
       { cause },
     )
   }
+  wakeCloseQueue(workdir, file)
   return { file, alreadyStood: false }
 }
 
@@ -253,6 +266,7 @@ export function writeReleaseRequest(
           `this request asks for ${JSON.stringify(request.release)}; resolve the standing request before filing another`,
       )
     }
+    wakeCloseQueue(workdir, file)
     return { file, alreadyStood: true }
   }
   try {
@@ -265,6 +279,7 @@ export function writeReleaseRequest(
       { cause },
     )
   }
+  wakeCloseQueue(workdir, file)
   return { file, alreadyStood: false }
 }
 

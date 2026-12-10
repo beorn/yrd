@@ -8576,26 +8576,14 @@ function stuckCureLines(outcome: QueueRunOutcome, command: (argv: readonly strin
   })
 }
 
-/**
- * The shortest sleep a round that still has work to do may be given: enough
- * that a round making no progress — a transient wait re-reading the same line
- * — cannot become a hot loop, and small enough to be nothing beside a merge.
- */
+/** Shortest sleep while work is ready: not a hot loop, and nothing beside a merge. */
 export const READY_SLEEP_MS = 1000
 
 /**
- * How long the service waits after one round.
- *
- * The interval is an IDLE cadence: how often an empty line is looked at. It was
- * being spent between two ready merges as well, so a change that arrived behind
- * another waited the full interval for no reason — at `--interval 120`, two
- * wasted minutes per merge, on top of the check that judged it.
- *
- * A round that merged may leave waiting changes behind its checked prefix.
- * It goes again at {@link READY_SLEEP_MS}.
- * Never longer than the interval, so a short interval stays a short interval.
- * A round that held a stopped line did neither, and waits the interval.
+ * How long an empty round waits for a submit's wake file (#43969). A lost wake
+ * costs this once, not another empty round on the interval.
  */
+export const IDLE_UNTIL_WAKE_MS = 24 * 60 * 60 * 1000
 /**
  * The line's flow once a round has ended (25669). The round's own reading of the
  * line wins: how many wait, the oldest of them, and the last judgement it read
@@ -8749,10 +8737,25 @@ export async function sleepUntilWoken(
   }
 }
 
+/** The next override expiry or unsent half-window reminder, if either is still ahead. */
+function nextIdleDutyMs(overrides: IdleRound["overrides"], now: number): number | undefined {
+  let next: number | undefined
+  for (const entry of overrides.entries) {
+    if (entry.state !== "active") continue
+    const until = entry.until.getTime()
+    const half = entry.setAt.getTime() + (until - entry.setAt.getTime()) / 2
+    const at = entry.remindedAt === undefined && half > now ? Math.min(half, until) : until
+    if (at <= now) return now
+    next = next === undefined ? at : Math.min(next, at)
+  }
+  return next
+}
+
 export function sleepAfter(
   outcome: Pick<QueueRunOutcome, "merged" | "failed" | "waiting"> &
-    Partial<Pick<QueueRunOutcome, "deferred" | "stopped">>,
+    Partial<Pick<QueueRunOutcome, "deferred" | "stopped" | "idle">>,
   intervalMs: number,
+  now = Date.now(),
 ): number {
   const waiting = (outcome.waiting?.length ?? 0) > 0
   // hh #42951: a round that only failed changes moved the line too; with changes still waiting it goes again at once.
@@ -8760,7 +8763,15 @@ export function sleepAfter(
   // hh #43226 (@cto 4063bd3a): work a round set aside for the next round is ready now, unless a ring stopped the round.
   const setAside = (outcome.deferred?.length ?? 0) > 0 && waiting && outcome.stopped === undefined
   const ready = outcome.merged.length > 0 || moved || setAside
-  return ready ? Math.min(intervalMs, READY_SLEEP_MS) : intervalMs
+  if (ready) return Math.min(intervalMs, READY_SLEEP_MS)
+  // #43969: an empty round does not start the next one. A submit wakes it; a due override still does.
+  // `--interval 0` stays a busy poll: tests and an explicit request still spin.
+  if (outcome.idle !== undefined && outcome.stopped === undefined && intervalMs > 0) {
+    const due = nextIdleDutyMs(outcome.idle.overrides, now)
+    if (due === undefined) return IDLE_UNTIL_WAKE_MS
+    return Math.min(IDLE_UNTIL_WAKE_MS, Math.max(READY_SLEEP_MS, due - now))
+  }
+  return intervalMs
 }
 
 /** hh #42951: the wait after a read that lost a ref race (retry-exhausted, refused inventory). */
