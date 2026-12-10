@@ -1101,6 +1101,54 @@ describe("ADR-0016 event fold", () => {
     expect(evolve(deferred, event("verifying", "e".repeat(40), [["Commit", B]], [B])).deferred).toBeUndefined()
     const cancelled = evolve(deferred, event("cancelled", "f".repeat(40), [["Reason", "resubmitted"]]))
     expect(evolve(cancelled, event("opened", "1".repeat(40), [["Commit", A]], [A])).deferred).toBeUndefined()
+
+    // #43659: a stop-time deferral says nothing ran and is marked so the normal tier takes it again.
+    const stopDeferred = evolve(
+      checking,
+      event(
+        "deferred",
+        "3".repeat(40),
+        [
+          ["Commit", B],
+          ["Reason", "the round ran out of time before this check started; the next round runs it"],
+          ["Check-Name", "affected-tests"],
+          ["Phase", "merge"],
+          ["ProjectedMs", "0"],
+          ["BoundMs", "0"],
+          ["Stop-Time", "1"],
+          ["Check", "affected-tests exit=0 ms=0 result=deferred attempt=1 phase=merge"],
+          ["Base", A],
+          ["Config", B],
+        ],
+        [B],
+      ),
+    )
+    expect(stopDeferred).toMatchObject({
+      status: "queued",
+      deferred: { stopTime: true, projectedMs: 0, boundMs: 0 },
+    })
+    expect(() =>
+      evolve(
+        checking,
+        event(
+          "deferred",
+          "4".repeat(40),
+          [
+            ["Commit", B],
+            ["Reason", "the round ran out of time before this check started; the next round runs it"],
+            ["Check-Name", "affected-tests"],
+            ["Phase", "merge"],
+            ["ProjectedMs", "0"],
+            ["BoundMs", "0"],
+            ["Stop-Time", "yes"],
+            ["Check", "affected-tests exit=0 ms=0 result=deferred attempt=1 phase=merge"],
+            ["Base", A],
+            ["Config", B],
+          ],
+          [B],
+        ),
+      ),
+    ).toThrow(/Stop-Time/u)
   })
 
   it("records one settled notice without changing the verdict clock", () => {

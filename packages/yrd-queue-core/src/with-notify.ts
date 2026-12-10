@@ -33,6 +33,8 @@ export function messageFor(
     remedy?: string
     projectedMs?: number
     boundMs?: number
+    /** The round reached its stop time before the check started; nothing was measured (#43659). */
+    stopTime?: boolean
     /** The ending's `Recut` trailers: the queue composed these gitlinks itself (24977). */
     recuts?: readonly string[]
   }>,
@@ -50,6 +52,12 @@ export function messageFor(
     case "cancelled":
       return `cancelled: ${short(about.branch, about.head)} is absent from the remote; push the branch and submit again if still wanted`
     case "deferred": {
+      // #43659: a stop-time deferral measured nothing and waits for no long
+      // check — the next ordinary round runs it. Saying "long check" here sent
+      // submitters to a nightly run that was not the cure.
+      if (about.stopTime === true) {
+        return `not run yet: ${short(about.branch, about.head)}; the round ran out of time before the check started, and the next round runs it`
+      }
       const projMin = about.projectedMs !== undefined ? Math.round(about.projectedMs / 60_000) : undefined
       const boundMin = about.boundMs !== undefined ? Math.round(about.boundMs / 60_000) : undefined
       const rel =
@@ -127,6 +135,8 @@ export type NotifyRecord =
       priorDetail?: string
       projectedMs?: number
       boundMs?: number
+      /** The round reached its stop time before the check started (#43659). */
+      stopTime?: boolean
     }>
   | RetiredRootNotice
 

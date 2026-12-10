@@ -3724,6 +3724,13 @@ it("retains a deferred check, notifies both recipients once, and leaves it for t
 
   const outcome = await queueRun(deferred)
   expect(outcome).toMatchObject({ exitCode: 0, deferred: ["task/deferred-event"], merged: [] })
+  // A check that projected past the normal bound keeps the long-tier wording (#43659 keeps this path apart from a
+  // round that merely ran out of time).
+  const longTexts = logRecords(outcome)
+    .filter((row) => row.kind === "message")
+    .map((row) => String(row.text))
+  expect(longTexts.some((text) => text.includes("waits for long check"))).toBe(true)
+  expect(longTexts.some((text) => text.includes("ran out of time"))).toBe(false)
   expect(messages(w)).toMatchObject([
     { record: "deferred", submitter: "@dev/2", projectedMs: 3_600_000, boundMs: 1_800_000 },
     { record: "deferred", submitter: "@dev/2", projectedMs: 3_600_000, boundMs: 1_800_000 },
@@ -3782,6 +3789,57 @@ it("resumes a deferred event in the long tier with its declared phase retained",
   ])
 })
 
+/** @failure #43659 (@cto 61d044ca follow-up): a long-owned change stopped before its check in a LONG-tier round
+ * lost its long ownership, so the next normal round took it only to project it back to the long tier — one wasted
+ * round and a second notice.
+ * @level l3 @consumer queue service and submitter
+ */
+it("a long-tier round that stops before its check keeps the change long-owned", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/long-stop", "one.txt")
+  const base = await w.options({ exit: 0 })
+  const checks = [
+    {
+      ...base.checks[0]!,
+      long: { timeoutMs: 60_000 },
+      run: 'if [ "$YRD_CHECK_TIER" = long ]; then exit 0; fi; echo \'YRD-CHECK-RESULT {"result":"deferred","reason":"outside normal window","projectedMs":60000,"boundMs":1000}\'; exit 3',
+    },
+  ]
+  expect(await queueRun({ ...base, notify: undefined, checks })).toMatchObject({
+    exitCode: 0,
+    deferred: ["task/long-stop"],
+  })
+
+  // The long-tier round reads the pre-pick stop gate and the prepare gate before its check gate; both see the
+  // window open, and it closes before the check.
+  let tick = 0
+  const stopped = await queueRun({
+    ...base,
+    notify: undefined,
+    checks,
+    tier: "long",
+    stopAtMs: 1,
+    now: () => (tick++ < 2 ? 0 : 2),
+  })
+  expect(stopped).toMatchObject({ exitCode: 0, deferred: ["task/long-stop"], merged: [] })
+  const kept = await readStatus(store, "main", "task/long-stop")
+  expect(kept.deferred).toMatchObject({ check: "verify", phase: "merge" })
+  expect(kept.deferred?.stopTime).toBeUndefined()
+
+  // The next ordinary round leaves it alone; its own check would only project it back to the long tier.
+  const normal = await queueRun({ ...base, notify: undefined, checks })
+  expect(normal).toMatchObject({ exitCode: 0, merged: [], deferred: [] })
+  const after = await readStatus(store, "main", "task/long-stop")
+  expect(after.tip).toBe(kept.tip)
+  expect(after.deferred?.stopTime).toBeUndefined()
+
+  // The long tier still owns it and lands it.
+  const long = await queueRun({ ...base, notify: undefined, checks, tier: "long" })
+  expect(long).toMatchObject({ exitCode: 0, merged: ["task/long-stop"] })
+})
+
 /** @failure A stop window that closed after selection still started a new event check.
  * @level l3 @consumer queue service and submitter
  */
@@ -3795,16 +3853,41 @@ it("records a queued deferral when the stop window closes before a check", async
 
   // The round reads the clock at its pre-pick stop gate (#43240) and again as it prepares the change; both see the
   // window open, and it closes before the check.
-  const outcome = await queueRun({ ...base, notify: undefined, stopAtMs: 1, now: () => (tick++ < 2 ? 0 : 2) })
+  const outcome = await queueRun({
+    ...base,
+    notify: undefined,
+    stopAtMs: 1,
+    now: () => (tick++ < 2 ? 0 : 2),
+  })
 
   expect(outcome).toMatchObject({ exitCode: 0, deferred: ["task/window-event"], merged: [] })
   expect((await readStatus(store, "main", "task/window-event")).deferred).toMatchObject({
     check: "verify",
     phase: "merge",
-    reason: expect.stringContaining("stop-time"),
+    // #43659: nothing ran, so there is no projection and the plain reason names the next round; no
+    // empty `log ` fragment.
+    stopTime: true,
+    projectedMs: 0,
     boundMs: 0,
+    reason: "the round ran out of time before this check started; the next round runs it",
   })
+  expect((await readStatus(store, "main", "task/window-event")).deferred?.reason).not.toContain("log ")
+  // The fabricated Check: row is a check that did not start, so it carries no empty `log=` field.
+  const deferredEvents = await (await openEvents({ ...store, ref: changesRef("main", "task/window-event") })).events()
+  const decision = deferredEvents.find((event) => event.type === "deferred")
+  expect(decision?.props).toContainEqual([
+    "Check",
+    expect.stringMatching(/^verify exit=0 ms=0 result=deferred attempt=1 phase=merge$/u),
+  ])
   expect(existsSync(w.startedLog)).toBe(false)
+
+  // #43659: the next ordinary round takes the stop-time deferral again and runs the check; the nightly
+  // long tier is not the cure.
+  const next = await queueRun({ ...base, notify: undefined })
+  expect(next).toMatchObject({ exitCode: 0, merged: ["task/window-event"] })
+  expect(await readStatus(store, "main", "task/window-event")).toMatchObject({ status: "merged" })
+  expect((await readStatus(store, "main", "task/window-event")).deferred).toBeUndefined()
+  expect(existsSync(w.startedLog)).toBe(true)
 })
 
 /** @failure #43240: a round already past its stop time still picked a change before any check gate deferred it.
