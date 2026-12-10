@@ -3,6 +3,11 @@
  * and each night's window begins after the store the previous one ended at. Before this, every expired store was
  * walked (14,339 on 2026-12-09, about 34 minutes) and a deadline cut always measured the same lexical name prefix.
  * The SuperRun below stands in for GitSuper's rank: it measures the first two stores it is handed, as a deadline would.
+ *
+ * @failure  The nightly rank re-measures the same expired stores every night (a lexical prefix or the same first window), so the cleanup never reaches the rest of the 14,339; or a bad cursor file is silently ignored.
+ * @level    l1 (one injected boundary: a fake SuperRun; a temp artifact dir)
+ * @consumer host-store-cleanup retained stage, #43145
+ * @testonly none
  */
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
