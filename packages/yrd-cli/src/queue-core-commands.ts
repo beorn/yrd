@@ -4301,8 +4301,9 @@ export async function coreQueueCommand(
       const ending = endingCode([state])
       const landing = after.landing
       // hh #43242: the close pass after this command's own result can run for minutes, and a stop inside it must not
-      // leave `queue list` reading this merge as queued. The service's tick is the store's only other refresher.
-      if (state === "merged") await refreshStatusStore(config.target)
+      // leave `queue list` reading this change as it stood before the round (a merge as queued). The service's tick is
+      // the store's only other refresher, and a stopped line has none.
+      await refreshStatusStore(config.target)
       const said = `${changeName(change)} ${state}${state === "merged" && landing !== undefined ? ` at ${landing.slice(0, 12)}` : ""}${request.noCheck === true ? " (checks skipped: --no-check)" : ""}`
       // hh #43242: under --json the result is on stdout, so stderr, the stream a watcher of a long merge reads, names
       // the change's own ending once, environment or none; the plain form already prints this line.
