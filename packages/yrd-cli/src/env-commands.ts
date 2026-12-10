@@ -21,7 +21,16 @@ import { shellQuote } from "git-super/shell-command"
 import { statusWithGit } from "git-super/status"
 import { runCli as runGitSuper } from "git-super/cli"
 import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { createGitWorkspace, worktreeHomeRoot, type ProvisionedBay } from "@yrd/bay"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
@@ -1876,23 +1885,92 @@ function isRankingReply(value: unknown): value is RetainedRankingReply {
   )
 }
 
+/** #43145 (@cto 4b135650): the rank walk's own cap inside the command's one budget; the proofs get the rest. */
+export const RETAINED_RANK_SECONDS = 120
+
+/** Where the last rank window ended, in the oldest-expiry order: the next night's window begins after it. */
+export type RetainedRankCursor = Readonly<{ retainUntil: string; name: string }>
+
+export function retainedRankCursorFile(artifactDir: string): string {
+  return join(artifactDir, "rank-cursor.json")
+}
+
+/** An absent file is a first night; anything else that is not a cursor refuses, naming the file. */
+export function readRetainedRankCursor(file: string): RetainedRankCursor | undefined {
+  if (!existsSync(file)) return undefined
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(file, "utf8"))
+  } catch (error) {
+    throw new Error(
+      `retained rank cursor ${file} is not JSON (${error instanceof Error ? error.message : String(error)}); remove it to start from the oldest store`,
+    )
+  }
+  const record = typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {}
+  if (
+    typeof record.retainUntil !== "string" ||
+    Number.isNaN(Date.parse(record.retainUntil)) ||
+    typeof record.name !== "string" ||
+    record.name === ""
+  ) {
+    throw new Error(
+      `retained rank cursor ${file} must hold { "retainUntil": "<date>", "name": "<store>" }; remove it to start from the oldest store`,
+    )
+  }
+  return { retainUntil: record.retainUntil, name: record.name }
+}
+
+function writeRetainedRankCursor(file: string, cursor: RetainedRankCursor): void {
+  mkdirSync(dirname(file), { recursive: true })
+  const staged = `${file}.${globalThis.process.pid}.tmp`
+  writeFileSync(staged, `${JSON.stringify(cursor)}\n`)
+  renameSync(staged, file)
+}
+
+/**
+ * The census's oldest-expiry order, rotated to begin at the first store after the cursor and wrap at the end. The
+ * cursor is a position (retainUntil, then name), not a store, so a window whose last store was retired still
+ * advances instead of starting over at the head.
+ */
+export function rotateExpiredAfter(
+  ordered: readonly string[],
+  until: Readonly<Record<string, string>>,
+  cursor: RetainedRankCursor | undefined,
+): string[] {
+  if (cursor === undefined) return [...ordered]
+  const at = Date.parse(cursor.retainUntil)
+  const first = ordered.findIndex((name) => {
+    const own = Date.parse(until[name] ?? "")
+    return own > at || (own === at && name > cursor.name)
+  })
+  return first <= 0 ? [...ordered] : [...ordered.slice(first), ...ordered.slice(0, first)]
+}
+
 /**
  * Size-ranked selection for `--retire-expired` without `--entry` (#34920, @cto 34920-ranking-and-bare-r2 §1): GitSuper
- * measures every expired store with its own byte walker (`retire-batch --rank-only`) and this keeps the `limit` stores
+ * measures expired stores with its own byte walker (`retire-batch --rank-only`) and this keeps the `limit` stores
  * holding the most bytes alone. The names are frozen and printed so a later `--apply --entry ...` names exactly this
  * plan. A rank that fails, times out or returns nothing plans nothing: there is no lexical fallback. `ms` is GitSuper's own
  * walk time, the run report's rank stage (#43136).
+ *
+ * #43145 (@cto 4b135650): the walk is capped at RETAINED_RANK_SECONDS and measures a window: the census's
+ * oldest-expiry order, starting after the cursor the previous rank left in the artifact directory. Each night ranks
+ * the next window instead of every expired store (14,339 on 2026-12-09, about 34 minutes) or the same name prefix.
  */
-async function planLargestExpired(
+export async function planLargestExpired(
   batch: SuperRun,
   deadlineAt: number,
   scope: readonly string[],
   retentionRoot: string,
   expired: readonly string[],
+  until: Readonly<Record<string, string>>,
   limit: number,
-  io: YrdCliIO,
+  artifactDir: string,
+  io: Pick<YrdCliIO, "stdout" | "stderr">,
 ): Promise<Readonly<{ names: string[]; ms: number }> | undefined> {
-  const deadlineSeconds = retainedBudgetSeconds(deadlineAt)
+  const deadlineSeconds = Math.min(RETAINED_RANK_SECONDS, retainedBudgetSeconds(deadlineAt))
+  const cursorFile = retainedRankCursorFile(artifactDir)
+  const order = rotateExpiredAfter(expired, until, readRetainedRankCursor(cursorFile))
   let reply: unknown
   let result: Awaited<ReturnType<SuperRun>> | undefined
   try {
@@ -1906,7 +1984,7 @@ async function planLargestExpired(
       "--rank-deadline-seconds",
       String(deadlineSeconds),
       ...scope,
-      ...[...expired].sort().map((name) => join(retentionRoot, name)),
+      ...order.map((name) => join(retentionRoot, name)),
     ])
     if (result.code !== 0) throw new Error(`GitSuper ranking exited ${result.code}`)
     reply = JSON.parse(result.stdout)
@@ -1927,6 +2005,11 @@ async function planLargestExpired(
   const reasons = new Map<string, number>()
   for (const row of reply.unmeasured) reasons.set(row.reason, (reasons.get(row.reason) ?? 0) + 1)
   const planned = reply.ranked.slice(0, limit)
+  const measured = new Set(reply.ranked.map((row) => basename(row.entry)))
+  const window = order.filter((name) => measured.has(name))
+  const expiries = window.map((name) => until[name] ?? "").sort((a, b) => Date.parse(a) - Date.parse(b))
+  const last = window.at(-1)
+  if (last !== undefined) writeRetainedRankCursor(cursorFile, { retainUntil: until[last] ?? "", name: last })
   io.stderr(
     `ranked ${reply.ranked.length} of ${expired.length} expired store(s) by the bytes each holds alone in ${reply.ms} ms; ` +
       `summed rank scores ${reply.measuredBytes} B${reply.partial ? " (partial)" : ""}` +
@@ -1934,6 +2017,12 @@ async function planLargestExpired(
       (reply.unmeasured.length === 0
         ? ""
         : `; ${reply.unmeasured.length} unmeasured (${[...reasons].map(([reason, count]) => `${count} ${reason}`).join(", ")})`) +
+      (last === undefined
+        ? `\nrank window: no store measured; ${cursorFile} unchanged`
+        : `\nrank window: retainUntil ${expiries[0]} to ${expiries.at(-1)}, ending at ${last}; the next rank begins after it (${cursorFile})`) +
+      (reply.ranked.length < limit
+        ? `\nmeasured ${reply.ranked.length} store(s), fewer than --limit ${limit}: the plan below is short`
+        : "") +
       `\nplanned ${planned.length} (rank score per store, not what the set frees; the dry run below measures that):\n`,
   )
   for (const row of planned) {
@@ -2072,7 +2161,9 @@ export async function retainedEnvironments(
         scope,
         retentionRoot,
         census.expiredEntries,
+        census.expiredUntil,
         limit,
+        resolve(io.cwd, options.artifactDir as string),
         io,
       )
       if (planned === undefined) return 2
