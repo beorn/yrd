@@ -16,6 +16,7 @@ import {
   readRunnerLiveness,
   RunnerPublisher,
   type RunnerPublisherOptions,
+  recordRunnerPush,
   type RunnerPush,
 } from "../src/runner-publication.ts"
 import { runnerLine } from "../src/watch-runner.ts"
@@ -829,5 +830,60 @@ describe("the runner's liveness, for the terminality probe", () => {
       kind: "unknown",
       why: `runner ${hostname()}/${String(process.pid)}: claim records no start identity to compare`,
     })
+  })
+})
+
+describe("runner push rows reach the always-written journal (#42229)", () => {
+  /**
+   * @failure #42229: the push timing was logged at INFO only, and the live runner's default level is warn, so 10,607
+   *          runner.log entries since 21:09 PST held none of it and the coalescing could not be measured. The row now
+   *          also goes to the housekeeping journal (logs/post-merge), which is written at every level.
+   * @level   l1 @consumer #42229 runner push coalescing measurement
+   */
+  it("writes one observation row per push with its timing, and still logs the INFO line", () => {
+    const rows: Record<string, unknown>[] = []
+    const lines: string[] = []
+    const push: RunnerPush = { ms: 812, state: "merging", coalesced: 3, outcome: "ok" }
+    recordRunnerPush(push, "refs/yrd/runner/x", {
+      journal: () => ({ write: (row) => rows.push(row) }),
+      info: (line) => lines.push(line),
+      warn: () => {},
+    })
+    expect(rows).toEqual([
+      {
+        kind: "observation",
+        subject: "runner-push",
+        ms: 812,
+        state: "merging",
+        coalesced: 3,
+        outcome: "ok",
+        ref: "refs/yrd/runner/x",
+      },
+    ])
+    expect(lines).toEqual(["runner push ok 812 ms"])
+  })
+
+  /**
+   * @failure the publisher calls onPush inside the push's try: a journal write that threw turned a landed push into
+   *          the failed path, and the second onPush then threw out of the catch. The row is evidence, never the push.
+   * @level   l1 @consumer #42229 runner push coalescing measurement (@cto a2fd8eab assumed it contained)
+   */
+  it("a journal write that throws is reported at warn and never throws into the push", () => {
+    const lines: string[] = []
+    const warnings: string[] = []
+    const push: RunnerPush = { ms: 5, state: "idle", coalesced: 0, outcome: "ok" }
+    expect(() =>
+      recordRunnerPush(push, "refs/yrd/runner/x", {
+        journal: () => {
+          throw new Error("ENOSPC: no space left on device")
+        },
+        info: (line) => lines.push(line),
+        warn: (line) => warnings.push(line),
+      }),
+    ).not.toThrow()
+    expect(warnings).toEqual([
+      "runner push journal row not written (ENOSPC: no space left on device); the push itself is unaffected",
+    ])
+    expect(lines).toEqual(["runner push ok 5 ms"])
   })
 })
