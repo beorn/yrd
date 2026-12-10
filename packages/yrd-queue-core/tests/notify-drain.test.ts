@@ -547,3 +547,87 @@ describe("the notify drain", () => {
     expect(readFileSync(notifyDrainLogPath(f.workdir), "utf8")).not.toContain('"kind":"sweep"')
   })
 })
+
+// @failure hh #43252 (@cto 27a443c4, a6352573): GitHub refused every receipt push with 403 for 14 h and the drain wrote
+// only journal rows, so nobody was told. A refused publication pages the queue's owner once per cause.
+describe("a refused receipt push pages once per cause (hh #43252)", () => {
+  const refused403 =
+    "Transaction publication to /q/repo refs/yrd/main/changes/task/thing is unknown; do not blindly retry. git push failed " +
+    "(128): remote: Write access to repository not granted.\nfatal: unable to access 'https://github.com/beorn/hh-dev.git/': " +
+    "The requested URL returned error: 403"
+
+  async function pagerFixture(): Promise<Fixture & { pages(): Record<string, unknown>[] }> {
+    const f = await fixture(["recorder"])
+    const pageLog = join(f.workdir, "..", "pages.log")
+    const pager = join(f.workdir, "..", "pager.sh")
+    writeFileSync(pager, `#!/bin/sh\ncat >> "${pageLog}"\necho >> "${pageLog}"\n`)
+    chmodSync(pager, 0o755)
+    const context = {
+      ...f.context,
+      notify: [...f.context.notify, { name: "pager", on: ["receipt-refused"] as const, run: pager }],
+    }
+    return {
+      ...f,
+      context,
+      pages: () =>
+        lines(pageLog)
+          .filter((line) => line.trim() !== "")
+          .map((line) => JSON.parse(line) as Record<string, unknown>),
+    }
+  }
+
+  async function drainRefusing(f: Fixture, keys: readonly string[], refuse: (row: PendingNotifyRow) => Error | "ok") {
+    for (const key of keys) appendPendingNotify(f.workdir, f.row(key, "queued"))
+    await drainPendingNotifies(f.context, {
+      record: async (row) => {
+        const answer = refuse(row)
+        if (answer === "ok") return "recorded"
+        throw answer
+      },
+    }).catch(() => undefined)
+  }
+
+  function receiptRows(workdir: string): Record<string, unknown>[] {
+    return readFileSync(notifyDrainLogPath(workdir), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((row) => row.kind === "receipt")
+  }
+
+  it("50 rows refused with the same 403 page once, and every row names the page it counts under", async () => {
+    const f = await pagerFixture()
+    const keys = Array.from({ length: 50 }, (_, i) => `r${String(i)}:recorder`)
+    await drainRefusing(f, keys, () => new Error(refused403))
+    const pages = f.pages()
+    expect(pages).toHaveLength(1)
+    expect(pages[0]).toMatchObject({ record: "receipt-refused" })
+    expect(String(pages[0]?.reason)).toContain("403")
+    const rows = receiptRows(f.workdir)
+    expect(rows).toHaveLength(50)
+    expect(rows.filter((row) => row.paged === true)).toHaveLength(1)
+    expect(new Set(rows.map((row) => row.page)).size).toBe(1)
+    expect(rows.every((row) => typeof row.page === "string" && row.page.startsWith("receipt-refused:"))).toBe(true)
+  })
+
+  it("a cause that clears (a receipt records) and comes back pages a second time", async () => {
+    const f = await pagerFixture()
+    await drainRefusing(f, ["a1:recorder", "a2:recorder"], () => new Error(refused403))
+    await drainRefusing(f, ["b1:recorder"], () => "ok")
+    await drainRefusing(f, ["c1:recorder"], () => new Error(refused403))
+    expect(f.pages()).toHaveLength(2)
+  })
+
+  it("a CAS conflict or a failure that is not a refusal pages nobody", async () => {
+    const f = await pagerFixture()
+    appendPendingNotify(f.workdir, f.row("k1:recorder", "queued"))
+    await drainPendingNotifies(f.context, { record: async () => "conflict" })
+    await drainRefusing(f, ["k2:recorder"], () => new Error("ENOSPC: no space left on device, write"))
+    expect(f.pages()).toHaveLength(0)
+  })
+
+  it("a workflow page and a receipt refusal with the same error text never share a key", async () => {
+    const { pageKey } = await import("../src/queue-pages.ts")
+    expect(pageKey("workflow-page", refused403)).not.toBe(pageKey("receipt-refused", refused403))
+  })
+})
