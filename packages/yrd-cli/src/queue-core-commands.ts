@@ -4480,11 +4480,11 @@ export async function coreQueueCommand(
         return 3
       }
       if (summary.firstFailure !== undefined) {
-        // Loud, inside the existing drain: a count and the first reason reach the queue owner's output.
+        const address = formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote)))
         io.stderr(
-          `yrd: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
+          `WARN yrd notify drain: ${address}: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
             `first: ${summary.firstFailure.entry} ${summary.firstFailure.ending} (${summary.firstFailure.branch}): ` +
-            `${summary.firstFailure.reason}. Each failed row is terminal until drain-notify --requeue-failed <reason> retries them once\n`,
+            `${summary.firstFailure.reason.replace(/\s+/gu, " ").trim()}. Retry terminal rows once with yrd queue drain-notify --queue ${shellQuote(address)} --requeue-failed '<reason>'\n`,
         )
       }
       if (summary.unrecorded > 0) {

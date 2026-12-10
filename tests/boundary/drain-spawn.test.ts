@@ -10,7 +10,7 @@
  */
 
 import { afterEach, expect, it } from "vitest"
-import { readFile, writeFile } from "node:fs/promises"
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { resolveQueueWorkdir } from "../../packages/yrd-cli/src/queue-location.ts"
 import { notifyDrainRunning } from "../../packages/yrd-queue-core/src/notify-drain.ts"
@@ -29,6 +29,39 @@ afterEach(removeTemporaryRoots)
 
 /** How long the detached drain may take to deliver after the round's process has exited. */
 const DELIVERED_WITHIN_MS = 30_000
+
+it("records a terminal notify warning in the detached sweep file after the round exits", async () => {
+  const { repo, origin, hookLog } = await boundaryRepositoryWith({ hooks: true, checks: [] })
+  const change = await submitOneCommit(repo, "failed-notice")
+  await mkdir(hookLog)
+  const round = Bun.spawn([process.execPath, join(repo, "bin", "yrd"), "queue", "run", "--json"], {
+    cwd: repo,
+    env: process.env,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [stderr, exitCode] = await Promise.all([new Response(round.stderr).text(), round.exited])
+  expect(exitCode, stderr).toBe(0)
+  expect(stderr).not.toContain("notice delivery failed this drain")
+  expect(await mergedIntoTarget(repo, change.headSha)).toBe(true)
+  const { workdir } = await resolveQueueWorkdir(repo, "main", process.env, repo)
+  const logs = join(workdir, "logs", "notify-drain")
+  const deadline = Date.now() + DELIVERED_WITHIN_MS
+  let warning = ""
+  while (Date.now() < deadline && warning === "") {
+    for (const file of await readdir(logs)) {
+      if (!file.startsWith("sweep-")) continue
+      const text = await readFile(join(logs, file), "utf8")
+      warning ||=
+        text.split("\n").find((line) => line.includes("failed this drain") && line.includes(change.branch)) ?? ""
+    }
+    if (warning === "") await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  expect(warning).toMatch(/^WARN yrd notify drain:/u)
+  expect(warning).toContain(`${origin}#main`)
+  expect(warning).toContain("yrd queue drain-notify --queue")
+  expect(warning).toContain("--requeue-failed")
+}, 120_000)
 
 it("a round run as a yrd process delivers its merged notice through the detached drain it starts", async () => {
   const log = await temporaryLog("drain-spawn")
