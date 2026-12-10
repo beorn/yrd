@@ -253,9 +253,22 @@ export {
   walkRecordedClosure,
 } from "./reference.ts"
 export type { PopulateReference, RecordedGitlink, ReferenceStore } from "./reference.ts"
-export { queueRun, QueueAuthorityUnreadable, QueueRunAfterRunFailed } from "./run.ts"
+export {
+  housekeepingMayRun,
+  queueRun,
+  QueueAuthorityUnreadable,
+  QueueRunAfterRunFailed,
+  roundHousekeepingMayRun,
+} from "./run.ts"
 export { LegacyOverridePresent, QueueRunEventRetryExhausted } from "./event-run.ts"
-export type { IdleRound, QueueRunOptions, QueueRunOutcome, RoundLine, WaitingChange } from "./run.ts"
+export type {
+  HousekeepingReading,
+  IdleRound,
+  QueueRunOptions,
+  QueueRunOutcome,
+  RoundLine,
+  WaitingChange,
+} from "./run.ts"
 export {
   ENDINGS,
   normalizedRemote,
