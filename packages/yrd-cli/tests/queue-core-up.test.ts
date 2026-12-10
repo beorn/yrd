@@ -66,6 +66,7 @@ import {
   readEventOps,
   readRemoteCommit,
   readRunLog,
+  readBranchHistory,
   readStatus,
   ROUND_LOCK,
   runId,
@@ -10099,7 +10100,8 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
       join(await workdirOf(w.git, { cwd: w.work }), "repo"),
       gitIn(w.work).selection,
     )
-    expect((await readStatus(listStore, "main", branch)).status).toBe("queued")
+    const listed = async () => (await readBranchHistory(listStore, "main", branch)).history?.state.status
+    expect(await listed()).toBe("queued")
 
     const merged = await yrd(w, "merge", branch, "--json")
 
@@ -10107,7 +10109,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     const landing = await mainAt(w)
     const endings = merged.stderr.split("\n").filter((line) => line.includes(`${branch}@${head} merged`))
     expect.soft(endings, merged.report).toEqual([`yrd: ${branch}@${head} merged at ${landing.slice(0, 12)}`])
-    expect((await readStatus(listStore, "main", branch)).status, merged.report).toBe("merged")
+    expect(await listed(), merged.report).toBe("merged")
   })
 
   /** The same branch, submitted. */
