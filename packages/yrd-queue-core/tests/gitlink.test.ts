@@ -38,6 +38,7 @@ import {
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import type { Git, QueueRunOptions } from "../src/index.ts"
 import { appendChangeEvent } from "../src/events.ts"
+import { COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES } from "../src/event-run.ts"
 import { mergeBases } from "../src/git.ts"
 import { readRunLog } from "../src/log.ts"
 import { publishMovedGitlinks } from "../src/submit.ts"
@@ -1018,6 +1019,110 @@ it("refreshes only the moved component in a round with an untouched warm Equal c
   )
   expect(refreshes).toHaveLength(1)
   expect(await submoduleMain(w)).toBe(ahead)
+})
+
+/** A refresh stamp on the second child's local main, ageMinutes old, as git-super's own refresh writes it. */
+async function stampOtherRefresh(w: World, ageMinutes: number): Promise<void> {
+  const other = gitIn(join(w.work, "other"))
+  await other(["fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"])
+  const oid = (await other(["rev-parse", "refs/remotes/origin/main"])).trim()
+  const origin = (await other(["config", "--get", "remote.origin.url"])).trim()
+  const dated = gitIn(join(w.work, "other"), undefined, undefined, {
+    env: { ...process.env, GIT_COMMITTER_DATE: new Date(Date.now() - ageMinutes * 60_000).toISOString() },
+  })
+  await dated(["reflog", "write", "refs/remotes/origin/main", oid, oid, `git-super component-main refresh ${origin}`])
+}
+
+/** The fetches git-super ran in its component-main refresh phase, read from the round's Trace2 file. */
+function refreshFetches(trace: string): number {
+  const rows = readFileSync(trace, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { event: string; sid: string; param?: string; value?: string; argv?: string[] })
+  const refreshProcesses = new Set(
+    rows
+      .filter((row) => row.event === "def_param" && row.param === "GIT_SUPER_PHASE" && row.value === "refresh")
+      .map((row) => row.sid),
+  )
+  // Transport descendants inherit the tag; count the fetch itself once.
+  return rows.filter(
+    (row) =>
+      row.event === "start" &&
+      refreshProcesses.has(row.sid) &&
+      row.argv?.includes("fetch") &&
+      row.argv.includes("--no-tags"),
+  ).length
+}
+
+/** @failure A queue round refetches every untouched Equal component main whose 10-minute refresh expired between
+ * rounds: 13 of a round's 14 compose fetches (#43222, @cto 896b6d32).
+ * @level l3 @consumer queue operator's component refresh budget
+ * @testonly none
+ * The warm-stamp test above cannot catch it: its stamp is seconds old, under every age bound.
+ */
+it("reuses an untouched Equal component main refreshed 30 minutes ago and refreshes only the moved one", async () => {
+  let w = await world()
+  await addSecondChild(w)
+  w = { ...w, git: gitIn(w.work) }
+  await createWorldEventQueue(w)
+  const ahead = await aheadOfSubmodule(w, "half-hour-equal-component")
+  await submitGitlink(w, "task/half-hour-equal-component", ahead)
+  await stampOtherRefresh(w, 30)
+  const trace = join(dirname(w.work), "round-half-hour-trace.jsonl")
+  await using real = createProcess({ cwd: w.work })
+  const mergeOutputs: string[] = []
+  const recording: Process = {
+    ...real,
+    async run(request) {
+      if (!isGitSuper(request.argv, "merge")) return real.run(request)
+      const result = await real.run({
+        ...request,
+        env: { ...request.env, GIT_TRACE2_EVENT: trace, GIT_TRACE2_ENV_VARS: "GIT_SUPER_PHASE" },
+      })
+      mergeOutputs.push(result.stdout)
+      return result
+    },
+  }
+  const outcome = await queueRun({ ...(await w.options()), checks: [], notify: [], process: recording })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/half-hour-equal-component"] })
+  expect(refreshFetches(trace)).toBe(1)
+  expect(await submoduleMain(w)).toBe(ahead)
+  // The round's own merge record names the reuse and its age, so a reader sees which main no remote confirmed.
+  const reused = mergeOutputs.flatMap((out) => (JSON.parse(out) as { reusedMains?: unknown[] }).reusedMains ?? [])
+  expect(reused).toEqual([
+    expect.objectContaining({ path: "other", maxAgeSeconds: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES * 60 }),
+  ])
+  const [{ ageSeconds }] = reused as [{ ageSeconds: number }]
+  expect(ageSeconds).toBeGreaterThanOrEqual(30 * 60)
+  expect(ageSeconds).toBeLessThan(31 * 60)
+})
+
+/** @failure A round that reuses an untouched component main for an hour drops a move made to that main outside the
+ * queue, or keeps reusing it past the hour, so the raise of a hand push never comes (#43222, @cto 896b6d32).
+ * @level l3 @consumer every writer of a component main outside the queue
+ * @testonly none
+ */
+it.each([
+  { age: 30, raised: false },
+  { age: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES + 1, raised: true },
+])("an untouched component main moved outside the queue, last refreshed $age minutes ago, raised: $raised", async ({ age, raised }) => {
+  let w = await world()
+  const second = await addSecondChild(w)
+  w = { ...w, git: gitIn(w.work) }
+  await createWorldEventQueue(w)
+  const ahead = await aheadOfSubmodule(w, `moved-outside-${String(age)}`)
+  await submitGitlink(w, `task/moved-outside-${String(age)}`, ahead)
+  await stampOtherRefresh(w, age)
+  // Someone else advances the untouched component's main after this queue last saw it.
+  await gitIn(second.remote)(["update-ref", "refs/heads/main", second.ahead, second.main])
+  const outcome = await queueRun({ ...(await w.options()), checks: [], notify: [] })
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [`task/moved-outside-${String(age)}`] })
+  expect(await submoduleMain(w)).toBe(ahead)
+  // Never overwritten: nothing this round pushed rewound the outside move.
+  expect((await gitIn(second.remote)(["rev-parse", "refs/heads/main"])).trim()).toBe(second.ahead)
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  const pinned = (await w.git(["ls-tree", "FETCH_HEAD", "other"])).trim().split(/\s+/u)[2]
+  expect(pinned).toBe(raised ? second.ahead : second.main)
 })
 
 /** @failure A stale file-only branch spent remote calls retaining old component pins it never changed (26231).
@@ -2199,7 +2304,10 @@ async function expireComponentObservation(w: World): Promise<void> {
   const oid = (await sub(["rev-parse", "refs/remotes/origin/main"])).trim()
   const origin = (await sub(["config", "--get", "remote.origin.url"])).trim()
   const dated = gitIn(join(w.work, "submodule"), undefined, undefined, {
-    env: { ...process.env, GIT_COMMITTER_DATE: new Date(Date.now() - 601_000).toISOString() },
+    env: {
+      ...process.env,
+      GIT_COMMITTER_DATE: new Date(Date.now() - COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES * 60_000 - 1_000).toISOString(),
+    },
   })
   await dated(["reflog", "write", "refs/remotes/origin/main", oid, oid, `git-super component-main refresh ${origin}`])
 }

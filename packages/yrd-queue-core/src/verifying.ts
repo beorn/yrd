@@ -71,6 +71,8 @@ export type VerificationOptions = Readonly<{
   hooksPath?: string
   noFetch?: boolean
   unboundedLocalMain?: boolean
+  /** With noFetch, how old in minutes an untouched Equal component main's refresh may be and be reused (git-super default 10). */
+  mainRefreshMaxAgeMinutes?: number
   /** Review scope for a candidate being considered for a combined merge check. */
   batchReviewPaths?: readonly string[]
   /**
@@ -444,7 +446,15 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
 async function superMerge(
   options: Pick<
     VerificationOptions,
-    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody" | "predecessor"
+    | "git"
+    | "process"
+    | "env"
+    | "hooksPath"
+    | "noFetch"
+    | "unboundedLocalMain"
+    | "mainRefreshMaxAgeMinutes"
+    | "previewCustody"
+    | "predecessor"
   >,
   cwd: string,
   commit: string,
@@ -468,6 +478,9 @@ async function superMerge(
       ...(options.noFetch ? ["--no-fetch"] : []),
       ...(options.predecessor === undefined ? [] : ["--predecessor", options.predecessor]),
       ...(options.unboundedLocalMain ? ["--unbounded-local-main"] : []),
+      ...(options.noFetch && options.mainRefreshMaxAgeMinutes !== undefined
+        ? ["--main-refresh-max-age", String(options.mainRefreshMaxAgeMinutes)]
+        : []),
       // A preview keeps its own custody (27510): the merge writes no pin and pushes no composed child.
       ...(options.previewCustody === undefined ? [] : ["--no-retain-pins"]),
       ...excludedSubmodules.flatMap((path) => ["--exclude-submodule", path]),
