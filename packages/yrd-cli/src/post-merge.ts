@@ -1973,7 +1973,7 @@ type RecordedEvents = Readonly<{
   recover: () => Promise<Array<Record<string, unknown>>>
 }>
 
-const nothingToRecover = async (): Promise<Array<Record<string, unknown>>> => []
+const nothingToRecover: RecordedEvents["recover"] = () => Promise.resolve([])
 
 /**
  * hh #42881 (@cto 071ffd35): read a pass's receipts through one `receipt-each` child instead of one child per event.
@@ -2001,9 +2001,9 @@ async function batchIssueEventReceipts(
   }
   const asks: Array<IssueEventReceiptAsk & { item: string }> = []
   let collecting = ""
-  const collect: IssueEventReceiptReader = async (asked, window) => {
+  const collect: IssueEventReceiptReader = (asked, window) => {
     asks.push({ input: asked, window, item: collecting })
-    return { status: "held", reason: `${asked.opId}: collected for the pass's batched receipt read` }
+    return Promise.resolve({ status: "held", reason: `${asked.opId}: collected for the pass's batched receipt read` })
   }
   for (const item of pending) {
     if (input.stop?.aborted) return unbatched

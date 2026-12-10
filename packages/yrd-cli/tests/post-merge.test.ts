@@ -2196,6 +2196,8 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
     if (mode === "active writer" && active === null) throw new Error(`fixture could not hold ${first.opId}`)
     const launches =
       mode === "applied" || tight ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
+    const recoveryRowsBefore = batched ? eventActionsIn(workdir).filter(({ recovery }) => recovery === true).length : 0
+    const diagnosticRowsBefore = batched ? readPostMergeIssueDiagnostics(workdir).length : 0
     const replay: IssueEventLaunchInput[] = []
     const stop = new AbortController()
     expect(
@@ -2238,6 +2240,13 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
     const held = readPostMergeIssueDiagnostics(workdir)
     if (batched) {
       const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+      // Collection temporarily answers held. Only the real receipt answers may leave recovery or diagnostic rows.
+      expect(actions).toHaveLength(recoveryRowsBefore + expected.length)
+      expect(diagnosticRowsBefore).toBe(0)
+      expect(held).toHaveLength(diagnosticRowsBefore)
+      expect(
+        diagnostics.filter((message) => message.includes("collected for the pass's batched receipt read")),
+      ).toEqual([])
       expect(
         actions
           .filter(({ status }) => status === "fulfilled")
@@ -2247,7 +2256,6 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
       expect(actions.filter(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))).toEqual([])
       // One child for all six events, and no per-event read.
       expect(readFileSync(`${fixture.calls}.receipts`, "utf8").trim().split("\n")).toEqual([`each ${expected.length}`])
-      expect(held).toEqual([])
     } else if (onePerPass) {
       const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
       // Every event was confirmed exactly once across the passes: a settled event is never asked again.
