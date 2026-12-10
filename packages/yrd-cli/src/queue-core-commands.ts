@@ -2187,6 +2187,20 @@ export async function coreQueueCommand(
     const command = (argv: readonly string[]): string => formatQueueCommand(io, queue, argv)
     return `${liftLine(stop, config.target.remote, config.target.branch)}; ${stopActions(stop, false, command)}`
   }
+  /**
+   * #43240 (@cto 9043a868, f00a7624): a bare `queue run` a line stop held picked nothing. Say the round's hold (who
+   * stopped the line, when, why, and that `yrd merge <branch>` lands one change), then the commands as run here.
+   */
+  const sayHeldRun = async (outcome: QueueRunOutcome): Promise<void> => {
+    if (outcome.stopped?.ring !== "pause") return
+    const stop = outcome.stopped.what as PauseRecord
+    const queue = formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote)))
+    const command = (argv: readonly string[]): string => formatQueueCommand(io, queue, argv)
+    io.stderr(
+      `yrd: ${outcome.stopped.says}; queue run picks nothing while the line is stopped; ` +
+        `merge: ${command(["merge", "<branch>"])}; ${stopActions(stop, false, command)}\n`,
+    )
+  }
   const echoStop = async (stop: PauseRecord | undefined): Promise<void> => {
     if (stop === undefined) return
     io.stderr(
@@ -4168,6 +4182,7 @@ export async function coreQueueCommand(
           const ran = await lockedRound({ tier: request.tier, stopAtMs: request.stopAtMs })
           if (typeof ran === "number") return ran
           if ("kind" in ran) return 2
+          await sayHeldRun(ran.outcome)
           const exitCode = ran.outcome.exitCode
           if (exitCode > worstExitCode) worstExitCode = exitCode
           if (exitCode === 2) return 2
@@ -4189,6 +4204,7 @@ export async function coreQueueCommand(
       // drain past its budget still picked and merged (12-09 17:40 PST).
       const ran = await lockedRound(request.stopAtMs === undefined ? undefined : { stopAtMs: request.stopAtMs })
       if (typeof ran === "number") return ran
+      if (!("kind" in ran)) await sayHeldRun(ran.outcome)
       if (request.stopAtMs !== undefined && Date.now() >= request.stopAtMs) {
         io.stderr("yrd: stop time reached; leaving remaining changes deferred\n")
       }

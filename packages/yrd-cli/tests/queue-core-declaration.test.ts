@@ -202,7 +202,7 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
   }
 }
 
-/** A service round honors operator pauses; foreground `queue run` deliberately crosses them. */
+/** A service round honors operator pauses, and so does a bare `queue run` (#43240); only a named `yrd merge` crosses them. */
 async function consumePausedSubmit(repo: string, io: YrdCliIO, queue = "main"): Promise<number> {
   const location = await resolveQueueLocation(repo, queue, process.env, "queue")
   const stop = new AbortController()

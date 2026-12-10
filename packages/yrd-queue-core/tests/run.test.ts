@@ -3793,7 +3793,9 @@ it("records a queued deferral when the stop window closes before a check", async
   const base = await w.options({ exit: 0 })
   let tick = 0
 
-  const outcome = await queueRun({ ...base, notify: undefined, stopAtMs: 1, now: () => (tick++ === 0 ? 0 : 2) })
+  // The round reads the clock at its pre-pick stop gate (#43240) and again as it prepares the change; both see the
+  // window open, and it closes before the check.
+  const outcome = await queueRun({ ...base, notify: undefined, stopAtMs: 1, now: () => (tick++ < 2 ? 0 : 2) })
 
   expect(outcome).toMatchObject({ exitCode: 0, deferred: ["task/window-event"], merged: [] })
   expect((await readStatus(store, "main", "task/window-event")).deferred).toMatchObject({
@@ -3802,6 +3804,30 @@ it("records a queued deferral when the stop window closes before a check", async
     reason: expect.stringContaining("stop-time"),
     boundMs: 0,
   })
+  expect(existsSync(w.startedLog)).toBe(false)
+})
+
+/** @failure #43240: a round already past its stop time still picked a change before any check gate deferred it.
+ * @level l3 @consumer queue operator draining by hand with --stop-after
+ * The stop-window test above closes the window between pick and check; none starts a round already past it.
+ */
+it("a round that starts past its stop time picks nothing and leaves the change queued", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  await submitCommit(w, "task/late-event", "one.txt")
+  const base = await w.options({ exit: 0 })
+
+  const outcome = await queueRun({ ...base, notify: undefined, stopAtMs: 1, now: () => 2 })
+
+  expect(outcome).toMatchObject({
+    exitCode: 0,
+    merged: [],
+    deferred: [],
+    failed: [],
+    stopped: { says: "held this round: past the stop time (--stop-after/--stop-at)" },
+  })
+  expect((await readStatus(store, "main", "task/late-event")).status).toBe("queued")
   expect(existsSync(w.startedLog)).toBe(false)
 })
 
