@@ -21,20 +21,23 @@ import { basename, dirname, isAbsolute, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 
 export const WITHDRAW_INTENT_DIRNAME = "withdraw-requests"
-/**
- * The file a filed request rewrites so the running queue starts its next round now instead of at its next interval
- * (queue-30s phase 0(a), @cto design 2026-12-06). The loop compares its content with what it saw before the round;
- * any change wakes it. The interval stays as the fallback heartbeat, so a lost wake costs one interval, never a request.
- */
+/** A filed request rewrites this file so the running queue starts its next round. */
 export const QUEUE_WAKE_FILENAME = "wake"
 
-/** Wake the queue that serves `workdir`: a fresh nonce, so two wakes in one millisecond still differ. Throws on a failed write. */
+/** Wake the queue. A failed write is tried twice more, then thrown. The body stays one nonce across the tries. */
 export function wakeQueue(workdir: string): void {
   mkdirSync(workdir, { recursive: true, mode: 0o700 })
-  atomicWriteFileSync(
-    join(workdir, QUEUE_WAKE_FILENAME),
-    `${new Date().toISOString()} ${String(process.pid)} ${randomUUID()}\n`,
-  )
+  const body = `${new Date().toISOString()} ${String(process.pid)} ${randomUUID()}\n`
+  let last: unknown
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      atomicWriteFileSync(join(workdir, QUEUE_WAKE_FILENAME), body)
+      return
+    } catch (cause) {
+      last = cause
+    }
+  }
+  throw last instanceof Error ? last : new Error(String(last))
 }
 
 /** The wake file's content now, or undefined while no request has ever woken this queue. Any other read error throws. */

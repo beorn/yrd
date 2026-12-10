@@ -1,18 +1,3 @@
-/**
- * The queue commands ([plan](../../../../pm/@i/10-yrd/plan.md) § The final
- * design, Commands).
- *
- * A queue is a branch whose commit carries a `.yrd.yml` the parser can read.
- * That is the whole of the question "is there a queue here": the file at HEAD
- * says where to look (`target: <remote>#<branch>`, optional), and the file at
- * the TARGET is the declaration that judges.
- *
- * `remote:` used to be the switch — its presence chose this core over the
- * incumbent at flag day (§ Cutover) — and that made an optional key mandatory
- * in practice, with a refusal that told a repository declaring nothing else to
- * add a line it does not need. The incumbent went at M6; the switch goes here.
- */
-
 import { shellQuote } from "git-super/shell-command"
 import { inspectCheckoutGitMetadata } from "git-super"
 import { readCommitPath } from "git-super/commit-graph"
@@ -335,6 +320,7 @@ import {
   removeWorktreeRunScaffold,
   type SubmitGitlink,
   queueWakeMark,
+  wakeQueue,
   registeredWorktrees,
 } from "@yrd/queue-core"
 import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
@@ -3851,6 +3837,12 @@ export async function coreQueueCommand(
               : `merge check ${request.check ?? ""} override cleared for ${targetLabel}; check is no longer declared (record ${String(written.record.sha).slice(0, 12)})`
             : `${overrideLine(standing, now)} on ${targetLabel} (record ${String(written.record.sha).slice(0, 12)})${replaced}`,
         )
+        try {
+          wakeQueue(workdir)
+        } catch (cause) {
+          const why = cause instanceof Error ? cause.message : String(cause)
+          io.stderr(`yrd: override ${request.check ?? ""} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
+        }
         return 0
       } catch (error) {
         if (error instanceof OverrideRefused) {
@@ -8692,25 +8684,21 @@ export const WAKE_POLL_MS = 250
 /** hh #42637: how often a sleeping service reads its declared outboxes; a directory read, so not every wake poll. */
 export const OUTBOX_LOOK_MS = 1_000
 
-/** The wake file's mark, or undefined; an unreadable file is said once per round and leaves only the interval. */
-function readWakeMark(workdir: string, io: YrdCliIO): string | undefined | typeof WAKE_UNREAD {
+/** The wake file's mark, or unread. `say` prints the failure once per sleep, then the caller retries the read. */
+function readWakeMark(workdir: string, io: YrdCliIO, say = true): string | undefined | typeof WAKE_UNREAD {
   try {
     return queueWakeMark(workdir)
   } catch (error) {
-    io.stderr(
-      `yrd: the queue's wake file in ${workdir} could not be read (${error instanceof Error ? error.message : String(error)}); ` +
-        "this sleep waits the full interval\n",
-    )
+    if (say) {
+      const why = error instanceof Error ? error.message : String(error)
+      io.stderr(`yrd: the queue's wake file in ${workdir} could not be read (${why}); retrying the read, not starting a round\n`)
+    }
     return WAKE_UNREAD
   }
 }
 const WAKE_UNREAD = Symbol("wake file unreadable")
 
-/**
- * The sleep between rounds (queue-30s phase 0(a), @cto design 2026-12-06): until a filed request rewrites the wake
- * file, or `ms` at most, the interval now being only the fallback heartbeat. `seen` is the mark read before the round.
- * `outboxDue` (hh #42637) ends it early as "outbox" when a declared outbox is due its handover.
- */
+/** Until a filed request rewrites the wake file, or `ms` at most. A failed read is retried; it does not end the sleep. */
 export async function sleepUntilWoken(
   workdir: string,
   seen: string | undefined | typeof WAKE_UNREAD,
@@ -8720,18 +8708,16 @@ export async function sleepUntilWoken(
   outboxDue?: () => boolean,
 ): Promise<"woken" | "interval" | "stopped" | "outbox"> {
   const until = Date.now() + ms
+  let said = false
   for (;;) {
     if (stop?.aborted === true) return "stopped"
     if (outboxDue?.() === true) return "outbox"
-    if (seen !== WAKE_UNREAD) {
-      const now = readWakeMark(workdir, io)
-      if (now === WAKE_UNREAD) seen = WAKE_UNREAD
-      else if (now !== seen) return "woken"
-    }
+    const mark = readWakeMark(workdir, io, !said)
+    if (mark === WAKE_UNREAD) said = true
+    else if (mark !== seen) return "woken"
     const left = until - Date.now()
     if (left <= 0) return "interval"
-    const step = seen === WAKE_UNREAD && outboxDue === undefined ? left : Math.min(WAKE_POLL_MS, left)
-    await delay(step, undefined, { signal: stop }).catch((error: unknown) => {
+    await delay(Math.min(WAKE_POLL_MS, left), undefined, { signal: stop }).catch((error: unknown) => {
       if (stop?.aborted !== true) throw error
     })
   }

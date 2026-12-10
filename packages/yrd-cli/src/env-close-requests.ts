@@ -1,23 +1,4 @@
-/**
- * The durable close REQUEST (22894).
- *
- * A caller whose own same-UID CWD census is incomplete (26839's sandbox ptrace
- * scope; 28120's UNKNOWN=KEEP) cannot certify a close, and refusing blindly
- * leaves the environment to a human. It files its intent — the path, the
- * options it asked for, and the head it asked at — under the queue workdir; the
- * queue's own round runs the SAME close lifecycle the direct verb runs, and
- * preserves the environment if its own census is also incomplete.
- *
- * The file carries INTENT and nothing else: never a census fact and never a
- * decision, so it is not a second safety authority beside removely's census
- * (26990 ruling 5). `coverageAttempts` is the consumer's own bound on a round
- * whose close also could not take a complete census; the requester never writes
- * it.
- *
- * A delegated `drop --release-checkout` (29772) files its intent in the same
- * store: same census, same admission, same consumer. Every writer names its
- * `intent`; the file's key says which intent it must carry (@cto c8d7113d).
- */
+/** A close or release intent the queue round runs. The file is intent only (22894, 26990, 29772). */
 
 import { createHash } from "node:crypto"
 import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"

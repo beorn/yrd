@@ -8,8 +8,20 @@
  * @consumer the hightea and dev queue services and every submitter waiting behind a busy line
  * @testonly none
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { expect, it } from "vitest"
-import { IDLE_UNTIL_WAKE_MS, READY_SLEEP_MS, RACE_RETRY_MS, sleepAfter, sleepAfterRace } from "../src/queue-core-commands.ts"
+import { wakeQueue } from "@yrd/queue-core"
+import {
+  IDLE_UNTIL_WAKE_MS,
+  READY_SLEEP_MS,
+  RACE_RETRY_MS,
+  sleepAfter,
+  sleepAfterRace,
+  sleepUntilWoken,
+} from "../src/queue-core-commands.ts"
+import type { YrdCliIO } from "../src/types.ts"
 
 const INTERVAL = 120_000
 const waiting = [{ branch: "task/next", head: "a".repeat(40) }]
@@ -77,4 +89,67 @@ it("a round that deferred work with changes waiting goes again at once, unless i
   expect(sleepAfter(deferring({ deferred: ["task/singleton"], waiting }), INTERVAL)).toBe(READY_SLEEP_MS)
   expect(sleepAfter(deferring({ deferred: ["task/singleton"], waiting: [] }), INTERVAL)).toBe(INTERVAL)
   expect(sleepAfter(deferring({ deferred: ["task/a"], waiting, stopped: { ring: "pause", says: "hold", what: undefined } }), INTERVAL)).toBe(INTERVAL)
+})
+
+const io = (dir: string, notes: string[]): YrdCliIO => ({
+  cwd: dir,
+  stdout() {},
+  stderr(text) {
+    notes.push(text)
+  },
+})
+
+it("a failed wake read retries, and a later mark wakes well inside the idle wait", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "yrd-wake-retry-"))
+  const notes: string[] = []
+  mkdirSync(join(dir, "wake"))
+  const pending = sleepUntilWoken(dir, undefined, IDLE_UNTIL_WAKE_MS, io(dir, notes))
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  rmSync(join(dir, "wake"), { recursive: true })
+  writeFileSync(join(dir, "wake"), "recovered\n")
+  const started = Date.now()
+  await expect(pending).resolves.toBe("woken")
+  expect(Date.now() - started).toBeLessThan(5_000)
+  expect(notes.join("")).toContain("retrying the read, not starting a round")
+  rmSync(dir, { recursive: true })
+})
+
+it("an override wake ends an idle sleep, and the runner then waits the new duty", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "yrd-override-wake-"))
+  const pending = sleepUntilWoken(dir, undefined, IDLE_UNTIL_WAKE_MS, io(dir, []))
+  wakeQueue(dir)
+  await expect(pending).resolves.toBe("woken")
+  const now = 1_700_000_000_000
+  const duty = 90_000
+  expect(
+    sleepAfter(
+      outcome({
+        waiting: [],
+        idle: {
+          run: "q-idle",
+          fingerprint: "same",
+          overrides: {
+            sha: undefined,
+            entries: [
+              {
+                check: "verify",
+                state: "active",
+                until: new Date(now + duty),
+                by: "@dev/luna3",
+                verified: true,
+                reason: "hold",
+                record: "abc",
+                setAt: new Date(now - duty),
+                remindedAt: new Date(now),
+              },
+            ],
+          },
+          line: { waiting: 0 },
+        },
+      }),
+      INTERVAL,
+      now,
+    ),
+  ).toBe(duty)
+  rmSync(dir, { recursive: true })
 })
