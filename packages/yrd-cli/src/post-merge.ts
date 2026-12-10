@@ -760,7 +760,10 @@ async function closeMergedIssues(
   const eventDeclared = new Map<string, boolean>()
   const staleByBranch = Map.groupBy(input.staleCloses ?? [], ({ branch }) => branch)
 
-  for (const branch of new Set(input.branches)) {
+  // hh #43114 (@cto 1eecb143): a close an earlier pass owes runs before the rest. A catch-up names 258+ branches and a
+  // stop mid-pass is normal, so walking them in merge order left #42867's resumed close at 178th, behind the stop.
+  const owed = (branch: string): number => Number(staleByBranch.has(branch))
+  for (const branch of [...new Set(input.branches)].toSorted((a, b) => owed(b) - owed(a))) {
     if (input.stop?.aborted) return { outcomes, queue: completed }
     try {
       const reading = await readBranchHistory(input.store, input.queue, branch)
@@ -1600,7 +1603,7 @@ async function recordMergedEvents(
     report: (message: string) => void
     stop?: AbortSignal
   }>,
-): Promise<Array<Record<string, unknown>>> {
+): Promise<RecordedEvents> {
   const outcomes: Array<Record<string, unknown>> = []
   const unrecorded: string[] = []
   const record = (outcome: Record<string, unknown>, why?: string): void => {
@@ -1620,12 +1623,12 @@ async function recordMergedEvents(
     const diagnostic = `merged events not recorded: issues.yml at target ${input.target} is unreadable: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return outcomes
+    return { outcomes, recover: nothingToRecover }
   }
   if (!declared && input.startupEvents === undefined) {
     const reason = `issues.yml declares no event at target ${input.target}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, status: "skipped", reason })
-    return outcomes
+    return { outcomes, recover: nothingToRecover }
   }
   let url: string
   try {
@@ -1634,7 +1637,7 @@ async function recordMergedEvents(
     const diagnostic = `merged events not recorded: remote ${input.remote} has no readable URL: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return outcomes
+    return { outcomes, recover: nothingToRecover }
   }
   let base: string | undefined
   try {
@@ -1643,14 +1646,14 @@ async function recordMergedEvents(
     const diagnostic = `merged events not recorded: round bases ${input.bases.join(", ")} are unreadable: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return outcomes
+    return { outcomes, recover: nothingToRecover }
   }
   if (base === undefined) {
     // Coalesced rounds whose bases are unrelated: no earliest exists, and picking one could skip or rewrite an event.
     const diagnostic = `merged events not recorded: this attempt's round bases ${[...new Set(input.bases)].join(", ")} are unrelated; neither is an ancestor of the other`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return outcomes
+    return { outcomes, recover: nothingToRecover }
   }
   const liveBranches = new Set(input.branches)
   const retained = new Map<string, ReturnType<typeof enumerateChangeSegments>>()
@@ -1824,50 +1827,66 @@ async function recordMergedEvents(
       }
     }
   }
-  const progress = input.recovery ?? {
-    settled: new Set<string>(),
-    asked: new Map<string, number>(),
-    unreachableSince: new Map<string, number>(),
-  }
-  const asked = (key: string): number => progress.asked.get(key) ?? 0
-  const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
-  const tick = input.issueEventClock?.now ?? Date.now
-  let spentMs = 0
-  for (const item of recoveries
-    .filter(({ key }) => !progress.settled.has(key))
-    .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)) {
-    if (input.stop?.aborted) break
-    if (spentMs >= passBudgetMs) {
-      const diagnostic = `${ISSUE_EVENT_RECOVERY_BUDGET_SPENT}${Math.round(passBudgetMs / 1000)} s of receipt reads in this pass; the next pass continues`
-      record({ ...branchLevel, branch: item.branch, providerId: item.key, recovery: true, diagnostic }, diagnostic)
-      continue
-    }
-    const started = tick()
-    const answered = await item.run()
-    spentMs += tick() - started
-    const action =
-      answered === undefined ? undefined : stampProviderOutage(progress.unreachableSince, item.key, answered, tick())
-    progress.asked.set(item.key, asked(item.key) + 1)
-    // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
-    if (action?.status !== "unavailable") progress.settled.add(item.key)
-    if (action === undefined) continue
-    if (action.status === "fulfilled") {
-      if (item.merged) recorded++
-      record(action)
-    } else if (action.status === "ended") {
-      // The provider settled it (hh 41283): recorded as information, never held.
-      record(action)
-    } else {
-      record(action, typeof action.diagnostic === "string" ? action.diagnostic : undefined)
-    }
-  }
   if (unrecorded.length > 0) {
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
-  const held = heldIssueEvents(outcomes)
-  if (held.count > 0) input.report(heldIssueEventsLine(held))
-  return outcomes
+  // hh #43114 (@cto 1eecb143): the receipt reads below are slow (a cold read is ~144 s) and a stop or restart mid-pass
+  // is normal, so the caller runs this round's closes first and only then asks for these.
+  const walked = outcomes.length
+  return { outcomes: outcomes.slice(), recover: async () => (await recoverHeld(), outcomes.slice(walked)) }
+  async function recoverHeld(): Promise<void> {
+    const progress = input.recovery ?? {
+      settled: new Set<string>(),
+      asked: new Map<string, number>(),
+      unreachableSince: new Map<string, number>(),
+    }
+    const asked = (key: string): number => progress.asked.get(key) ?? 0
+    const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
+    const tick = input.issueEventClock?.now ?? Date.now
+    let spentMs = 0
+    for (const item of recoveries
+      .filter(({ key }) => !progress.settled.has(key))
+      .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)) {
+      if (input.stop?.aborted) break
+      if (spentMs >= passBudgetMs) {
+        const diagnostic = `${ISSUE_EVENT_RECOVERY_BUDGET_SPENT}${Math.round(passBudgetMs / 1000)} s of receipt reads in this pass; the next pass continues`
+        record({ ...branchLevel, branch: item.branch, providerId: item.key, recovery: true, diagnostic }, diagnostic)
+        continue
+      }
+      const started = tick()
+      const answered = await item.run()
+      spentMs += tick() - started
+      const action =
+        answered === undefined ? undefined : stampProviderOutage(progress.unreachableSince, item.key, answered, tick())
+      progress.asked.set(item.key, asked(item.key) + 1)
+      // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
+      if (action?.status !== "unavailable") progress.settled.add(item.key)
+      if (action === undefined) continue
+      if (action.status === "fulfilled") {
+        if (item.merged) recorded++
+        record(action)
+      } else if (action.status === "ended") {
+        // The provider settled it (hh 41283): recorded as information, never held.
+        record(action)
+      } else {
+        record(action, typeof action.diagnostic === "string" ? action.diagnostic : undefined)
+      }
+    }
+    const held = heldIssueEvents(outcomes)
+    if (held.count > 0) input.report(heldIssueEventsLine(held))
+  }
 }
+
+/**
+ * A walk's merged events, and its held recoveries left to ask (hh #43114): `recover` runs their receipt reads and
+ * returns only the rows they wrote.
+ */
+type RecordedEvents = Readonly<{
+  outcomes: Array<Record<string, unknown>>
+  recover: () => Promise<Array<Record<string, unknown>>>
+}>
+
+const nothingToRecover = async (): Promise<Array<Record<string, unknown>>> => []
 
 /** One service's recovery progress across its post-merge passes (hh 41249). A restart starts it again. */
 export type IssueEventRecoveryProgress = {
@@ -2111,6 +2130,17 @@ export function createPostMerge<C extends Context>(
           // across attempts, so a later attempt's fulfilled plan row retires it.
           if (action.status === "pending" || action.status === "not-attempted") {
             stale.set(identity, { branch: action.branch, mergedEvent: "", providerId: "", resume: true })
+            // hh #43114 (@cto 1eecb143): a close a stopped pass never ran is named in health from the start that finds
+            // it, with when that pass began and which pass it was, until a later pass's close row settles it.
+            const at = typeof previous.startedAt === "string" ? previous.startedAt : new Date().toISOString()
+            since.set(action.branch, since.get(action.branch) ?? at)
+            const why = typeof action.reason === "string" ? action.reason : "the pass ended before this close ran"
+            openClose(
+              action.branch,
+              typeof previous.target === "string" ? previous.target : "",
+              `not attempted: ${why} (post-merge pass ${name})`,
+              since.get(action.branch) ?? at,
+            )
             continue
           }
           // A provider call the queue's own stop aborted mid-flight is not carried by settle(), so recovery is the
@@ -2321,9 +2351,18 @@ export function createPostMerge<C extends Context>(
   const mergedEvents = async (
     context: C,
     rounds: ReadonlyArray<string | undefined>,
-  ): Promise<Readonly<{ actions: Array<Record<string, unknown>>; failed: boolean }>> => {
+  ): Promise<
+    Readonly<{
+      actions: Array<Record<string, unknown>>
+      failed: boolean
+      /** The held recoveries' receipt reads, run only after this round's closes (hh #43114); never throws. */
+      recover: () => Promise<Array<Record<string, unknown>>>
+    }>
+  > => {
     const branches = eventBranches(context)
-    if (branches.length === 0 && context.startupEvents === undefined) return { actions: [], failed: false }
+    if (branches.length === 0 && context.startupEvents === undefined) {
+      return { actions: [], failed: false, recover: nothingToRecover }
+    }
     const { git, store } = options
     const { queueBranch, remote } = context
     const bases = rounds.filter((base): base is string => base !== undefined)
@@ -2346,7 +2385,7 @@ export function createPostMerge<C extends Context>(
       // with git and store, and its context type requires queueBranch, remote and base; only the unit tests of the
       // update, close and cleanup lifetimes omit them.
       options.report(`merged events not recorded: missing input(s) ${missing.join(", ")}`)
-      return { actions: [], failed: false }
+      return { actions: [], failed: false, recover: nothingToRecover }
     }
     try {
       const eventActor = actorOf(context)
@@ -2376,20 +2415,31 @@ export function createPostMerge<C extends Context>(
         })
       // hh 41249: a recovery reopened on a round's pass runs after that round's own events, so a live event never
       // waits for the retained history to be read. The startup pass itself keeps its one combined walk.
+      // hh #43114 (@cto 1eecb143): either way the recovery's reads wait for this round's closes, through `recover`.
       const reopened =
         branches.length > 0 && context.startupEvents !== undefined && context.startupEvents === recoveryOpen
-      const actions = reopened
-        ? [...(await record(branches, undefined)), ...(await record([], context.startupEvents))]
-        : await record(branches, context.startupEvents)
+      const live = await record(branches, reopened ? undefined : context.startupEvents)
+      const recover = async (): Promise<Array<Record<string, unknown>>> => {
+        try {
+          const own = await live.recover()
+          if (!reopened || options.stop?.aborted) return own
+          const retained = await record([], context.startupEvents)
+          return [...own, ...retained.outcomes, ...(await retained.recover())]
+        } catch (error) {
+          options.report("held issue events not recovered: " + String(error))
+          return []
+        }
+      }
       return {
-        actions,
-        failed: actions.some(
+        actions: live.outcomes,
+        failed: live.outcomes.some(
           ({ recovery, status }) => recovery !== true && (status === "failed" || status === "unavailable"),
         ),
+        recover,
       }
     } catch (error) {
       options.report("merged events not recorded: " + String(error))
-      return { actions: [], failed: true }
+      return { actions: [], failed: true, recover: nothingToRecover }
     }
   }
   const attempt = async (context: C, bases: ReadonlyArray<string | undefined>): Promise<AttemptOutcome> => {
@@ -2449,26 +2499,6 @@ export function createPostMerge<C extends Context>(
       const events = await mergedEvents(context, bases)
       issueActions = [...planned, ...events.actions]
       eventsFailed = events.failed
-      if (context.startupEvents !== undefined) {
-        options.held?.(heldIssueEvents(events.actions))
-        // hh 41249: recovery stays open while an event is held for a cause the next pass can cure, so every later
-        // pass asks again; it continues on its own only while the pass budget left events unasked. A cause no pass
-        // cures (an undeclared verb, a conflicting request) waits for the next startup, and costs later passes nothing.
-        const heldRows = events.actions.filter(
-          ({ recovery, status, diagnostic }) =>
-            recovery === true && status === "unavailable" && ASKED_AGAIN_NEXT_PASS.test(String(diagnostic)),
-        )
-        recoveryOpen = heldRows.length > 0 ? context.startupEvents : undefined
-        // hh 42459: only a pass that settled something starts the next one at once. A pass whose every read was held
-        // (a provider timing out every read) would otherwise loop back to back; it waits for the next round instead.
-        const settledAny = events.actions.some(
-          ({ recovery, status }) =>
-            recovery === true && (status === "fulfilled" || status === "ended" || status === "launched"),
-        )
-        recoveryContinues =
-          settledAny &&
-          heldRows.some(({ diagnostic }) => String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT))
-      }
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
         events.failed &&
@@ -2518,6 +2548,31 @@ export function createPostMerge<C extends Context>(
         const reason = `automatic issue close unavailable: explicit projectRoot ${context.projectRoot} has missing input(s): ${missing.join(", ")}`
         settled = { status: "unavailable", reason }
         options.report(reason)
+      }
+      // hh #43114 (@cto 1eecb143): the held recoveries' receipt reads run only now, after this round's closes, so a
+      // slow read or a stop mid-read never leaves a live close unrun.
+      const recovered = await events.recover()
+      issueActions = [...issueActions, ...recovered]
+      if (context.startupEvents !== undefined) {
+        const eventRows = [...events.actions, ...recovered]
+        options.held?.(heldIssueEvents(eventRows))
+        // hh 41249: recovery stays open while an event is held for a cause the next pass can cure, so every later
+        // pass asks again; it continues on its own only while the pass budget left events unasked. A cause no pass
+        // cures (an undeclared verb, a conflicting request) waits for the next startup, and costs later passes nothing.
+        const heldRows = eventRows.filter(
+          ({ recovery, status, diagnostic }) =>
+            recovery === true && status === "unavailable" && ASKED_AGAIN_NEXT_PASS.test(String(diagnostic)),
+        )
+        recoveryOpen = heldRows.length > 0 ? context.startupEvents : undefined
+        // hh 42459: only a pass that settled something starts the next one at once. A pass whose every read was held
+        // (a provider timing out every read) would otherwise loop back to back; it waits for the next round instead.
+        const settledAny = eventRows.some(
+          ({ recovery, status }) =>
+            recovery === true && (status === "fulfilled" || status === "ended" || status === "launched"),
+        )
+        recoveryContinues =
+          settledAny &&
+          heldRows.some(({ diagnostic }) => String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT))
       }
       if (eventsFailed) settled = { ...settled, status: "failed" }
     } catch (error) {
