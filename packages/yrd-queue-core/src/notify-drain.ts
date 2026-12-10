@@ -24,7 +24,8 @@ import {
   type PendingNotifyReceipt,
   type PendingNotifyRow,
 } from "./notify-pending.ts"
-import { type OutsideRound, dispatchNotifications } from "./with-notify.ts"
+import { type OutsideRound, type ReceiptRefusedNotice, dispatchNotifications } from "./with-notify.ts"
+import { clearPages, notePage, unnotePage } from "./queue-pages.ts"
 import { appendChangeEvent, changesRef, readBranchHistory, type QueueLocation } from "./events.ts"
 import { Conflict } from "./git.ts"
 import { selfInvocation } from "./self-invocation.ts"
@@ -63,6 +64,9 @@ export type DrainLogRow =
       branch: string
       receipt: "unrecorded" | "pending"
       reason: string
+      /** hh #43252: a refused publication's page key, and whether this row sent the page or only counts under it. */
+      page?: string
+      paged?: boolean
     }>
   | Readonly<{
       /**
@@ -117,6 +121,25 @@ export type DrainSummary = Readonly<{
 
 /** Where a settled row's receipt stands after the drain tried to record it on the branch chain. */
 export type ReceiptOutcome = "recorded" | "opened" | "gone" | "conflict" | "superseded"
+
+/**
+ * hh #43252 (@cto a6352573): the cause of a receipt publication the remote REFUSED (a 403, a denied push, a rejected
+ * ref), normalized to remote, ref family and error class, so one broken token is one cause however many rows hit it.
+ * Undefined for anything else: a CAS conflict retries, and a local failure is not the remote's answer.
+ */
+export function receiptRefusalCause(why: string): string | undefined {
+  const kind = /Write access to repository not granted|returned error: 403/u.test(why)
+    ? "403 write access not granted"
+    : /Permission to \S+ denied/u.test(why)
+      ? "permission denied"
+      : /\[remote rejected\]/u.test(why)
+        ? "remote rejected"
+        : undefined
+  if (kind === undefined) return undefined
+  const remote = /unable to access '([^']+)'/u.exec(why)?.[1] ?? /\bTo (\S+)/u.exec(why)?.[1] ?? "the remote"
+  const lane = /refs\/yrd\/([^/\s]+)\/changes\//u.exec(why)?.[1]
+  return `${remote} ${lane === undefined ? "refs" : `refs/yrd/${lane}/changes`} ${kind}`
+}
 
 /** Why a receipt that did not land is unrecorded, in the words the drain log carries. */
 function unrecordedWhy(outcome: Exclude<ReceiptOutcome, "recorded">): string {
@@ -254,6 +277,7 @@ export async function drainPendingNotifies(
       }
       settledRows.push(current)
     }
+    const fresh = new Map<string, { cause: string; reason: string; ending: string; rows: number }>()
     for (const current of settledRows) {
       if (options.record !== undefined && current.receipt !== "recorded" && current.receipt !== "unrecorded") {
         const recording = performance.now()
@@ -264,8 +288,25 @@ export async function drainPendingNotifies(
         // Keep going so later rows still get their receipt, but keep the first thrown failure to surface it: a chain
         // that moved under us is loud, never papered over by the row behind it succeeding.
         if (receipt.error !== undefined && hardError === undefined) hardError = receipt.error
+        const page = receipt.page
+        if (page !== undefined) {
+          const seen = fresh.get(page.key)
+          if (seen !== undefined) seen.rows += 1
+          else if (page.fresh) {
+            fresh.set(page.key, {
+              cause: page.cause,
+              reason: oneLineReason(receipt.row.receiptWhy),
+              ending: current.eventId,
+              rows: 1,
+            })
+          }
+        }
       }
     }
+    // hh #43252: one page per cause first refused in this drain, after the receipt pass. A page that reached nobody
+    // comes first among the drain's errors: the refusal it carries is the cause of the receipt errors behind it.
+    const unpaged = await pageRefusals(context, fresh)
+    if (unpaged !== undefined) hardError = unpaged
   } finally {
     held.release()
     // The timing row is a measurement, not the drain's outcome (@cto ed51a561): a row that cannot be written (disk
@@ -355,7 +396,7 @@ async function recordOneReceipt(
   workdir: string,
   row: PendingNotifyRow,
   record: (row: PendingNotifyRow) => Promise<ReceiptOutcome>,
-): Promise<Readonly<{ row: PendingNotifyRow; error?: Error }>> {
+): Promise<Readonly<{ row: PendingNotifyRow; error?: Error; page?: RefusalPage }>> {
   let receipt: PendingNotifyReceipt
   let receiptWhy: string
   let thrown: Error | undefined
@@ -375,6 +416,10 @@ async function recordOneReceipt(
   }
   const settled = { ...row, receipt, ...(receiptWhy === "" ? {} : { receiptWhy }) }
   appendPendingNotify(workdir, settled)
+  // hh #43252: a recorded receipt is the clearing edge; a refused one counts under its cause's one page.
+  if (receipt === "recorded") clearPages(workdir, "receipt-refused")
+  const cause = receipt === "pending" ? receiptRefusalCause(receiptWhy) : undefined
+  const page = cause === undefined ? undefined : { ...notePage(workdir, "receipt-refused", cause), cause }
   if (receipt !== "recorded") {
     appendDrainLog(workdir, {
       kind: "receipt",
@@ -384,9 +429,44 @@ async function recordOneReceipt(
       branch: row.branch,
       receipt,
       reason: receiptWhy,
+      ...(page === undefined ? {} : { page: page.key, paged: page.fresh }),
     })
   }
-  return thrown === undefined ? { row: settled } : { row: settled, error: thrown }
+  return { row: settled, ...(thrown === undefined ? {} : { error: thrown }), ...(page === undefined ? {} : { page }) }
+}
+
+/** One refused receipt's page: its key, its cause, and whether this row is the first since the cause last cleared. */
+type RefusalPage = Readonly<{ key: string; fresh: boolean; cause: string }>
+
+/**
+ * Hand each cause first refused in this drain to the entries that name `receipt-refused` (hh #43252). A page nobody
+ * took is cleared so the next sighting pages again, and it is the drain's error, never only a journal row.
+ */
+async function pageRefusals(
+  context: OutsideRound,
+  pages: ReadonlyMap<string, Readonly<{ cause: string; reason: string; ending: string; rows: number }>>,
+): Promise<Error | undefined> {
+  let error: Error | undefined
+  for (const [key, page] of pages) {
+    const notice: ReceiptRefusedNotice = {
+      record: "receipt-refused",
+      cause: page.cause,
+      reason: page.reason,
+      log: notifyDrainLogPath(context.workdir),
+      rows: page.rows,
+      endingId: `${key}:${page.ending}`,
+      endedAt: new Date().toISOString(),
+    }
+    const handed = await dispatchNotifications(context, "receipt-refused", [notice])
+    if (handed.some((each) => each.delivery === "sent")) continue
+    unnotePage(context.workdir, key)
+    const why =
+      handed.length === 0
+        ? "no notify entry names receipt-refused"
+        : handed.map((each) => each.failure ?? each.refused ?? each.delivery).join("; ")
+    error ??= new Error(`yrd notify drain: a receipt push was refused (${page.cause}) and nobody was paged: ${why}`)
+  }
+  return error
 }
 
 /** A notice's reason as the chain's Reason: trailer takes it: one line, trimmed, never empty. */
