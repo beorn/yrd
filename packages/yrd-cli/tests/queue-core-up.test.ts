@@ -50,6 +50,7 @@ import {
   changeInput,
   createEventQueue,
   createEventStore,
+  createLocalEventStore,
   changesRef,
   formatRunnerClaim,
   parseRunnerClaim,
@@ -10082,6 +10083,31 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     expect(merged.stderr, merged.report).toContain(`request ${id} names task/43062`)
     expect(merged.exitCode, merged.report).toBe(0)
     expect(await onMain(w, head), merged.report).toBe(true)
+  })
+
+  // hh #43242: in the 12-09 hand drain, `yrd merge task/43104 --json` merged and then spent 13 min in its post-merge
+  // close pass. Its stderr never said the change merged: the only line a watcher could wait for was the per-environment
+  // "after terminal ending of <branch>", which a change with no environment of its own never gets. A stop in that pass
+  // left `queue list` reading merged changes as queued, because nothing but the service's tick refreshes the store the
+  // list answers from. The merge names its own ending on stderr, and the store names the merge, before cleanup runs.
+  it("says its own change merged on stderr under --json, and refreshes the store the list reads (#43242)", async () => {
+    const w = await verbWorld()
+    const branch = "task/43242-no-env"
+    const head = await submitted(w, branch, "no-env.txt")
+    await fillStatusStore(w.work)
+    const listStore = createLocalEventStore(
+      join(await workdirOf(w.git, { cwd: w.work }), "repo"),
+      gitIn(w.work).selection,
+    )
+    expect((await readStatus(listStore, "main", branch)).status).toBe("queued")
+
+    const merged = await yrd(w, "merge", branch, "--json")
+
+    expect(merged.exitCode, merged.report).toBe(0)
+    const landing = await mainAt(w)
+    const endings = merged.stderr.split("\n").filter((line) => line.includes(`${branch}@${head} merged`))
+    expect.soft(endings, merged.report).toEqual([`yrd: ${branch}@${head} merged at ${landing.slice(0, 12)}`])
+    expect((await readStatus(listStore, "main", branch)).status, merged.report).toBe("merged")
   })
 
   /** The same branch, submitted. */
