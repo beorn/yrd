@@ -966,6 +966,9 @@ async function admitSubmitAtHead(
   // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
   // at submit, where the author is present, instead of letting the merge land and close nothing.
   await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
+  // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
+  // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
+  await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
   // hh #42867 (@cto 2be25537): a closing trailer must not complete an issue whose task rows or children are open.
   await refuseClosingOpenParts(git, [`${base}..${head}`], request.branch, request.closingOpenParts)
   // 27147: after issue admission, before composition or any publication.
@@ -1892,6 +1895,12 @@ export async function* closingReferencesOf(
     if (field.trailer === undefined) {
       throw new Error(`cannot identify the closing trailer in ${branch} at ${field.commit}`)
     }
+    if (/\s/u.test(field.issue)) {
+      throw new Error(
+        `${field.trailer}: ${JSON.stringify(field.issue)} in ${branch} at ${field.commit} is not one issue target; ` +
+          `a closing trailer names issues only, so write one ${field.trailer}: line per issue`,
+      )
+    }
     yield { value: field.issue, commit: field.commit, trailer: field.trailer }
   }
 }
@@ -1926,6 +1935,31 @@ export async function refuseBodyClosingLines(
       `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
       rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
   )
+}
+
+/**
+ * hh 43662: a closing trailer names issues, never prose. Git hands a value back whole, so `Closes: #43539, #43347`
+ * used to reach `km event add` as one ref and hold its event; {@link splitIssueTargets} now separates the comma list.
+ * What the split still cannot make one target per entry — `Closes: #1 #2`, `Closes: #1 and #2`, a continuation line —
+ * would fail the same way after the merge, so it is refused here, by name, while the author can rewrite it. `Refs:`
+ * keeps a free-text value whole on purpose (27041).
+ */
+export async function refuseUntargetableClosingValues(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+): Promise<void> {
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "trailer" || reference.trailer.toLowerCase() === "refs") continue
+    const { targets, emptyEntry } = splitIssueTargets(reference.value)
+    const prose = targets.find((target) => /\s/u.test(target))
+    if (!emptyEntry && prose === undefined) continue
+    throw new Error(
+      `${reference.trailer}: ${JSON.stringify(reference.value)} at ${reference.commit} in ${branch} is not one ` +
+        `issue at every comma; ${emptyEntry ? "one entry is empty" : `${JSON.stringify(prose)} is more than one word`}, ` +
+        `so write one ${reference.trailer}: line per issue, one issue per commit`,
+    )
+  }
 }
 
 /**
@@ -2126,6 +2160,23 @@ async function* issueHistoryOf(
   }
 }
 
+/**
+ * One trailer can name several issues on commas ("Closes: #43539, #43347"). hh 43662: Git hands a trailer's value
+ * back whole, so the whole value reached `km event add` as one ref, was refused at every write, and held two issue
+ * events in startup recovery. The split belongs at this one reader, which every binding and closing path shares.
+ *
+ * A comma never occurs inside a bead spelling, so comma is the only separator. Whitespace is not one: a `Refs:` value
+ * may be free text the binding reader keeps whole (27280's branch-drop hint reads it back). An entry the split leaves
+ * empty (`a,,b`, a trailing comma) is reported so a write path can refuse it by name: a trailer that names nothing is
+ * the silent case, never dropped here.
+ */
+function splitIssueTargets(value: string): Readonly<{ targets: readonly string[]; emptyEntry: boolean }> {
+  const pieces = value.split(",").map((piece) => piece.trim())
+  if (pieces.length === 1) return { targets: pieces, emptyEntry: false }
+  const targets = pieces.filter((piece) => piece !== "")
+  return { targets, emptyEntry: targets.length !== pieces.length }
+}
+
 /** One Git field extractor serves strict closing intent and the existing submission binding projection. */
 async function* issueFieldsOf(
   git: Git,
@@ -2150,9 +2201,19 @@ async function* issueFieldsOf(
         candidates.push({ issue, trailer })
       }
     }
-    for (const value of values.split("\u001e")) {
-      const issue = value.trim()
-      consider(issue, trailerNames.get(issue))
+    for (const raw of values.split("\u001e")) {
+      const value = raw.trim()
+      if (value === "") continue
+      const trailer = trailerNames.get(value)
+      const { targets, emptyEntry } = splitIssueTargets(value)
+      if (emptyEntry) {
+        throw new Error(
+          `${trailer ?? "issue trailer"}: ${JSON.stringify(value)} in ${branch} at ${commit} separates its issues ` +
+            `with commas but leaves one empty; write one trailer line per issue, or separate them with commas and ` +
+            `no blank entry`,
+        )
+      }
+      for (const issue of targets) consider(issue, trailer)
     }
     // Also parse trailer-shaped lines like "Refs <issue>" or "Refs: <issue>" or "Resolves <issue>"
     // from commit body to accept trailers without colon (27041).

@@ -303,6 +303,7 @@ export {
   auditIssueReferencesOf,
   closingReferencesOf,
   refuseBodyClosingLines,
+  refuseUntargetableClosingValues,
   refuseClosingOpenParts,
   type ClosingOpenParts,
 } from "./submit.ts"

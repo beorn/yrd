@@ -28,6 +28,7 @@ import {
   issueOf,
   issueBindingsOf,
   closingReferencesOf,
+  refuseUntargetableClosingValues,
   listChangeHistories,
   lookupRunIndex,
   queueFormat,
@@ -1140,8 +1141,9 @@ describe("event submit", () => {
     const head4 = (await w.git(["rev-parse", "HEAD"])).trim()
     expect(await issueOf(w.git, "task/prose-refs", head4, w.target)).toBeUndefined()
 
-    // The binding fallback still accepts colonless Resolves, while outward closing
-    // intent must keep the actual Git trailer value opaque, including spaces and punctuation.
+    // The binding fallback still accepts colonless Resolves (27041). A closing trailer's value stays opaque prose
+    // (27041), with ONE separator hh 43662 needs: a comma list is one target per entry, because the whole value used
+    // to reach `km event add` as one ref and hold its event.
     await w.git([
       "commit",
       "--quiet",
@@ -1156,19 +1158,66 @@ describe("event submit", () => {
       source: "binding",
       commit: head5,
     })
-    await w.git([
-      "commit",
-      "--quiet",
-      "--allow-empty",
-      "-m",
-      "closing trailer\n\nFixes everything\n\nCloses: -opaque one, two",
-    ])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing trailer\n\nFixes everything\n\nCloses: 43662, 43663"])
     const head6 = (await w.git(["rev-parse", "HEAD"])).trim()
     const closing = []
     for await (const field of closingReferencesOf(w.git, [`${w.target}..${head6}`], "task/prose-refs")) {
       closing.push(field)
     }
-    expect(closing).toEqual([{ value: "-opaque one, two", commit: head6, trailer: "Closes" }])
+    expect(closing).toEqual([
+      { value: "43662", commit: head6, trailer: "Closes" },
+      { value: "43663", commit: head6, trailer: "Closes" },
+    ])
+  })
+
+  /** @failure A comma-joined issue trailer reached `km event add` as one ref, was refused at every write, and held
+   *          its issue event in startup recovery until the author split it by hand (43662).
+   * @level l2 @consumer Yrd submit's binding and closing readers, post-merge's close, and the merged-event edge
+   */
+  it("reads a comma-joined issue trailer as one target per entry, and refuses one it cannot split (43662)", async () => {
+    const w = await world()
+    // A comma list binds one target per entry, so the one-issue-per-commit rule (41245) refuses it at submit, naming
+    // the commit to split, instead of recording the literal as a free-text binding.
+    await branchWithCommit(w, "task/comma-bindings", "change.txt")
+    await w.git(["checkout", "--quiet", "task/comma-bindings"])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "close one\n\nRefs: 43539, 43347"])
+    const bound = (await w.git(["rev-parse", "HEAD"])).trim()
+    const bindings = []
+    for await (const binding of issueBindingsOf(w.git, [`${w.target}..${bound}`], "task/comma-bindings")) {
+      bindings.push(binding.issue)
+    }
+    expect(bindings).toEqual(["43539", "43347"])
+    await expect(issueOf(w.git, "task/comma-bindings", bound, w.target)).rejects.toThrow(
+      `conflicting issue bindings for task/comma-bindings at ${bound}: 43539 and 43347`,
+    )
+    // Closing intent splits the same way, so an already-merged list gives each issue its own close and event.
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing list\n\nCloses: 43539, 43347"])
+    const listed = (await w.git(["rev-parse", "HEAD"])).trim()
+    const closing = []
+    for await (const field of closingReferencesOf(w.git, [`${w.target}..${listed}`], "task/comma-bindings")) {
+      closing.push(field)
+    }
+    expect(closing).toEqual([
+      { value: "43539", commit: listed, trailer: "Closes" },
+      { value: "43347", commit: listed, trailer: "Closes" },
+    ])
+    await expect(refuseUntargetableClosingValues(w.git, [`${w.target}..${listed}`], "task/comma-bindings")).resolves.toBeUndefined()
+    // A value the split cannot make one issue per entry refuses at submit, by name, while the author is present.
+    await branchWithCommit(w, "task/closing-prose", "change2.txt")
+    await w.git(["checkout", "--quiet", "task/closing-prose"])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing prose\n\nCloses: 43539 and 43347"])
+    await expect(
+      submit(w.git, "origin", {
+        branch: "task/closing-prose",
+        submitter: "author",
+        target: { remote: "origin", branch: "main" },
+      }),
+    ).rejects.toThrow('Closes: "43539 and 43347"')
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing blanks\n\nCloses: 43539,, 43347"])
+    const blanked = (await w.git(["rev-parse", "HEAD"])).trim()
+    await expect(refuseUntargetableClosingValues(w.git, [`${w.target}..${blanked}`], "task/closing-prose")).rejects.toThrow(
+      "one entry is empty",
+    )
   })
 
   it("audits historical orphan closing lines separately from native close intent (29527)", async () => {
@@ -1185,7 +1234,7 @@ describe("event submit", () => {
       "--quiet",
       "--allow-empty",
       "-m",
-      "delivery with an explicit footer\n\nCloses: opaque key, unchanged\n\nMore context.\n\nCloses: opaque key, unchanged",
+      "delivery with an explicit footer\n\nCloses: opaque-key-unchanged\n\nMore context.\n\nCloses: opaque-key-unchanged",
     ])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     const revisions = [`${w.target}..${head}`]
@@ -1196,14 +1245,14 @@ describe("event submit", () => {
       audit.push(reference)
     }
     expect(audit).toEqual([
-      { commit: head, value: "opaque key, unchanged", trailer: "Closes", source: "trailer" },
-      { commit: head, value: "opaque key, unchanged", trailer: "Closes", source: "orphan-line" },
+      { commit: head, value: "opaque-key-unchanged", trailer: "Closes", source: "trailer" },
+      { commit: head, value: "opaque-key-unchanged", trailer: "Closes", source: "orphan-line" },
       ...historicalCommits.reverse(),
     ])
 
     const closing = []
     for await (const field of closingReferencesOf(w.git, revisions, "main")) closing.push(field)
-    expect(closing).toEqual([{ commit: head, value: "opaque key, unchanged", trailer: "Closes" }])
+    expect(closing).toEqual([{ commit: head, value: "opaque-key-unchanged", trailer: "Closes" }])
   })
 
   /** @failure An absolute vault path and a vault-relative bead reference refine as conflicting bindings in ONE commit (25719; one commit names one issue, #41245).
