@@ -218,6 +218,8 @@ import { decideOverrideClock, isActive, type OverrideTable } from "./override.ts
 import { QueuePaused, stuckCures } from "./pause.ts"
 
 const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
+/** How old an untouched Equal component main's refresh may be and still be reused by a round's compose (#43222). */
+export const COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES = 60
 // A merge republishes over queue-ref movers that are only `notified` rows at most this many times per publish.
 const NOTIFIED_PUBLISH_RETRIES = 3
 const COMPONENT_RECOMPOSE_LIMIT = 3
@@ -3646,6 +3648,10 @@ async function eventQueueRound(
           // A verifying event with a reason records a lost publication lease.
           // Re-judgment must observe current component mains even when the old pin was cached.
           noFetch: selectedChange.status !== "verifying" || selectedChange.reason === undefined,
+          // An untouched Equal component main refreshed within the hour is reused: the 10-minute default expired
+          // between rounds and refetched every component's main, 13 of a round's 14 compose fetches (#43222, @cto
+          // 896b6d32). A main moved outside this queue is still raised, within an hour; git-super names each reuse.
+          mainRefreshMaxAgeMinutes: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES,
           targetHead: base,
           ...(base === target ? {} : { predecessor: base }),
           head,
