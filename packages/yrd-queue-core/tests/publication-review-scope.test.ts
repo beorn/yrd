@@ -266,6 +266,60 @@ describe("reviewPublication", () => {
   })
 })
 
+describe("Hightea workflow publication", () => {
+  const workflow = ".github/workflows/r0-web-smoke.yml"
+  const options = {
+    target: { remote: "https://github.com/hallohuman/hightea.git", branch: "main" },
+    verdictPaths: [".yrd.yml", ".github/workflows/**"],
+    readPublicationVerdict: go,
+  }
+
+  const withWorkflowDiff = (changed: readonly string[]): Git => {
+    const readScope = scopeGit([".yrd.yml", workflow])
+    return async (args) => {
+      if (args.includes("diff") && args.includes(".github/workflows/")) {
+        expect(args).toEqual(expect.arrayContaining([CANDIDATE, BASE, "-z"]))
+        return changed.map((path) => `${path}\0`).join("")
+      }
+      return readScope(args)
+    }
+  }
+
+  it("carries workflow scope only when the exact reviewed files survive composition", async () => {
+    const result = await reviewPublication(withWorkflowDiff([]), options, { ...change(VERDICT), candidate: BASE })
+    expect(result).toMatchObject({ kind: "go", approvedHead: CANDIDATE, workflows: [workflow] })
+  })
+
+  it("names the workflow changed by the new target and asks for a new verdict", async () => {
+    const result = await reviewPublication(withWorkflowDiff([workflow]), options, {
+      ...change(VERDICT),
+      candidate: BASE,
+    })
+    expect(result).toEqual({ kind: "refuse", reason: expect.stringMatching(/r0-web-smoke\.yml.*new.*verdict/u) })
+  })
+
+  it("does not carry a different approved head for a workflow publication", async () => {
+    const result = await reviewPublication(
+      withWorkflowDiff([]),
+      { ...options, readPublicationVerdict: async () => ({ ...(await go()), approvedHead: BASE }) },
+      { ...change(VERDICT), candidate: BASE },
+    )
+    expect(result).toEqual({ kind: "refuse", reason: expect.stringMatching(/r0-web-smoke\.yml.*exact.*head/u) })
+  })
+
+  it("does not widen an ordinary Hightea publication or a workflow in another repository", async () => {
+    expect(await reviewPublication(scopeGit(["README.md"]), options, change())).toBeUndefined()
+    expect(await reviewPublication(scopeGit([], [workflow]), options, change(VERDICT))).not.toHaveProperty("workflows")
+    expect(
+      await reviewPublication(
+        scopeGit([workflow]),
+        { ...options, target: { ...options.target, remote: "https://github.com/example/hightea.git" } },
+        change(VERDICT),
+      ),
+    ).not.toHaveProperty("workflows")
+  })
+})
+
 // hh 42525 (@cto f3060f89): @dev/12's a303b907 sat on c3d0a6b8, merged minutes earlier; the author's local main still
 // predated that merge, so submit asked a GO for git-state-mutation-sink.ts, a file only the landed parent changed.
 describe("submit's review base when the local target is stale", () => {
