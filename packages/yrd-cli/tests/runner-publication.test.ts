@@ -8,7 +8,7 @@ import { mkdtempSync, readlinkSync, rmSync } from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
-import { readRemoteCommit, roundHealthDocument, runnerRef, type RunnerClaim } from "@yrd/queue-core"
+import { type GitRunner, readRemoteCommit, roundHealthDocument, runnerRef, type RunnerClaim } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { processStartIdentity } from "@yrd/process"
 import {
@@ -885,5 +885,85 @@ describe("runner push rows reach the always-written journal (#42229)", () => {
       "runner push journal row not written (ENOSPC: no space left on device); the push itself is unaffected",
     ])
     expect(lines).toEqual(["runner push ok 5 ms"])
+  })
+})
+
+/**
+ * #43522: the publisher called onPush inside the push's try and again in its catch. An observer that threw turned a
+ * landed push into the failed path and, on a failed push, skipped the lost-response reconciliation that decides
+ * whether the claim actually landed. The observer is evidence, never the push's outcome.
+ */
+describe("a push observer is evidence, never the push's outcome (#43522)", () => {
+  /** The real git, with one optional post-call hook so a test can lose a push's response after it landed. */
+  const wrapping = (git: GitRunner, after?: (args: readonly string[]) => void): GitRunner => {
+    const wrapped = async (args: readonly string[], input?: string): Promise<string> => {
+      const out = await git(args, input)
+      after?.(args)
+      return out
+    }
+    return Object.defineProperties(wrapped, Object.getOwnPropertyDescriptors(git)) as GitRunner
+  }
+  const throwing =
+    (pushes: RunnerPush[]) =>
+    (push: RunnerPush): void => {
+      pushes.push(push)
+      throw new Error("observer exploded")
+    }
+
+  /** @failure A throwing observer turned a landed push into the failed path, leaving the ref unwon. @level l2 */
+  it("keeps a landed push owned and recorded ok when the observer throws", async () => {
+    const f = await fixture()
+    const pushes: RunnerPush[] = []
+    const statuses: string[] = []
+    const notices: string[] = []
+    const publisher = new RunnerPublisher(
+      wrapping(f.git),
+      "origin",
+      "main",
+      (status) => statuses.push(status.kind),
+      (notice) => notices.push(notice),
+      f.work,
+      { spacingMs: 0, onPush: throwing(pushes) },
+    )
+    await publisher.publish(f.own)
+    expect(
+      pushes.map(({ outcome }) => outcome),
+      "one record, as it happened",
+    ).toEqual(["ok"])
+    expect(publisher.owns, "a landed push is owned whatever the observer does").toBe(true)
+    expect(statuses, "the publication's own status is ok").toEqual(["ok"])
+    expect(await f.remoteTip(), "the claim reached the ref").toMatch(/^[0-9a-f]{40}/u)
+    expect(notices.join(" "), "the observer's failure is warned, not rethrown").toContain("observer exploded")
+  })
+
+  /** @failure A throw from the catch's onPush escaped before the lost-response re-read, so a landed claim was left unwon. @level l2 */
+  it("still reconciles a push whose response was lost when the observer throws", async () => {
+    const f = await fixture()
+    const pushes: RunnerPush[] = []
+    const statuses: string[] = []
+    // The push lands on the remote, then its response is lost: only the re-read proves the claim.
+    let lost = false
+    const publisher = new RunnerPublisher(
+      wrapping(f.git, (args) => {
+        if (!lost && args[0] === "push") {
+          lost = true
+          throw new Error("simulated lost push response")
+        }
+      }),
+      "origin",
+      "main",
+      (status) => statuses.push(status.kind),
+      () => {},
+      f.work,
+      { spacingMs: 0, onPush: throwing(pushes) },
+    )
+    await expect(publisher.publish(f.own)).resolves.toBeUndefined()
+    expect(
+      pushes.map(({ outcome }) => outcome),
+      "the push reported failed; that is the record",
+    ).toEqual(["failed"])
+    expect(publisher.owns, "the lost response is reconciled after the observer ran").toBe(true)
+    expect(statuses, "the publication is ok once the re-read owns it").toEqual(["ok"])
+    expect(await f.remoteTip(), "the claim reached the ref").toMatch(/^[0-9a-f]{40}/u)
   })
 })

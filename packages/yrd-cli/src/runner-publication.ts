@@ -298,7 +298,7 @@ export function recordRunnerPush(
     warn: (line: string) => void
   }>,
 ): void {
-  // The publisher calls onPush inside the push's try: a throw here would turn a landed push into the failed path.
+  // #43522: the publisher calls onPush outside the push's try and contains a throw here the same way.
   try {
     sinks.journal().write({ kind: "observation", subject: "runner-push", ...push, ref })
   } catch (error) {
@@ -529,6 +529,21 @@ export class RunnerPublisher {
     return false
   }
 
+  /**
+   * #43522: the push's record is evidence, never its outcome. An observer that throws is warned and contained here,
+   * so it cannot turn a landed push into the failed path or skip the lost-response re-read that follows one.
+   */
+  private recordPush(outcome: RunnerPush["outcome"], claim: RunnerClaim, coalesced: number, started: number): void {
+    if (this.onPush === undefined) return
+    try {
+      this.onPush({ ms: Date.now() - started, state: claim.state, coalesced, outcome })
+    } catch (error) {
+      this.onNotice(
+        `runner push observer failed (${error instanceof Error ? error.message : String(error)}); the push's outcome is unchanged`,
+      )
+    }
+  }
+
   private async write(claim: RunnerClaim, coalesced: number): Promise<boolean> {
     if (!this.known && !(await this.inspect(claim, await readRemoteCommit(this.git, this.remote, this.ref)))) {
       return false
@@ -543,6 +558,8 @@ export class RunnerPublisher {
       const expected = this.tip ?? "0".repeat(40)
       const started = Date.now()
       this.lastPushAt = started
+      let pushed = false
+      let failure: unknown
       try {
         await this.git([
           "push",
@@ -551,25 +568,28 @@ export class RunnerPublisher {
           this.remote,
           `${commit}:${this.ref}`,
         ])
-        this.onPush?.({ ms: Date.now() - started, state: claim.state, coalesced, outcome: "ok" })
+        pushed = true
+      } catch (error) {
+        failure = error
+      }
+      this.recordPush(pushed ? "ok" : "failed", claim, coalesced, started)
+      if (pushed) {
         this.tip = commit
         this.published = claim
         this.owns = true
         return true
-      } catch (error) {
-        this.onPush?.({ ms: Date.now() - started, state: claim.state, coalesced, outcome: "failed" })
-        // The push may have landed despite a lost response. A failed lease may
-        // also mean a second writer; re-read before deciding either way.
-        const current = await readRemoteCommit(this.git, this.remote, this.ref)
-        if (current === commit) {
-          this.tip = commit
-          this.published = claim
-          this.owns = true
-          return true
-        }
-        if (current === this.tip) throw error
-        if (!(await this.inspect(claim, current))) return false
       }
+      // The push may have landed despite a lost response. A failed lease may
+      // also mean a second writer; re-read before deciding either way.
+      const current = await readRemoteCommit(this.git, this.remote, this.ref)
+      if (current === commit) {
+        this.tip = commit
+        this.published = claim
+        this.owns = true
+        return true
+      }
+      if (current === this.tip) throw failure
+      if (!(await this.inspect(claim, current))) return false
     }
     throw new Error(`${this.ref}: leased publication changed four times; retry at the next beat`)
   }
