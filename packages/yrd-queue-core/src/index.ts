@@ -318,7 +318,7 @@ export type {
   SubmitGitlink,
   SubmitVerification,
 } from "./submit.ts"
-export { withdraw, NothingToWithdraw } from "./withdraw.ts"
+export { withdraw, NothingToWithdraw, WithdrawDeferred } from "./withdraw.ts"
 export type { WithdrawRequest, Withdrawn, WithdrawnChange } from "./withdraw.ts"
 export {
   listQueueIntents,
@@ -354,6 +354,8 @@ export {
   listLegacyWithdrawIntents,
   readLegacyWithdrawIntent,
   settleLegacyWithdrawIntent,
+  deferLegacyWithdrawIntent,
+  WITHDRAW_INTENT_MAX_ATTEMPTS,
   LegacyWithdrawShapeError,
   type LegacyWithdrawIntent,
   type WithdrawOutcome,
@@ -364,12 +366,7 @@ export {
   queueWakeMark,
   wakeQueue,
 } from "./withdraw-intents.ts"
-export type {
-  QueueIntent,
-  StoredQueueIntent,
-  SubmitIntent,
-  SubmitOutcome,
-} from "./withdraw-intents.ts"
+export type { QueueIntent, StoredQueueIntent, SubmitIntent, SubmitOutcome } from "./withdraw-intents.ts"
 export {
   appendFixesMainMarkJournal,
   fixesMainMarkJournal,

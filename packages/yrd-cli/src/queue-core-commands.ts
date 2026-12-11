@@ -87,6 +87,8 @@ import {
   listLegacyWithdrawIntents,
   readLegacyWithdrawIntent,
   settleLegacyWithdrawIntent,
+  deferLegacyWithdrawIntent,
+  WITHDRAW_INTENT_MAX_ATTEMPTS,
   standingSubmitRequests,
   quarantineUnreadableIntents,
   listQuarantinedRequests,
@@ -184,6 +186,7 @@ import {
   submit,
   withdraw,
   NothingToWithdraw,
+  WithdrawDeferred,
   DropRetireRefused,
   sweepCandidateRefs,
   sweepCheckRefs,
@@ -2408,6 +2411,7 @@ export async function coreQueueCommand(
           branch: intent.branch,
           by: intent.requester,
           target: declared.config.target,
+          ...(intent.head === undefined ? {} : { expectedHead: intent.head }),
           protections: async (tip, issue) =>
             (await readBranchProtections(io, { repo, branch: intent.branch, tip, issue })).protections,
           ...(intent.reason === undefined ? {} : { reason: intent.reason }),
@@ -2431,6 +2435,27 @@ export async function coreQueueCommand(
         if (cause instanceof NothingToWithdraw) {
           settleLegacyWithdrawIntent(staged, { kind: "absent", requester: intent.requester, at: at() })
           io.stderr(`yrd: withdraw request ${file} for ${intent.branch}: ${reason}\n`)
+          continue
+        }
+        // #44393 (@cto post-merge review of 8e3b8aa): a temporary refusal stays standing for the next round; the
+        // request must not be dropped for good because a landing or a remote read was in flight. Bounded, so a
+        // persistent condition still settles as a final refusal that names its attempts.
+        if (cause instanceof WithdrawDeferred) {
+          const attempts = (intent.attempts ?? 0) + 1
+          if (attempts < WITHDRAW_INTENT_MAX_ATTEMPTS) {
+            const left = deferLegacyWithdrawIntent(staged, { at: at(), reason })
+            io.stderr(
+              left.standing
+                ? `yrd: withdraw request ${file} for ${intent.branch} deferred (attempt ${String(attempts)} of ${String(WITHDRAW_INTENT_MAX_ATTEMPTS)}): ${reason}; left standing at ${left.file} for the next round\n`
+                : `yrd: withdraw request ${file} for ${intent.branch} refused after deferral: a newer request stands in its slot; settled at ${left.file}\n`,
+            )
+            continue
+          }
+          const final = `${reason} (after ${String(attempts)} temporary refusals over successive rounds)`
+          settleLegacyWithdrawIntent(staged, { kind: "refused", reason: final, requester: intent.requester, at: at() })
+          io.stderr(
+            `yrd: withdraw request ${file} for ${intent.branch} refused: ${final}; the change was not stopped\n`,
+          )
           continue
         }
         settleLegacyWithdrawIntent(staged, { kind: "refused", reason, requester: intent.requester, at: at() })
