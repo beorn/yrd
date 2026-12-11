@@ -317,6 +317,10 @@ export type LegacyWithdrawIntent = Readonly<{
   uid: number
   at: string
   reason?: string
+  /** Rounds this request has stood through a temporary refusal; the consumer bounds the retries with it. */
+  attempts?: number
+  /** The last temporary refusal that deferred it, kept beside the request so an operator can read why it waits. */
+  deferral?: Readonly<{ at: string; reason: string }>
 }>
 
 /** What a legacy withdraw request settles as; each names who asked. */
@@ -372,7 +376,13 @@ export function readLegacyWithdrawIntent(file: string): StoredLegacyWithdrawInte
     typeof row.requester !== "string" ||
     row.requester.trim().length === 0 ||
     (row.head !== undefined && typeof row.head !== "string") ||
-    (row.reason !== undefined && typeof row.reason !== "string")
+    (row.reason !== undefined && typeof row.reason !== "string") ||
+    (row.attempts !== undefined && (!Number.isInteger(row.attempts) || (row.attempts as number) < 0)) ||
+    (row.deferral !== undefined &&
+      (typeof row.deferral !== "object" ||
+        row.deferral === null ||
+        typeof (row.deferral as Record<string, unknown>).at !== "string" ||
+        typeof (row.deferral as Record<string, unknown>).reason !== "string"))
   ) {
     throw new LegacyWithdrawShapeError(
       file,
@@ -421,7 +431,9 @@ export function settleLegacyWithdrawIntent(staged: string, outcome: WithdrawOutc
   try {
     mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
     const intent = readLegacyWithdrawIntent(staged)
-    if (intent === undefined) throw new Error(`staged withdraw request ${staged} disappeared before it could be settled`)
+    if (intent === undefined) {
+      throw new Error(`staged withdraw request ${staged} disappeared before it could be settled`)
+    }
     keepEarlierReceipt(settled)
     atomicWriteFileSync(settled, `${JSON.stringify({ ...intent, outcome }, null, 2)}\n`)
     unlinkSync(staged)
@@ -429,6 +441,40 @@ export function settleLegacyWithdrawIntent(staged: string, outcome: WithdrawOutc
     throw new Error(`withdraw request ${staged} could not be settled at ${settled}: ${String(cause)}`, { cause })
   }
   return settled
+}
+
+/** How many rounds a deferred legacy withdraw request may stand before it settles as a final refusal. */
+export const WITHDRAW_INTENT_MAX_ATTEMPTS = 3
+
+/**
+ * #44393 (@cto post-merge review of 8e3b8aa, 2026-12-11): withdraw() refused for a state the next round can find
+ * different — a landing in progress, a branch ref the queue has not caught up with, or a failed remote read. Put the
+ * request back in its standing slot with the attempt and the last deferral recorded, so the next round retries it and
+ * the consumer can bound the retries. A newer request occupying the slot wins: this one settles `refused` by name
+ * instead of overwriting it.
+ */
+export function deferLegacyWithdrawIntent(
+  staged: string,
+  deferral: Readonly<{ at: string; reason: string }>,
+): Readonly<{ file: string; attempts: number; standing: boolean }> {
+  const intent = readLegacyWithdrawIntent(staged)
+  if (intent === undefined) throw new Error(`staged withdraw request ${staged} disappeared before it could be deferred`)
+  const attempts = (intent.attempts ?? 0) + 1
+  const directory = basename(dirname(staged)) === ".processing" ? dirname(dirname(staged)) : dirname(staged)
+  const standing = join(directory, basename(staged))
+  try {
+    atomicWriteFileSync(staged, `${JSON.stringify({ ...intent, attempts, deferral }, null, 2)}\n`)
+    if (unstageQueueIntent(staged, standing)) return { file: standing, attempts, standing: true }
+  } catch (cause) {
+    throw new Error(`withdraw request ${staged} could not be left standing: ${String(cause)}`, { cause })
+  }
+  settleLegacyWithdrawIntent(staged, {
+    kind: "refused",
+    reason: `a newer request stands at ${standing}; this deferred one could not be retried`,
+    requester: intent.requester,
+    at: deferral.at,
+  })
+  return { file: settledQueueIntentFile(staged), attempts, standing: false }
 }
 
 /** Every standing intent, in a stable order, ignoring the consumer's own `.processing` staging. */
@@ -455,6 +501,14 @@ export function listQueueIntents(workdir: string): readonly string[] {
 export function listQueueIntentsInRequestOrder(workdir: string): readonly string[] {
   const timed: { file: string; ms: number }[] = []
   for (const file of listQueueIntents(workdir)) {
+    // #44393: a legacy withdraw request is consumed by its own intake and can stand across rounds when a temporary
+    // refusal defers it; it is not a submit or retire intent, and this reader must not fail on its shape.
+    try {
+      if (readLegacyWithdrawIntent(file) !== undefined) continue
+    } catch (error) {
+      if (!(error instanceof LegacyWithdrawShapeError)) throw error
+      continue
+    }
     const intent = readQueueIntent(file)
     if (intent === undefined) continue
     const ms = Date.parse(intent.at)
