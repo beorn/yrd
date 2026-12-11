@@ -39,6 +39,7 @@ import {
   type IssuesCommandOutcome,
 } from "./issues/run.ts"
 import {
+  issueEventEvidencePath,
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
@@ -2288,23 +2289,93 @@ async function recoverSubmittedEvent(
   if (submitter !== undefined && submitter.name !== trailer(opening, "By")) {
     return held("opening's submitter provenance does not match its author")
   }
-  const outcome = await recoverIssueEvent(
-    {
-      ...payload,
-      projectRoot: input.projectRoot ?? input.cwd,
-      declaration: { repository: input.store.repo, commit: base, target: startup.target },
-      cwd: input.cwd,
-      workdir: input.workdir,
-      env: input.env ?? process.env,
-      ...(submitter === undefined ? {} : { submitter }),
-      ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
-    },
-    observedAt,
-    input.launchEvent,
-    input.stop,
-    clock,
+  const launchInput = (destination: string) => ({
+    ...submittedIssueEvent(branch, head, destination, url),
+    projectRoot: input.projectRoot ?? input.cwd,
+    declaration: { repository: input.store.repo, commit: base, target: startup.target },
+    cwd: input.cwd,
+    workdir: input.workdir,
+    env: input.env ?? process.env,
+    ...(submitter === undefined ? {} : { submitter }),
+    ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
+  })
+  const outcome = await recoverIssueEvent(launchInput(issue), observedAt, input.launchEvent, input.stop, clock)
+  const retried = await retrySubmittedNoteOnAuthoredTarget(input, branch, head, issue, outcome, (authored) =>
+    recoverIssueEvent(launchInput(authored), observedAt, input.launchEvent, input.stop, clock),
   )
-  return { ...identity, ...outcome }
+  return { ...identity, ...retried }
+}
+
+/** The provider's own words when the raw it was handed answers to nothing (hh 41164, @cto 34d0eb41). */
+const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
+
+/** Whether the child's own log proves the provider refused this exact raw because nothing answers to it. */
+function noteTargetRefused(input: Readonly<{ workdir: string; opId: string }>, issue: string): boolean {
+  let log: string
+  try {
+    log = readFileSync(issueEventEvidencePath(input, "log"), "utf8")
+  } catch {
+    // catch-cause-allow: no readable log proves nothing, so the note keeps its current disposition.
+    return false
+  }
+  for (const line of log.split(/\r?\n/u)) {
+    if (!line.startsWith("{")) continue
+    let record: unknown
+    try {
+      record = JSON.parse(line)
+    } catch {
+      // catch-cause-allow: a half-written line is not a refusal; the next one may be.
+      continue
+    }
+    const refusal = (record as { refusal?: { reason?: unknown; retryable?: unknown } }).refusal
+    if (refusal === undefined || refusal.retryable !== false) continue
+    if (refusal.reason === `${NOTE_TARGET_NOT_FOUND}${issue}`) return true
+  }
+  return false
+}
+
+/** The one issue the authored head names in its explicit `Refs:` trailer, never a number lifted out of prose. */
+async function singleAuthoredRefs(git: GitRunner, head: string, branch: string): Promise<string | undefined> {
+  const values = new Set<string>()
+  for await (const reference of auditIssueReferencesOf(git, ["-1", head], branch)) {
+    if (reference.source !== "trailer" || reference.trailer.toLowerCase() !== "refs") continue
+    const pieces = reference.value.split(",").map((piece) => piece.trim())
+    if (pieces.some((piece) => piece === "" || /\s/u.test(piece))) return undefined
+    for (const piece of pieces) values.add(piece)
+  }
+  if (values.size !== 1) return undefined
+  return [...values][0]
+}
+
+/**
+ * A submitted note whose opening target the provider refused as unknown is retried once against the identity the
+ * authored head itself declares (hh 41164, @cto 34d0eb41): its explicit `Refs:`, and only when that names exactly
+ * one issue. The retry reuses the operation id, the writer custody and the certified-absence check, so at most one
+ * write lands. A merged event and every close are out of this slice: a note never carries closing authority.
+ */
+async function retrySubmittedNoteOnAuthoredTarget(
+  input: Parameters<typeof recordMergedEvents>[0],
+  branch: string,
+  head: string,
+  issue: string,
+  outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
+  recover: (issue: string) => Promise<Awaited<ReturnType<typeof recoverIssueEvent>>>,
+): Promise<Awaited<ReturnType<typeof recoverIssueEvent>>> {
+  if (outcome.status !== "failed") return outcome
+  if (!noteTargetRefused({ workdir: input.workdir, opId: issueEventOperationId("submitted", head) }, issue)) {
+    return outcome
+  }
+  const authored = await singleAuthoredRefs(input.git, head, branch)
+  if (authored === undefined || authored === issue) return outcome
+  const retried = await recover(authored)
+  const evidence =
+    `the opening target ${JSON.stringify(issue)} did not resolve, ` +
+    `so the authored head's Refs: ${JSON.stringify(authored)} was tried`
+  if (retried.status === "failed" || retried.status === "unavailable") {
+    return { ...retried, diagnostic: `${retried.diagnostic}; ${evidence}` }
+  }
+  input.report(`${branch}: ${retried.status === "ended" ? retried.note : "the note settled"}; ${evidence}`)
+  return retried
 }
 
 /**
