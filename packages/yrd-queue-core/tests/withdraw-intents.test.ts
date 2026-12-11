@@ -7,17 +7,22 @@
  * @reach fs-walk <fixture-only: reads the temporary queue workdir this test creates>
  */
 
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
   listQueueIntents,
   listQueueIntentsInRequestOrder,
+  listLegacyWithdrawIntents,
+  quarantinedRequestEffect,
+  quarantineUnreadableIntents,
   QueueIntentConflictError,
   readQueueIntent,
+  settleLegacyWithdrawIntent,
   settleQueueIntent,
   stageQueueIntent,
+  standingSubmitRequests,
   submitIntentFile,
   unstageQueueIntent,
   writeQueueIntent,
@@ -180,5 +185,68 @@ describe("queue request intents", () => {
   it("keeps a submit request file beside the shared directory's branch name", () => {
     const dir = workdir()
     expect(dirname(submitIntentFile(dir, "main", "task/x"))).toBe(join(dir, "state", "yrd", "withdraw-requests"))
+  })
+
+  /** @failure #43911 took the `withdraw` intent kind away, so a withdraw filed by an older yrd was set aside as a
+   *          dropped SUBMIT and the change it meant to stop still merged (@cto post-merge review, c349dd247b41).
+   * @level l2 @consumer the round's request intake, reading a file another yrd version wrote
+   */
+  it("reads a legacy withdraw request instead of setting it aside, and settles it with its outcome", () => {
+    const dir = workdir()
+    const file = join(dir, "state", "yrd", "withdraw-requests", "task-legacy-1234abcd.json")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(
+      file,
+      JSON.stringify({
+        intent: "withdraw",
+        queue: "main",
+        branch: "task/legacy",
+        requester: "@dev/11",
+        uid: 3001,
+        at: "2026-12-06T09:00:00.000Z",
+        reason: "superseded",
+      }),
+    )
+    expect(quarantineUnreadableIntents(dir)).toEqual([])
+    expect(listLegacyWithdrawIntents(dir)).toEqual([
+      { file, intent: expect.objectContaining({ intent: "withdraw", branch: "task/legacy" }) },
+    ])
+    expect(standingSubmitRequests(dir, "main").unreadable).toEqual([])
+    const staged = stageQueueIntent(file)
+    const settled = settleLegacyWithdrawIntent(staged, {
+      kind: "withdrawn",
+      head: "c".repeat(40),
+      requester: "@dev/11",
+      at: "2026-12-06T09:05:00.000Z",
+    })
+    expect(listLegacyWithdrawIntents(dir)).toEqual([])
+    expect(JSON.parse(readFileSync(settled, "utf8"))).toMatchObject({
+      intent: "withdraw",
+      branch: "task/legacy",
+      outcome: { kind: "withdrawn" },
+    })
+  })
+
+  it("finds a legacy withdraw a dead round left staged", () => {
+    const dir = workdir()
+    const file = join(dir, "state", "yrd", "withdraw-requests", "task-staged-1234abcd.json")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(
+      file,
+      JSON.stringify({ intent: "withdraw", queue: "main", branch: "task/staged", requester: "@dev/11", uid: 3001, at: "2026-12-06T09:00:00.000Z" }),
+    )
+    const staged = stageQueueIntent(file)
+    expect(listLegacyWithdrawIntents(dir).map((row) => row.file)).toEqual([staged])
+  })
+
+  it("sets aside a withdraw request it cannot act on, as a withdraw, not a dropped submit", () => {
+    const dir = workdir()
+    const file = join(dir, "state", "yrd", "withdraw-requests", "task-broken-1234abcd.json")
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ intent: "withdraw", queue: "main", uid: 3001, at: "2026-12-06T09:00:00.000Z" }))
+    const moved = quarantineUnreadableIntents(dir)
+    expect(moved).toHaveLength(1)
+    expect(moved[0]).toMatchObject({ kind: "withdraw", from: file })
+    expect(quarantinedRequestEffect(moved[0]!)).toMatch(/older yrd was not honoured/u)
   })
 })

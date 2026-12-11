@@ -302,6 +302,135 @@ export function readQueueIntent(file: string): StoredQueueIntent | undefined {
   return parsed
 }
 
+/**
+ * A withdraw request filed by a yrd older than 43911, whose CLI still wrote `{intent: "withdraw"}` into this same
+ * directory (@cto post-merge review 2026-12-11, c349dd247b41). The queue-controls drop took the intent kind away, so
+ * `validateQueueIntent` sets the file aside as a dropped SUBMIT and the change it meant to stop still merges. The file
+ * is readable and means what it says: a round applies it once through the direct withdraw path and settles it.
+ */
+export type LegacyWithdrawIntent = Readonly<{
+  intent: "withdraw"
+  queue: string
+  branch: string
+  head?: string
+  requester: string
+  uid: number
+  at: string
+  reason?: string
+}>
+
+/** What a legacy withdraw request settles as; each names who asked. */
+export type WithdrawOutcome =
+  | Readonly<{ kind: "withdrawn"; head: string; requester: string; at: string }>
+  | Readonly<{ kind: "refused"; reason: string; requester: string; at: string }>
+  | Readonly<{ kind: "absent"; requester: string; at: string }>
+
+export type StoredLegacyWithdrawIntent = LegacyWithdrawIntent & Readonly<{ outcome?: WithdrawOutcome }>
+
+/** A file that declares `intent: "withdraw"` and cannot be acted on; quarantined under its own kind, named. */
+export class LegacyWithdrawShapeError extends Error {
+  constructor(
+    readonly file: string,
+    message: string,
+  ) {
+    super(message)
+    this.name = "LegacyWithdrawShapeError"
+  }
+}
+
+/**
+ * Read a file as a legacy withdraw request: `undefined` when it is anything else (another intent kind, not JSON, or
+ * absent), so the caller falls through to `readQueueIntent`'s own verdict. A file that says it IS a withdraw but
+ * cannot name its queue or branch throws `LegacyWithdrawShapeError`, so it is set aside as a withdraw, never as a
+ * dropped submit.
+ */
+export function readLegacyWithdrawIntent(file: string): StoredLegacyWithdrawIntent | undefined {
+  let text: string
+  try {
+    text = readFileSync(file, "utf8")
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw new Error(`queue intent ${file} could not be read: ${String(cause)}`, { cause })
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    // silent-fallback-allow: not JSON is not a withdraw request; readQueueIntent names that refusal.
+    return undefined
+  }
+  if (typeof parsed !== "object" || parsed === null) return undefined
+  const row = parsed as Record<string, unknown>
+  if (row.intent !== "withdraw") return undefined
+  if (
+    typeof row.queue !== "string" ||
+    row.queue.length === 0 ||
+    typeof row.branch !== "string" ||
+    row.branch.length === 0 ||
+    !Number.isInteger(row.uid) ||
+    typeof row.at !== "string" ||
+    typeof row.requester !== "string" ||
+    row.requester.trim().length === 0 ||
+    (row.head !== undefined && typeof row.head !== "string") ||
+    (row.reason !== undefined && typeof row.reason !== "string")
+  ) {
+    throw new LegacyWithdrawShapeError(
+      file,
+      `withdraw request ${file} is missing queue/branch/requester/uid/at; file it again with \`yrd queue withdraw <branch>\``,
+    )
+  }
+  return parsed as StoredLegacyWithdrawIntent
+}
+
+/**
+ * Every legacy withdraw request a round can still act on, standing or left staged in `.processing` by a dead round
+ * (the same recovery every other intent gets). A shape error is skipped here: `quarantineUnreadableIntents` sets it
+ * aside next to its reason, and a round that cannot read it must not guess.
+ */
+export function listLegacyWithdrawIntents(
+  workdir: string,
+): readonly Readonly<{ file: string; intent: StoredLegacyWithdrawIntent }>[] {
+  const root = requestIntentDirectory(workdir)
+  const rows: { file: string; intent: StoredLegacyWithdrawIntent }[] = []
+  for (const directory of [root, join(root, ".processing")]) {
+    let names: string[]
+    try {
+      names = readdirSync(directory)
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === "ENOENT") continue
+      throw new Error(`request intent directory ${directory} could not be read: ${String(cause)}`, { cause })
+    }
+    for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
+      const file = join(directory, name)
+      let intent: StoredLegacyWithdrawIntent | undefined
+      try {
+        intent = readLegacyWithdrawIntent(file)
+      } catch (error) {
+        if (error instanceof LegacyWithdrawShapeError) continue
+        throw error
+      }
+      if (intent !== undefined) rows.push({ file, intent })
+    }
+  }
+  return rows
+}
+
+/** Settle a legacy withdraw request like any other intent: kept under `.settled/`, never consumed again. */
+export function settleLegacyWithdrawIntent(staged: string, outcome: WithdrawOutcome): string {
+  const settled = settledQueueIntentFile(staged)
+  try {
+    mkdirSync(dirname(settled), { recursive: true, mode: 0o700 })
+    const intent = readLegacyWithdrawIntent(staged)
+    if (intent === undefined) throw new Error(`staged withdraw request ${staged} disappeared before it could be settled`)
+    keepEarlierReceipt(settled)
+    atomicWriteFileSync(settled, `${JSON.stringify({ ...intent, outcome }, null, 2)}\n`)
+    unlinkSync(staged)
+  } catch (cause) {
+    throw new Error(`withdraw request ${staged} could not be settled at ${settled}: ${String(cause)}`, { cause })
+  }
+  return settled
+}
+
 /** Every standing intent, in a stable order, ignoring the consumer's own `.processing` staging. */
 export function listQueueIntents(workdir: string): readonly string[] {
   const directory = requestIntentDirectory(workdir)
@@ -443,7 +572,7 @@ export const UNREADABLE_INTENT_DIRNAME = ".unreadable"
  * What a set-aside request was, from its directory and file name only, never its unparseable contents
  * (@cto a44f5c7d): the retire directory holds retires; everything in the shared directory is a submit.
  */
-export type QuarantinedRequestKind = "submit" | "retire"
+export type QuarantinedRequestKind = "submit" | "retire" | "withdraw"
 
 /** One set-aside request: where it is now, where it stood, why it could not be read, and what identifies its writer. */
 export interface QuarantinedRequest {
@@ -458,6 +587,14 @@ export interface QuarantinedRequest {
 
 /** The reason a request file cannot be consumed, or undefined when it reads (or vanished). */
 function unreadableReason(file: string): string | undefined {
+  // A withdraw request filed by an older yrd is READABLE: a round applies it (listLegacyWithdrawIntents), so setting
+  // it aside here would turn it into the very dropped request this path exists to prevent.
+  try {
+    if (readLegacyWithdrawIntent(file) !== undefined) return undefined
+  } catch (error) {
+    if (error instanceof LegacyWithdrawShapeError) return error.message
+    throw error
+  }
   try {
     const intent = readQueueIntent(file)
     if (intent !== undefined && Number.isNaN(Date.parse(intent.at))) {
@@ -539,11 +676,21 @@ export function listQuarantinedRequests(workdir: string): readonly QuarantinedRe
 
 function quarantinedKind(workdir: string, from: string): QuarantinedRequestKind {
   const root = basename(dirname(from)) === ".processing" ? dirname(dirname(from)) : dirname(from)
-  return root === retireIntentDirectory(workdir) ? "retire" : "submit"
+  if (root === retireIntentDirectory(workdir)) return "retire"
+  try {
+    if (readLegacyWithdrawIntent(from) !== undefined) return "withdraw"
+  } catch (error) {
+    if (error instanceof LegacyWithdrawShapeError) return "withdraw"
+    throw error
+  }
+  return "submit"
 }
 
 /** What a set-aside request means for its branch, for the ls row and the health document. */
 export function quarantinedRequestEffect(row: QuarantinedRequest): string {
+  if (row.kind === "withdraw") {
+    return `no hold was filed: a withdraw request from an older yrd was not honoured; file it again with \`yrd queue withdraw <branch>\``
+  }
   return `no hold: that branch's ${row.kind} was dropped; its submitter files it again`
 }
 
@@ -576,6 +723,13 @@ export function standingSubmitRequests(workdir: string, queue: string): Standing
     try {
       intent = readQueueIntent(file)
     } catch (error) {
+      // A withdraw request filed by an older yrd is not a submit and does not parse as one; a round applies it
+      // (listLegacyWithdrawIntents) and settles it under `.settled/`, so it is not an unreadable SUBMIT here.
+      try {
+        if (readLegacyWithdrawIntent(file) !== undefined) continue
+      } catch (shape) {
+        if (!(shape instanceof LegacyWithdrawShapeError)) throw shape
+      }
       unreadable.push({ file, reason: error instanceof Error ? error.message : String(error) })
       continue
     }
