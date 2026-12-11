@@ -4,7 +4,15 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./issues/declaration": "./src/issues/declaration.ts",
+    "./issues/branch-issue": "./src/issues/branch-issue.ts",
+    "./runner-publication": "./src/runner-publication.ts",
+    "./env-commands": "./src/env-commands.ts",
+    "./env-close-requests": "./src/env-close-requests.ts",
+    "./branch-retirement": "./src/branch-retirement.ts",
+    "./post-merge": "./src/post-merge.ts",
+    "./types": "./src/types.ts"
   },
   "dependencies": {
     "@bearly/durable-file": "0.2.0",
