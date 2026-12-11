@@ -82,7 +82,7 @@ import {
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
   createGit,
-  inspectRemovalStatus,
+  inspectRemovalStatusWithGit,
   selectedCustodyAdapters,
   PrivateStoreRefusalError,
   type PrivateStoreRefusal,
@@ -2475,11 +2475,8 @@ async function inspectEnvironmentCloseState(
   retainComponents: boolean,
   env: NodeJS.ProcessEnv,
 ): Promise<EnvironmentCloseState> {
-  const status = await statusWithGit(
-    { repo: path },
-    createGit(adaptProcessGit(process, { env }), gitTransportEnvironment(env), 30_000),
-    30_000,
-  )
+  const superGit = createGit(adaptProcessGit(process, { env }), gitTransportEnvironment(env), 30_000)
+  const status = await statusWithGit({ repo: path }, superGit, 30_000)
   const dirty: string[] = []
   const admittedRemovedSubmodules: string[] = []
   let rootAheadContent = 0
@@ -2498,13 +2495,14 @@ async function inspectEnvironmentCloseState(
     ).trim()
     const ownLines = ownStatus === "" ? [] : ownStatus.split("\n")
     // #44145: when root status reports an untracked directory (`?? <dir>/`), consult git-super's single
-    // removal content proof (`inspectRemovalStatus`) so a clean leftover checkout of a removed submodule is
-    // admitted and any unique work inside it is named verbatim in the refusal.
+    // removal content proof so a clean leftover checkout of a removed submodule is admitted and any unique work
+    // inside it is named verbatim in the refusal. The supplied-port proof (@cto f959e597: no synchronous status in
+    // these paths) runs the same reads through this round's git, with its per-read auth preflight.
     const removalProof =
       repo.path === "." &&
       status.submoduleProblems.length === 0 &&
       ownLines.some((line) => line.startsWith("?? ") && line.endsWith("/"))
-        ? inspectRemovalStatus(path)
+        ? await inspectRemovalStatusWithGit(superGit, path)
         : undefined
     let admittedCount = 0
     for (const line of ownLines) {
