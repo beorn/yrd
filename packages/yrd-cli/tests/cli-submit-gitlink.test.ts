@@ -796,10 +796,13 @@ describe("local gitlink submission and queue publication", () => {
     writeFileSync(corrupt, "{ not json")
     const aside = join(dirname(requested.file), ".unreadable", basename(corrupt))
     try {
-      // Before a round: a local read that cannot tell whether the file was a withdraw refuses, naming it (@cto ad1865f6).
+      // Before a round: the read names an unreadable request instead of skipping it (hh 42589 follow-up). It no
+      // longer refuses: durable withdraw intents are gone (#43911), so the file cannot be a withdraw and the round
+      // sets it aside instead of holding a branch.
       const before = await yrd(w.work, "ls", "--queue", "main", "--fresh")
-      expect(before.exitCode, before.report).toBe(2)
-      expect(before.stderr, before.report).toContain(`${corrupt} is not JSON`)
+      expect(before.exitCode, before.report).toBe(0)
+      expect(before.stdout, before.report).toContain(`unreadable request ${corrupt}`)
+      expect(before.stdout, before.report).toContain("is not JSON")
 
       const round = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
       expect(round.exitCode, round.report).toBe(0)
