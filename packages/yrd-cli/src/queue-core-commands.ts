@@ -2995,6 +2995,19 @@ export async function coreQueueCommand(
           ? { ignored: true as const, reason: request.reason }
           : { ignored: false as const }),
       })
+      if (request.command === "unignore") {
+        // hh pmr-02 #3 (@cto 2026-12-11): an unignored change is landable again, but an idle queue sleeps
+        // until a submit wakes it (up to 24 h). Ignored changes have no line position, so the only change
+        // may be this one. Wake on the same try/stderr shape the override path uses; the unignore stands.
+        try {
+          wakeQueue(workdir)
+        } catch (cause) {
+          const why = cause instanceof Error ? cause.message : String(cause)
+          io.stderr(
+            `yrd: ${request.branch} is unignored but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`,
+          )
+        }
+      }
       const result = {
         branch: request.branch,
         ignored: request.command === "ignore" ? { reason: request.reason, by: request.by } : null,
@@ -6160,7 +6173,16 @@ export async function coreQueueCommand(
           // unhealthy for every round that holds it and clears on the first round
           // after an act lifts it. The hook sees the document as written, with
           // nothing awaited between the write and the call.
-          const sleepMs = sleepAfter(outcome, interval)
+          // pmr-02 #4: a notice the round's own sweep could not start (a drain still held the lock) is due now;
+          // tell sleepAfter so an idle round keeps the interval instead of sleeping until the next submit.
+          // A journal that cannot be read must not fail the round; the round-end sweep names that error itself.
+          let notifyDue = false
+          try {
+            notifyDue = notifyDrainDue(workdir)
+          } catch {
+            notifyDue = false
+          }
+          const sleepMs = sleepAfter(outcome, interval, Date.now(), notifyDue)
           lastStop =
             outcome.stuck.length > 0
               ? (await readEventOps(eventStore, git, config.target.branch, outcome.target)).stop
@@ -8776,6 +8798,7 @@ export function sleepAfter(
     Partial<Pick<QueueRunOutcome, "deferred" | "stopped" | "idle">>,
   intervalMs: number,
   now = Date.now(),
+  notifyDue = false,
 ): number {
   const waiting = (outcome.waiting?.length ?? 0) > 0
   // hh #42951: a round that only failed changes moved the line too; with changes still waiting it goes again at once.
@@ -8788,8 +8811,12 @@ export function sleepAfter(
   // `--interval 0` stays a busy poll: tests and an explicit request still spin.
   if (outcome.idle !== undefined && outcome.stopped === undefined && intervalMs > 0) {
     const due = nextIdleDutyMs(outcome.idle.overrides, now)
-    if (due === undefined) return IDLE_UNTIL_WAKE_MS
-    return Math.min(IDLE_UNTIL_WAKE_MS, Math.max(READY_SLEEP_MS, due - now))
+    // hh pmr-02 #4 (@cto 2026-12-11): a notice written while a drain held the lock is skipped by that round's
+    // sweep, and the next round is idle. Sleeping IDLE_UNTIL_WAKE_MS (24 h) would hold its "merged" notice
+    // for an unrelated submit, so stay at the interval while any notice is due; an earlier duty still wins.
+    const ceiling = notifyDue ? intervalMs : IDLE_UNTIL_WAKE_MS
+    if (due === undefined) return ceiling
+    return Math.min(ceiling, Math.max(READY_SLEEP_MS, due - now))
   }
   return intervalMs
 }

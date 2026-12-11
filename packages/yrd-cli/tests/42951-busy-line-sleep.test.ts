@@ -166,3 +166,42 @@ it("an override wake ends an idle sleep, and the runner then waits the new duty"
   ).toBe(duty)
   rmSync(dir, { recursive: true })
 })
+
+/**
+ * @failure hh pmr-02 #4 (@cto 2026-12-11): a notice written while a notify drain held the lock is skipped by that
+ *          round's sweep; the next round was idle and slept IDLE_UNTIL_WAKE_MS (24 h), so the "merged" notice
+ *          waited for an unrelated submit. The idle sleep must stay at the interval while a notice is due.
+ * @level   l2 (the idle sleep policy after a round)
+ * @consumer every submitter waiting on a merge notice
+ * @testonly none
+ */
+it("an idle round with a notify drain due waits the interval, never the 24 h wake sleep", () => {
+  const now = 1_700_000_000_000
+  const idle = {
+    run: "q-idle",
+    fingerprint: "same",
+    overrides: { sha: undefined, entries: [] },
+    line: { waiting: 0 },
+  }
+  expect(sleepAfter(outcome({ waiting: [], idle }), INTERVAL, now, true)).toBe(INTERVAL)
+  expect(sleepAfter(outcome({ waiting: [], idle }), INTERVAL, now, false)).toBe(IDLE_UNTIL_WAKE_MS)
+  // A merge-check override that comes due sooner still wins over the interval.
+  const entry = {
+    check: "one-way",
+    state: "active" as const,
+    until: new Date(now + 60_000),
+    by: "@dev/luna3",
+    verified: true,
+    reason: "hold",
+    record: "abc",
+    setAt: new Date(now - 10_000),
+  }
+  expect(
+    sleepAfter(
+      outcome({ waiting: [], idle: { ...idle, overrides: { sha: undefined, entries: [entry] } } }),
+      INTERVAL,
+      now,
+      true,
+    ),
+  ).toBe(25_000)
+})

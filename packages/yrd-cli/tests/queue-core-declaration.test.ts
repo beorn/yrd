@@ -57,6 +57,7 @@ import {
   readStatus,
   QUEUE_HEALTH_DOCUMENT,
   QUEUE_HEALTH_SCHEMA,
+  QUEUE_WAKE_FILENAME,
   READ_HORIZON_MS,
   watchRows,
   writeQueueEvent,
@@ -6244,6 +6245,10 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(2)
     expect(conflict.stderr()).toContain("yrd-ignore-reason-conflict")
     expect(conflict.stdout()).toBe("")
+    // pmr-02 #3: ignoring and unignoring a change must not leave an idle queue asleep. The only queued change
+    // can be the ignored one, and only unignore makes it landable again, so unignore must wake the queue.
+    const wd = await workdirOf(git, { cwd: repo })
+    rmSync(join(wd, QUEUE_WAKE_FILENAME), { force: true })
     const ignored = capture(repo)
     expect(
       await runYrdProcess(
@@ -6254,6 +6259,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(0)
     expect(ignored.stderr()).toBe("")
     expect(JSON.parse(ignored.stdout())).toEqual({ branch: "task/one", ignored: { reason: "waiting", by: "@dev/2" } })
+    expect(existsSync(join(wd, QUEUE_WAKE_FILENAME))).toBe(false)
     const cleared = capture(repo)
     expect(
       await runYrdProcess(["bun", "yrd", "unignore", "task/one", "--notify", "@dev/3", "--json"], cleared.io),
@@ -6261,6 +6267,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).toBe(0)
     expect(cleared.stderr()).toBe("")
     expect(JSON.parse(cleared.stdout())).toEqual({ branch: "task/one", ignored: null })
+    expect(existsSync(join(wd, QUEUE_WAKE_FILENAME))).toBe(true)
     const human = capture(repo)
     expect(
       await runYrdProcess(
