@@ -84,6 +84,9 @@ import {
   retireIntentFile,
   retireRequestFor,
   retireRequestLine,
+  listLegacyWithdrawIntents,
+  readLegacyWithdrawIntent,
+  settleLegacyWithdrawIntent,
   standingSubmitRequests,
   quarantineUnreadableIntents,
   listQuarantinedRequests,
@@ -2388,6 +2391,55 @@ export async function coreQueueCommand(
   }
 
   /**
+   * #43911 follow-up (@cto post-merge review 2026-12-11, c349dd247b41): a yrd older than the queue-controls drop
+   * files `{intent: "withdraw"}` into this same intake. The kind is gone, so without this the file is set aside as a
+   * dropped SUBMIT and the change it meant to stop still merges. A readable withdraw request runs here, once, through
+   * the one `withdraw()` path with the requester as By: and today's protections; the file settles with its outcome,
+   * so a refusal is kept and said, never dropped.
+   */
+  const consumeWithdrawIntents = async (declared: CapturedDeclaration): Promise<void> => {
+    const queue = declared.config.target.branch
+    for (const { file, intent } of listLegacyWithdrawIntents(workdir)) {
+      if (intent.queue !== queue) continue
+      const staged = basename(dirname(file)) === ".processing" ? file : stageQueueIntent(file)
+      const at = (): string => new Date().toISOString()
+      try {
+        const taken = await withdraw(git, declared.config.target.remote, {
+          branch: intent.branch,
+          by: intent.requester,
+          target: declared.config.target,
+          protections: async (tip, issue) =>
+            (await readBranchProtections(io, { repo, branch: intent.branch, tip, issue })).protections,
+          ...(intent.reason === undefined ? {} : { reason: intent.reason }),
+        })
+        const one = taken.withdrawn[0]
+        if (one === undefined) throw new Error(`withdrawal of ${intent.branch} answered no changed branch`)
+        settleLegacyWithdrawIntent(staged, {
+          kind: "withdrawn",
+          head: one.head,
+          requester: intent.requester,
+          at: at(),
+        })
+        io.stderr(
+          `yrd: withdrew ${intent.branch} at ${one.head} for ${intent.requester} from local request ${file}` +
+            ` (a withdraw request filed by an older yrd)\n`,
+        )
+        if (one.retirementError !== undefined) io.stderr(`yrd: ${one.retirementError}\n`)
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        if (readLegacyWithdrawIntent(staged) === undefined) throw cause
+        if (cause instanceof NothingToWithdraw) {
+          settleLegacyWithdrawIntent(staged, { kind: "absent", requester: intent.requester, at: at() })
+          io.stderr(`yrd: withdraw request ${file} for ${intent.branch}: ${reason}\n`)
+          continue
+        }
+        settleLegacyWithdrawIntent(staged, { kind: "refused", reason, requester: intent.requester, at: at() })
+        io.stderr(`yrd: withdraw request ${file} for ${intent.branch} refused: ${reason}; the change was not stopped\n`)
+      }
+    }
+  }
+
+  /**
    * hh 41081 (@cto 26ed4b36, 4286f8d5): a seat's retire request, run under the round lock by the service with the ONE
    * `drop --retire` path, the requester as By:, and today's custody rules unchanged. A tip the branch no longer has
    * settles `moved` naming both and removes nothing; a branch already gone settles `absent`; any refusal of the
@@ -2738,6 +2790,9 @@ export async function coreQueueCommand(
       if (before !== undefined) return before
       // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
       await sweepDueDrain()
+      // A legacy withdraw request is READ by the intake, so it runs before the quarantine: set-aside is only for what
+      // no consumer can act on, and a withdraw must win or refuse loudly (#43911 follow-up, @cto c349dd247b41).
+      await consumeWithdrawIntents(declared)
       // hh 42589 (@cto 8f87813f): a request no consumer can parse is set aside before any consumer reads one, so one
       // corrupt file never stops every round on this host. ls and the health document name it until it is removed.
       for (const row of quarantineUnreadableIntents(workdir)) {
