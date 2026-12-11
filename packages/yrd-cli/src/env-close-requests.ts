@@ -1,7 +1,7 @@
 /** A close or release intent the queue round runs. The file is intent only (22894, 26990, 29772). */
 
 import { createHash } from "node:crypto"
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync } from "node:fs"
+import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { wakeQueue } from "@yrd/queue-core"
@@ -24,7 +24,9 @@ function wakeCloseQueue(workdir: string, file: string): void {
     wakeQueue(workdir)
   } catch (cause) {
     const why = cause instanceof Error ? cause.message : String(cause)
-    process.stderr.write(`yrd: request ${file} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
+    process.stderr.write(
+      `yrd: request ${file} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`,
+    )
   }
 }
 
@@ -303,20 +305,57 @@ export function listCloseRequests(workdir: string): readonly string[] {
 }
 
 /**
- * #42232 (@cto a1aea5c5): the standing requests a round can still act on. A refusal or a kept retry republishes the
- * request with `triedAt` and nothing else about it changes, so it stops turning the idle skip off; a re-request
- * replaces the file without `triedAt` and counts again. An unreadable file still counts once per attempt to name it,
- * as before: only a round can say why it stands.
+ * #44299 (@dev/12 c46515b2): an UNREADABLE request is named and left standing by design, so its one journal row was
+ * the only thing a round could add — and `triedAt` can never be written into a file the round cannot read. The round
+ * records the naming beside the request, keyed by the file's own mtime, so the skip stays off only until the file
+ * changes (a re-request, or an edit by whoever owns it).
  */
-export function listActionableCloseRequests(workdir: string): readonly string[] {
-  return listCloseRequests(workdir).filter((file) => {
-    try {
-      return readCloseRequest(file)?.triedAt === undefined
-    } catch {
-      // silent-fallback-allow: an unreadable request must keep one round running to be named by env-cleanup.
-      return true
-    }
-  })
+export function markCloseRequestNamed(file: string): void {
+  const marker = nameMarker(file)
+  mkdirSync(dirname(marker), { recursive: true, mode: 0o700 })
+  atomicWriteFileSync(marker, `${mtimeOf(file)}\n`)
+}
+
+function actionable(file: string, staged: boolean): boolean {
+  try {
+    const request = readCloseRequest(file)
+    // A staged file is a dead round's leftover: a round must restore and judge it, so it always counts while readable.
+    return staged || request?.triedAt === undefined
+  } catch {
+    // silent-fallback-allow: an unreadable request keeps one round running to be named; the naming marker then
+    // keeps the same unchanged file from running a round every tick.
+    return !nameMarkerMatches(file)
+  }
+}
+
+/**
+ * #42232 (@cto a1aea5c5): every standing or staged request a round can still act on, for the idle-skip predicate. A
+ * refusal or a kept retry republishes the request with `triedAt` and nothing else about it changes, so it stops
+ * turning the idle skip off; a re-request replaces the file without `triedAt` and counts again. An unreadable file
+ * counts until a round has named it once (#44299), since only a round can say why it stands.
+ */
+export function usableCloseRequests(workdir: string): readonly string[] {
+  return [
+    ...listCloseRequests(workdir).filter((file) => actionable(file, false)),
+    ...listStagedCloseRequests(workdir).filter((file) => actionable(file, true)),
+  ]
+}
+
+function nameMarker(file: string): string {
+  return join(dirname(file), ".named", `${basename(file)}.mtime`)
+}
+
+function mtimeOf(file: string): string {
+  return String(statSync(file).mtimeMs)
+}
+
+function nameMarkerMatches(file: string): boolean {
+  try {
+    return readFileSync(nameMarker(file), "utf8").trim() === mtimeOf(file)
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw new Error(`close request naming marker for ${file} could not be read: ${String(cause)}`, { cause })
+  }
 }
 
 /**

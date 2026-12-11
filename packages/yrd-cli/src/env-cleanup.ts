@@ -56,6 +56,7 @@ import {
   envRequestFile,
   listCloseRequests,
   listStagedCloseRequests,
+  markCloseRequestNamed,
   readCloseRequest,
   requesterOf,
   restoreCloseRequest,
@@ -437,6 +438,7 @@ async function consumeCloseRequests(
       interrupted = readCloseRequest(staged)
     } catch (cause) {
       journal(staged, undefined, staged, "unreadable", String(cause))
+      markCloseRequestNamed(staged)
       continue
     }
     if (interrupted === undefined) continue
@@ -472,6 +474,7 @@ async function consumeCloseRequests(
       // A file this round cannot read is named and LEFT STANDING: deleting it
       // would destroy the only record of who asked for what.
       journal(file, undefined, file, "unreadable", String(cause))
+      markCloseRequestNamed(file)
     }
   }
   if (readable.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs, deferredOnStop: 0 }

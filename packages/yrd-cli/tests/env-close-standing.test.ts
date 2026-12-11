@@ -15,7 +15,8 @@ import { afterAll, expect, it } from "vitest"
 import {
   ENV_CLOSE_PREDICATE,
   closeRequestsDirectory,
-  listActionableCloseRequests,
+  markCloseRequestNamed,
+  usableCloseRequests,
   writeCloseRequest,
 } from "../src/env-close-requests.ts"
 import type { EnvCloseRequest } from "../src/env-close-requests.ts"
@@ -46,20 +47,26 @@ const request: EnvCloseRequest = {
 it("an untouched request is work; one its last attempt put back is not, until it is filed again (#42232)", () => {
   const where = workdir()
   const { file } = writeCloseRequest(where, request)
-  expect(listActionableCloseRequests(where)).toEqual([file])
+  expect(usableCloseRequests(where)).toEqual([file])
   // The consumer's own republish after a refusal: same intent, `triedAt` added, nothing else changed.
   writeFileSync(file, `${JSON.stringify({ ...request, triedAt: "2026-12-11T15:01:00.000Z" })}\n`)
-  expect(listActionableCloseRequests(where)).toEqual([])
+  expect(usableCloseRequests(where)).toEqual([])
   // A re-request replaces the file without `triedAt`: it is work again.
   writeFileSync(file, `${JSON.stringify(request)}\n`)
-  expect(listActionableCloseRequests(where)).toEqual([file])
+  expect(usableCloseRequests(where)).toEqual([file])
 })
 
-it("a request no round can read still counts, so a round runs and names it (#42232)", () => {
+it("a request no round can read counts once, until a round names it (#44299)", () => {
   const where = workdir()
   mkdirSync(closeRequestsDirectory(where), { recursive: true })
   const unreadable = join(closeRequestsDirectory(where), "broken-0123abcd.json")
   writeFileSync(unreadable, "not json\n")
-  expect(listActionableCloseRequests(where)).toEqual([unreadable])
+  expect(usableCloseRequests(where)).toEqual([unreadable])
+  // The round that names it records the naming beside the request, keyed by the file's own mtime.
+  markCloseRequestNamed(unreadable)
+  expect(usableCloseRequests(where)).toEqual([])
+  // An edit by whoever owns it, or a re-request, changes the file and is named again.
+  writeFileSync(unreadable, "still not json\n")
+  expect(usableCloseRequests(where)).toEqual([unreadable])
   expect(() => JSON.parse(readFileSync(unreadable, "utf8"))).toThrow()
 })

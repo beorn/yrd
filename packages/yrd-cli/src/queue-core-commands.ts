@@ -365,7 +365,7 @@ const CHECK_SERVICE_COMMAND = `hab ps ${SERVICE}`
 const ISSUE_DISPLAY_READ_CAP = 4
 
 import { queueTempRoot, workdirOf } from "./workdir.ts"
-import { listActionableCloseRequests, listStagedCloseRequests } from "./env-close-requests.ts"
+import { usableCloseRequests } from "./env-close-requests.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
 import {
   formatDeclarationSkewCure,
@@ -8327,8 +8327,7 @@ function runOptions(
     // #41802: a close request standing in the workdir is work even when the queue listing is idle, so the round
     // cannot skip before the cleanup that would consume it. #42232: a request its last attempt already put back
     // standing is not work until it changes, or one unclosable request runs full rounds forever.
-    closeRequestsStanding: () =>
-      listActionableCloseRequests(workdir).length + listStagedCloseRequests(workdir).length > 0,
+    closeRequestsStanding: () => usableCloseRequests(workdir).length > 0,
   }
 }
 
