@@ -115,8 +115,10 @@ import {
   findEnvCustodyGroup,
   lenderCustodyRefs,
   listRetainedCustody,
+  ENV_REF_ROOT,
   mintEnvCustodyGroup,
   moveToRetainedCustody,
+  parseEnvCustodyRef,
   RETAINED_CUSTODY_ROOT,
   readCustodyCensus,
   resolveCustodyInputs,
@@ -531,11 +533,7 @@ async function refuseAnotherSeatsBranch(
   issue: string,
   seat: string,
 ): Promise<void> {
-  const log = await git(["log", "--first-parent", "--format=%an%x00%s", head, `^${base}`, "--"])
-  const holder = log
-    .split("\n")
-    .map((row) => row.split("\0"))
-    .find(([author, subject]) => author !== undefined && author !== "" && !subject?.startsWith("Bind work to "))?.[0]
+  const holder = await branchSeatHolder(git, head, base)
   // Only a seat holds a branch: a seat's declared name is its `@…` sigil. The repository's shared identity (`yrd`)
   // and any other non-seat author stake no claim.
   if (holder === undefined || holder === seat || !holder.startsWith("@")) return
@@ -544,6 +542,32 @@ async function refuseAnotherSeatsBranch(
       `not ${seat}; nothing was opened. To work beside it, open a new branch with --bay <name> --issue ${issue}; ` +
       `to take that branch over, agree it with ${holder} first, then name it: --bay ${branch.slice("task/".length)} --issue ${issue}`,
   )
+}
+
+/** The author of a branch's newest own commit past `base`, on its first-parent line, skipping Yrd's Bind commits. */
+async function branchSeatHolder(git: GitRunner, head: string, base: string): Promise<string | undefined> {
+  const log = await git(["log", "--first-parent", "--format=%an%x00%s", head, `^${base}`, "--"])
+  return log
+    .split("\n")
+    .map((row) => row.split("\0"))
+    .find(([author, subject]) => author !== undefined && author !== "" && !subject?.startsWith("Bind work to "))?.[0]
+}
+
+/**
+ * hh#43689 (#43605): when a retained branch is adopted, its worktree — and the `yrd-open.json` that died with it —
+ * is gone, so the durable record of when the bay was opened is its custody registration ref. The earliest surviving
+ * registration is the bay's creation; none means the opening was never recorded. Undefined, never guessed.
+ */
+async function registeredBayOpenedAt(git: GitRunner, owner: string, bay: string): Promise<string | undefined> {
+  const listed = (await git(["for-each-ref", "--format=%(refname)", `${ENV_REF_ROOT}/${owner}/`])).trim()
+  const ats =
+    listed === ""
+      ? []
+      : listed.split("\n").flatMap((ref) => {
+          const parsed = parseEnvCustodyRef(ref)
+          return parsed !== undefined && parsed.bay === bay ? [parsed.at] : []
+        })
+  return ats.sort()[0]
 }
 
 /**
@@ -1595,6 +1619,21 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     }
   }
   const { path, baseSha } = provisioned
+  const reused = provisioned.adoption !== "fresh" && provisioned.adoption !== "detached"
+  // hh#43689 (#43605): an adoption names WHOSE work it is and when that bay was registered, before the caller
+  // commits into it. The custody registration is read before recordOpenedLifetime mints this opening's own ref.
+  // stderr only, so `--json` stdout and every scripted caller stay byte-identical.
+  const adoption =
+    reused && branch !== undefined
+      ? {
+          holder: await branchSeatHolder(git, provisioned.headSha, baseSha),
+          openedAt: await registeredBayOpenedAt(
+            git,
+            custodyOwner((await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()),
+            name,
+          ),
+        }
+      : undefined
   await pinSubmoduleConfiguration(path, gitIn(path, process, selection), declaredIdentity, io)
   await pinDeclaredIdentity(path, gitIn(path, process, selection), declaredIdentity, io)
   await recordOpenedLifetime(path, root, process, selection, options, expiresAt, io)
@@ -1662,10 +1701,13 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       handleOpenSetupFailure(error, { artifacts, io, name, path, setup })
     }
   }
-  const reused = provisioned.adoption !== "fresh" && provisioned.adoption !== "detached"
   if (reused) {
     io.stderr(
-      `${name}: reused ${provisioned.adoption} branch ${branch} at ${provisioned.headSha}; requested target ${target} ${baseSha}\n`,
+      `${name}: reused ${provisioned.adoption} branch ${branch} at ${provisioned.headSha}; ` +
+        `${
+          adoption?.holder === undefined ? "no own commit names an author" : `opened by ${adoption.holder}`
+        }${adoption?.openedAt === undefined ? ", opening unrecorded" : ` at ${adoption.openedAt}`}; ` +
+        `requested target ${target} ${baseSha}\n`,
     )
   }
   // 28113: a branch opened without --issue carries no bead id, so every retirement path that keys on the

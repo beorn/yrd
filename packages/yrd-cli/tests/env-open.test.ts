@@ -1479,6 +1479,69 @@ describe("yrd env open --issue adopts only the opening seat's own branch (hh #43
     })
     expect((await w.git(["rev-parse", "task/mine"])).trim()).toBe(tip)
   })
+
+  /**
+   * @failure `yrd env open` reused a bay another seat had opened and said only "reused local branch task/x at
+   *          <head>; requested target …", so a seat read the bay as its own and wrote into another's worktree
+   *          (#43605: @dev/3 wrote into @dev/4's tree until 07:06 on 2026-12-10).
+   * @level   l2 (real repository, real retained bay, real env open process, two declared seats)
+   * @consumer every seat reopening or adopting a bay
+   * @testonly none
+   */
+  it("names the branch author and the bay's previous registration on reuse (#43689)", async () => {
+    const w = await world(":")
+    const BAY = "shared-bay"
+    const bay = join(w.work, ".bays", BAY)
+    await withDeclaredIdentity("@dev/owner-fixture", "dev-owner-fixture@main.hh.invalid", async () => {
+      const opened = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "open", "--bay", BAY, "--json", "--expires", "1d"], opened.io),
+        opened.stderr(),
+      ).toBe(0)
+    })
+    writeFileSync(join(bay, "owner.txt"), "owner work\n")
+    await gitIn(bay)(["add", "owner.txt"])
+    await gitIn(bay)([
+      "commit",
+      "--quiet",
+      "--author",
+      "@dev/owner-fixture <dev-owner-fixture@main.hh.invalid>",
+      "-m",
+      "owner work",
+    ])
+    const head = (await gitIn(bay)(["rev-parse", "HEAD"])).trim()
+    const gitDir = (await gitIn(bay)(["rev-parse", "--absolute-git-dir"])).trim()
+    const registered = readEnvOpenRecord(gitDir)
+    expect(registered.status).toBe("recorded")
+    const openedAt = registered.status === "recorded" ? registered.record.at : ""
+    // A retained branch is what `env open` adopts: the worktree, and the yrd-open.json that died with it.
+    await w.git(["worktree", "remove", "--force", bay])
+
+    // Another seat reopens the same bay: the line must say whose work it is and when the bay was registered.
+    await withDeclaredIdentity("@dev/other-fixture", "dev-other-fixture@main.hh.invalid", async () => {
+      const run = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "open", "--bay", BAY, "--json", "--expires", "1d"], run.io),
+        run.stderr(),
+      ).toBe(0)
+      expect.soft(run.stderr()).toContain("reused local branch task/shared-bay")
+      expect.soft(run.stderr()).toContain("@dev/owner-fixture")
+      expect.soft(run.stderr()).toContain(openedAt)
+      expect.soft(run.stderr()).toContain(head)
+    })
+
+    // Same-seat adoption keeps its line and exit code.
+    await w.git(["worktree", "remove", "--force", bay])
+    await withDeclaredIdentity("@dev/owner-fixture", "dev-owner-fixture@main.hh.invalid", async () => {
+      const run = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "open", "--bay", BAY, "--json", "--expires", "1d"], run.io),
+        run.stderr(),
+      ).toBe(0)
+      expect.soft(run.stderr()).toContain("reused local branch task/shared-bay")
+      expect.soft(run.stderr()).toContain("@dev/owner-fixture")
+    })
+  })
 })
 
 describe("yrd env open pins the caller's declared seat identity (#27299)", () => {
