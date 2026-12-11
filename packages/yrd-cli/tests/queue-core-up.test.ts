@@ -5543,6 +5543,72 @@ describe("yrd queue up, the service", () => {
   }, 60_000)
 
   /**
+   * @failure hh #43531: the latch that writes one stopped claim must not swallow the stop state when the first write
+   *   fails — the process would exit leaving a live-looking claim. The next stop path must publish after a failure.
+   * @level l2 (a real remote and the real CLI loaded from the world's submodule)
+   * @consumer the runner's claim readers; a failed stop write followed by no retry leaves the ref claiming a live run
+   */
+  it("publishes the stopped claim after a failed first write when a pin relaunch stops (#43531)", async () => {
+    const w = await gitlinkWorld()
+    await submitGitlink(w, "task/gitlink", w.b)
+    await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+    const run = capture(w.work)
+    let terminate: ((signal?: NodeJS.Signals) => void) | undefined
+    let reraised = 0
+    const remote = join(dirname(w.work), "remote.git")
+    const away = `${remote}.away`
+    let restore: Promise<void> | undefined
+    const exit = await w.command(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        terminate: {
+          on: (handler) => {
+            terminate = handler
+            return () => {
+              terminate = undefined
+            }
+          },
+          reraise: () => {
+            reraised += 1
+          },
+        },
+        afterRound: async () => {
+          // The supervisor's pin relaunch: its signal arrives, then the round sees the moved gitlink. While the
+          // first stopped write is on its way, the remote is gone, so that write fails and the next path must retry.
+          terminate?.("SIGTERM")
+          renameSync(remote, away)
+          restore = (async () => {
+            const deadline = Date.now() + 20_000
+            while (!run.stderr().includes("runner publication failed") && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 25))
+            }
+            renameSync(away, remote)
+          })()
+          await w.git(["merge", "--ff-only", "origin/main"])
+          await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    await restore
+    expect(exit, run.stderr()).toBe(0)
+    expect(reraised, "the signal handler re-raised after publishing").toBe(1)
+    expect(run.stderr(), "the first stopped write really failed").toContain("runner publication failed")
+    const dir = join(w.workdir, "logs", "post-merge")
+    const rows = readdirSync(dir)
+      .filter((name) => name.endsWith(".jsonl"))
+      .flatMap((name) => readRunLog(dir, name.slice(0, -".jsonl".length)))
+    const stopped = rows.filter((row) => row.subject === "runner-push" && row.state === "stopped")
+    expect(
+      stopped.map((row) => row.outcome),
+      "the failed first write is recorded, and one retry lands the stopped claim",
+    ).toEqual(["failed", "ok"])
+  }, 90_000)
+
+  /**
    * @failure  hh #43233 (2026-12-09 16:12:47-16:17:38 PST, the dev runner's log): a merge that moved vendor/yrd stopped
    *           every round for ~4 min — ~2 min waiting for dev-rev promotion, a 60 s notify drain, ~2 min of restart —
    *           though the next heads touched no queue code. @cto bf5a0524: rounds keep running on the loaded code while
