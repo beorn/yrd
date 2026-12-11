@@ -283,6 +283,86 @@ describe("proveCommitEquivalence", () => {
       reason: expect.stringMatching(/the landing also changes rider\.txt/u),
     })
   })
+
+  /**
+   * @failure hh #42854 (@cto 7ebcbead): patch identity, not ancestry, decides a carry. A resolution that lands
+   *   something other than the approved content must refuse and name the path, or a review would cover code it
+   *   never saw.
+   * @level l2 (hermetic git repositories)
+   */
+  it("refuses a landing whose content differs from the approved change (#42854)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    const target = await commit(git, root, "target moved elsewhere")
+    const candidate = await land(git, target, approved, ["reviewed-change.txt", "feature.txt"])
+    await git(["checkout", "--quiet", "feature"])
+    writeFileSync(join(root, "feature.txt"), "a different resolution\n")
+    const other = await commit(git, root, "a different feature")
+    await git(["checkout", "--quiet", "main"])
+    const resolved = await land(git, candidate, other, ["feature.txt"])
+    expect(await proveCommitEquivalence(git, resolved, target, resolved)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/feature\.txt would not land as approved/u),
+    })
+  })
+
+  /**
+   * @failure hh #42854: git's empty patch hashes identically for every empty commit, so an approved commit that
+   *   changes nothing must never carry. The prover reads raw diff entries and refuses the empty own diff.
+   * @level l2 (hermetic git repositories)
+   */
+  it("refuses a carry when the approved commit's own diff is empty (#42854)", async () => {
+    const { git, root, cut } = await divergedRepo()
+    const empty = (await git(["commit-tree", `${cut}^{tree}`, "-p", cut, "-m", "approved with no change"])).trim()
+    const target = await commit(git, root, "target moved elsewhere")
+    expect(await proveCommitEquivalence(git, target, target, target)(empty)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/changes nothing beyond the target/u),
+    })
+  })
+
+  /**
+   * @failure hh #42854: a round that lands nothing of the approved change is an empty diff and is refused outright,
+   *   never carried because the graph is close enough.
+   * @level l2 (hermetic git repositories)
+   */
+  it("refuses a landing that changes nothing of the approved commit (#42854)", async () => {
+    const { git, root, approved } = await divergedRepo()
+    const target = await commit(git, root, "target moved elsewhere")
+    expect(await proveCommitEquivalence(git, target, target, target)(approved)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/would not land as approved/u),
+    })
+  })
+
+  /**
+   * @failure hh #42854: a component pin moved to a commit one line off the approved one must refuse by name; only
+   *   the approved component tree, or its identical-tree re-cut, carries.
+   * @level l2 (hermetic git repositories)
+   */
+  it("refuses a component pin whose files differ from the approved commit by one line (#42854)", async () => {
+    const { git, base } = await carrierRepo([{ path: "vendor/fake", sha: OLD_PIN }])
+    const baseTree = (await git(["rev-parse", `${base}^{tree}`])).trim()
+    const treeWith = async (content: string): Promise<string> => {
+      await git(["read-tree", baseTree])
+      const blob = (await git(["hash-object", "-w", "--stdin"], content)).trim()
+      await git(["update-index", "--add", "--cacheinfo", `100644,${blob},lib.txt`])
+      const tree = (await git(["write-tree"])).trim()
+      await git(["read-tree", "HEAD"])
+      return tree
+    }
+    const reviewed = (
+      await git(["commit-tree", await treeWith("one\n"), "-p", base, "-m", "component reviewed"])
+    ).trim()
+    const changed = (
+      await git(["commit-tree", await treeWith("two\n"), "-p", base, "-m", "component one line changed"])
+    ).trim()
+    await movePin(git, "vendor/fake", changed)
+    const head = await commitStaged(git, "pin the changed component")
+    expect(await proveCommitEquivalence(git, head, base, head)(reviewed)).toMatchObject({
+      kind: "refuse",
+      reason: expect.stringMatching(/whose files are not the approved ones/u),
+    })
+  })
 })
 
 // @cto ad64e4ba (c) and f5b1da79 (v): the round's OWN derive output may ride its landing, but only as facts read
