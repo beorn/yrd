@@ -325,7 +325,7 @@ export function adoptIssueEventWriter(path: string): FlockHandle {
   return writer
 }
 
-function issueEventEvidencePath(
+export function issueEventEvidencePath(
   input: Pick<IssueEventLaunchInput, "workdir" | "opId">,
   extension: "log" | "lock",
 ): string {
