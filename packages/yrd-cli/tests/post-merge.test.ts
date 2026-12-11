@@ -2391,7 +2391,11 @@ const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string)
               ref: PROSE,
               operationId: input.opId,
               status: "refused",
-              refusal: { kind: "refused", reason: `State rail target not found: ${refusedRaw(PROSE)}`, retryable: false },
+              refusal: {
+                kind: "refused",
+                reason: `State rail target not found: ${refusedRaw(PROSE)}`,
+                retryable: false,
+              },
             }) + "\n",
           )
           return { launched: true, log, exited: Promise.resolve(1) }
@@ -2406,22 +2410,31 @@ const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string)
 it("retries a submitted note whose opening target answers to nothing, using the authored head's one Refs:", async () => {
   const { PROSE, launched, said, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", (prose) => prose)
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
-  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  const actions = eventActionsIn(workdir).filter(
+    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
+  )
   expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "fulfilled" })])
   expect(said.join("\n")).toContain('the authored head\'s Refs: "41017" was tried')
 }, 60000)
 
 it("does not retry a submitted note when the authored head names more than one Refs: target", async () => {
-  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017\nRefs: 41018", (prose) => prose)
+  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture(
+    "Refs: 41017\nRefs: 41018",
+    (prose) => prose,
+  )
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
-  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  const actions = eventActionsIn(workdir).filter(
+    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
+  )
   expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
 }, 60000)
 
 it("does not retry a submitted note when the refusal names another reference", async () => {
   const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else")
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
-  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  const actions = eventActionsIn(workdir).filter(
+    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
+  )
   expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
 }, 60000)
 
@@ -4606,6 +4619,15 @@ const mergeOnce = async (
             if (outcome.merged.includes(TWICE)) {
               merge = (await readStatus(queue.store, "main", TWICE)).merge!
               base = outcome.base
+              // A completed merge round can precede its post-merge attempt. Let that attempt record the launch before
+              // ending the fixture, which also stops the post-merge worker.
+              await vi.waitFor(
+                () =>
+                  expect(eventActionsIn(queue.workdir)).toContainEqual(
+                    expect.objectContaining({ branch: TWICE, status: "launched" }),
+                  ),
+                { timeout: 10000 },
+              )
               stop.abort()
             } else if (rounds > 12) stop.abort()
           },
