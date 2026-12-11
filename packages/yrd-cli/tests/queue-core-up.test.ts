@@ -82,6 +82,8 @@ import {
   stageQueueIntent,
   readQueueIntent,
   listQueueIntents,
+  requestIntentDirectory,
+  readLegacyWithdrawIntent,
   type Git,
   type QueueHealthDocument,
   type QueueRunOutcome,
@@ -11794,3 +11796,75 @@ describe("#41727 an idle round with nothing changed since the last empty round e
     expect(remoteSites(w.workdir, merging!.run)).toContain("roundOpen")
   }, 120_000)
 })
+
+/** @failure #44393 (@cto post-merge review of 8e3b8aa): a withdraw request filed by an older yrd during a landing was
+ * settled as a permanent refusal, so the pending withdraw was dropped and the change it meant to stop merged.
+ * @level l2 @consumer queue-run legacy withdraw intake
+ * The intake settles every `withdraw()` error other than "nothing to withdraw"; a landing in progress is temporary.
+ */
+it("defers a legacy withdraw request during a landing and applies it once the landing settles open", async () => {
+  const w = await world()
+  const branch = "task/retry-withdraw"
+  const head = await submitTask(w, branch, "retry.txt")
+  const store = createEventStore(w.work, "origin", selectionFor(w.git))
+  const queueTip = (await readEventQueue(store, "main")).tip
+  const chain = await openEvents({ ...store, ref: changesRef("main", branch), writer: "yrd" })
+  const at = new Date()
+  await chain.append(
+    [
+      changeInput("verifying", { queueTip, at, commit: head }),
+      changeInput("checking", { queueTip, at }),
+      changeInput("merging", { queueTip, at, commit: head }),
+    ],
+    { expect: await chain.head() },
+  )
+  const paused = capture(w.work)
+  expect(
+    await queueCommand(
+      w.work,
+      paused.io,
+      { by: "@chief", command: "pause", reason: "landing inspection" },
+      { workdir: w.workdir },
+    ),
+    paused.stderr(),
+  ).toBe(0)
+  const file = join(requestIntentDirectory(w.workdir), "withdraw-task-retry.json")
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(
+    file,
+    `${JSON.stringify(
+      {
+        intent: "withdraw",
+        queue: "main",
+        branch,
+        head,
+        requester: "@dev/2",
+        uid: process.getuid!(),
+        at: new Date().toISOString(),
+      },
+      null,
+      2,
+    )}\n`,
+  )
+  const first = capture(w.work)
+  expect(await queueCommand(w.work, first.io, { command: "run" }, { workdir: w.workdir }), first.stderr()).toBe(0)
+  expect(first.stderr()).toContain("deferred (attempt 1 of 3)")
+  expect(first.stderr()).toContain("landing in progress")
+  expect(readLegacyWithdrawIntent(file)).toMatchObject({ intent: "withdraw", branch, head, attempts: 1 })
+  expect(existsSync(join(dirname(file), ".settled", basename(file)))).toBe(false)
+  expect((await w.git(["ls-remote", "--refs", "origin", `refs/heads/${branch}`])).split("\t")[0]).toBe(head)
+  // The landing settles open (stuck) rather than merged or ended, so the standing request can act on it.
+  const afterLanding = (await readEventQueue(store, "main")).tip
+  await chain.append(
+    [changeInput("stuck", { queueTip: afterLanding, at: new Date(), commit: head, reason: "landing stalled" })],
+    { expect: await chain.head() },
+  )
+  const second = capture(w.work)
+  expect(await queueCommand(w.work, second.io, { command: "run" }, { workdir: w.workdir }), second.stderr()).toBe(0)
+  expect(second.stderr()).toContain(`withdrew ${branch} at ${head}`)
+  expect(readLegacyWithdrawIntent(file)).toBeUndefined()
+  expect(readLegacyWithdrawIntent(join(dirname(file), ".settled", basename(file)))).toMatchObject({
+    outcome: { kind: "withdrawn", head },
+  })
+  expect((await w.git(["ls-remote", "--refs", "origin", `refs/heads/${branch}`])).trim()).toBe("")
+}, 120_000)

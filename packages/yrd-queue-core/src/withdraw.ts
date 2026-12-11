@@ -3,7 +3,16 @@ import { shellQuote } from "git-super/shell-command"
 import { deleteCandidateRefsForShas } from "./candidate-refs.ts"
 import { changeInput, changesRef, decide, isOpen, project, queueFormat, queueRef, readEventQueue } from "./events.ts"
 import { readEventChain } from "./event-read.ts"
-import { createEventStore, gitIn, isAncestor, openEvents, readRemoteCommit, runnerFor, selectionFor, type Git } from "./git.ts"
+import {
+  createEventStore,
+  gitIn,
+  isAncestor,
+  openEvents,
+  readRemoteCommit,
+  runnerFor,
+  selectionFor,
+  type Git,
+} from "./git.ts"
 import { retireOriginBranch } from "./origin-branch-retirement.ts"
 
 export type WithdrawRequest = Readonly<{
@@ -12,6 +21,8 @@ export type WithdrawRequest = Readonly<{
   by: string
   reason?: string
   recipient?: string
+  /** A local request's own head; a mismatch is a stale request and is refused by name, never applied to a later one. */
+  expectedHead?: string
   protections?: (head: string, issue?: string) => Promise<readonly string[]>
   /** The caller's checkout, whose tracking ref goes with the origin retirement (31457). */
   trackingRepo?: string
@@ -32,6 +43,18 @@ export class NothingToWithdraw extends Error {
     readonly ended?: true,
   ) {
     super(message)
+  }
+}
+
+/**
+ * #44393 (@cto post-merge review of 8e3b8aa, 2026-12-11): a state the next round can find different — a landing in
+ * progress, a branch ref the queue has not caught up with, or a remote read that failed. The consumer leaves the
+ * request standing and retries it, bounded; only a final refusal settles it.
+ */
+export class WithdrawDeferred extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "WithdrawDeferred"
   }
 }
 
@@ -58,17 +81,29 @@ export async function withdraw(git: Git, remote: string, request: WithdrawReques
     )
   }
   if (state.status === "merging") {
-    throw new Error(`${request.branch} on ${queue}: landing in progress at ${tip}; retry after it settles`)
+    throw new WithdrawDeferred(`${request.branch} on ${queue}: landing in progress at ${tip}; retry after it settles`)
   }
   const head = state.commit
   if (head === undefined) throw new Error(`${ref}@${tip}: open change has no submitted commit`)
+  if (request.expectedHead !== undefined && request.expectedHead !== head) {
+    throw new Error(
+      `${request.branch} on ${queue}: the withdraw request names ${request.expectedHead}, but the open change is at ${head}; a stale request cannot withdraw a later submission`,
+    )
+  }
   const branchRef = `refs/heads/${request.branch}`
   const fetchRefs = store.backend.fetchRefs
   if (fetchRefs === undefined) throw new Error("Gitomic backend lacks fetchRefs for withdrawal branch lease")
-  const branchHead = (await fetchRefs(root, branchRef, remote)).get(branchRef)
+  let branchHead: string | undefined
+  try {
+    branchHead = (await fetchRefs(root, branchRef, remote)).get(branchRef)
+  } catch (cause) {
+    throw new WithdrawDeferred(
+      `${request.branch} on ${queue}: could not read ${branchRef} at ${remote} to withdraw: ${String(cause)}`,
+    )
+  }
   if (branchHead !== head) {
-    throw new Error(
-      `${branchRef} at ${remote}: expected submitted head ${head}, found ${branchHead ?? "absent"}; resubmit or let the queue observe its replacement`,
+    throw new WithdrawDeferred(
+      `${branchRef} at ${remote}: expected submitted head ${head}, found ${branchHead ?? "absent"}; the next round re-reads it`,
     )
   }
   const input = changeInput("cancelled", {
