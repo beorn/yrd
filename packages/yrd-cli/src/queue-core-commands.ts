@@ -2638,9 +2638,10 @@ export async function coreQueueCommand(
         })
       }
     } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim()
       io.stderr(
-        `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
-          "the queued notices wait for the next round\n",
+        `WARN yrd notify drain: ${targetLabel} in ${workdir} could not start (${reason}). ` +
+          "Queued notices wait for the next round\n",
       )
     }
   }
@@ -4420,11 +4421,11 @@ export async function coreQueueCommand(
         return 3
       }
       if (summary.firstFailure !== undefined) {
-        // Loud, inside the existing drain: a count and the first reason reach the queue owner's output.
+        const address = formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote)))
         io.stderr(
-          `yrd: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
+          `WARN yrd notify drain: ${address}: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
             `first: ${summary.firstFailure.entry} ${summary.firstFailure.ending} (${summary.firstFailure.branch}): ` +
-            `${summary.firstFailure.reason}. Each failed row is terminal until drain-notify --requeue-failed <reason> retries them once\n`,
+            `${summary.firstFailure.reason.replace(/\s+/gu, " ").trim()}. Retry terminal rows once with yrd queue drain-notify --queue ${shellQuote(address)} --requeue-failed '<reason>'\n`,
         )
       }
       if (summary.unrecorded > 0) {

@@ -15,6 +15,7 @@
 import { appendFileSync, existsSync, mkdirSync, openSync, closeSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { tryAcquireFlock } from "@bearly/flock"
+import { shellQuote } from "git-super/shell-command"
 import {
   appendPendingNotify,
   notifiesAwaitingDrain,
@@ -676,11 +677,7 @@ export type DrainLaunch = (
   input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv; log: string }>,
 ) => void
 
-/**
- * Start one detached drain when the journal has rows and no drain is running, and say whether one started. Never
- * waits: the round returns, the drain delivers. A spawn that throws is reported on stderr and the rows stay queued
- * for the next sweep, so a broken launcher costs delay, never a notice.
- */
+/** Start the drain without holding the round open. A launch refusal leaves notices queued. */
 export function sweepNotifyDrain(
   input: Readonly<{
     workdir: string
@@ -700,8 +697,8 @@ export function sweepNotifyDrain(
   } catch (error) {
     // The sweep runs in the round's `finally`; a journal that cannot be read must be named, never mask the round.
     process.stderr.write(
-      `yrd notify drain: the sweep could not read the journal (${error instanceof Error ? error.message : String(error)}); ` +
-        "queued rows wait for the next sweep\n",
+      `WARN yrd notify drain: ${input.queue ?? input.repo} could not read the journal (${oneLineReason(error instanceof Error ? error.message : String(error))}). ` +
+        "Queued rows wait for the next sweep\n",
     )
     return false
   }
@@ -722,9 +719,13 @@ export function sweepNotifyDrain(
     ;(input.spawn ?? detachDrain)({ argv, cwd: input.repo, env, log })
     return true
   } catch (error) {
+    const retry =
+      input.queue === undefined
+        ? `cd ${shellQuote(input.repo)} && yrd queue drain-notify`
+        : `yrd queue drain-notify --queue ${shellQuote(input.queue)}`
     process.stderr.write(
-      `yrd notify drain: the sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
-        `${String(notifiesAwaitingDrain(input.workdir).length)} row(s) stay queued for the next sweep\n`,
+      `WARN yrd notify drain: ${input.queue ?? input.repo} could not start (${oneLineReason(error instanceof Error ? error.message : String(error))}); ` +
+        `${String(notifiesAwaitingDrain(input.workdir).length)} row(s) stay queued. Retry with ${retry}\n`,
     )
     return false
   }
