@@ -10,9 +10,8 @@
  * - At most one mark stands per queue; filing a second is refused, naming the first.
  * - It binds to the exact head it names (branch@sha). A new head on that branch clears it, so "fixes main" never
  *   carries over to code nobody marked.
- * - Only a seat the target's `.yrd.yml` lists under `fixes-main-markers` may mark; absent, nobody can. The seat is
- *   SELF-DECLARED (`--submitter` or the launch identity), so the key is an ordering rule and the journal line naming
- *   the seat is the audit record, not an access control.
+ * - #43911: any seat may mark. The seat is self-declared (`--submitter` or the launch identity), and the journal line
+ *   naming it is the audit record; an allowlist that only added a refusal was deleted with the census.
  * - When the change ends, moves, or the mark is cleared, the request settles to a `.settled` file carrying the outcome.
  * - A mark whose branch has no change in line for FIXES_MAIN_MARK_EXPIRY_MS settles "expired" (@cto 14ce3e60), so a
  *   mark on a branch that never enters the line cannot block the next mark forever.
@@ -22,8 +21,6 @@ import { appendFileSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSy
 import { join } from "node:path"
 
 export const FIXES_MAIN_MARK_DIRNAME = "mark-requests"
-/** The declaration key naming who may mark; read by config.ts. */
-export const FIXES_MAIN_MARKERS_KEY = "fixes-main-markers"
 /** How long a mark may wait with no change of its own in line before it settles "expired". */
 export const FIXES_MAIN_MARK_EXPIRY_MS = 2 * 60 * 60 * 1000
 
@@ -210,26 +207,15 @@ export function settleFixesMainMark(
 }
 
 /**
- * What the round does with the standing mark. `markers` is the target's `fixes-main-markers`; `change` is the marked
- * branch's projected change, if it has one; `waiting` says the change is in this round's line.
+ * What the round does with the standing mark. `change` is the marked branch's projected change, if it has one;
+ * `waiting` says the change is in this round's line. #43911: no seat allowlist; any seated mark is applied.
  */
 export function decideFixesMainMark(
   mark: FixesMainMark,
-  markers: readonly string[] | undefined,
   change: Readonly<{ status: string; commit?: string }> | undefined,
   waiting: boolean,
   now: number = Date.now(),
 ): FixesMainMarkDecision {
-  if (markers === undefined || !markers.includes(mark.by)) {
-    return {
-      kind: "settle",
-      outcome: "refused",
-      detail:
-        markers === undefined
-          ? `the target's .yrd.yml declares no ${FIXES_MAIN_MARKERS_KEY}, so nobody can mark`
-          : `${mark.by} is not in the target's .yrd.yml ${FIXES_MAIN_MARKERS_KEY} (${markers.join(", ") || "empty"})`,
-    }
-  }
   const ended = change !== undefined && (change.status === "merged" || change.status === "failed" || change.status === "cancelled")
   // No change of its own in line: none at all, or only an earlier change that ended at another head (the marked head
   // is not submitted yet, @dev/5 0b70278f). That waits, until the expiry.

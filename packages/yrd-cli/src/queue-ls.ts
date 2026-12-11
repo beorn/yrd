@@ -4,7 +4,7 @@
  */
 
 import type { JournalSummary, Row, WatchRow } from "@yrd/queue-core"
-import { replacedLine, stateWord } from "./watch-format.ts"
+import { stateWord } from "./watch-format.ts"
 
 export const LS_FILTER_FIELDS = "branch, subject, issue, submitter, run, failure and state" as const
 
@@ -160,9 +160,7 @@ export function queueLs<Run extends JournalSummary>(
     if (group === "in check") {
       detail = row.live !== undefined ? `checking: ${row.live.check}` : status
     } else if (group === "waiting") {
-      const replaced = replacedLine(row)
-      detail =
-        row.position !== undefined ? `${row.position} in line${replaced === undefined ? "" : `, ${replaced}`}` : status
+      detail = row.position !== undefined ? `${row.position} in line` : status
     } else if (group === "ended in the last 24 h") {
       const endedTime = row.endedAt ?? row.at
       detail = endedTime !== undefined ? `${status} ${timeAgo(endedTime, now)}` : status

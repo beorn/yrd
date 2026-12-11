@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url"
 import { tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import type { ConditionalLogger } from "loggily"
 import { adaptProcessGit, createProcess, gitFailure, pidPresence, processStartIdentity } from "@yrd/process"
-import { closingOpenPartsReader, readIssueDisplay } from "./issue-resolver.ts"
+import { readIssueDisplay } from "./issue-resolver.ts"
 import { issueComparer, namesNoBead, samenessDetail } from "./issue-sameness.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import {
@@ -68,7 +68,6 @@ import {
   archiveQueue,
   assertPlainEventQueueConfig,
   changeName,
-  pendingWithdrawBranches,
   listQueueIntentsInRequestOrder,
   listStagedQueueIntents,
   queueIntentFile,
@@ -77,13 +76,9 @@ import {
   settleQueueIntent,
   stageQueueIntent,
   unstageQueueIntent,
-  withdrawIntentFor,
-  readWithdrawIntent,
   importSubmitIntent,
   preflightQueueGitConfig,
   isQueueEventShapeUnreadable,
-  supersededWithdrawals,
-  withdrawRequestFor,
   listRetireIntents,
   listStagedRetireIntents,
   retireIntentFile,
@@ -95,7 +90,6 @@ import {
   quarantinedRequestEffect,
   submitRequestFor,
   submitRequestLine,
-  withdrawRequestLine,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -682,7 +676,7 @@ export type CoreQueueCommand =
     }>
   | Readonly<{ command: "ignore"; branch: string; by: string; reason: string }>
   | Readonly<{ command: "unignore"; branch: string; by: string }>
-  | Readonly<{ command: "run"; tier?: "normal" | "long"; stopAtMs?: number }>
+  | Readonly<{ command: "run"; tier?: "normal" | "long" }>
   | Readonly<{
       command: "archive"
       dryRun: boolean
@@ -2156,7 +2150,6 @@ export async function coreQueueCommand(
     declared: CapturedDeclaration,
     only?: Change,
     tier?: "normal" | "long",
-    stopAtMs?: number,
     noCheck?: boolean,
     onRecord?: (record: LogRecord) => void,
     onTerminalExit?: (kind: ServiceExitFact["kind"], detail: string) => void,
@@ -2195,7 +2188,6 @@ export async function coreQueueCommand(
         foreground: request.command === "run" || request.command === "merge",
         ...(only === undefined ? {} : { only }),
         ...(tier === undefined ? {} : { tier }),
-        ...(stopAtMs === undefined ? {} : { stopAtMs }),
         ...(noCheck === undefined ? {} : { noCheck }),
         ...(onLineStop === undefined ? {} : { onLineStop }),
         ...(only === undefined && handed !== undefined ? { idle: handed } : {}),
@@ -2348,17 +2340,6 @@ export async function coreQueueCommand(
         `${String(revert.count)} path(s)); recorded as admission-warning ${revert.event}\n`,
     )
   }
-  // 41358: what a resubmit did to the place in line of the head it replaced.
-  const echoPlace = (submitted: Submitted): void => {
-    const place = submitted.place
-    if (place === undefined) return
-    const short = place.replaces.slice(0, 12)
-    io.stderr(
-      place.kept
-        ? `yrd: replaces ${short}, a merge of main onto it: kept place, opened at ${place.since.toISOString()}\n`
-        : `yrd: replaces ${short}: ${place.why}\n`,
-    )
-  }
   const echoComponentAuthors = (published: Awaited<ReturnType<typeof prepareSubmit>>["published"]): void => {
     for (const row of published) {
       if (row.authorUnavailable !== undefined) io.stderr(`yrd: ${row.authorUnavailable}\n`)
@@ -2498,12 +2479,6 @@ export async function coreQueueCommand(
         if (options.populateReference !== true) {
           throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
         }
-        const withdrawn = withdrawIntentFor(workdir, queue, intent.branch)
-        if (withdrawn !== undefined) {
-          throw new Error(
-            withdrawnSubmitRefusal(intent.branch, intent.head, readWithdrawIntent(withdrawn)?.head, intent.submitter),
-          )
-        }
         const imported = await importSubmitIntent(git, repo, intent, declared.oid, {
           env: env ?? process.env,
           reportGitAuthCure: io.reportGitAuthCure,
@@ -2526,12 +2501,6 @@ export async function coreQueueCommand(
               stderr: (text) => io.stderr(text),
             }),
             admit: admissionFor(declared),
-            closingOpenParts: closingOpenPartsReader({
-              projectRoot: repo,
-              cwd: repo,
-              env: env ?? process.env,
-              stderr: (text) => io.stderr(text),
-            }),
           },
           imported,
         )
@@ -2551,7 +2520,6 @@ export async function coreQueueCommand(
         await echoStop(submitted.stop)
         echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
-        echoPlace(submitted)
         echoComponentAuthors(submitted.published)
       } catch (cause) {
         // A request is not queue authority. Preserve its named failure in the same archive;
@@ -2683,7 +2651,6 @@ export async function coreQueueCommand(
       before?: (declared: CapturedDeclaration) => Promise<YrdCliExitCode | undefined>
       only?: Change
       tier?: "normal" | "long"
-      stopAtMs?: number
       stallMs?: number
       stop?: AbortSignal
       noCheck?: boolean
@@ -2788,7 +2755,6 @@ export async function coreQueueCommand(
           declared,
           round.only,
           round.tier,
-          round.stopAtMs,
           round.noCheck,
           round.onRecord,
           round.onTerminalExit,
@@ -4043,12 +4009,6 @@ export async function coreQueueCommand(
         ...(env === undefined ? {} : { env }),
         stderr: (text) => io.stderr(text),
       })
-      const closingOpenParts = closingOpenPartsReader({
-        projectRoot: repo,
-        cwd: repo,
-        ...(env === undefined ? {} : { env }),
-        stderr: (text) => io.stderr(text),
-      })
       if (request.pins !== undefined) {
         if (request.branch !== undefined) throw new Error("--gitlink does not take a branch operand")
         if (request.issue === undefined) throw new Error("--gitlink needs --issue <id>")
@@ -4093,7 +4053,6 @@ export async function coreQueueCommand(
           issue: canonicalIssue,
           sameIssue,
           admit,
-          closingOpenParts,
         }
         if (request.dryRun === true) {
           const inspected = await withRemoteSeam("inspectSubmitAtHead", () =>
@@ -4178,7 +4137,6 @@ export async function coreQueueCommand(
         await echoStop(acceptedUnder)
         echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
-        echoPlace(submitted)
         echoComponentAuthors(submitted.published)
         return 0
       }
@@ -4194,7 +4152,6 @@ export async function coreQueueCommand(
         ...(request.issue === undefined ? {} : { issue: request.issue }),
         sameIssue,
         admit,
-        closingOpenParts,
       }
       // Operator and stuck stops accept submits (the andon, operator 2026-09-16).
       // A maintenance stop refuses in the shared inspection before this echo.
@@ -4280,15 +4237,14 @@ export async function coreQueueCommand(
       await echoStop(acceptedUnder)
       echoAdmission(submitted.admission)
       echoRevertWarning(submitted)
-      echoPlace(submitted)
       echoComponentAuthors(submitted.published)
       return 0
     }
     case "run": {
       if (request.tier === "long") {
         let worstExitCode: YrdCliExitCode = 0
-        while (request.stopAtMs === undefined || Date.now() < request.stopAtMs) {
-          const ran = await lockedRound({ tier: request.tier, stopAtMs: request.stopAtMs })
+        for (;;) {
+          const ran = await lockedRound({ tier: request.tier })
           if (typeof ran === "number") return ran
           if ("kind" in ran) return 2
           await sayHeldRun(ran.outcome)
@@ -4296,9 +4252,6 @@ export async function coreQueueCommand(
           if (exitCode > worstExitCode) worstExitCode = exitCode
           if (exitCode === 2) return 2
           if (ran.outcome.merged.length === 0 && ran.outcome.failed.length === 0) break
-        }
-        if (request.stopAtMs !== undefined && Date.now() >= request.stopAtMs) {
-          io.stderr("yrd: stop time reached; leaving remaining changes deferred\n")
         }
         return worstExitCode
       }
@@ -4309,14 +4262,9 @@ export async function coreQueueCommand(
       // the moment anything comes back stuck, never 0). A run that could not
       // even judge answers 2 from the locked round, that same stuck, already
       // said by `stuck()` above (@i/10-yrd/24141 AC1).
-      // #43240: --stop-after / --stop-at bind this round too, not only the long-tier loop above; without it a hand
-      // drain past its budget still picked and merged (12-09 17:40 PST).
-      const ran = await lockedRound(request.stopAtMs === undefined ? undefined : { stopAtMs: request.stopAtMs })
+      const ran = await lockedRound()
       if (typeof ran === "number") return ran
       if (!("kind" in ran)) await sayHeldRun(ran.outcome)
-      if (request.stopAtMs !== undefined && Date.now() >= request.stopAtMs) {
-        io.stderr("yrd: stop time reached; leaving remaining changes deferred\n")
-      }
       return "kind" in ran ? 2 : ran.outcome.exitCode
     }
     case "merge": {
@@ -7490,10 +7438,6 @@ export async function coreQueueCommand(
         // fact (#28522).
         const journal = journalFact(journalDiagnostics(reading.journals))
         const { dir: journalDir, malformed: journalMalformed, ...journalNotes } = journal
-        // hh 41034: this host's local withdraw request for the branch, read from the service's intake, so a seat
-        // with no fetch sees the request and its outcome rather than a stale "no change".
-        const withdrawRequest =
-          request.branch === undefined ? undefined : withdrawRequestFor(workdir, config.target.branch, request.branch)
         const retireRequest =
           request.branch === undefined ? undefined : retireRequestFor(workdir, config.target.branch, request.branch)
         // hh 42589 (@chief 5b8feaf4): a submit request that no round has imported yet is the only record of it.
@@ -7501,7 +7445,6 @@ export async function coreQueueCommand(
           request.branch === undefined ? undefined : submitRequestFor(workdir, config.target.branch, request.branch)
         const requestLines = [
           ...(submitRequest === undefined ? [] : [`${request.branch}: ${submitRequestLine(submitRequest)}`]),
-          ...(withdrawRequest === undefined ? [] : [`${request.branch}: ${withdrawRequestLine(withdrawRequest)}`]),
           ...(retireRequest === undefined ? [] : [`${request.branch}: ${retireRequestLine(retireRequest)}`]),
         ]
         void journalDir
@@ -7533,7 +7476,6 @@ export async function coreQueueCommand(
             execution,
             localRunner: localValue(await readRunnerFacts(workdir)),
             ...(submitRequest === undefined ? {} : { submitRequest: localValue(submitRequest) }),
-            ...(withdrawRequest === undefined ? {} : { withdrawRequest: localValue(withdrawRequest) }),
             ...(retireRequest === undefined ? {} : { retireRequest: localValue(retireRequest) }),
             observation: reading.observation,
             scope,
@@ -8328,7 +8270,6 @@ function runOptions(
     ...(config.environments === undefined ? {} : { environments: config.environments }),
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
-    ...(config.fixesMainMarkers === undefined ? {} : { fixesMainMarkers: config.fixesMainMarkers }),
     ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
     configBlob: config.blob,
     env,
@@ -9917,16 +9858,12 @@ export async function readEventListing(
     !draftWindowChanged
   ) {
     return withPostMergeIssueDiagnostics(
-      projectPendingWithdrawals(
-        {
-          ...cache.reading,
-          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-          observation: await observe(cache.queueRefs, cache.branchRefs),
-          ...(await journalsFor(cache.reading.history, cache.reading.all)),
-        },
-        pendingWithdrawBranches(workdir, config.target.branch),
-        supersededWithdrawals(workdir, config.target.branch),
-      ),
+      {
+        ...cache.reading,
+        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+        observation: await observe(cache.queueRefs, cache.branchRefs),
+        ...(await journalsFor(cache.reading.history, cache.reading.all)),
+      },
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -9961,16 +9898,12 @@ export async function readEventListing(
   ) {
     cache.lastHeadListingAt = headListingAt
     return withPostMergeIssueDiagnostics(
-      projectPendingWithdrawals(
-        {
-          ...cache.reading,
-          ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-          observation: await observe(cache.queueRefs, branchRefs),
-          ...(await journalsFor(cache.reading.history, cache.reading.all)),
-        },
-        pendingWithdrawBranches(workdir, config.target.branch),
-        supersededWithdrawals(workdir, config.target.branch),
-      ),
+      {
+        ...cache.reading,
+        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+        observation: await observe(cache.queueRefs, branchRefs),
+        ...(await journalsFor(cache.reading.history, cache.reading.all)),
+      },
       workdir,
       options?.onIssueDiagnosticsUnavailable,
     )
@@ -10278,59 +10211,11 @@ export async function readEventListing(
   })
 
   return withPostMergeIssueDiagnostics(
-    projectPendingWithdrawals(
-      reading,
-      pendingWithdrawBranches(workdir, config.target.branch),
-      supersededWithdrawals(workdir, config.target.branch),
-    ),
+    reading,
     workdir,
     options?.onIssueDiagnosticsUnavailable,
     options?.issueDiagnosticsNotBefore,
   )
-}
-
-const WITHDRAW_PENDING_REASON = "withdrawn (awaiting the queue's next tick)"
-
-/**
- * @cto ad1865f6: a LOCAL read projects a change with a standing withdraw intent
- * as withdrawn at once, before the queue's next tick cancels it for real. The
- * file is the only thing consulted; the projection is never cached with the
- * reading, so a settled intent disappears from the next read.
- */
-function projectPendingWithdrawals<Run extends JournalSummary>(
-  reading: EventListingResult<Run>,
-  pending: ReadonlySet<string>,
-  superseded: ReadonlyMap<string, Readonly<{ intentHead: string; queueHead: string }>>,
-): EventListingResult<Run> {
-  if (pending.size === 0 && superseded.size === 0) return reading
-  const overlay = (row: Row): Row => {
-    if (pending.has(row.branch) && isOpen(row.state as ChangeStatus)) {
-      return { ...row, state: "cancelled", reason: WITHDRAW_PENDING_REASON }
-    }
-    const settled = superseded.get(row.branch)
-    if (settled !== undefined && row.head === settled.queueHead) {
-      return {
-        ...row,
-        diagnostic: [
-          row.diagnostic,
-          `withdraw for ${settled.intentHead.slice(0, 12)} superseded by ${settled.queueHead.slice(0, 12)}`,
-        ]
-          .filter(Boolean)
-          .join("; "),
-      }
-    }
-    return row
-  }
-  return {
-    ...reading,
-    all: reading.all.map(overlay),
-    document: reading.document.map(overlay),
-    history: new Map(
-      [...reading.history].map(
-        ([branch, entries]) => [branch, entries.map((entry) => ({ ...entry, row: overlay(entry.row) }))] as const,
-      ),
-    ),
-  }
 }
 
 function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
@@ -10540,36 +10425,8 @@ function quarantinedRequestsFact(workdir: string): Readonly<Record<string, unkno
     quarantinedRequests: {
       count: rows.length,
       files: rows.map((row) => ({ file: row.file, from: row.from, kind: row.kind, mtime: row.mtime, size: row.size })),
-      // @cto a44f5c7d: a withdraw set aside holds its branch's merge; say so on the line @chief reads.
-      held: rows
-        .filter((row) => row.kind === "withdraw")
-        .map((row) => `merges held: unreadable withdraw request ${row.file}; remove or repair it`),
     },
   }
-}
-
-/**
- * hh 42518: a standing withdrawal holds the branch NAME, so a submit on it is refused whatever its head. The refusal
- * says which head was withdrawn, which was submitted, and the one way forward: the head under a new branch name,
- * as a command that runs as printed, submitter included (@cto b888797e).
- * Seen twice on 2026-12-08, each costing about 15 minutes to find that cure.
- */
-export function withdrawnSubmitRefusal(
-  branch: string,
-  submitted: string,
-  withdrawnHead: string | undefined,
-  submitter: string | undefined,
-): string {
-  const withdrawal = withdrawnHead === undefined ? "a withdrawal" : `a withdrawal of ${withdrawnHead.slice(0, 12)}`
-  const which =
-    withdrawnHead === submitted
-      ? `${submitted.slice(0, 12)} is the head that was withdrawn`
-      : `${submitted.slice(0, 12)} is ${withdrawnHead === undefined ? "a head" : "another head"} on the withdrawn name`
-  return (
-    `${branch}: ${withdrawal} already stands; this local submit will not reopen it. ${which}; ` +
-    `the withdrawal holds the branch name, so submit it under a new one: ` +
-    `git branch ${branch}-2 ${submitted} && yrd submit ${branch}-2 --submitter ${submitter === undefined || submitter === "" ? "<your seat>" : submitter}`
-  )
 }
 
 /** #42737: a path no runtime loads: a test, a spec, a test runner config, or documentation. */

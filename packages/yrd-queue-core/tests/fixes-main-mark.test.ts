@@ -119,12 +119,11 @@ describe("an unreadable mark and the mark journal", () => {
 })
 
 describe("what a round does with the standing mark", () => {
-  const markers = ["@chief", "@dev/fixer"]
   const at = Date.parse(mark().at)
   // @dev/5 0b70278f: an EARLIER change on the branch that ended at another head is not a new head of the marked one.
   it("waits when the branch's last change ended at another head: the marked head is not submitted yet", () => {
     for (const status of ["failed", "merged", "cancelled"]) {
-      expect(decideFixesMainMark(mark(), markers, { status, commit: OTHER }, false, at)).toMatchObject({
+      expect(decideFixesMainMark(mark(), { status, commit: OTHER }, false, at)).toMatchObject({
         kind: "wait",
         detail: expect.stringContaining("is not submitted yet"),
       })
@@ -133,57 +132,43 @@ describe("what a round does with the standing mark", () => {
   // @cto 14ce3e60: a mark with no change of its own in line does not hold the queue's one mark forever.
   it("expires 2 h after the mark while no change of its own is in line, and never while it is", () => {
     const later = at + FIXES_MAIN_MARK_EXPIRY_MS + 1
-    expect(decideFixesMainMark(mark(), markers, undefined, false, at + FIXES_MAIN_MARK_EXPIRY_MS)).toMatchObject({
+    expect(decideFixesMainMark(mark(), undefined, false, at + FIXES_MAIN_MARK_EXPIRY_MS)).toMatchObject({
       kind: "wait",
     })
-    expect(decideFixesMainMark(mark(), markers, undefined, false, later)).toMatchObject({
+    expect(decideFixesMainMark(mark(), undefined, false, later)).toMatchObject({
       kind: "settle",
       outcome: "expired",
     })
-    expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: OTHER }, false, later)).toMatchObject({
+    expect(decideFixesMainMark(mark(), { status: "failed", commit: OTHER }, false, later)).toMatchObject({
       outcome: "expired",
     })
-    expect(decideFixesMainMark(mark(), markers, { status: "queued", commit: HEAD }, true, later)).toEqual({
+    expect(decideFixesMainMark(mark(), { status: "queued", commit: HEAD }, true, later)).toEqual({
       kind: "apply",
       branch: "task/cure",
     })
   })
   it("applies it to the waiting change at the head it names", () => {
-    expect(decideFixesMainMark(mark(), markers, { status: "queued", commit: HEAD }, true)).toEqual({
+    expect(decideFixesMainMark(mark(), { status: "queued", commit: HEAD }, true)).toEqual({
       kind: "apply",
       branch: "task/cure",
     })
   })
-  it("refuses a marker the declaration does not list, or any marker when it lists none", () => {
-    expect(
-      decideFixesMainMark(mark({ by: "@dev/3" }), markers, { status: "queued", commit: HEAD }, true),
-    ).toMatchObject({
-      kind: "settle",
-      outcome: "refused",
-      detail: expect.stringContaining("@dev/3 is not in the target's .yrd.yml fixes-main-markers"),
-    })
-    expect(decideFixesMainMark(mark(), undefined, { status: "queued", commit: HEAD }, true)).toMatchObject({
-      kind: "settle",
-      outcome: "refused",
-      detail: expect.stringContaining("declares no fixes-main-markers"),
-    })
-  })
   it("clears it when the branch moved to a new head, so it never carries to code nobody marked", () => {
-    expect(decideFixesMainMark(mark(), markers, { status: "queued", commit: OTHER }, true)).toMatchObject({
+    expect(decideFixesMainMark(mark(), { status: "queued", commit: OTHER }, true)).toMatchObject({
       kind: "settle",
       outcome: "superseded",
     })
   })
   it("settles it when the change ended, and keeps it while the change is not yet in line", () => {
-    expect(decideFixesMainMark(mark(), markers, { status: "merged", commit: HEAD }, false)).toMatchObject({
+    expect(decideFixesMainMark(mark(), { status: "merged", commit: HEAD }, false)).toMatchObject({
       outcome: "merged",
     })
-    expect(decideFixesMainMark(mark(), markers, { status: "failed", commit: HEAD }, false)).toMatchObject({
+    expect(decideFixesMainMark(mark(), { status: "failed", commit: HEAD }, false)).toMatchObject({
       outcome: "ended",
     })
     // The clock is passed in: read from the wall, this row went red 2 h after the fixture mark time (2026-12-06).
-    expect(decideFixesMainMark(mark(), markers, undefined, false, at)).toMatchObject({ kind: "wait" })
-    expect(decideFixesMainMark(mark(), markers, { status: "merging", commit: HEAD }, false)).toMatchObject({
+    expect(decideFixesMainMark(mark(), undefined, false, at)).toMatchObject({ kind: "wait" })
+    expect(decideFixesMainMark(mark(), { status: "merging", commit: HEAD }, false)).toMatchObject({
       kind: "wait",
     })
   })
