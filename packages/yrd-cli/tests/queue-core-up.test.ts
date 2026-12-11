@@ -5491,6 +5491,58 @@ describe("yrd queue up, the service", () => {
   })
 
   /**
+   * @failure hh #43531 (2026-12-10 11:25Z, the dev runner's housekeeping journal): one pin-triggered relaunch wrote
+   *   the same stopped claim twice, 3.5 s apart — the moved-gitlink exit and the supervisor's signal each published it.
+   * @level l2 (a real remote and the real CLI loaded from the world's submodule)
+   * @consumer the runner's claim readers; a second stopped write is a false re-entry signal
+   */
+  it("publishes one stopped claim when a pin relaunch takes both the signal and the moved gitlink (#43531)", async () => {
+    const w = await gitlinkWorld()
+    await submitGitlink(w, "task/gitlink", w.b)
+    await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+    const run = capture(w.work)
+    let terminate: ((signal?: NodeJS.Signals) => void) | undefined
+    let reraised = 0
+    const exit = await w.command(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        terminate: {
+          on: (handler) => {
+            terminate = handler
+            return () => {
+              terminate = undefined
+            }
+          },
+          reraise: () => {
+            reraised += 1
+          },
+        },
+        afterRound: async () => {
+          // The supervisor's pin relaunch: its signal arrives, then the round sees the moved gitlink.
+          terminate?.("SIGTERM")
+          await w.git(["merge", "--ff-only", "origin/main"])
+          await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    expect(reraised, "the signal handler re-raised after publishing").toBe(1)
+    const dir = join(w.workdir, "logs", "post-merge")
+    const rows = readdirSync(dir)
+      .filter((name) => name.endsWith(".jsonl"))
+      .flatMap((name) => readRunLog(dir, name.slice(0, -".jsonl".length)))
+    const stopped = rows.filter((row) => row.subject === "runner-push" && row.state === "stopped")
+    expect(
+      stopped.map((row) => row.outcome),
+      "one stopped write, whoever asks",
+    ).toEqual(["ok"])
+  }, 60_000)
+
+  /**
    * @failure  hh #43233 (2026-12-09 16:12:47-16:17:38 PST, the dev runner's log): a merge that moved vendor/yrd stopped
    *           every round for ~4 min — ~2 min waiting for dev-rev promotion, a 60 s notify drain, ~2 min of restart —
    *           though the next heads touched no queue code. @cto bf5a0524: rounds keep running on the loaded code while

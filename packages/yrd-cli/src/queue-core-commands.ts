@@ -3754,7 +3754,9 @@ export async function coreQueueCommand(
           wakeQueue(workdir)
         } catch (cause) {
           const why = cause instanceof Error ? cause.message : String(cause)
-          io.stderr(`yrd: override ${request.check ?? ""} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`)
+          io.stderr(
+            `yrd: override ${request.check ?? ""} stands but the queue at ${workdir} could not be woken: ${why}; a later wake runs it\n`,
+          )
         }
         const standing = written.record.entries.find((entry) => entry.check === request.check)
         // The page is the override's side effect, never its condition (@cto
@@ -4714,6 +4716,35 @@ export async function coreQueueCommand(
             }),
         },
       )
+      /**
+       * #43531: one pin-triggered relaunch takes both the moved-gitlink exit and the supervisor's signal, and the
+       * loop's own shutdown takes a third path; each published the same stopped claim. The claim says this process
+       * has stopped, so one process writes it once: a written claim settles it, and a failed attempt leaves the next
+       * stop path free to try, which is how final cleanup still publishes after a failed immediate write.
+       */
+      let stoppedClaimWritten = false
+      let stoppedClaimAttempt: Promise<boolean> | undefined
+      const publishStoppedClaim = async (): Promise<boolean> => {
+        for (;;) {
+          if (stoppedClaimWritten) return true
+          const joined = stoppedClaimAttempt
+          if (joined === undefined) break
+          const wrote = await joined.catch(() => false)
+          if (wrote || stoppedClaimWritten) return wrote
+        }
+        const claim = stoppedRunnerClaim()
+        const attempt = (async () => {
+          try {
+            await publisher.publish(claim)
+            stoppedClaimWritten = publisher.publishedClaim === claim
+          } finally {
+            stoppedClaimAttempt = undefined
+          }
+          return stoppedClaimWritten
+        })()
+        stoppedClaimAttempt = attempt
+        return attempt
+      }
       const setRunnerState = (
         state: RunnerClaim["state"],
         selected?: string,
@@ -5555,7 +5586,7 @@ export async function coreQueueCommand(
         )
         handoff("stopping post-merge: waits for its running pass to end, then this process exits for relaunch")
         await stopPostMerge()
-        await publisher.publish(stoppedRunnerClaim())
+        await publishStoppedClaim()
         return 0
       }
       // THE LINE AS IT STANDS AT START, read from the queue event chain and written before round 1 opens
@@ -5618,7 +5649,7 @@ export async function coreQueueCommand(
         // The signal's exit must await the existing Process owner: detached
         // provider children would otherwise survive the supervisor's restart.
         void stopPostMerge()
-          .then(() => (publisher.owns ? publisher.publish(stoppedRunnerClaim()) : undefined))
+          .then(() => (publisher.owns ? publishStoppedClaim() : undefined))
           .then(
             () => terminate.reraise(signal),
             (error) => {
@@ -6198,7 +6229,7 @@ export async function coreQueueCommand(
         const stopping = stopped()
         await stopPostMerge()
         if (stopping && publisher.owns && publisher.conflict === undefined) {
-          await publisher.publish(stoppedRunnerClaim())
+          await publishStoppedClaim()
         }
       }
     }
@@ -8633,7 +8664,9 @@ function readWakeMark(workdir: string, io: YrdCliIO, say = true): string | undef
   } catch (error) {
     if (say) {
       const why = error instanceof Error ? error.message : String(error)
-      io.stderr(`yrd: the queue's wake file in ${workdir} could not be read (${why}); retrying the read, not starting a round\n`)
+      io.stderr(
+        `yrd: the queue's wake file in ${workdir} could not be read (${why}); retrying the read, not starting a round\n`,
+      )
     }
     return WAKE_UNREAD
   }

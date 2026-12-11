@@ -372,6 +372,11 @@ export class RunnerPublisher {
     })
   }
 
+  /** The claim this publisher last wrote; a caller that must know its own claim landed compares against it (#43531). */
+  get publishedClaim(): RunnerClaim | undefined {
+    return this.published
+  }
+
   /** How long the pending claim may still wait for the spacing; 0 writes it now. */
   private holdMs(claim: RunnerClaim, now: number): number {
     if (!this.owns || this.lastPushAt === undefined || claim.state === "stopped") return 0
