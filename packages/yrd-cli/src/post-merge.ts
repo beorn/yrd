@@ -2717,16 +2717,17 @@ export function createPostMerge<C extends Context>(
           report: options.report,
           stop: options.stop,
         })
-      // hh 41249: a recovery reopened on a round's pass runs after that round's own events, so a live event never
-      // waits for the retained history to be read. The startup pass itself keeps its one combined walk.
-      // hh #43114 (@cto 1eecb143): either way the recovery's reads wait for this round's closes, through `recover`.
-      const reopened =
-        branches.length > 0 && context.startupEvents !== undefined && context.startupEvents === recoveryOpen
-      const live = await record(branches, reopened ? undefined : context.startupEvents)
+      // Keep the retained-history walk behind current issue work (#41249, #43114). Startup catch-up also owes closes
+      // even when it has no new merged events, so defer its retained walk too (#44043).
+      const recoverAfterCloses =
+        context.startupEvents !== undefined &&
+        ((isCatchup(context) && context.merged.length > 0) ||
+          (branches.length > 0 && context.startupEvents === recoveryOpen))
+      const live = await record(branches, recoverAfterCloses ? undefined : context.startupEvents)
       const recover = async (): Promise<Array<Record<string, unknown>>> => {
         try {
           const own = await live.recover()
-          if (!reopened || options.stop?.aborted) return own
+          if (!recoverAfterCloses || options.stop?.aborted) return own
           const retained = await record([], context.startupEvents)
           return [...own, ...retained.outcomes, ...(await retained.recover())]
         } catch (error) {
@@ -2841,6 +2842,28 @@ export function createPostMerge<C extends Context>(
           settled = { ...settled, status: "failed" }
         }
         if (closed.queue !== undefined) completedQueue = { branch: context.queueBranch, value: closed.queue }
+        if (isCatchup(context) && context.startupEvents !== undefined) {
+          // A stop during retained replay must leave the close results available to the next startup (#44043).
+          const progress = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
+          evidence(path, () => {
+            atomicWriteFileSync(
+              path,
+              JSON.stringify({
+                ...provenance,
+                status: "running",
+                issueActions: [...progress, ...issueActions.slice(planned.length)],
+              }) + "\n",
+            )
+            for (const { branch, status, diagnostic } of progress) {
+              if (typeof branch !== "string") continue
+              if (status === "fulfilled") open.delete(branch)
+              if (status === "failed" && typeof diagnostic === "string") {
+                openClose(branch, open.get(branch)?.merge ?? context.target, diagnostic, startedAt)
+              }
+            }
+            tellOpen()
+          })
+        }
       } else if (context.merged.length > 0 && context.projectRoot === undefined) {
         options.report(
           "automatic issue close skipped: pass --project-root <path> to opt in; issues.yml must be committed at the delivered merge in that repository",
