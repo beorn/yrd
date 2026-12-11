@@ -19,6 +19,7 @@ import type { Git } from "../src/git.ts"
 import { readCompleteGitSuperDiff } from "../src/git.ts"
 import {
   LANDED_WALK_CAP,
+  missingVerdictReason,
   reviewPublication,
   singletonPublicationPath,
   submittedPublicationPath,
@@ -73,9 +74,21 @@ describe("singletonPublicationPath", () => {
     expect(await singletonPublicationPath(scopeGit([path]), [], change())).toBe(path)
   })
 
-  it("judges the union of the composed diff and the change's own diff", async () => {
-    const paths = ["tools/fast-check.ts", "packages/yrd-cli/src/cli.ts"]
-    expect(await singletonPublicationPath(scopeGit(paths, ["tools/fast-check.ts"]), [], change())).toBe(paths[1])
+  it("judges the round's final diff alone", async () => {
+    let diffs = 0
+    const git: Git = async (args) => {
+      if (args.join(" ") === "rev-parse --absolute-git-dir") return "/repo/.git\n"
+      if (args.includes("super")) {
+        if (++diffs > 1) throw new Error("a second diff read")
+        return JSON.stringify({
+          paths: ["tools/fast-check.ts", "packages/yrd-cli/src/cli.ts"],
+          notCompared: [],
+          consultedRepositories: [{ path: "." }],
+        })
+      }
+      throw new Error(`unexpected git invocation: ${args.join(" ")}`)
+    }
+    expect(await singletonPublicationPath(git, [], change())).toBe("packages/yrd-cli/src/cli.ts")
   })
 
   it("takes the target's declared paths as one-way doors too", async () => {
@@ -84,12 +97,77 @@ describe("singletonPublicationPath", () => {
     )
   })
 
-  it("refuses to classify a change with no readable merge base", async () => {
+  it("refuses loudly when the final diff cannot be read", async () => {
     const git: Git = async (args) => {
-      if (args[0] === "merge-base") return ""
+      if (args.includes("super")) throw new Error(`the final diff could not be read: ${args.join(" ")}`)
       throw new Error(`unexpected git invocation: ${args.join(" ")}`)
     }
-    await expect(singletonPublicationPath(git, [], change())).rejects.toThrow(/no readable merge base/u)
+    await expect(singletonPublicationPath(git, [], change())).rejects.toThrow(/final diff could not be read/u)
+  })
+})
+
+// #43888 ruling (a): the gate reads the final diff only. A head that merged main carries main's
+// protected commits in its history; only what the change itself publishes may need the GO.
+describe("a merged-main head publishes only its own diff's protected paths", () => {
+  const roots: string[] = []
+  afterAll(() => {
+    // raw-delete-allow: this describe's own mkdtemp repositories
+    for (const root of roots) rmSync(root, { force: true, recursive: true })
+  })
+
+  async function mergedMain() {
+    const root = mkdtempSync(join(tmpdir(), "yrd-43888-merge-"))
+    roots.push(root)
+    const git = testGitIn(root)
+    await git(["init", "--quiet", "--initial-branch=main"])
+    await git(["config", "user.email", "queue@yrd.test"])
+    await git(["config", "user.name", "yrd"])
+    const commit = async (path: string, body = `${path}\n`): Promise<string> => {
+      writeFileSync(join(root, path), body)
+      await git(["add", path])
+      await git(["commit", "--quiet", "-m", path])
+      return (await git(["rev-parse", "HEAD"])).trim()
+    }
+    await commit("init.txt")
+    await git(["checkout", "--quiet", "-b", "feature"])
+    // The branch's first commit later lands on main, so the two sides end up sharing two
+    // merge bases (the branch commit and the older main commit): the #43739 criss-cross.
+    const shared = await commit("shared.ts")
+    const own = await commit("own.ts")
+    await git(["checkout", "--quiet", "main"])
+    const landed = await commit("gated.ts")
+    await git(["merge", "--quiet", "--no-ff", "--no-edit", shared])
+    const advanced = await commit("after.txt")
+    await git(["checkout", "--quiet", "feature"])
+    // The branch merges the landed protected commit, older than the target's tip. A read that unions
+    // every merge base (the branch commit) sees main's gated.ts as if the change published it.
+    await git(["merge", "--quiet", "--no-ff", "--no-edit", landed])
+    const merged = (await git(["rev-parse", "HEAD"])).trim()
+    const touch = await commit("gated.ts", "feature's own change\n")
+    return { git, own, landed, advanced, merged, touch }
+  }
+
+  it("asks for no GO when main brought the protected path and the change does not touch it", async () => {
+    const r = await mergedMain()
+    const review = await reviewPublication(
+      r.git,
+      { publicationReviewPaths: ["gated.ts"] },
+      { head: r.merged, candidate: r.merged, targetParent: r.advanced, receipt: undefined },
+    )
+    expect(review).toBeUndefined()
+    // Submit's earlier read says the same: no verdict is asked for a path main brought in.
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], r.merged, [r.advanced])).toBeUndefined()
+  })
+
+  it("still refuses when the change's own diff touches the protected path", async () => {
+    const r = await mergedMain()
+    const review = await reviewPublication(
+      r.git,
+      { publicationReviewPaths: ["gated.ts"] },
+      { head: r.touch, candidate: r.touch, targetParent: r.advanced, receipt: undefined },
+    )
+    expect(review).toEqual({ kind: "refuse", reason: missingVerdictReason("gated.ts") })
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], r.touch, [r.advanced])).toBe("gated.ts")
   })
 })
 
