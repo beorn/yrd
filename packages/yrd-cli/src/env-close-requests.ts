@@ -316,11 +316,22 @@ export function markCloseRequestNamed(file: string): void {
   atomicWriteFileSync(marker, `${mtimeOf(file)}\n`)
 }
 
-function actionable(file: string, staged: boolean): boolean {
+/**
+ * #42232 follow-up (@cto post-merge review 2026-12-11): #42232 stopped a kept request from pinning full rounds, and
+ * #43911 deleted the six-hour custody page that used to cover it — so a close deferred for a temporary reason (a busy
+ * checkout, custody that could not be read) then waited for an unrelated merge, however long the queue idled. A kept
+ * request counts again once its last attempt is older than this bound: a bounded retry, and no new page.
+ */
+export const CLOSE_REQUEST_RETRY_AFTER_MS = 30 * 60_000
+
+function actionable(file: string, staged: boolean, now: number): boolean {
   try {
     const request = readCloseRequest(file)
     // A staged file is a dead round's leftover: a round must restore and judge it, so it always counts while readable.
-    return staged || request?.triedAt === undefined
+    if (staged || request?.triedAt === undefined) return true
+    const triedAt = Date.parse(request.triedAt)
+    // An unreadable attempt time is work: only a round can say why, and dropping it silently is what #42232 forbids.
+    return Number.isNaN(triedAt) || now - triedAt >= CLOSE_REQUEST_RETRY_AFTER_MS
   } catch {
     // silent-fallback-allow: an unreadable request keeps one round running to be named; the naming marker then
     // keeps the same unchanged file from running a round every tick.
@@ -334,10 +345,10 @@ function actionable(file: string, staged: boolean): boolean {
  * turning the idle skip off; a re-request replaces the file without `triedAt` and counts again. An unreadable file
  * counts until a round has named it once (#44299), since only a round can say why it stands.
  */
-export function usableCloseRequests(workdir: string): readonly string[] {
+export function usableCloseRequests(workdir: string, now: number = Date.now()): readonly string[] {
   return [
-    ...listCloseRequests(workdir).filter((file) => actionable(file, false)),
-    ...listStagedCloseRequests(workdir).filter((file) => actionable(file, true)),
+    ...listCloseRequests(workdir).filter((file) => actionable(file, false, now)),
+    ...listStagedCloseRequests(workdir).filter((file) => actionable(file, true, now)),
   ]
 }
 
