@@ -53,7 +53,7 @@ export type ProcessRequest = Readonly<{
   /** Expose the existing bounded capture's exact raw head and tail alongside
    * its decoded display text, without another capture or byte budget. */
   captureRawOutput?: true
-  /** Override the stdout capture budget for this command. Stderr still uses the process default. */
+  /** Override the stdout capture budget for this command. 0 disables buffered stdout capture when `onOutput` consumes stdout. Stderr still uses the process default. */
   maxStdoutBytes?: number
   /** One optional duplex byte stream on child descriptor 3. Its traffic is
    * separate from ordinary output and never renews the output-progress lease. */
@@ -494,7 +494,10 @@ export function createProcess(
         throw new RangeError("yrd: Process postExitDrainGraceMs must be a positive integer")
       }
       const postExitDrainGraceMs = request.postExitDrainGraceMs ?? DEFAULT_POST_EXIT_DRAIN_GRACE_MS
-      const maxStdoutBytes = positiveInteger(request.maxStdoutBytes ?? maxOutputBytes, "maxStdoutBytes")
+      const maxStdoutBytes =
+        request.maxStdoutBytes === 0 && request.onOutput !== undefined
+          ? 0
+          : positiveInteger(request.maxStdoutBytes ?? maxOutputBytes, "maxStdoutBytes")
       requireSpawnDirectory(argv, request.cwd ?? cwd)
 
       // Keep the run scope independent: parent Scope disposal is child-first,
@@ -1151,6 +1154,18 @@ async function readBounded(
   onCancelError: (error: unknown) => void,
   captureRawOutput = false,
 ): Promise<BoundedRead> {
+  if (limit === 0) {
+    await drainBytes(
+      stream,
+      async (value) => {
+        onProgress(value.byteLength)
+        await onOutput({ stream: name, chunk: value })
+      },
+      onCancelError,
+      abandon,
+    )
+    return { text: "" }
+  }
   const window = new OutputWindow(limit)
   await drainBytes(
     stream,

@@ -783,6 +783,40 @@ describe("Process", () => {
     expect(result.verdict).toBe("EXITED")
   })
 
+  it("streams stdout through onOutput without capture truncation when maxStdoutBytes is 0", async () => {
+    const warnings: string[] = []
+    const warnLog = {
+      child: () => warnLog,
+      warn: (message: string) => warnings.push(message),
+    } as unknown as typeof silentLog
+    const spawn: Spawn = () => ({
+      pid: 4242,
+      stdout: bytes("s".repeat(5_000)),
+      stderr: bytes(""),
+      exited: Promise.resolve(0),
+      signalCode: null,
+      kill() {},
+    })
+    await using process = createProcess({ maxOutputBytes: 100, inject: { spawn, log: warnLog } })
+
+    let seen = 0
+    const result = await process.run({
+      argv: ["streamed"],
+      maxStdoutBytes: 0,
+      onOutput: ({ stream, chunk }) => {
+        if (stream === "stdout") seen += chunk.byteLength
+      },
+    })
+
+    expect(result.exitCode).toBe(0)
+    expect(result.stdout).toBe("")
+    expect(result.outputTruncation).toBeUndefined()
+    expect(seen).toBe(5_000)
+    expect(result.lastProgressBytes).toBe(5_000)
+    expect(warnings).toEqual([])
+    await expect(process.run({ argv: ["streamed"], maxStdoutBytes: 0 })).rejects.toThrow("maxStdoutBytes")
+  })
+
   it("refuses work after close", async () => {
     const process = createProcess()
     await process.close()

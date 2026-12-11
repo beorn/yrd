@@ -993,6 +993,42 @@ describe("yrd issues", () => {
     expect(ran.stderr).toContain(`exit 0 but stdout is not JSON (17 bytes: "this is not json\\n")`)
   })
 
+  it("streams list-page traversal past the 16 MiB stdout capture cap without truncating or warning", async () => {
+    const root = project({
+      "issues.yml": declare({ "list-page": provider("big-stream", "18", "1000000", "<page>") }),
+    })
+    const request = JSON.stringify({
+      binding: "src_km",
+      population: "all-issues",
+      generation: "gen-big",
+      limit: 1000,
+      traverse: true,
+    })
+    const ran = await yrd(root, "issues", "list-page", request)
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(Buffer.byteLength(ran.stdout)).toBeGreaterThan(16 * 1024 * 1024)
+    const lines = ran.stdout.trim().split("\n")
+    expect(lines).toHaveLength(18)
+    const first = JSON.parse(lines[0]!) as { result: { rows: { id: string }[] } }
+    const last = JSON.parse(lines[17]!) as { result: { complete: boolean } }
+    expect(first.result.rows[0]?.id).toBe("row-1")
+    expect(last.result.complete).toBe(true)
+    expect(ran.stderr).not.toContain("middle of the stream was dropped")
+    expect(ran.stderr).not.toContain("overflowed its capture")
+  }, 30_000)
+
+  it("reports a buffered stdout capture overflow as provider-failed, never provider-not-json", async () => {
+    const root = project({
+      "issues.yml": declare({ view: provider("big-json", String(17 * 1024 * 1024)) }),
+    })
+    const ran = await yrd(root, "issues", "view", "key-1")
+    expect(ran.exitCode).toBe(1)
+    expect(ran.stdout).toBe("")
+    expect(ran.stderr).toContain("yrd-issues-provider-failed")
+    expect(ran.stderr).toContain("overflowed its 16777216-byte capture")
+    expect(ran.stderr).not.toContain("yrd-issues-provider-not-json")
+  }, 30_000)
+
   it("quotes both ends of a long not-JSON stdout, bounded, so a stray line before or after the JSON shows (#40120)", () => {
     const stdout = `notice before the document\n${JSON.stringify({ applied: [{ ref: "x".repeat(400) }] })}\nnotice after\n`
     const evidence = notJsonEvidence(stdout)

@@ -147,6 +147,33 @@ if (mode === "json") {
   const pages = JSON.parse(readFileSync(pagesFile, "utf8")) as unknown[]
   const answer = request.traverse === true ? pages : pages.slice(0, 1)
   process.stdout.write(`${answer.map((page) => JSON.stringify(page)).join("\n")}\n`)
+} else if (mode === "big-stream") {
+  const [pageCountRaw, rowPayloadBytesRaw, requestJson] = rest
+  const pageCount = Number(pageCountRaw)
+  const rowPayloadBytes = Number(rowPayloadBytesRaw)
+  if (!Number.isInteger(pageCount) || pageCount <= 0 || !Number.isInteger(rowPayloadBytes) || rowPayloadBytes <= 0) {
+    throw new Error("big-stream requires positive integer pageCount and rowPayloadBytes")
+  }
+  const request = requestJson === undefined ? {} : (JSON.parse(requestJson) as { traverse?: unknown })
+  const count = request.traverse === true ? pageCount : 1
+  const pad = "x".repeat(rowPayloadBytes)
+  for (let i = 1; i <= count; i++) {
+    const complete = i === pageCount
+    const page = {
+      snapshot: "snap-big-1",
+      head: 100,
+      generation: "gen-big",
+      population: "all-issues",
+      rows: [{ id: `row-${i}`, path: `row-${i}.md`, version: "v1", row: { id: `row-${i}`, title: pad } }],
+      complete,
+      ...(complete ? { count: pageCount } : { next: `tok-${i + 1}` }),
+    }
+    process.stdout.write(`${JSON.stringify(page)}\n`)
+  }
+} else if (mode === "big-json") {
+  const bytes = Number(rest[0])
+  if (!Number.isInteger(bytes) || bytes <= 0) throw new Error("big-json requires positive integer bytes")
+  process.stdout.write(`{"blob":"${"y".repeat(bytes)}"}\n`)
 } else if (mode === "text") {
   process.stdout.write("this is not json\n")
 } else if (mode === "empty") {

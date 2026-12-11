@@ -657,9 +657,15 @@ type ListPageRead = Readonly<{
   runDeclared: (
     argv: readonly string[],
     command: string,
+    onStdoutChunk?: (chunk: Uint8Array) => void,
   ) => Promise<Readonly<{ ok: true; stdout: string }> | IssuesFailure>
   bound: number
 }>
+
+/** Cap for the fallback buffer when a single-page provider pretty-prints multi-line JSON. */
+const PRETTY_SINGLE_PAGE_FALLBACK_BYTES = 16 * 1024 * 1024
+/** Small stdout prefix kept when streaming, solely so a non-zero exit can still parse a JSON refusal envelope. */
+const STREAM_REFUSAL_HEAD_BYTES = 64 * 1024
 
 /**
  * Read every page of ONE `list-page` request that opts in with `traverse:true` (@cto ead63117, e1873f39). The
@@ -672,13 +678,124 @@ type ListPageRead = Readonly<{
  * read 10 pages in 124 s and then refused — the vault landed, and a token names one revision, so the next
  * continuation was no longer that checkout's tree. One provider process streaming from one loaded snapshot read
  * 22,224 rows in 23 pages in 71 s; a provider that answers one page in one JSON object still works unchanged.
+ *
+ * Streams stdout incrementally via `onOutput` (disabling yrd-process's 16 MiB stdout capture cap) so whole-vault
+ * traversals larger than 16 MiB succeed without dropping the middle of stdout (#44092).
  */
 async function readListPages(input: ListPageRead): Promise<PageTraversalRead | IssuesFailure> {
-  const ran = await input.runDeclared(substituteArgv(input.declared, input.values), input.command)
+  const invalid = (detail: string): IssuesFailure =>
+    fail(1, ISSUES_CODES.providerInvalidResult, `${input.verb} ${input.command}`, detail)
+  const asPage = (
+    value: unknown,
+    index: number,
+  ): Readonly<{ page: PageDocument }> | Readonly<{ failure: IssuesFailure }> => {
+    const page = value as Record<string, unknown> | null
+    if (page === null || typeof page !== "object" || Array.isArray(page) || !Array.isArray(page.rows)) {
+      return { failure: invalid(`page ${index} is not a page object with a rows array`) }
+    }
+    return { page: page as PageDocument }
+  }
+
+  const decoder = new TextDecoder()
+  const pages: PageDocument[] = []
+  let lineIndex = 0
+  let pending = ""
+  let sawAnyText = false
+  let streamFailure: IssuesFailure | undefined
+  // Fallback when a legacy single-page provider pretty-prints one multi-line JSON object instead of NDJSON.
+  let fallbackChunks: string[] | undefined
+  let fallbackBytes = 0
+  let fallbackOverflow = false
+
+  const handleLine = (rawLine: string): void => {
+    if (fallbackChunks !== undefined) {
+      if (!fallbackOverflow) {
+        const piece = `${rawLine}\n`
+        fallbackBytes += Buffer.byteLength(piece)
+        if (fallbackBytes > PRETTY_SINGLE_PAGE_FALLBACK_BYTES) fallbackOverflow = true
+        else fallbackChunks.push(piece)
+      }
+      return
+    }
+    if (streamFailure !== undefined) return
+    lineIndex++
+    if (rawLine.trim() === "") return
+    sawAnyText = true
+    let value: unknown
+    try {
+      value = JSON.parse(rawLine)
+    } catch {
+      if (pages.length === 0) {
+        fallbackChunks = [`${rawLine}\n`]
+        fallbackBytes = Buffer.byteLength(fallbackChunks[0]!)
+        if (fallbackBytes > PRETTY_SINGLE_PAGE_FALLBACK_BYTES) fallbackOverflow = true
+        return
+      }
+      streamFailure = fail(
+        1,
+        ISSUES_CODES.providerNotJson,
+        `${input.verb} ${input.command}`,
+        `document ${lineIndex} is not JSON and the whole answer is not one JSON object`,
+      )
+      return
+    }
+    const document = asPage(value, pages.length + 1)
+    if ("failure" in document) {
+      streamFailure = document.failure
+      return
+    }
+    pages.push(document.page)
+  }
+
+  const pushText = (text: string): void => {
+    if (text === "") return
+    let start = 0
+    while (true) {
+      const nl = text.indexOf("\n", start)
+      if (nl === -1) {
+        pending += text.slice(start)
+        return
+      }
+      const line = pending + text.slice(start, nl)
+      pending = ""
+      handleLine(line)
+      start = nl + 1
+    }
+  }
+
+  const ran = await input.runDeclared(substituteArgv(input.declared, input.values), input.command, (chunk) => {
+    pushText(decoder.decode(chunk, { stream: true }))
+  })
   if (!ran.ok) return ran
-  const pages = readPageStream(ran.stdout, input.verb, input.command)
-  if (!pages.ok) return pages
-  return validatePageTraversal(pages.pages, { verb: input.verb, command: input.command, bound: input.bound })
+
+  pushText(decoder.decode())
+  if (pending !== "") {
+    const trailing = pending
+    pending = ""
+    handleLine(trailing)
+  }
+
+  if (fallbackChunks !== undefined) {
+    if (fallbackOverflow) {
+      return fail(
+        1,
+        ISSUES_CODES.providerFailed,
+        `${input.verb} ${input.command}`,
+        `exit 0 but non-NDJSON stdout exceeded ${PRETTY_SINGLE_PAGE_FALLBACK_BYTES} bytes`,
+      )
+    }
+    const parsed = readPageStream(fallbackChunks.join(""), input.verb, input.command)
+    if (!parsed.ok) return parsed
+    return validatePageTraversal(parsed.pages, { verb: input.verb, command: input.command, bound: input.bound })
+  }
+  if (streamFailure !== undefined) return streamFailure
+  if (!sawAnyText) {
+    return fail(1, ISSUES_CODES.providerNotJson, `${input.verb} ${input.command}`, "exit 0 but stdout is empty")
+  }
+  if (pages.length === 0) {
+    return fail(1, ISSUES_CODES.providerNotJson, `${input.verb} ${input.command}`, "no page documents")
+  }
+  return validatePageTraversal(pages, { verb: input.verb, command: input.command, bound: input.bound })
 }
 
 type PageDocument = Record<string, unknown> & { rows: unknown[] }
@@ -1106,11 +1223,15 @@ export async function runIssuesVerb(
   const runDeclared = async (
     argv: readonly string[],
     command: string,
+    onStdoutChunk?: (chunk: Uint8Array) => void,
   ): Promise<Readonly<{ ok: true; stdout: string }> | IssuesFailure> => {
     const stopped = (): IssuesFailure =>
       fail(1, ISSUES_CODES.providerFailed, `${verb} ${command}`, `stopped: ${String(options.signal?.reason)}`)
     if (options.signal?.aborted) return stopped()
     const decoder = new TextDecoder()
+    const headDecoder = onStdoutChunk === undefined ? undefined : new TextDecoder()
+    let stdoutHead = ""
+    let stdoutHeadBytes = 0
     await using provider = createProcess({ cwd: options.cwd, env })
     let result: Awaited<ReturnType<typeof provider.run>>
     const startedMs = Date.now()
@@ -1122,8 +1243,20 @@ export async function runIssuesVerb(
         signal: options.signal,
         ...(bound === undefined ? {} : { timeoutMs: bound.ms }),
         ...(options.noProgressTimeoutMs === undefined ? {} : { noProgressTimeoutMs: options.noProgressTimeoutMs }),
+        ...(onStdoutChunk === undefined ? {} : { maxStdoutBytes: 0 }),
         onOutput: ({ stream, chunk }) => {
-          if (stream === "stderr") writeStderr(decoder.decode(chunk, { stream: true }))
+          if (stream === "stderr") {
+            writeStderr(decoder.decode(chunk, { stream: true }))
+            return
+          }
+          if (onStdoutChunk !== undefined) {
+            if (stdoutHeadBytes < STREAM_REFUSAL_HEAD_BYTES && headDecoder !== undefined) {
+              const take = chunk.subarray(0, STREAM_REFUSAL_HEAD_BYTES - stdoutHeadBytes)
+              stdoutHead += headDecoder.decode(take, { stream: true })
+              stdoutHeadBytes += take.byteLength
+            }
+            onStdoutChunk(chunk)
+          }
         },
       })
     } catch (error) {
@@ -1166,7 +1299,8 @@ export async function runIssuesVerb(
       // `refusal.reason`, a batch write's `skipped[].reason`), and km writes that envelope to stderr as well — where
       // the text heuristic would keep it as one 300-character line cut before the cause (#38952). Parse the envelope
       // on either stream first, then fall back to the provider's own words.
-      const envelope = jsonRefusal(result.stdout) ?? jsonRefusal(result.stderr)
+      const capturedStdout = onStdoutChunk === undefined ? result.stdout : stdoutHead + (headDecoder?.decode() ?? "")
+      const envelope = jsonRefusal(capturedStdout) ?? jsonRefusal(result.stderr)
       const diagnostic = envelope === undefined ? providerDiagnostic(result.stderr) : sharedIdentityCode(envelope)
       return fail(
         1,
@@ -1175,8 +1309,14 @@ export async function runIssuesVerb(
         `provider ended with ${how}${diagnostic === undefined ? "" : `: ${diagnostic}`}`,
       )
     }
-    if (result.outputTruncation !== undefined) {
-      return fail(1, ISSUES_CODES.providerNotJson, `${verb} ${command}`, "exit 0 but stdout overflowed its capture")
+    const stdoutOverflow = result.outputTruncation?.find((entry) => entry.stream === "stdout")
+    if (stdoutOverflow !== undefined) {
+      return fail(
+        1,
+        ISSUES_CODES.providerFailed,
+        `${verb} ${command}`,
+        `exit 0 but stdout overflowed its ${stdoutOverflow.limitBytes}-byte capture (${stdoutOverflow.totalBytes} bytes, ${stdoutOverflow.droppedBytes} dropped)`,
+      )
     }
     return { ok: true, stdout: result.stdout }
   }
