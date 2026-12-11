@@ -3513,7 +3513,7 @@ it("runs a round's close before the held-event receipt reads, so a stop during a
 /**
  * @failure A catch-up walked its 258+ branches in merge order, so a close an earlier stopped pass owed sat 178th
  *   and the next stop came first (#42867, hh #43114, @cto 1eecb143).
- *   Startup also walked retained issue-event history before any close (#44043).
+ *   Startup walked retained event history before any close and kept settled closes open during replay (#44043).
  * @level l2 @consumer the issue a merged branch's Closes: trailer names
  */
 it("a catch-up runs the close an earlier stopped pass owes before every other branch", async () => {
@@ -3549,7 +3549,7 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
   }
   const target = (await readStatus(store, "main", "task/owed")).merge!
   const reports: string[] = []
-  await using postMerge = createPostMerge({
+  const postMergeOptions = {
     workdir,
     git,
     store,
@@ -3558,30 +3558,57 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
     issueEventClock: NO_ATTEMPT_WINDOW,
     report: (message: string) => reports.push(message),
     cleanup: async () => {},
-  })
+  }
+  const context = {
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target,
+    base: target,
+    mergedEvents: [],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+  }
+  const stop = new AbortController()
+  stop.abort()
+  const stopped = createPostMerge({ ...postMergeOptions, stop: stop.signal })
+  stopped.nudge({ ...context, merged: ["task/owed", "task/reference"] })
+  await stopped[Symbol.asyncDispose]()
+
+  const opens: Array<OpenCloses | undefined> = []
+  await using postMerge = createPostMerge({ ...postMergeOptions, open: (open) => opens.push(open) })
+  const staleCloses = postMerge.recover()
+  expect(opens.at(-1)?.count).toBe(2)
   const queueCore = await import("@yrd/queue-core")
   const readRetainedHistory = queueCore.readEventQueueWithChanges
   let closesBeforeRetainedHistory: string[] | undefined
+  let openDuringReplay: OpenCloses | undefined
+  let closeProgress: Array<Record<string, unknown>> | undefined
+  const attemptDirectory = join(workdir, "post-merge")
   const retainedWalk = vi.spyOn(queueCore, "readEventQueueWithChanges").mockImplementationOnce((...args) => {
     closesBeforeRetainedHistory = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []
+    openDuringReplay = opens.at(-1)
+    const attempts = readdirSync(attemptDirectory)
+      .filter((name) => name.endsWith(".json"))
+      .map(
+        (name) =>
+          JSON.parse(readFileSync(join(attemptDirectory, name), "utf8")) as {
+            status: string
+            issueActions?: Array<Record<string, unknown>>
+          },
+      )
+    closeProgress = attempts.find((attempt) => attempt.status === "running")?.issueActions
     return readRetainedHistory(...args)
   })
   try {
     postMerge.nudge({
-      code: "code-oid",
-      config: "config-oid",
-      repo,
-      queue: "main",
-      target,
-      base: target,
+      ...context,
       merged: ["task/first", "task/second", "task/reference", "task/owed"],
-      mergedEvents: [],
       startupEvents: { target, observedAt: Date.now() },
       catchup: true,
-      staleCloses: [{ branch: "task/owed", mergedEvent: "", providerId: "", resume: true }],
-      queueBranch: "main",
-      remote: "origin",
-      projectRoot: repo,
+      staleCloses,
     })
     await postMerge[Symbol.asyncDispose]()
   } finally {
@@ -3592,6 +3619,13 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
   expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(expectedCloses)
   expect(closesBeforeRetainedHistory, "startup closes run before reading the retained event history").toEqual(
     expectedCloses,
+  )
+  expect(openDuringReplay, "settled branches leave the open-close health report before replay").toBeUndefined()
+  expect(closeProgress, "an interruption during replay can read the settled plans").toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ branch: "task/owed", verb: "close", status: "fulfilled" }),
+      expect.objectContaining({ branch: "task/reference", verb: "close", status: "fulfilled" }),
+    ]),
   )
 }, 120000)
 

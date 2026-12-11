@@ -2842,6 +2842,28 @@ export function createPostMerge<C extends Context>(
           settled = { ...settled, status: "failed" }
         }
         if (closed.queue !== undefined) completedQueue = { branch: context.queueBranch, value: closed.queue }
+        if (isCatchup(context) && context.startupEvents !== undefined) {
+          // A stop during retained replay must leave the close results available to the next startup (#44043).
+          const progress = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
+          evidence(path, () => {
+            atomicWriteFileSync(
+              path,
+              JSON.stringify({
+                ...provenance,
+                status: "running",
+                issueActions: [...progress, ...issueActions.slice(planned.length)],
+              }) + "\n",
+            )
+            for (const { branch, status, diagnostic } of progress) {
+              if (typeof branch !== "string") continue
+              if (status === "fulfilled") open.delete(branch)
+              if (status === "failed" && typeof diagnostic === "string") {
+                openClose(branch, open.get(branch)?.merge ?? context.target, diagnostic, startedAt)
+              }
+            }
+            tellOpen()
+          })
+        }
       } else if (context.merged.length > 0 && context.projectRoot === undefined) {
         options.report(
           "automatic issue close skipped: pass --project-root <path> to opt in; issues.yml must be committed at the delivered merge in that repository",
