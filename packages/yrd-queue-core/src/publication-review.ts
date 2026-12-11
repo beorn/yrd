@@ -1,4 +1,4 @@
-import { mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
+import { isAncestor, mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
 
 /**
  * Whether a commit of the head's own history is already on the queue's branch, answered from a store that saw the
@@ -26,6 +26,18 @@ async function submitReviewBase(
   landed: LandedProbe | undefined,
 ): Promise<SubmitReviewBase> {
   const local = await mergeBases(git, head, target)
+  // A head that merged the target carries that target commit as a second parent (#43888 ruling (a)): the
+  // round's final diff starts there, so submit reviews it there too. A criss-cross leaves an older commit
+  // among the merge bases whose diff names the target's own protected work, which the change never wrote.
+  const parents = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u).filter(Boolean)
+  for (const parent of parents.slice(1)) {
+    if (!(await isAncestor(git, parent, target))) continue
+    return {
+      bases: [parent],
+      landed: false,
+      line: `publication paths from ${parent.slice(0, 12)} (the target commit this head merged), not the local target ${target.slice(0, 12)}`,
+    }
+  }
   if (landed === undefined) return { bases: local, landed: false }
   const own = (
     await git(["rev-list", "--topo-order", `--max-count=${String(LANDED_WALK_CAP + 1)}`, `${target}..${head}`])
@@ -560,13 +572,12 @@ async function publicationPath(
   change: Omit<ReviewInput, "receipt">,
 ): Promise<string | undefined> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
-  const bases = await mergeBases(git, change.head, change.targetParent)
-  if (bases.length === 0) throw new Error("the submitted head has no readable merge base for review scope")
-  const diffs = await Promise.all([
-    readCompleteGitSuperDiff(git, change.targetParent, change.candidate),
-    ...bases.map((base) => readCompleteGitSuperDiff(git, base, change.head)),
-  ])
-  return diffs.flatMap((diff) => diff.paths).find((path) => globs.some((glob) => glob.match(path)))
+  // The round's final diff only (#43888 ruling (a)): what the target parent publishes is exactly what lands.
+  // The head's merge bases are history the change already contains — main's own protected commits arrive
+  // through a main merge and a criss-cross leaves an older branch commit among them — so reading them
+  // asked for a GO for work this change never wrote.
+  const diff = await readCompleteGitSuperDiff(git, change.targetParent, change.candidate)
+  return diff.paths.find((path) => globs.some((glob) => glob.match(path)))
 }
 
 /** The gate's own words for a protected path that arrives with no verdict; submit says the same, earlier. */
