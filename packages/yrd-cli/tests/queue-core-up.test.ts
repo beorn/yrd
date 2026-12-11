@@ -8345,8 +8345,8 @@ describe("the service keeps its document fresh and names its writer (24523)", ()
   }
 
   /**
-   * Two rounds over an empty line, one second apart, stopped after the second:
-   * a start, an idle sleep for the heartbeat to cover, and two round ends.
+   * Two rounds over an empty line, with an explicit wake after observing an
+   * idle heartbeat. The service stops after the second round.
    *
    * `roundEnds` holds the index of each round's own write. A round publishes
    * its document and hands it to `afterHealth` with nothing awaited between,
@@ -8367,13 +8367,13 @@ describe("the service keeps its document fresh and names its writer (24523)", ()
     const run = capture(w.work)
     const stop = new AbortController()
     const roundEnds: number[] = []
-    const exit = await queueCommand(
+    const service = queueCommand(
       w.work,
       run.io,
       {
         command: "up",
         intervalSeconds: 1,
-        stop: stop.signal,
+        stop: AbortSignal.any([stop.signal, AbortSignal.timeout(10_000)]),
         ...HEARTBEAT,
         afterHealth: () => {
           roundEnds.push(published.writes.length - 1)
@@ -8382,6 +8382,22 @@ describe("the service keeps its document fresh and names its writer (24523)", ()
       },
       { json: true, workdir: w.workdir },
     )
+    let exit: number
+    try {
+      const wake = vi
+        .waitFor(
+          () => {
+            expect(roundEnds, run.stderr()).toHaveLength(1)
+            expect(published.writes.length, "heartbeat after the empty round").toBeGreaterThan(roundEnds[0]! + 1)
+          },
+          { timeout: 6_000 },
+        )
+        .then(() => queueCore.wakeQueue(w.workdir))
+      exit = (await Promise.all([service, wake]))[0]
+    } finally {
+      stop.abort()
+      await service
+    }
     // The instrument, before anything is concluded from it: both rounds' own writes were caught.
     expect(
       roundEnds.filter((index) => index >= 0),
