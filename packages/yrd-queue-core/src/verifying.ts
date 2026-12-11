@@ -69,9 +69,9 @@ export type VerificationOptions = Readonly<{
   process?: Process
   env?: NodeJS.ProcessEnv
   hooksPath?: string
+  /** Reuse an untouched Equal child main from its refresh stamp at any age; moved or unequal pins always fetch. */
   noFetch?: boolean
   unboundedLocalMain?: boolean
-  /** With noFetch, how old in minutes an untouched Equal component main's refresh may be and be reused (git-super default 10). */
   /** Review scope for a candidate being considered for a combined merge check. */
   batchReviewPaths?: readonly string[]
   /**
@@ -445,14 +445,7 @@ export async function verifyCandidate(options: VerificationOptions): Promise<Ver
 async function superMerge(
   options: Pick<
     VerificationOptions,
-    | "git"
-    | "process"
-    | "env"
-    | "hooksPath"
-    | "noFetch"
-    | "unboundedLocalMain"
-    | "previewCustody"
-    | "predecessor"
+    "git" | "process" | "env" | "hooksPath" | "noFetch" | "unboundedLocalMain" | "previewCustody" | "predecessor"
   >,
   cwd: string,
   commit: string,
