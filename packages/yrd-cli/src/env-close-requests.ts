@@ -303,6 +303,23 @@ export function listCloseRequests(workdir: string): readonly string[] {
 }
 
 /**
+ * #42232 (@cto a1aea5c5): the standing requests a round can still act on. A refusal or a kept retry republishes the
+ * request with `triedAt` and nothing else about it changes, so it stops turning the idle skip off; a re-request
+ * replaces the file without `triedAt` and counts again. An unreadable file still counts once per attempt to name it,
+ * as before: only a round can say why it stands.
+ */
+export function listActionableCloseRequests(workdir: string): readonly string[] {
+  return listCloseRequests(workdir).filter((file) => {
+    try {
+      return readCloseRequest(file)?.triedAt === undefined
+    } catch {
+      // silent-fallback-allow: an unreadable request must keep one round running to be named by env-cleanup.
+      return true
+    }
+  })
+}
+
+/**
  * Move one request aside before it is acted on, so two consumers cannot both
  * close the same path and a crash mid-close leaves the file in a named place
  * rather than ambiguous. Returns the staged path.
