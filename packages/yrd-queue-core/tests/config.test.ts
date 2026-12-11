@@ -134,6 +134,31 @@ describe("the queue declaration grammar", () => {
     expect(lines[0]).toMatch(/^issuesProvider: retired in #29630 and ignored; delete this key\./u)
   })
 
+  // #43911 row 51 regression: Hightea main and open worktrees still declare fixes-main-markers; treating it as
+  // HISTORICAL (matching issuesProvider per @cto 5a66fb46 / 19089cc0) keeps submits and queue reads working while
+  // keeping the retired allowlist removed and emitting the cure once per process.
+  it.each([
+    ["strict", {}],
+    ["addressing", { newerKeys: () => {} }],
+  ])(
+    "reads a %s declaration still carrying the retired fixes-main-markers key with it ignored and named",
+    (_mode, options) => {
+      const cures: string[] = []
+      const config = parseConfig('fixes-main-markers: ["@chief", "@dev/fixer"]\n', {
+        ...SOURCE,
+        ...options,
+        historicalKeys: (heard) => cures.push(...heard),
+      })
+      expect(config).not.toHaveProperty("fixesMainMarkers")
+      expect(cures).toEqual([
+        expect.stringMatching(
+          /^fixes-main-markers: retired in #43911 \(row 51\) and ignored \(transitional compat\); delete this key\./u,
+        ),
+      ])
+      expect(parseConfig('fixes-main-markers: ["@chief"]\n', SOURCE)).not.toHaveProperty("fixesMainMarkers")
+    },
+  )
+
   it("reads checkout directory omissions as literal paths on a named check", () => {
     const config = parseConfig(
       "checks:\n  - typecheck:\n      run: bun run typecheck\n      omitCheckoutDirectories: [vendor/term/content/artifacts]\n",

@@ -914,10 +914,14 @@ const RETIRED: Readonly<Record<string, string>> = {
  * `declarationFor` only degrades to a note. No retention window bounds these: environments and checkouts live until
  * closed and queue history is never archived (archive-after: never), so the cutoff is a census, not a date: no open
  * environment or checkout whose head lacks 2b689e9d3bce, and every queue created before it holds notify floors.
+ * For fixes-main-markers (retired in #43911 row 51, 4522f8c03d), this entry is transitional: delete it once no
+ * consumer queue (currently Hightea's `.yrd.yml`) or live historical read path still declares `fixes-main-markers`.
  */
 const HISTORICAL: Readonly<Record<string, string>> = {
   issuesProvider:
     "issuesProvider: retired in #29630 and ignored; delete this key. Yrd's post-merge closer closes issues from merge trailers through issues.yml at --project-root, and the issue display reads issues.yml's view",
+  "fixes-main-markers":
+    "fixes-main-markers: retired in #43911 (row 51) and ignored (transitional compat); delete this key. The fixes-main queue-order allowlist was removed",
 }
 
 /**
