@@ -38,6 +38,7 @@ vi.mock("node:fs", async (importOriginal) => {
 import { tryAcquireFlock } from "@bearly/flock"
 import {
   appendPendingNotify,
+  notifyPendingPath,
   type PendingNotifyRow,
   pendingStates,
   readPendingNotifies,
@@ -357,6 +358,29 @@ describe("the notify drain", () => {
     )
     expect(said.join("")).toContain("1 row(s) stay queued")
     expect(said.join("")).toContain("yrd queue drain-notify --queue")
+  })
+
+  it("warns with the queue and journal when the sweep cannot read pending rows", async () => {
+    const f = await fixture()
+    const journal = notifyPendingPath(f.workdir)
+    mkdirSync(f.workdir, { recursive: true })
+    writeFileSync(journal, "broken-row\n")
+    const said: string[] = []
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      said.push(String(chunk))
+      return true
+    })
+    const queue = "/somewhere/yrd.git#main"
+    const spawn = vi.fn()
+    try {
+      expect(sweepNotifyDrain({ workdir: f.workdir, repo: f.context.repo, queue, spawn })).toBe(false)
+    } finally {
+      stderr.mockRestore()
+    }
+    expect(spawn).not.toHaveBeenCalled()
+    expect(said.join("")).toMatch(/^WARN yrd notify drain:/u)
+    expect(said.join("")).toContain(queue)
+    expect(said.join("")).toContain(journal)
   })
 
   it("hands the child the round's own queue address and project root, and a log outside the caller's stdio", async () => {

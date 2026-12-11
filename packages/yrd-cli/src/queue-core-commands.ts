@@ -2684,9 +2684,10 @@ export async function coreQueueCommand(
         })
       }
     } catch (error) {
+      const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/gu, " ").trim()
       io.stderr(
-        `yrd: the notify drain sweep could not start (${error instanceof Error ? error.message : String(error)}); ` +
-          "the queued notices wait for the next round\n",
+        `WARN yrd notify drain: ${targetLabel} in ${workdir} could not start (${reason}). ` +
+          "Queued notices wait for the next round\n",
       )
     }
   }

@@ -697,8 +697,8 @@ export function sweepNotifyDrain(
   } catch (error) {
     // The sweep runs in the round's `finally`; a journal that cannot be read must be named, never mask the round.
     process.stderr.write(
-      `yrd notify drain: the sweep could not read the journal (${error instanceof Error ? error.message : String(error)}); ` +
-        "queued rows wait for the next sweep\n",
+      `WARN yrd notify drain: ${input.queue ?? input.repo} could not read the journal (${oneLineReason(error instanceof Error ? error.message : String(error))}). ` +
+        "Queued rows wait for the next sweep\n",
     )
     return false
   }
