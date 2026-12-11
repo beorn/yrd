@@ -56,7 +56,6 @@ import {
   changesRef,
   createEventQueue,
   decide,
-  decidedState,
   initial,
   isOpen,
   project,
@@ -68,13 +67,11 @@ import {
   readSubmitterProvenance,
   readCtoVerdict,
   type ComponentAuthor,
-  type EventChange,
   type SubmitterProvenance,
 } from "./events.ts"
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
-import { conflictingFiles } from "./conflict-notice.ts"
 import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
 import type { SubmitIntent } from "./withdraw-intents.ts"
@@ -287,14 +284,7 @@ export type SubmitRequest = Readonly<{
   sameIssue?: SameIssue
   /** Target-owned process policy. The host runs it; core only interprets its verdict. */
   admit?: (issue: string, branch: string, head: string, targetHead: string) => Promise<AdmissionVerdict>
-  /** hh #42867: what an issue a closing trailer names still has open, read by the host. Absent, nothing is checked. */
-  closingOpenParts?: (issue: string) => Promise<ClosingOpenParts>
 }>
-
-/** An issue's open parts as the host's issues provider answers them, or why they could not be read (#42867). */
-export type ClosingOpenParts =
-  | Readonly<{ kind: "read"; rows: readonly string[]; children: readonly Readonly<{ id: string; title: string }>[] }>
-  | Readonly<{ kind: "unknown"; reason: string }>
 
 export type AdmissionVerdict = Readonly<
   | { kind: "admit" }
@@ -377,45 +367,9 @@ export type Submitted = Readonly<{
   }>
   /** The stop the line stood under when this was accepted: the change waits behind it. */
   stop?: PauseRecord
-  /**
-   * Present when this submit replaced an open change's queued head (41358, @cto 9c98d98e): kept, with the place
-   * in line it kept, when the new head merges main onto that head; otherwise why it went to the back as new.
-   */
-  place?: SubmitPlace
 }>
 
-export type SubmitPlace = Readonly<
-  { replaces: string; kept: true; since: Date } | { replaces: string; kept: false; why: string }
->
-
 /** Why a replaced head's place was not kept when the new head is not a merge of main onto it (41358). */
-const NOT_A_MERGE_OF_MAIN = "not a merge of main onto it; queued as new"
-
-/**
- * Why `head` does not keep `queued`'s place, or undefined when it does: it merges the target onto `queued` (exactly
- * two parents, the first `queued`, the other on `target`; 41358), and its tree differs from Git's standard merge of
- * those two parents only in the paths that merge leaves conflicted (42336, @cto c02d579b). Parents alone cannot tell a
- * conflict resolution from new content written inside the merge commit; any other difference is new content, so the
- * change goes to the back, naming the first such path. A merge that cannot be read sends it to the back with the error.
- */
-async function placeRefusal(git: Git, head: string, queued: string, target: string): Promise<string | undefined> {
-  const [first, other, ...more] = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u)
-  if (first !== queued || other === undefined || more.length !== 0 || !(await isAncestor(git, other, target))) {
-    return NOT_A_MERGE_OF_MAIN
-  }
-  let outside: string | undefined
-  try {
-    const merged = await conflictingFiles(git, queued, other)
-    const conflicted = new Set([...merged.files, ...merged.gitlinks])
-    const changed = await git(["diff-tree", "-r", "-z", "--no-renames", "--name-only", merged.tree, `${head}^{tree}`])
-    outside = changed.split("\0").find((path) => path !== "" && !conflicted.has(path))
-  } catch (error) {
-    return `a merge of main onto it whose difference from Git's merge of the two could not be read (${(error as Error).message}); queued as new`
-  }
-  return outside === undefined
-    ? undefined
-    : `a merge of main onto it that also changes ${outside}, which Git's merge of the two left unconflicted; queued as new`
-}
 
 export type PublishedGitlink = Readonly<{
   /** Root-relative, nested paths joined: `km`, `km/apps/maddoc`. */
@@ -963,14 +917,9 @@ async function admitSubmitAtHead(
     )
   }
   const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
-  // hh 41103 (@cto 2026-12-06): a closing line outside Git's trailer block is text no closer reads. Refuse it here,
-  // at submit, where the author is present, instead of letting the merge land and close nothing.
-  await refuseBodyClosingLines(git, [`${base}..${head}`], request.branch, head)
   // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
   // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
   await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
-  // hh #42867 (@cto 2be25537): a closing trailer must not complete an issue whose task rows or children are open.
-  await refuseClosingOpenParts(git, [`${base}..${head}`], request.branch, request.closingOpenParts)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1459,12 +1408,8 @@ async function submitEvent(
       before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
         ? before.commit
         : undefined
-    const refusal = replacing === undefined ? undefined : await placeRefusal(git, head, replacing, inspected.targetHead)
-    const replaces = replacing !== undefined && refusal === undefined ? replacing : undefined
-    const placeLine =
-      replacing === undefined
-        ? ""
-        : `; replaces ${replacing.slice(0, 12)}${refusal === undefined ? ", a merge of main onto it" : `: ${refusal}`}`
+    const replaces = replacing
+    const placeLine = replacing === undefined ? "" : `; replaces ${replacing.slice(0, 12)}`
     const input = changeInput("opened", {
       queueTip: ops.queue.tip,
       base: inspected.targetHead,
@@ -1534,15 +1479,12 @@ async function submitEvent(
     let written: readonly PendingWarning[] = []
     // Lease the authoritative queue tip beside this change. A new maintenance
     // event between the read and publish makes the whole atomic push fail.
-    // The state this submit's append leaves, as the fold reads it: whether a replaced head kept its place.
-    let reopened: EventChange | undefined
     const decideSubmit = (events: readonly Event[]) => {
       // A chain selected hot may move to cold while transact refreshes. Never replay it as a new branch.
       if (selected.ref === ref && selected.history !== undefined && events.length === 0) {
         throw new Conflict(`${ref} moved after submit selected its history; retry submit`, { refs: [ref] })
       }
       written = []
-      reopened = undefined
       const current = projectChain(events)
       refuseMergedSubmit(events, ref, root, request.branch, head)
       retry =
@@ -1575,7 +1517,6 @@ async function submitEvent(
       }
       written = warningInputs
       const decided = [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
-      reopened = decidedState(current, decided)
       return decided
     }
     const also = [
@@ -1671,17 +1612,6 @@ async function submitEvent(
     })
     const policyWarning = warningEvents.find((warning) => warning.kind !== "reverted-paths")
     const revertWarning = warningEvents.find((warning) => warning.kind === "reverted-paths")
-    const replaced = reopened?.replaced
-    const place: SubmitPlace | undefined =
-      replacing === undefined || retry
-        ? undefined
-        : replaced?.kept === true && reopened?.since !== undefined
-          ? { replaces: replacing, kept: true, since: reopened.since }
-          : {
-              replaces: replacing,
-              kept: false,
-              why: replaced?.kept === false ? replaced.why : (refusal ?? NOT_A_MERGE_OF_MAIN),
-            }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)
@@ -1719,7 +1649,6 @@ async function submitEvent(
         : {}),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue }),
       ...(ops.stop === undefined ? {} : { stop: ops.stop }),
-      ...(place === undefined ? {} : { place }),
     }
   }
   throw new Error(`${remote}#${request.target.branch} queue tip moved twice during submit; resubmit`)
@@ -1906,38 +1835,6 @@ export async function* closingReferencesOf(
 }
 
 /**
- * hh 41103 (@cto 2026-12-06): strict closing intent means a trailer-shaped `Closes:`/`Fixes:`/`Resolves:` line in
- * the body — above a blank line, with the `Co-Authored-By` attribution in the last paragraph — would land and close
- * nothing, silently. Submit refuses it by name, with the cure. `Refs:` is left alone: the binding reader accepts its
- * body shorthand on purpose (27041).
- */
-export async function refuseBodyClosingLines(
-  git: Git,
-  revisions: readonly string[],
-  branch: string,
-  tip: string,
-): Promise<void> {
-  let first: AuditIssueReference | undefined
-  const moved: string[] = []
-  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
-    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
-    first ??= reference
-    if (reference.commit !== first.commit) continue
-    const line = `${reference.trailer}: ${reference.value}`
-    if (!moved.includes(line)) moved.push(line)
-  }
-  if (first === undefined) return
-  // hh 41863 (@cto 942e217e): the refusal carries the corrected message, built from the commit's own lines, and an
-  // editor-free command that applies it, so the author (often an agent) pastes rather than rebuilds by hand.
-  const message = await git(["log", "-1", "--format=%B", first.commit, "--"])
-  throw new Error(
-    `${first.trailer}: ${first.value} at ${first.commit} is in the body, not the last paragraph of ` +
-      `${branch}; move it under Co-Authored-By with no blank line between, then resubmit. ` +
-      rewriteInstruction(first.commit, tip, correctedCommitMessage(message, moved)),
-  )
-}
-
-/**
  * hh 43662: a closing trailer names issues, never prose. Git hands a value back whole, so `Closes: #43539, #43347`
  * used to reach `km event add` as one ref and hold its event; {@link splitIssueTargets} now separates the comma list.
  * What the split still cannot make one target per entry — `Closes: #1 #2`, `Closes: #1 and #2`, a continuation line —
@@ -1962,96 +1859,6 @@ export async function refuseUntargetableClosingValues(
   }
 }
 
-/**
- * hh #42867 (@cto 2be25537): Yrd's post-merge closer completed epic #42595 from `Closes: 42595` while its steps a-e
- * were open. A Closes/Fixes/Resolves trailer naming an issue with open task rows or open children is refused here, by
- * name, while the author is present. An issue whose parts the host could not read is skipped (the host says why); the
- * issue's own close still refuses it.
- */
-export async function refuseClosingOpenParts(
-  git: Git,
-  revisions: readonly string[],
-  branch: string,
-  read: ((issue: string) => Promise<ClosingOpenParts>) | undefined,
-): Promise<void> {
-  if (read === undefined) return
-  const checked = new Set<string>()
-  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
-    if (reference.source !== "trailer" || reference.trailer.toLowerCase() === "refs") continue
-    const issue = reference.value.split("\n", 1)[0]?.trim() ?? ""
-    if (issue === "" || checked.has(issue)) continue
-    checked.add(issue)
-    const parts = await read(issue)
-    if (parts.kind === "unknown" || (parts.rows.length === 0 && parts.children.length === 0)) continue
-    const named = [
-      ...parts.rows.map((row) => `open row "${row}"`),
-      ...parts.children.map((child) => `open child ${child.id} "${child.title}"`),
-    ]
-    throw new Error(
-      `${reference.trailer}: ${issue} at ${reference.commit} would complete an issue that still has ${named.join(", ")}; ` +
-        `write Refs: ${issue} for one step of it, or close the step's own child issue, then resubmit`,
-    )
-  }
-}
-
-/**
- * How the author rewrites the offending commit's message without an editor: --amend -F rewrites only the branch tip,
- * so a commit below it gets an `amend! <sha>` commit that a non-interactive `git rebase --autosquash` (Git 2.44+)
- * folds into it, leaving every later commit's content as it was (@dev/2 a5be1d7c, fe5b6403; @cto 90507c45).
- */
-function rewriteInstruction(commit: string, tip: string, corrected: string): string {
-  if (commit === tip) {
-    return (
-      "Without an editor, save the message after the blank line to <file> and run:\n" +
-      `  git commit --amend -F <file>\n\n${corrected}`
-    )
-  }
-  const short = commit.slice(0, 12)
-  return (
-    `${short} is not the branch tip. Without an editor, with nothing staged, save the message after the blank line ` +
-    "to <file> and run:\n" +
-    `  git commit --allow-empty -F <file> && git rebase --autosquash '${short}^'\n\namend! ${short}\n\n${corrected}`
-  )
-}
-
-const TRAILER_LINE = /^[A-Za-z0-9][A-Za-z0-9-]*[ \t]*:/u
-
-/** A trailer-shaped line in one spelling, `Key: value`, so a body line and the reader's value compare equal. */
-function trailerSpelling(line: string): string {
-  return line
-    .trim()
-    .replace(/^([A-Za-z0-9-]+)[ \t]*:[ \t]*/u, "$1: ")
-    .toLowerCase()
-}
-
-/**
- * The message a commit needs once its body closing lines move into Git's trailer block (hh 41863): the moved lines
- * leave the body, and they go directly under the last Co-Authored-By of its final trailer paragraph, or, where the
- * final paragraph is prose rather than trailers, into a paragraph of their own at the end.
- */
-export function correctedCommitMessage(message: string, moved: readonly string[]): string {
-  const isMoved = new Set(moved.map(trailerSpelling))
-  const paragraphs = message.trimEnd().split(/\r?\n[ \t]*\r?\n/u)
-  const last = (paragraphs.length > 1 ? paragraphs.at(-1) : undefined)?.split(/\r?\n/u) ?? []
-  const first = last[0]
-  const isTrailerBlock =
-    first !== undefined &&
-    last.every((line) => TRAILER_LINE.test(line) || /^[ \t]/u.test(line)) &&
-    TRAILER_LINE.test(first)
-  const body = (isTrailerBlock ? paragraphs.slice(0, -1) : paragraphs)
-    .map((paragraph) =>
-      paragraph
-        .split(/\r?\n/u)
-        .filter((line) => !isMoved.has(trailerSpelling(line)))
-        .join("\n"),
-    )
-    .filter((paragraph) => paragraph.trim() !== "")
-  if (!isTrailerBlock) return [...body, moved.join("\n")].join("\n\n")
-  const kept = last.filter((line) => !isMoved.has(trailerSpelling(line)))
-  const coauthor = kept.findLastIndex((line) => /^Co-Authored-By[ \t]*:/iu.test(line))
-  const at = coauthor === -1 ? kept.length : coauthor + 1
-  return [...body, [...kept.slice(0, at), ...moved, ...kept.slice(at)].join("\n")].join("\n\n")
-}
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
 const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu

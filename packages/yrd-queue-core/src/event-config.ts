@@ -24,8 +24,6 @@ const QUEUE_KEYS = {
   verdictPaths: "supported",
   // The installed host launcher consumes this before the event runner loads.
   githubCredentialHelper: "supported",
-  // queue-30s phase 0(e): the round reads it to order a marked change first (fixes-main-mark.ts).
-  fixesMainMarkers: "supported",
   // @cto d22c6eab: the publication review passes it to the verdict reader.
   verdictSeat: "supported",
   blob: "supported",
@@ -90,7 +88,7 @@ export function assertPlainEventQueueConfig(config: QueueConfig, action: EventQu
 /** A service stop window can defer a check sequence, which #25040's event vocabulary cannot store. */
 export function assertPlainEventQueueRun(
   config: EventQueueRunConfig,
-  options: Readonly<{ tier?: string; stopAtMs?: number }>,
+  options: Readonly<{ tier?: string }>,
 ): void {
   assertPlainFeatures(config, "run")
   void options

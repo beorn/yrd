@@ -63,8 +63,6 @@ export type QueueRunOptions = Readonly<{
   closeRequestsStanding?: () => boolean
   /** The automatic round's configured width. A direct caller without a declaration keeps width one. */
   train?: number
-  /** The target's `fixes-main-markers:`: who may mark a change to go first (fixes-main-mark.ts). Absent, nobody. */
-  fixesMainMarkers?: readonly string[]
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
   /** The checkout omissions declared by the target for author and compose environments. */
@@ -131,8 +129,6 @@ export type QueueRunOptions = Readonly<{
   env?: NodeJS.ProcessEnv
   /** Which check tier to run: normal (default) or long. */
   tier?: "normal" | "long"
-  /** Stop starting new checks after this epoch timestamp in ms (Condition 5). */
-  stopAtMs?: number
   /** No-progress event-chain CAS budget. Defaults to 5,000ms in a queue run instead of Gitomic's 30,000ms: five seconds without a landed writer is a retryable round, not a healthy burst. */
   retryBudgetMs?: number
   /** Service round interval plus 60 seconds; defaults to 75 seconds for one-shot runs. */

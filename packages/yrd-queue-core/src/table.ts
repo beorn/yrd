@@ -1,7 +1,7 @@
 /** Event queue table rows, journal overlays, clocks and commit subjects. */
 import { journalKey, type JournalRun, type JournalSummary, type Journals, type LogRecord } from "./log.ts"
 import { incidentLine, type Incident } from "./incident.ts"
-import { CHANGE_STATUSES, isOpen, type ChangeStatus, type EventChange, type ReplacedHead } from "./events.ts"
+import { CHANGE_STATUSES, isOpen, type ChangeStatus, type EventChange } from "./events.ts"
 import type { Git } from "./git.ts"
 import type { RevertedPathsNotice } from "./revert-guard.ts"
 
@@ -52,8 +52,6 @@ export type Row<Status extends string = ChangeStatus | "direct" | "invalid"> = R
    * by `yrd queue show`), so a listing states the finding without re-reading the gap prose.
    */
   revertWarning?: Readonly<{ event: string; notice?: RevertedPathsNotice }>
-  /** The queued head this change's opening replaced, and whether it kept that head's place (41358). */
-  replaces?: ReplacedHead
   /** Immutable ending identity distinguishing retained ambiguous merged rows. */
   ending?: string
   /** Exact selected event chain and fold error when state is invalid. */

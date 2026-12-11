@@ -97,19 +97,6 @@ export function revertWarningLine(row: Pick<Row, "revertWarning">): string {
 }
 
 /**
- * One clause for a change whose opening replaced a queued head (41358, @cto 9c98d98e): the head it replaced, and the
- * place in line it kept, or why it went to the back as a new entry.
- */
-export function replacedLine(row: Pick<Row, "branch" | "replaces" | "since">): string | undefined {
-  const replaced = row.replaces
-  if (replaced === undefined) return undefined
-  const short = replaced.commit.slice(0, 12)
-  if (!replaced.kept) return `replaces ${short}: ${replaced.why}`
-  if (row.since === undefined) throw new Error(`${row.branch} kept the place of ${short} but carries no opened time`)
-  return `replaces ${short} (kept place since ${row.since.toISOString()})`
-}
-
-/**
  * Whether a row carries any recorded warning at all (#28195): the folded diagnostic text, the
  * ref-write warnings of its run, or the structured notice of a `reverted-paths` warning. A row with
  * a revert finding and no other defect has no `diagnostic` string, so a marker that keyed on that

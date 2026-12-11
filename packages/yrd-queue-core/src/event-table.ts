@@ -121,7 +121,6 @@ export function eventRows(
       ...(change.ignored === undefined ? {} : { ignored: change.ignored }),
       ...(change.diagnostic === undefined ? {} : { diagnostic: change.diagnostic }),
       ...(revertWarning === undefined ? {} : { revertWarning }),
-      ...(change.replaced === undefined ? {} : { replaces: change.replaced }),
       ...noticeOutcome(branch, change),
     })
   }

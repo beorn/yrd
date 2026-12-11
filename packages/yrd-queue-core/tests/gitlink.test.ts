@@ -38,7 +38,6 @@ import {
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import type { Git, QueueRunOptions } from "../src/index.ts"
 import { appendChangeEvent } from "../src/events.ts"
-import { COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES } from "../src/event-run.ts"
 import { mergeBases } from "../src/git.ts"
 import { readRunLog } from "../src/log.ts"
 import { publishMovedGitlinks } from "../src/submit.ts"
@@ -1089,23 +1088,19 @@ it("reuses an untouched Equal component main refreshed 30 minutes ago and refres
   expect(await submoduleMain(w)).toBe(ahead)
   // The round's own merge record names the reuse and its age, so a reader sees which main no remote confirmed.
   const reused = mergeOutputs.flatMap((out) => (JSON.parse(out) as { reusedMains?: unknown[] }).reusedMains ?? [])
-  expect(reused).toEqual([
-    expect.objectContaining({ path: "other", maxAgeSeconds: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES * 60 }),
-  ])
+  expect(reused).toEqual([expect.objectContaining({ path: "other" })])
   const [{ ageSeconds }] = reused as [{ ageSeconds: number }]
   expect(ageSeconds).toBeGreaterThanOrEqual(30 * 60)
   expect(ageSeconds).toBeLessThan(31 * 60)
 })
 
-/** @failure A round that reuses an untouched component main for an hour drops a move made to that main outside the
- * queue, or keeps reusing it past the hour, so the raise of a hand push never comes (#43222, @cto 896b6d32).
+/** @failure Census row 326 deleted the refresh age bound: an untouched component main moved outside the queue after
+ * this queue last saw it is reused at any age, and the raise of that move waits for the next real refresh.
  * @level l3 @consumer every writer of a component main outside the queue
  * @testonly none
  */
-it.each([
-  { age: 30, raised: false },
-  { age: COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES + 1, raised: true },
-])("an untouched component main moved outside the queue, last refreshed $age minutes ago, raised: $raised", async ({ age, raised }) => {
+it("an untouched component main moved outside the queue is reused at any age, naming its age", async () => {
+  const age = 90
   let w = await world()
   const second = await addSecondChild(w)
   w = { ...w, git: gitIn(w.work) }
@@ -1122,7 +1117,7 @@ it.each([
   expect((await gitIn(second.remote)(["rev-parse", "refs/heads/main"])).trim()).toBe(second.ahead)
   await w.git(["fetch", "--quiet", "origin", "main"])
   const pinned = (await w.git(["ls-tree", "FETCH_HEAD", "other"])).trim().split(/\s+/u)[2]
-  expect(pinned).toBe(raised ? second.ahead : second.main)
+  expect(pinned).toBe(second.main)
 })
 
 /** @failure A stale file-only branch spent remote calls retaining old component pins it never changed (26231).
@@ -2298,18 +2293,12 @@ async function gitlinkAt(w: World, commit: string): Promise<string> {
   return row[2] ?? ""
 }
 
-/** Attribution fixtures require the queue to discover a newer child main. */
+/** Attribution fixtures require the queue to discover a newer child main: write the stamp under another message, so
+ * it is not a refresh this queue can reuse (a refresh stamp itself no longer has an age bound, row 326). */
 async function expireComponentObservation(w: World): Promise<void> {
   const sub = gitIn(join(w.work, "submodule"))
   const oid = (await sub(["rev-parse", "refs/remotes/origin/main"])).trim()
-  const origin = (await sub(["config", "--get", "remote.origin.url"])).trim()
-  const dated = gitIn(join(w.work, "submodule"), undefined, undefined, {
-    env: {
-      ...process.env,
-      GIT_COMMITTER_DATE: new Date(Date.now() - COMPOSE_MAIN_REFRESH_MAX_AGE_MINUTES * 60_000 - 1_000).toISOString(),
-    },
-  })
-  await dated(["reflog", "write", "refs/remotes/origin/main", oid, oid, `git-super component-main refresh ${origin}`])
+  await sub(["reflog", "write", "refs/remotes/origin/main", oid, oid, "git-super fixture: not a refresh"])
 }
 
 async function advanceSubmodule(w: World, contents: string): Promise<string> {

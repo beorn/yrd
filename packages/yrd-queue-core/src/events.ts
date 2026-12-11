@@ -212,11 +212,6 @@ export type EventChange = Readonly<{
   submitter?: string
   /** Exact Tribe message ID offered by the author when opening this head. */
   ctoVerdict?: string
-  /**
-   * The queued head this opening replaced, from its Replaces trailer (41358, @cto 9c98d98e): kept when it was the
-   * head the opening ended, so `since` is still that head's place in line; otherwise why the place was not kept.
-   */
-  replaced?: ReplacedHead
   since?: Date
   at?: Date
   endedAt?: Date
@@ -372,9 +367,6 @@ type ChangeInputDetails = Readonly<{
   replaces?: string
   advanced?: AdvancedDrop
 }>
-
-/** What an opening's Replaces trailer did to the place in line (41358). */
-export type ReplacedHead = Readonly<{ commit: string; kept: true } | { commit: string; kept: false; why: string }>
 
 /**
  * The owner's drop of a head that advanced past its recorded commit (30683): that head, how many of its commits
@@ -1190,19 +1182,6 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
       if (isOpen(state.status)) throw new Error(`event ${event.id} opens a second change before the first ends`)
       const submitter = prop(event, EVENT_TRAILERS.by)
       if (submitter === undefined || submitter.trim() === "") throw new Error(`event ${event.id} opened needs By:`)
-      // 41358 (@cto 9c98d98e): an opening that replaces the queued head keeps that head's place in line. Its submit
-      // wrote Replaces only after Git showed the new head is a merge of main onto that head; the fold checks the
-      // queue's half, that the head it names is the one this opening ended.
-      const replaces = prop(event, EVENT_TRAILERS.replaces)
-      const replaced: ReplacedHead | undefined =
-        replaces === undefined
-          ? undefined
-          : state.status === "cancelled" &&
-              state.reason === "resubmitted" &&
-              state.commit === replaces &&
-              state.since !== undefined
-            ? { commit: replaces, kept: true }
-            : { commit: replaces, kept: false, why: "not the queued head; queued as new" }
       const {
         ignored: _previousIgnore,
         deferred: _previousDeferred,
@@ -1214,7 +1193,6 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         landedGitlinks: _previousGitlinks,
         componentAuthors: _previousComponentAuthors,
         ctoVerdict: _previousCtoVerdict,
-        replaced: _previousReplaced,
         advancedDrop: _previousAdvancedDrop,
         ...fresh
       } = next
@@ -1226,14 +1204,13 @@ export function evolve(state: EventChange, event: EventShape): EventChange {
         issue: prop(event, EVENT_TRAILERS.issue),
         issues: stackedIssuesOf(event),
         submitter,
-        since: replaced?.kept === true ? state.since : at,
+        since: at,
         endedAt: undefined,
         ending: undefined,
         reason: undefined,
         run: undefined,
         ...(componentAuthors === undefined ? {} : { componentAuthors }),
         ...(ctoVerdict === undefined ? {} : { ctoVerdict }),
-        ...(replaced === undefined ? {} : { replaced }),
       }
     }
     case "admission-warning": {
