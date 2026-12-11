@@ -82,6 +82,7 @@ import {
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
   createGit,
+  inspectRemovalStatus,
   selectedCustodyAdapters,
   PrivateStoreRefusalError,
   type PrivateStoreRefusal,
@@ -2383,6 +2384,12 @@ interface EnvironmentCloseState {
    * removal proof retained.
    */
   readonly retainedComponents: readonly Readonly<{ path: string; pin: string; gitDir: string }>[]
+  /**
+   * #44145: leftover checkouts of submodules the superproject removed, admitted by git-super's content proof
+   * (clean, HEAD and every local branch on its remote, no stash). Any non-empty list routes removal through
+   * git-super even when HEAD's `.gitmodules` is now empty.
+   */
+  readonly admittedRemovedSubmodules: readonly string[]
 }
 
 /**
@@ -2432,6 +2439,7 @@ async function inspectEnvironmentCloseState(
     30_000,
   )
   const dirty: string[] = []
+  const admittedRemovedSubmodules: string[] = []
   let rootAheadContent = 0
   const unbornComponents: { path: string; reason: string }[] = []
   for (const problem of status.submoduleProblems) {
@@ -2447,7 +2455,29 @@ async function inspectEnvironmentCloseState(
       await repoGit(["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=all"])
     ).trim()
     const ownLines = ownStatus === "" ? [] : ownStatus.split("\n")
+    // #44145: when root status reports an untracked directory (`?? <dir>/`), consult git-super's single
+    // removal content proof (`inspectRemovalStatus`) so a clean leftover checkout of a removed submodule is
+    // admitted and any unique work inside it is named verbatim in the refusal.
+    const removalProof =
+      repo.path === "." &&
+      status.submoduleProblems.length === 0 &&
+      ownLines.some((line) => line.startsWith("?? ") && line.endsWith("/"))
+        ? inspectRemovalStatus(path)
+        : undefined
+    let admittedCount = 0
     for (const line of ownLines) {
+      if (removalProof !== undefined && line.startsWith("?? ") && line.endsWith("/")) {
+        if (!removalProof.records.includes(line)) {
+          admittedCount++
+          admittedRemovedSubmodules.push(line.slice(3, -1))
+          continue
+        }
+        const off = removalProof.offRemote?.find((entry) => entry.record === line)
+        if (off !== undefined) {
+          dirty.push(`${line} (${off.reason})`)
+          continue
+        }
+      }
       dirty.push(repo.path === "." ? line : `${line.slice(0, 3)}${repo.path}/${line.slice(3)}`)
     }
     const staged = (
@@ -2463,7 +2493,7 @@ async function inspectEnvironmentCloseState(
         dirty.push(`${code.padEnd(2, " ")} ${fullPath}`)
       }
     }
-    cleanByPath.set(repo.path, ownLines.length === 0 && stagedLines.length === 0)
+    cleanByPath.set(repo.path, ownLines.length - admittedCount === 0 && stagedLines.length === 0)
   }
   const isSubmoduleClean = (repoPath: string): boolean =>
     cleanByPath.get(repoPath) === true &&
@@ -2715,6 +2745,7 @@ async function inspectEnvironmentCloseState(
     unbornComponents,
     rootAheadContent,
     retainedComponents,
+    admittedRemovedSubmodules,
     ...(heldOn === undefined ? {} : { heldOn }),
   }
 }
@@ -3976,6 +4007,7 @@ export async function closeEnvironment(
   const cleanupRemainder: string[] = []
   if (
     modules.trim() !== "" ||
+    closeState.admittedRemovedSubmodules.length > 0 ||
     options.retain !== undefined ||
     options.noRehome === true ||
     options.preserve === true ||
