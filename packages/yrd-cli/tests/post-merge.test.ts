@@ -2306,6 +2306,127 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
   60000,
 )
 
+/**
+ * @failure hh 41164 (@cto 34d0eb41): a submitted note whose opening recorded a prose Issue — "@chief f82bb483
+ *   state-offhost-copy App token 2026-12-09" — is refused by the provider at every pass although the authored head
+ *   itself says `Refs: 41017`, so the note never lands and the detached exit reads as an unowned fault.
+ * @level l2 @consumer the issue a submitted branch's note names
+ */
+const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string) => string) => {
+  const PROSE = "@chief f82bb483 state-offhost-copy App token 2026-12-09"
+  const fixture = await eventQueue((calls) => recoverableEvents(calls, "absent"))
+  const { repo, workdir, store, git } = fixture
+  const branch = "task/note"
+  const said: string[] = []
+  const io = { cwd: repo, stdout: () => {}, stderr: (line: string) => said.push(line), localBranchProtections: null }
+  const options = { workdir, json: true as const, projectRoot: repo, issueEventClock: NO_ATTEMPT_WINDOW }
+  await submitChange(fixture, branch, "issue-note", "note")
+  await git(["push", "--quiet", "origin", branch])
+  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
+  // The historical opening this reader exists for: the opening recorded prose while the head the opening names kept
+  // its own trailers. Current submit refuses that pair, so the record is written the way it was written then.
+  await git(["checkout", "--quiet", "--detach", "main"])
+  writeFileSync(join(repo, "authored.txt"), "authored")
+  await git(["add", "authored.txt"])
+  await git(["commit", "--quiet", "-m", `authored\n\n${trailers}`])
+  const authoredHead = (await git(["rev-parse", "HEAD"])).trim()
+  await git(["push", "--quiet", "origin", `HEAD:refs/heads/note-authored`])
+  await git(["checkout", "--quiet", "main"])
+  const queueTip = (await git(["rev-parse", "main"])).trim()
+  const changesTip = (await readBranchHistory(store, "main", branch)).history?.state.tip
+  if (changesTip === undefined) throw new Error(`fixture has no changes tip for ${branch}`)
+  await (
+    await openEvents({ ...store, ref: changesRef("main", branch) })
+  ).append(
+    [
+      changeInput("opened", {
+        queueTip,
+        at: new Date(),
+        commit: authoredHead,
+        by: "fixture",
+        base: queueTip,
+        issue: PROSE,
+      }),
+    ],
+    { expect: changesTip },
+  )
+  recordStoppedEventWriter(workdir, `yrd-submitted-${authoredHead}`)
+  const launched: string[] = []
+  const reports: string[] = []
+  const stop = new AbortController()
+  const expectedId = `yrd-submitted-${authoredHead}`
+  await coreQueueCommand(
+    repo,
+    io,
+    {
+      command: "up",
+      intervalSeconds: 0,
+      stop: stop.signal,
+      afterRound: async () => {
+        try {
+          await vi.waitFor(
+            () => {
+              const actions = eventActionsIn(workdir).filter(
+                ({ recovery, providerId }) => recovery === true && providerId === expectedId,
+              )
+              expect(actions.some(({ status }) => status === "fulfilled" || status === "failed")).toBe(true)
+            },
+            { timeout: 20000 },
+          )
+        } finally {
+          stop.abort()
+        }
+      },
+    },
+    {
+      ...options,
+      report: (message: string) => reports.push(message),
+      launchEvent: (input) => {
+        launched.push(input.issue)
+        const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
+        if (input.issue === PROSE) {
+          writeFileSync(
+            log,
+            JSON.stringify({
+              kmOutcome: 1,
+              verb: "event add",
+              ref: PROSE,
+              operationId: input.opId,
+              status: "refused",
+              refusal: { kind: "refused", reason: `State rail target not found: ${refusedRaw(PROSE)}`, retryable: false },
+            }) + "\n",
+          )
+          return { launched: true, log, exited: Promise.resolve(1) }
+        }
+        return testLauncher(input)
+      },
+    },
+  )
+  return { PROSE, launched, said, expectedId, workdir }
+}
+
+it("retries a submitted note whose opening target answers to nothing, using the authored head's one Refs:", async () => {
+  const { PROSE, launched, said, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", (prose) => prose)
+  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
+  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "fulfilled" })])
+  expect(said.join("\n")).toContain('the authored head\'s Refs: "41017" was tried')
+}, 60000)
+
+it("does not retry a submitted note when the authored head names more than one Refs: target", async () => {
+  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017\nRefs: 41018", (prose) => prose)
+  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
+  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
+}, 60000)
+
+it("does not retry a submitted note when the refusal names another reference", async () => {
+  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else")
+  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
+  const actions = eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId)
+  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
+}, 60000)
+
 // hh 42459: on the Hightea queue every receipt read timed out, so each pass asked 2 events, held ~816 as "recovery
 // budget spent" and queued the next pass at once: a pass every 2.5-3.5 min, 13,607 records. A pass that settled nothing
 // waits for the next live round instead of starting another; recovery stays open, so that round still carries it.
