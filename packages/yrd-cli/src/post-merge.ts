@@ -2717,16 +2717,17 @@ export function createPostMerge<C extends Context>(
           report: options.report,
           stop: options.stop,
         })
-      // hh 41249: a recovery reopened on a round's pass runs after that round's own events, so a live event never
-      // waits for the retained history to be read. The startup pass itself keeps its one combined walk.
-      // hh #43114 (@cto 1eecb143): either way the recovery's reads wait for this round's closes, through `recover`.
-      const reopened =
-        branches.length > 0 && context.startupEvents !== undefined && context.startupEvents === recoveryOpen
-      const live = await record(branches, reopened ? undefined : context.startupEvents)
+      // Keep the retained-history walk behind current issue work (#41249, #43114). Startup catch-up also owes closes
+      // even when it has no new merged events, so defer its retained walk too (#44043).
+      const recoverAfterCloses =
+        context.startupEvents !== undefined &&
+        ((isCatchup(context) && context.merged.length > 0) ||
+          (branches.length > 0 && context.startupEvents === recoveryOpen))
+      const live = await record(branches, recoverAfterCloses ? undefined : context.startupEvents)
       const recover = async (): Promise<Array<Record<string, unknown>>> => {
         try {
           const own = await live.recover()
-          if (!reopened || options.stop?.aborted) return own
+          if (!recoverAfterCloses || options.stop?.aborted) return own
           const retained = await record([], context.startupEvents)
           return [...own, ...retained.outcomes, ...(await retained.recover())]
         } catch (error) {
