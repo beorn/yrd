@@ -4,7 +4,12 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./check": "./src/check.ts",
+    "./run-index": "./src/run-index.ts",
+    "./git": "./src/git.ts",
+    "./service-health": "./src/service-health.ts",
+    "./remote": "./src/remote.ts"
   },
   "dependencies": {
     "@bearly/durable-file": "0.2.0",
