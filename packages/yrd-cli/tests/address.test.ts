@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url"
 import { describe, expect, it } from "vitest"
 import {
   formatQueueAddress,
+  hasHumanQueueBranch,
   legacyQueueDirectory,
   parseQueueAddress,
   parseRunAddress,
@@ -220,6 +221,54 @@ describe("a queue's canonical address", () => {
       transport: "/tmp/remote.git",
     })
     expect(queueDirectory("/state/yrd", address)).toBe("/state/yrd/local/tmp/remote.git~main/repo")
+  })
+
+  it("round-trips a local repository path containing @ from human form through its canonical key (#43501)", () => {
+    const repo = "/hh/var/@dev/hallo/stage-issues-44052-2020/code-origin.git"
+    const human = `${repo.replaceAll("@", "%40")}@main`
+    const parsed = parseQueueAddress(human)
+    expect(parsed).toMatchObject({
+      canonical: `${repo}#main`,
+      kind: "local",
+      queue: "main",
+      repository: repo,
+      transport: repo,
+    })
+    expect(parseQueueAddress(parsed.canonical)).toEqual(parsed)
+
+    const dropOrigin = parseQueueAddress("/hh/var/@dev11/ahpd-fix#main")
+    expect(dropOrigin).toMatchObject({
+      canonical: "/hh/var/@dev11/ahpd-fix#main",
+      kind: "local",
+      queue: "main",
+      repository: "/hh/var/@dev11/ahpd-fix",
+      transport: "/hh/var/@dev11/ahpd-fix",
+    })
+
+    for (const localRepo of ["/hh/var/user@host/repo.git", "/hh/var/repo@v2"]) {
+      const fromHuman = parseQueueAddress(`${localRepo.replaceAll("@", "%40")}@main`)
+      expect(fromHuman.canonical).toBe(`${localRepo}#main`)
+      expect(parseQueueAddress(fromHuman.canonical)).toEqual(fromHuman)
+    }
+
+    const withAtBranch = parseQueueAddress("/hh/var/@dev11/ahpd-fix#release@2026")
+    expect(withAtBranch).toMatchObject({
+      canonical: "/hh/var/@dev11/ahpd-fix#release@2026",
+      kind: "local",
+      queue: "release@2026",
+      repository: "/hh/var/@dev11/ahpd-fix",
+    })
+
+    const scopedRemote = parseQueueAddress("gitlab.example/%40team/repo@main")
+    expect(scopedRemote.canonical).toBe("gitlab.example/@team/repo#main")
+    expect(parseQueueAddress(scopedRemote.canonical)).toEqual(scopedRemote)
+
+    expect(hasHumanQueueBranch("/hh/var/@dev11/ahpd-fix")).toBe(false)
+    expect(hasHumanQueueBranch("/hh/var/@dev11/ahpd-fix@main")).toBe(true)
+
+    expect(() => parseQueueAddress("beorn/hh@release#foo")).toThrow(/ambiguous/u)
+    expect(() => parseQueueAddress("/hh/var/@dev11/ahpd-fix#123")).toThrow(/ambiguous/u)
+    expect(() => parseQueueAddress("/hh/var/repo.git#main#other")).toThrow(/ambiguous/u)
   })
 
   it.each(["beorn/hh", "beorn/hh#", "#main", "beorn/hh#main#other", "https:///forge.example:8443/team/repo.git#main"])(

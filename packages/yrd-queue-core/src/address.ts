@@ -109,7 +109,16 @@ function decodeRfc3986QueryValue(raw: string, input: string, key: string): strin
 function humanQueueBranchSeparator(value: string): number {
   const scheme = value.indexOf("://")
   const pathStart = scheme < 0 ? value.indexOf("/") : value.indexOf("/", scheme + 3)
-  return value.indexOf("@", Math.max(0, pathStart + 1))
+  let from = Math.max(0, pathStart + 1)
+  while (from < value.length) {
+    const at = value.indexOf("@", from)
+    if (at < 0) return -1
+    // A `@` immediately after `/` starts a path segment (e.g. `/hh/var/@dev/...` or `/@team/repo`),
+    // never the `<repo>@<branch>` delimiter (#43501).
+    if (value[at - 1] !== "/") return at
+    from = at + 1
+  }
+  return -1
 }
 
 /** An @ after the repository path starts the new human branch spelling; URL userinfo does not. */
@@ -122,7 +131,11 @@ export function parseQueueAddress(operand: string): QueueAddress {
   const humanSeparator = humanQueueBranchSeparator(operand)
   const firstHash = operand.indexOf("#")
   const versioned = /^v\d+#/u.test(operand)
-  const legacy = versioned || (firstHash >= 0 && (humanSeparator < 0 || firstHash < humanSeparator))
+  // `formatQueueKey` emits `<abs-path>#<branch>` for local repositories even when `<abs-path>` contains `@`
+  // anywhere (e.g. `/hh/var/@dev/...#main` or `/hh/var/user@host/repo.git#main`); parse that single-`#`
+  // canonical form back as a legacy/stored key instead of splitting on a path `@` (#43501).
+  const localCanonical = isAbsolute(operand) && firstHash > 0 && operand.indexOf("#", firstHash + 1) < 0
+  const legacy = versioned || localCanonical || (firstHash >= 0 && (humanSeparator < 0 || firstHash < humanSeparator))
   const first = legacy ? firstHash : humanSeparator
   if (first <= 0) {
     throw refusal(operand, "the repository and queue must be separated by exactly one # or one @")

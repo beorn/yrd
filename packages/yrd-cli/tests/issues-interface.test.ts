@@ -833,6 +833,23 @@ describe("yrd issues", () => {
     expect(envelope.result).toEqual({ argv: ["from-origin", "k"] })
   })
 
+  it("reads issues progress when the local origin path contains /@<seat>/ (#43501)", async () => {
+    const base = scratch()
+    const seed = project({ "issues.yml": declare({ "list-page": provider("json", "<page>") }) }, join(base, "seed"))
+    const bareDir = join(base, "@dev", "stage-issues")
+    mkdirSync(bareDir, { recursive: true })
+    const bare = join(bareDir, "code-origin.git")
+    git(base, "clone", "--quiet", "--bare", seed, bare)
+    const root = join(base, "work")
+    git(base, "clone", "--quiet", bare, root)
+    const ran = await yrd(root, "issues", "list-page", JSON.stringify({ limit: 1, progress: true }))
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(envelopeOf(ran)).toMatchObject({
+      declaration: { repository: bare, path: "issues.yml" },
+      verb: "list-page",
+    })
+  })
+
   it("reads the declaration from origin/main when the checkout has no local main (rule: #38562)", async () => {
     const root = project({ "issues.yml": declare({ view: provider("json", "component", "<key>") }) })
     const tip = git(root, "rev-parse", "HEAD")
