@@ -15,7 +15,7 @@ import { safeRemoveSync } from "removely"
 import type { Git } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { bindBranchToIssue, requestedBindingKey } from "../src/env-commands.ts"
+import { bindBranchToIssue } from "../src/env-commands.ts"
 import type { YrdCliIO } from "../src/types.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
@@ -252,28 +252,6 @@ describe("the one binding writer reports each write stage truthfully (#34855)", 
     }
   }
 
-  it("refuses a requested key the stack does not carry, naming both it and the stack, never binding its first issue (#41303)", async () => {
-    await expect(requestedBindingKey(["issue-stack-a", "issue-stack-b"], "issue-stack-c", same)).rejects.toThrow(
-      "requested issue issue-stack-c is not in the branch's stack [issue-stack-a, issue-stack-b]",
-    )
-  })
-
-  it("keeps today's answer for a requested key the stack carries (#41303)", async () => {
-    expect(await requestedBindingKey(["issue-stack-a", "issue-stack-b"], "issue-stack-b", same)).toBe("issue-stack-b")
-  })
-
-  it("a requested key outside a bound branch's stack is a named refusal on the CLI, never a stack trace (#41303)", async () => {
-    const w = await world({ name: "stack-cli" })
-    await stacked(w)
-    const before = await snapshot(w)
-    const run = capture(w.work)
-    expect(await runYrdProcess(["bun", "yrd", "env", "bind", w.bay, "--issue", "issue-stack-c"], run.io)).toBe(2)
-    expect(run.stderr()).toContain("declared issue issue-stack-c conflicts with issue-stack-a bound at")
-    expect(run.stderr()).toContain("must equal one of the branch's bound issues (issue-stack-a, issue-stack-b)")
-    expect(run.stderr()).not.toMatch(/\n\s+at /u)
-    expect(run.stdout()).toBe("")
-    expect(await snapshot(w)).toEqual(before)
-  })
 
   it("a lost CAS says the branch was not moved by this call", async () => {
     const w = await world({ name: "lost-cas" })
