@@ -4179,6 +4179,60 @@ describe("a queue is the selected origin branch carrying config", () => {
     }
   }, 60_000)
 
+  /** @failure #44749: a component retried the bare number after the provider explicitly said the qualified raw
+   *          is not in saved state, so an absence in the same project became a false match.
+   * @level l2 @consumer `yrd drop`'s recorded-binding check and every comparer caller
+   */
+  it("keeps an explicit saved-state absence for a qualified raw at root and component (#44749)", async () => {
+    const root = await world("checks: []\n")
+    const calls = join(root, "calls.log")
+    const script = join(root, "resolve-absence.mjs")
+    writeFileSync(
+      script,
+      [
+        'import { appendFileSync } from "node:fs"',
+        'const raw = process.argv[2] ?? ""',
+        `appendFileSync(${JSON.stringify(calls)}, JSON.stringify([raw]) + "\\n")`,
+        'if (raw === "hh #42797") { process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`); process.exit(1) }',
+        'if (raw === "42797" || raw === "#42797") { process.stdout.write(JSON.stringify({ keys: ["@hh/42797-example"] })); process.exit(0) }',
+        'process.stderr.write("issue provider unavailable\\n"); process.exit(1)',
+      ].join("\n"),
+    )
+    const resolve = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${resolve}]\n`)
+    const rootGit = gitIn(root)
+    await rootGit(["add", "issues.yml"])
+    await rootGit(["commit", "--quiet", "-m", "declare the issue store"])
+    await rootGit(["push", "--quiet", "origin", "main"])
+    const seed = await world(undefined, "component")
+    await rootGit([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      join(dirname(seed), "remote.git"),
+      "vendor/child",
+    ])
+    await rootGit(["add", "."])
+    await rootGit(["commit", "--quiet", "-m", "add one component"])
+    await rootGit(["push", "--quiet", "origin", "main"])
+    const component = join(root, "vendor/child")
+    for (const projectRoot of [root, component]) {
+      writeFileSync(calls, "")
+      const judged = await issueComparer({ projectRoot, cwd: projectRoot, stderr: () => {} })("hh #42797", "42797")
+      expect(judged).toEqual(expect.objectContaining({ same: false, absent: ["hh #42797"] }))
+      expect("why" in judged ? judged.why : "").toContain("issue not found in saved state")
+      const asked = readFileSync(calls, "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as string[])[0])
+      expect(asked).toContain("hh #42797")
+      // The explicit absence stands: the bare number is never asked.
+      expect(asked).not.toContain("#42797")
+    }
+  }, 60_000)
+
   /** @failure #44742: a drop whose recorded component binding hit a provider fault proceeds as if the
    *          local store's `42797` were the same issue.
    * @level l3 @consumer `yrd drop --local --discard` with `--issue` on a component branch

@@ -39,10 +39,10 @@ export type IssueComparerInput = Readonly<{
  * #44529: an issue raw may also name its project before the key, as hh's trailers write it (`Refs: hh #42797`).
  * A component checkout that declares no issues.yml of its own answers from its superproject's declaration,
  * because the recorded binding names the root (hh) store, not the component's. The project word is spelling only
- * on positive evidence: the store's provider answered that it cannot read the qualified spelling, and the bare key
- * then resolves into that same project's own scope (@hh/…). Another project's word, or a provider that was
- * unavailable or answered with malformed output, refuses with its cause and never retries the bare number
- * (#44742), so an unknown qualifier can never alias the local store.
+ * on positive evidence: the store's provider rejected the qualified spelling (`no item matches`), and the bare key
+ * then resolves into that same project's own scope (@hh/…). An explicit "issue not found in saved state" stands at
+ * root and component (#44749), as do another project's word and an unavailable or malformed provider (#44742):
+ * each refuses with its cause and never retries the bare number, so a qualifier can never alias the local store.
  *
  * When the provider answers that a raw names no issue at all, that raw is listed in `absent` (38941): the pair is
  * still not one issue, but the listed raw is not a conflicting binding either, so a retirement may stand a present
@@ -309,15 +309,16 @@ async function resolveRaw(
       const outerOutcome = await run(outer)
       outcome = outerOutcome
       // A component declares no issues.yml of its own; its recorded binding names the superproject store
-      // (`Refs: hh #42797`). Ask the bare key only after a definitive not-found answer for the qualified
-      // spelling, and keep it only when it resolves into that word's own project scope: every other failure
-      // refuses with its cause, and no unknown qualifier may alias the local store (#44742).
+      // (`Refs: hh #42797`). Ask the bare key only after the provider rejected the qualified spelling
+      // (`no item matches`), and keep it only when it resolves into that word's own project scope. An explicit
+      // saved-state absence stands here too, as does every other failure: each refuses with its cause and no
+      // qualifier may alias the local store (#44742, #44749).
       const qualified = qualifiedIssue(raw)
       const line = answerLine()
       const notFoundAnswer =
         !outerOutcome.ok &&
         outerOutcome.code === ISSUES_CODES.providerFailed &&
-        (line?.includes(ISSUE_NOT_FOUND) === true || line?.startsWith(NO_ITEM_MATCHES) === true)
+        line?.startsWith(NO_ITEM_MATCHES) === true
       if (notFoundAnswer && qualified !== undefined) {
         asked = qualified.key
         said = ""
