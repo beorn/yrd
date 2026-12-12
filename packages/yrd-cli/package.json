@@ -12,6 +12,7 @@
     "./env-close-requests": "./src/env-close-requests.ts",
     "./env-custody-ref": "./src/env-custody-ref.ts",
     "./branch-retirement": "./src/branch-retirement.ts",
+    "./retirement-content-proof": "./src/retirement-content-proof.ts",
     "./post-merge": "./src/post-merge.ts",
     "./types": "./src/types.ts"
   },
