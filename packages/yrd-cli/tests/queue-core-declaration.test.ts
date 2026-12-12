@@ -3871,7 +3871,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       [
         'const raw = process.argv[2] ?? ""',
         'const key = raw.replace(/^#/u, "")',
-        'if (key === "42797") process.stdout.write(JSON.stringify({ keys: ["src_km/42797-example"] }))',
+        'if (key === "42797") process.stdout.write(JSON.stringify({ keys: ["@hh/42797-example"] }))',
         "else {",
         "  process.stderr.write(`no item matches ${JSON.stringify(raw)}\\n`)",
         "  process.exit(1)",
@@ -4095,6 +4095,182 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(report.removed).toEqual([])
     expect(report.kept).toEqual([expect.objectContaining({ branch, reason: "held" })])
     expect(report.kept[0]?.detail).toContain("exact-tip issue binding external #42797 differs from supplied 42797")
+    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
+      `refs/heads/${branch}`,
+    )
+  }, 60_000)
+
+  /** @failure #44742: a component store's qualified ask fails (provider unavailable, malformed JSON, or a
+   *          whole-raw not-found), and the resolver retried the bare number and reported a false match.
+   * @level l2 @consumer `yrd drop`'s recorded-binding check and every comparer caller
+   */
+  it("refuses a component's issue-lookup faults instead of matching the local number (#44742)", async () => {
+    const root = await world("checks: []\n")
+    const calls = join(root, "calls.log")
+    const script = join(root, "resolve-faults.mjs")
+    writeFileSync(
+      script,
+      [
+        'import { appendFileSync } from "node:fs"',
+        'const raw = process.argv[2] ?? ""',
+        `appendFileSync(${JSON.stringify(calls)}, JSON.stringify([raw]) + "\\n")`,
+        'const key = (value) => value === "hh #42797" || value === "42797" || value === "#42797" ? "@hh/42797-example" : value === "external #42797" ? "@external/42797-example" : undefined',
+        "const found = key(raw)",
+        "if (found !== undefined) process.stdout.write(JSON.stringify({ keys: [found] }))",
+        'else if (raw === "missing #42797") { process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`); process.exit(1) }',
+        'else if (raw === "offline #42797") { process.stderr.write("issue provider unavailable\\n"); process.exit(1) }',
+        'else if (raw === "malformed #42797") { process.stdout.write("oops\\n"); process.exit(0) }',
+        "else { process.stderr.write(`no item matches ${JSON.stringify(raw)}\\n`); process.exit(1) }",
+      ].join("\n"),
+    )
+    const resolve = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${resolve}]\n`)
+    const rootGit = gitIn(root)
+    await rootGit(["add", "issues.yml"])
+    await rootGit(["commit", "--quiet", "-m", "declare the issue store"])
+    await rootGit(["push", "--quiet", "origin", "main"])
+    const seed = await world(undefined, "component")
+    await rootGit([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      join(dirname(seed), "remote.git"),
+      "vendor/child",
+    ])
+    await rootGit(["add", "."])
+    await rootGit(["commit", "--quiet", "-m", "add one component"])
+    await rootGit(["push", "--quiet", "origin", "main"])
+    const component = join(root, "vendor/child")
+    const at = (projectRoot: string) => issueComparer({ projectRoot, cwd: projectRoot, stderr: () => {} })
+    const callsOf = async (projectRoot: string, raw: string) => {
+      writeFileSync(calls, "")
+      const judged = await at(projectRoot)(raw, "42797")
+      const asked = readFileSync(calls, "utf8")
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => (JSON.parse(line) as string[])[0])
+      return { judged, asked }
+    }
+    const componentAt = at(component)
+    expect(await componentAt("hh #42797", "42797")).toEqual({ same: true })
+    expect(await componentAt("external #42797", "42797")).toEqual({ same: false, resolved: true })
+    expect(await componentAt("legacy #42797", "42797")).toEqual(
+      expect.objectContaining({ same: false, absent: ["legacy #42797"] }),
+    )
+    expect(await componentAt("missing #42797", "42797")).toEqual(
+      expect.objectContaining({ same: false, absent: ["missing #42797"] }),
+    )
+    // A fault refuses with its cause and never asks the bare number again.
+    const offline = await callsOf(component, "offline #42797")
+    expect(offline.judged).toEqual(expect.objectContaining({ same: false }))
+    expect("absent" in offline.judged).toBe(false)
+    expect("why" in offline.judged ? offline.judged.why : "").toContain("issue provider unavailable")
+    expect(offline.asked).not.toContain("#42797")
+    const malformed = await callsOf(component, "malformed #42797")
+    expect(malformed.judged).toEqual(expect.objectContaining({ same: false }))
+    expect("absent" in malformed.judged).toBe(false)
+    expect("why" in malformed.judged ? malformed.judged.why : "").toContain("not JSON")
+    expect(malformed.asked).not.toContain("#42797")
+    // Root controls: the same refusal, without a component fallback.
+    for (const raw of ["legacy #42797", "offline #42797", "malformed #42797"]) {
+      expect(await at(root)(raw, "42797")).toEqual(expect.objectContaining({ same: false }))
+    }
+  }, 60_000)
+
+  /** @failure #44742: a drop whose recorded component binding hit a provider fault proceeds as if the
+   *          local store's `42797` were the same issue.
+   * @level l3 @consumer `yrd drop --local --discard` with `--issue` on a component branch
+   */
+  it("holds a drop whose component binding's lookup faulted (#44742)", async () => {
+    const root = await world("checks: []\n")
+    const rootGit = gitIn(root)
+    const script = join(root, "resolve-offline.mjs")
+    writeFileSync(
+      script,
+      [
+        'const raw = process.argv[2] ?? ""',
+        'if (process.argv[2] === "--each") {',
+        '  const entries = process.argv[3].split("\\n").filter((line) => line.trim() !== "").map((line) => ({ raw: line, error: "issue provider unavailable" }))',
+        "  process.stdout.write(JSON.stringify({ entries }))",
+        '} else if (raw === "42797") {',
+        '  process.stdout.write(JSON.stringify({ keys: ["@hh/42797-example"] }))',
+        "} else {",
+        '  process.stderr.write("issue provider unavailable\\n")',
+        "  process.exit(1)",
+        "}",
+      ].join("\n"),
+    )
+    const argv = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    const resolveEach = [process.execPath, script, "--each", "<raws>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${argv}]\nresolve-each: [${resolveEach}]\n`)
+    const seed = await world(undefined, "component")
+    await rootGit([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      join(dirname(seed), "remote.git"),
+      "vendor/child",
+    ])
+    await rootGit(["add", "."])
+    await rootGit(["commit", "--quiet", "-m", "queue with a failing root issues store and one component"])
+    const target = (await rootGit(["rev-parse", "HEAD"])).trim()
+    await rootGit(["push", "--quiet", "origin", "main"])
+    await createQueue(root, "main", target, new Date())
+    const component = join(root, "vendor/child")
+    const git = gitIn(component)
+    const branch = "fix/offline-42797"
+    await git(["checkout", "--quiet", "-b", branch])
+    writeFileSync(join(component, "fix.txt"), "fix\n")
+    await git(["add", "fix.txt"])
+    await git([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@test.invalid",
+      "commit",
+      "--quiet",
+      "-m",
+      `fix\n\nRefs: offline #42797`,
+    ])
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const out = capture(root)
+    const code = await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "drop",
+        branch,
+        "--local",
+        "--discard",
+        "--repo",
+        component,
+        "--tip",
+        tip,
+        "--issue",
+        "42797",
+        "--queue",
+        "main",
+        "--submitter",
+        "fixture",
+        "--reason",
+        "superseded",
+        "--json",
+      ],
+      out.io,
+    )
+    expect(code).not.toBe(0)
+    const report = JSON.parse(out.stdout()) as {
+      removed: unknown[]
+      kept: { branch: string; reason: string; detail: string }[]
+    }
+    expect(report.removed).toEqual([])
+    expect(report.kept).toEqual([expect.objectContaining({ branch, reason: "held" })])
+    expect(report.kept[0]?.detail).toContain("exact-tip issue binding offline #42797 differs from supplied 42797")
     expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
       `refs/heads/${branch}`,
     )

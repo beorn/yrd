@@ -7,6 +7,8 @@ import { outermostRepository } from "./queue-location.ts"
 type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
 const ISSUE_NOT_FOUND = "issue not found in saved state"
+/** km's answer when it read a raw as one term and found no such item: the whole raw, or its project word. */
+const NO_ITEM_MATCHES = "no item matches"
 const KM_STORE_REVISION_NOTICE =
   /^km: answered from store revision [0-9a-f]{7,64}(?:, [1-9]\d* commits? behind refs\/\S+ \(at [0-9a-f]{7,64}\)|; refs\/\S+ is at [0-9a-f]{7,64}), so this answer may predate it\.$/u
 
@@ -35,9 +37,12 @@ export type IssueComparerInput = Readonly<{
  * bindings over punctuation. km resolves and shows both with one key; GitHub spells the same issue `#N`.
  *
  * #44529: an issue raw may also name its project before the key, as hh's trailers write it (`Refs: hh #42797`).
- * The bare project word is spelling, like the leading `#`; the key after `#` is what the store is asked, and it
- * must still resolve to exactly one key. A component checkout that declares no issues.yml of its own answers from
- * its superproject's declaration, because the recorded binding names the root (hh) store, not the component's.
+ * A component checkout that declares no issues.yml of its own answers from its superproject's declaration,
+ * because the recorded binding names the root (hh) store, not the component's. The project word is spelling only
+ * on positive evidence: the store's provider answered that it cannot read the qualified spelling, and the bare key
+ * then resolves into that same project's own scope (@hh/…). Another project's word, or a provider that was
+ * unavailable or answered with malformed output, refuses with its cause and never retries the bare number
+ * (#44742), so an unknown qualifier can never alias the local store.
  *
  * When the provider answers that a raw names no issue at all, that raw is listed in `absent` (38941): the pair is
  * still not one issue, but the listed raw is not a conflicting binding either, so a retirement may stand a present
@@ -152,12 +157,24 @@ function leafOf(raw: string): string | undefined {
 }
 
 /**
- * #44529: the store key a project-qualified raw names (`hh #42797`, `hh#42797`), or undefined when the raw is not
- * that shape. Only one bare project word and a numbered key qualify; `/`, `@` and prose stay opaque raw keys.
+ * #44529: the project word and store key a project-qualified raw names (`hh #42797` → hh, #42797), or undefined
+ * when the raw is not that shape. Only one bare project word and a numbered key qualify; `/`, `@` and prose stay
+ * opaque raw keys.
  */
+function qualifiedIssue(raw: string): { word: string; key: string } | undefined {
+  const match = /^([A-Za-z][A-Za-z0-9_.-]*)[ \t]*#(\d+)$/u.exec(raw.trim())
+  if (match?.[1] === undefined || match[2] === undefined) return undefined
+  return { word: match[1], key: `#${match[2]}` }
+}
+
+/** The store key a project-qualified raw names, or undefined when the raw is not that shape. */
 export function qualifiedIssueKey(raw: string): string | undefined {
-  const match = /^[A-Za-z][A-Za-z0-9_.-]*[ \t]*#(\d+)$/u.exec(raw.trim())
-  return match?.[1] === undefined ? undefined : `#${match[1]}`
+  return qualifiedIssue(raw)?.key
+}
+
+/** The project scope a store key carries, as km writes it: `@hh/tooling/42797-…` names project `hh`. */
+function keyScope(key: string): string | undefined {
+  return /^@([A-Za-z][A-Za-z0-9_.-]*)\//u.exec(key)?.[1]
 }
 
 /** The superproject holding a component checkout, when one exists and differs from the component itself. */
@@ -291,19 +308,43 @@ async function resolveRaw(
       said = ""
       const outerOutcome = await run(outer)
       outcome = outerOutcome
-      // A component declares no issues.yml of its own; its recorded binding names the superproject
-      // store (`Refs: hh #42797`), which may not read the project word. Ask the bare key only when
-      // the provider could not read the qualified spelling: its own not-found answer stands as it is.
-      const key = qualifiedIssueKey(raw)
+      // A component declares no issues.yml of its own; its recorded binding names the superproject store
+      // (`Refs: hh #42797`). Ask the bare key only after a definitive not-found answer for the qualified
+      // spelling, and keep it only when it resolves into that word's own project scope: every other failure
+      // refuses with its cause, and no unknown qualifier may alias the local store (#44742).
+      const qualified = qualifiedIssue(raw)
       const line = answerLine()
-      const answeredNotFound =
+      const notFoundAnswer =
         !outerOutcome.ok &&
         outerOutcome.code === ISSUES_CODES.providerFailed &&
-        line?.includes(ISSUE_NOT_FOUND) === true
-      if (!outerOutcome.ok && !answeredNotFound && key !== undefined) {
-        asked = key
+        (line?.includes(ISSUE_NOT_FOUND) === true || line?.startsWith(NO_ITEM_MATCHES) === true)
+      if (notFoundAnswer && qualified !== undefined) {
+        asked = qualified.key
         said = ""
-        outcome = await run(outer)
+        const bare = await run(outer)
+        if (bare.ok) {
+          const keys = (bare.envelope.result as { keys?: readonly string[] }).keys ?? []
+          const resolution = keysResolution(qualified.key, keys)
+          if ("key" in resolution && keyScope(resolution.key)?.toLowerCase() === qualified.word.toLowerCase()) {
+            outcome = bare
+          } else if ("key" in resolution) {
+            return {
+              why: `${raw} names no issue in ${qualified.word}: its ${qualified.key} resolves to ${resolution.key} in another project`,
+              absent: true,
+            }
+          } else {
+            return resolution
+          }
+        } else {
+          const bareLine = answerLine()
+          const stale =
+            bare.code === ISSUES_CODES.providerFailed &&
+            (bareLine?.includes(ISSUE_NOT_FOUND) === true || bareLine?.startsWith(NO_ITEM_MATCHES) === true)
+          if (stale) return { why: `${raw} no longer resolves; the provider said: ${line}`, absent: true }
+          return {
+            why: `resolve ${raw}: ${line ?? bare.message}; ${qualified.key} could not be checked: ${bare.message}`,
+          }
+        }
       }
     }
   }
