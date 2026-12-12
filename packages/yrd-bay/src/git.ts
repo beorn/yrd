@@ -120,6 +120,31 @@ async function exists(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Create the environment's new branch at its detached HEAD and attach to it, as the open's LAST step: deleting a
+ * ref takes the repository's packed-refs.lock, which a sandboxed seat cannot take, so a rollback that had to delete
+ * the branch left it behind (hh#44466). A branch adopted from origin records its upstream (`git super pull` with
+ * no refspec reads it). `--track` writes that upstream into the config every worktree of the repository shares,
+ * which a sandboxed seat cannot write and an environment must not; with `extensions.worktreeConfig` the same two
+ * keys go to the environment's own config.worktree first, which git merges into every upstream lookup made there.
+ * Without the extension a linked worktree has no file of its own, so the shared write stays.
+ */
+async function createBranch(git: Git, path: string, branch: string, tracking: boolean): Promise<void> {
+  if (tracking) {
+    const scoped = await git.run(path, ["config", "--type=bool", "--get", "extensions.worktreeConfig"], true)
+    if (scoped.code !== 0 && scoped.code !== 1) {
+      throw new Error(`could not read extensions.worktreeConfig in ${path}: ${scoped.stderr.trim()}`)
+    }
+    if (scoped.stdout.trim() !== "true") {
+      await git.run(path, ["switch", "--quiet", "--track", "-c", branch, `refs/remotes/origin/${branch}`])
+      return
+    }
+    await git.run(path, ["config", "--worktree", `branch.${branch}.remote`, "origin"])
+    await git.run(path, ["config", "--worktree", `branch.${branch}.merge`, `refs/heads/${branch}`])
+  }
+  await git.run(path, ["switch", "--quiet", "--no-track", "-c", branch])
+}
+
 function safeBayPath(root: string, bay: string): string {
   const path = resolve(root, bay)
   const prefix = `${resolve(root)}/`
@@ -144,7 +169,8 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
       // What this call made, so a failure removes exactly that and nothing it found (hh 25976): a half-made
       // worktree without its submodules refused the next open as "already exists" and looked usable.
       let madeWorktree = false
-      let madeBranch: Readonly<{ ref: string; at: string }> | undefined
+      // A new branch is created LAST (createBranch), so a failed open has no branch to delete, only its worktree.
+      let newBranch: Readonly<{ tracking: boolean }> | undefined
       try {
         const baseSha = await git.commit(repo, input.base)
         await worktrees.prepareRoot(baysRoot, false)
@@ -179,16 +205,12 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
             await git.run(repo, ["fetch", "--no-recurse-submodules", "origin", remoteHead])
           }
           await worktrees.add({
-            kind: "new-branch",
+            kind: "detached",
             path,
-            branch: input.branch,
-            ref: tracking.code === 0 ? remoteRef : (remoteHead ?? baseSha),
+            ref: await git.commit(repo, tracking.code === 0 ? remoteRef : (remoteHead ?? baseSha)),
           })
           madeWorktree = true
-          madeBranch = { ref: localRef, at: await git.commit(repo, localRef) }
-          if (tracking.code === 0) {
-            await git.run(path, ["branch", "--set-upstream-to", `origin/${input.branch}`, input.branch])
-          }
+          newBranch = { tracking: tracking.code === 0 }
         }
         const omissions = await componentOmissions(git, path, input.omitCheckoutDirectories ?? [])
         await worktrees.materializeSubmodules(path, {
@@ -197,30 +219,19 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
         })
         await verifyOmitted(git, path, omissions)
         const headSha = await git.commit(path, "HEAD")
+        // The one step after which a rollback would owe a ref delete, so nothing fallible follows it.
+        if (newBranch !== undefined) await createBranch(git, path, input.branch, newBranch.tracking)
         return { status: "completed", conclusion: "success", output: { path, headSha, baseSha, adoption } }
       } catch (cause) {
         if (!madeWorktree) return failure("provision-failed", cause)
-        const undone: string[] = []
-        let removedWorktree = false
+        let undone: string
         try {
           await worktrees.remove(path, { operation: `remove half-made environment ${path}` })
-          removedWorktree = true
-          undone.push(`removed the half-made environment ${path}`)
+          undone = `removed the half-made environment ${path}`
         } catch (removal) {
-          undone.push(`could not remove the half-made environment ${path}: ${messageOf(removal)}`)
+          undone = `could not remove the half-made environment ${path}: ${messageOf(removal)}`
         }
-        if (madeBranch !== undefined && removedWorktree) {
-          // Compare-and-delete: only the branch this call created, and only while it still points where it was made.
-          const deleted = await git.run(repo, ["update-ref", "-d", madeBranch.ref, madeBranch.at], true)
-          undone.push(
-            deleted.code === 0
-              ? `deleted ${madeBranch.ref} (${madeBranch.at.slice(0, 12)})`
-              : `could not delete ${madeBranch.ref}: ${deleted.stderr.trim()}`,
-          )
-        } else if (madeBranch !== undefined) {
-          undone.push(`retained ${madeBranch.ref} for recovery of the registered environment`)
-        }
-        return failure("provision-failed", `${messageOf(cause)}; ${undone.join("; ")}`)
+        return failure("provision-failed", `${messageOf(cause)}; ${undone}`)
       }
     },
   }

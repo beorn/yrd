@@ -769,6 +769,38 @@ describe("yrd env open prepares the retained environment", () => {
     })
   })
 
+  /**
+   * @failure Adopting origin's branch wrote its upstream (and git-super's submodule settings) into the config every
+   *          worktree shares; a sandboxed seat cannot write that file, so env open failed (hh#44466).
+   * @level l2 (real clone, remote-tracking branch, materialized submodule, worktree config)
+   * @consumer yrd env open adopting a tracking branch; `git super pull` reading its upstream
+   * @testonly none
+   */
+  it("adopts a tracking branch with its upstream in the environment's own config, the shared config byte-identical", async () => {
+    const w = await world("true")
+    await addMaterializedDependency(w)
+    await w.git(["config", "extensions.worktreeConfig", "true"])
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", "HEAD:refs/heads/task/tracked"])
+    await w.git(["fetch", "--quiet", "origin"])
+    const shared = join(w.work, ".git", "config")
+    const before = readFileSync(shared, "utf8")
+    await using process = createProcess({ cwd: w.work })
+    const workspace = await createGitWorkspace({ repo: w.work, baysRoot: isolateHome(w.work), process })
+
+    const result = await workspace.provision({ bay: "tracked", name: "tracked", branch: "task/tracked", base })
+
+    expect(result).toMatchObject({ conclusion: "success", output: { adoption: "tracking", headSha: base } })
+    expect(readFileSync(shared, "utf8")).toBe(before)
+    const bay = gitIn(join(isolateHome(w.work), "tracked"))
+    expect((await bay(["symbolic-ref", "HEAD"])).trim()).toBe("refs/heads/task/tracked")
+    expect((await bay(["rev-parse", "--abbrev-ref", "@{upstream}"])).trim()).toBe("origin/task/tracked")
+    expect((await bay(["config", "--worktree", "--get", "branch.task/tracked.merge"])).trim()).toBe(
+      "refs/heads/task/tracked",
+    )
+    expect((await bay(["config", "--worktree", "--get", "submodule.alternateLocation"])).trim()).toBe("superproject")
+  })
+
   it("binds a fresh issue before setup and reports the exact binding head", async () => {
     const w = await world("printf '%s\\n' \"$YRD_CANDIDATE_SHA\" > setup-head.txt")
     const before = (await w.git(["rev-parse", "HEAD"])).trim()
@@ -981,6 +1013,41 @@ describe("yrd env open prepares the retained environment", () => {
     expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(bay)
     expect((await w.git(["branch", "--list", "task/half-made"])).trim()).toBe("")
     expect(run.stderr()).toContain("could not open environment 'half-made'")
+    expect(run.stderr()).toContain(`removed the half-made environment ${bay}`)
+  })
+
+  /**
+   * @failure A failed open's rollback deleted the branch it had created, and that delete needs the repository's
+   *          packed-refs.lock: under the seat sandbox (or any held lock) the delete was refused and the new branch
+   *          was left behind (43896 2a, hh#44466).
+   * @level l2 (real clone, held packed-refs.lock, failed materialization through the CLI)
+   * @consumer a seat whose env open fails partway
+   * @testonly none
+   */
+  it("a failed open leaves no branch and no worktree admin dir even when refs cannot be deleted (hh#44466)", async () => {
+    const w = await world("true")
+    await addMaterializedDependency(w)
+    const missing = "0123456789abcdef0123456789abcdef01234567"
+    await w.git(["update-index", "--cacheinfo", `160000,${missing},vendor/dependency`])
+    await w.git(["commit", "--quiet", "-m", "pin a commit that exists nowhere"])
+    await w.git(["push", "--quiet", "origin", "main"])
+    // What the sandbox refuses: the root packed-refs.lock that every ref delete takes.
+    const packedRefsLock = join(w.work, ".git", "packed-refs.lock")
+    writeFileSync(packedRefsLock, "")
+    const run = capture(w.work)
+
+    try {
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "refused", "--expires", "1d"], run.io),
+      ).not.toBe(0)
+    } finally {
+      rmSync(packedRefsLock, { force: true })
+    }
+
+    const bay = join(w.work, ".bays", "refused")
+    expect(existsSync(bay), run.stderr()).toBe(false)
+    expect(existsSync(join(w.work, ".git", "worktrees", "refused")), run.stderr()).toBe(false)
+    expect((await w.git(["branch", "--list", "task/refused"])).trim(), run.stderr()).toBe("")
     expect(run.stderr()).toContain(`removed the half-made environment ${bay}`)
   })
 
