@@ -2,6 +2,7 @@ import type { SameIssue } from "@yrd/queue-core"
 import { ISSUE_DISPLAY_TIMEOUT_MS } from "./issue-resolver.ts"
 import { ISSUES_CODES } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
+import { outermostRepository } from "./queue-location.ts"
 
 type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
@@ -32,6 +33,11 @@ export type IssueComparerInput = Readonly<{
  * One leading `#` is how a reference is written, never what it names (38903): `34127` and `#34127` are one issue
  * before the provider is asked, so a provider that is down, silent or absent cannot split one issue into two
  * bindings over punctuation. km resolves and shows both with one key; GitHub spells the same issue `#N`.
+ *
+ * #44529: an issue raw may also name its project before the key, as hh's trailers write it (`Refs: hh #42797`).
+ * The bare project word is spelling, like the leading `#`; the key after `#` is what the store is asked, and it
+ * must still resolve to exactly one key. A component checkout that declares no issues.yml of its own answers from
+ * its superproject's declaration, because the recorded binding names the root (hh) store, not the component's.
  *
  * When the provider answers that a raw names no issue at all, that raw is listed in `absent` (38941): the pair is
  * still not one issue, but the listed raw is not a conflicting binding either, so a retirement may stand a present
@@ -80,7 +86,12 @@ export function issueComparer(
    * `resolve-each` keeps the per-raw reads; a batch that fails says so on stderr and leaves the per-raw reads to run.
    */
   async function prime(raws: readonly string[]): Promise<void> {
-    const todo = [...new Set(raws)].filter((raw) => raw.trim() !== "" && !/[\r\n]/u.test(raw) && !resolutions.has(raw))
+    // #44529: a project-qualified raw is asked as its key by the per-raw read, which also owns the superproject
+    // fallback; keep it out of this one batch rather than teach the provider a spelling rule.
+    const todo = [...new Set(raws)].filter(
+      (raw) =>
+        raw.trim() !== "" && !/[\r\n]/u.test(raw) && !resolutions.has(raw) && qualifiedIssueKey(raw) === undefined,
+    )
     if (todo.length === 0) return
     const outcome = await runIssuesVerb({
       verb: "resolve-each",
@@ -138,6 +149,25 @@ function leafOf(raw: string): string | undefined {
     .split("/")
     .filter((part) => part !== "")
     .at(-1)
+}
+
+/**
+ * #44529: the store key a project-qualified raw names (`hh #42797`, `hh#42797`), or undefined when the raw is not
+ * that shape. Only one bare project word and a numbered key qualify; `/`, `@` and prose stay opaque raw keys.
+ */
+export function qualifiedIssueKey(raw: string): string | undefined {
+  const match = /^[A-Za-z][A-Za-z0-9_.-]*[ \t]*#(\d+)$/u.exec(raw.trim())
+  return match?.[1] === undefined ? undefined : `#${match[1]}`
+}
+
+/** The superproject holding a component checkout, when one exists and differs from the component itself. */
+function outerStoreOf(projectRoot: string): string | undefined {
+  try {
+    const outer = outermostRepository(projectRoot)
+    return outer === projectRoot ? undefined : outer
+  } catch {
+    return undefined
+  }
 }
 
 /** A provider's keys for one raw: one issue only when it answered exactly one key. */
@@ -212,23 +242,34 @@ async function resolveRaw(
   raw: string,
   resolveOnce: (raw: string) => Promise<Resolution>,
 ): Promise<Resolution> {
+  const asked = qualifiedIssueKey(raw) ?? raw
   let said = ""
-  const outcome = await runIssuesVerb({
-    verb: "resolve",
-    args: [raw],
-    projectRoot: input.projectRoot,
-    cwd: input.cwd,
-    ...(input.env === undefined ? {} : { env: input.env }),
-    timeoutMs: input.timeoutMs ?? ISSUE_DISPLAY_TIMEOUT_MS,
-    stderr: (text) => {
-      said += text
-      input.stderr?.(text)
-    },
-  })
+  const run = (projectRoot: string) =>
+    runIssuesVerb({
+      verb: "resolve",
+      args: [asked],
+      projectRoot,
+      cwd: input.cwd,
+      ...(input.env === undefined ? {} : { env: input.env }),
+      timeoutMs: input.timeoutMs ?? ISSUE_DISPLAY_TIMEOUT_MS,
+      stderr: (text) => {
+        said += text
+        input.stderr?.(text)
+      },
+    })
+  let declaredAt = input.projectRoot
+  let outcome = await run(declaredAt)
+  if (!outcome.ok && outcome.code === ISSUES_CODES.declarationMissing) {
+    const outer = outerStoreOf(input.projectRoot)
+    if (outer !== undefined) {
+      declaredAt = outer
+      outcome = await run(outer)
+    }
+  }
   if (!outcome.ok) {
     if (outcome.code === ISSUES_CODES.declarationMissing || outcome.code === ISSUES_CODES.unsupported) {
       return {
-        why: `${raw} was not checked against an issues store, because ${input.projectRoot} declares none for it: ${outcome.message}`,
+        why: `${raw} was not checked against an issues store, because ${declaredAt} declares none for it: ${outcome.message}`,
       }
     }
     const lines = said
@@ -240,7 +281,7 @@ async function resolveRaw(
     // KM prints its freshness advisory after the result. Skip only that footer,
     // and only when the immediately preceding result names this exact locator.
     // The saved-index diagnostic omits KM's vault prefix and file extension.
-    const locator = raw.replace(/^pm\//u, "").replace(/\.md$/u, "")
+    const locator = asked.replace(/^pm\//u, "").replace(/\.md$/u, "")
     // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
     // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
     // already read as not found; behind the footer it was dropped, and one such trailer refused every open.

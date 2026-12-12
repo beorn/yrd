@@ -3857,6 +3857,92 @@ describe("a queue is the selected origin branch carrying config", () => {
     60_000,
   )
 
+  /** @failure #44529: a component branch whose recorded binding names the root store (`Refs: hh #42797`) cannot be
+   *          dropped, because the component declares no issues.yml and the comparer never asks the superproject.
+   * @level l3 @consumer `yrd drop --local --discard` on a vendor branch carrying a root issue binding
+   */
+  it("checks a component branch's root-qualified binding against the superproject's issues store (#44529)", async () => {
+    const root = await world("checks: []\n")
+    const rootGit = gitIn(root)
+    const script = join(root, "resolve-fixture.mjs")
+    writeFileSync(
+      script,
+      [
+        'const raw = process.argv[2] ?? ""',
+        'const key = raw.replace(/^#/u, "")',
+        'if (key === "42797") process.stdout.write(JSON.stringify({ keys: ["src_km/42797-example"] }))',
+        "else {",
+        "  process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`)",
+        "  process.exit(1)",
+        "}",
+      ].join("\n"),
+    )
+    const argv = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${argv}]\n`)
+    const seed = await world(undefined, "component")
+    await rootGit([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      join(dirname(seed), "remote.git"),
+      "vendor/child",
+    ])
+    await rootGit(["add", "."])
+    await rootGit(["commit", "--quiet", "-m", "queue with a root issues store and one component"])
+    const target = (await rootGit(["rev-parse", "HEAD"])).trim()
+    await rootGit(["push", "--quiet", "origin", "main"])
+    await createQueue(root, "main", target, new Date())
+    const component = join(root, "vendor/child")
+    const git = gitIn(component)
+    const branch = "fix/42797-example"
+    await git(["checkout", "--quiet", "-b", branch])
+    writeFileSync(join(component, "fix.txt"), "fix\n")
+    await git(["add", "fix.txt"])
+    await git([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@test.invalid",
+      "commit",
+      "--quiet",
+      "-m",
+      `fix\n\nRefs: hh #42797`,
+    ])
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const out = capture(root)
+    const code = await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "drop",
+        branch,
+        "--local",
+        "--discard",
+        "--repo",
+        component,
+        "--tip",
+        tip,
+        "--issue",
+        "42797",
+        "--queue",
+        "main",
+        "--submitter",
+        "fixture",
+        "--reason",
+        "superseded",
+        "--json",
+      ],
+      out.io,
+    )
+    expect(code, out.stderr()).toBe(0)
+    const report = JSON.parse(out.stdout()) as { removed: { branch: string }[] }
+    expect(report.removed).toEqual([expect.objectContaining({ branch })])
+    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe("")
+  }, 60_000)
+
   /** @failure An inapplicable --discard silently selects ordinary drop, origin retirement, issue cleanup, or checkout release.
    * @level l1 @consumer A caller expressing explicit local component-loss intent
    */
