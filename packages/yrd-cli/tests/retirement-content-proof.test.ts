@@ -55,6 +55,38 @@ describe("patch equivalence off the target", () => {
     await expect(patchEquivalentOffTarget(git, "main", tip)).resolves.toBe(true)
   })
 
+  // @failure git cherry's patch-id ignores whitespace, so a branch adding "NewYork" reads as landed beside a
+  // target commit adding "New York", and retirement deletes the only copy of a different program (44682).
+  // @level l2; @consumer branch retirement, shared-main ref-delete drain; @testonly none
+  it("keeps a branch whose only target match differs by a space inside a string literal", async () => {
+    const { root, git } = await equivalenceFixture("patch-equivalent-whitespace")
+    const base = await commitFiles(root, git, { "r.txt": "r\n" }, "root")
+    await commitFiles(root, git, { "city.ts": 'export const city="New York"\n' }, "main city")
+    await git(["checkout", "--quiet", base])
+    await commitFiles(root, git, { "city.ts": 'export const city="NewYork"\n' }, "branch city")
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    expect((await git(["cherry", "main", tip])).trim()).toBe(`- ${tip}`)
+    await expect(patchEquivalentOffTarget(git, "main", tip)).resolves.toBe(false)
+  })
+
+  // @failure An exact comparison that kept hunk line numbers or blob ids would keep a branch rebuilt onto a target
+  // that had moved the same file, which is the rebuilt landing 34265 retires (44682).
+  // @level l2; @consumer branch retirement; @testonly none
+  it("accepts a rebuild whose hunk the target moved further down the same file", async () => {
+    const { root, git } = await equivalenceFixture("patch-equivalent-moved-hunk")
+    const lines = Array.from({ length: 20 }, (_, index) => `line ${index}`)
+    const changed = lines.map((line, index) => (index === 15 ? "line 15 changed" : line))
+    const base = await commitFiles(root, git, { "f.txt": `${lines.join("\n")}\n` }, "root")
+    await commitFiles(root, git, { "f.txt": `top\n${lines.join("\n")}\n` }, "main prepends")
+    await commitFiles(root, git, { "f.txt": `top\n${changed.join("\n")}\n` }, "main rebuilt change")
+    await git(["checkout", "--quiet", base])
+    await commitFiles(root, git, { "f.txt": `${changed.join("\n")}\n` }, "branch change")
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    await expect(patchEquivalentOffTarget(git, "main", tip)).resolves.toBe(true)
+  })
+
   // @failure A merge's own content is invisible to `git cherry`, so every listed commit matches and the
   // retirement deletes a branch whose unique merge content the target never received (@cto, 34265).
   // @level l2; @consumer branch retirement; @testonly none
