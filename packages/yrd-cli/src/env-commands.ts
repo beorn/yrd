@@ -3638,6 +3638,7 @@ export async function closeEnvironment(
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
   const opening = readEnvOpenRecord(adminDir)
+  const automaticClose = onIncompleteCensus === "refuse"
   // #39966 (CTO 9cfa65b4): resolve the whole group while the environment still exists — each component store resolves
   // through its checkout and its alternates. What survives the removal is retired exact-value afterwards.
   let openedCustody: readonly MintedCustodyRef[] = []
@@ -3983,6 +3984,17 @@ export async function closeEnvironment(
   }
   await beforeRemove?.()
   if (config?.teardown !== undefined) {
+    if (automaticClose) {
+      const native = createGitWorktreeStore({
+        repo: root,
+        gitProcess: adaptProcessGit(process, { env }),
+        env: gitTransportEnvironment(env),
+        ...(context === undefined
+          ? {}
+          : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
+      })
+      await native.assertNoIgnoredPayload(path)
+    }
     const artifacts = join(workdir, "logs", "environments", basename(path), runId())
     const result = await runCheck({
       cwd: path,
@@ -4089,7 +4101,8 @@ export async function closeEnvironment(
     options.preserve === true ||
     options.componentCustody !== undefined ||
     env.GIT_SUPER_AUTH_POLICY !== undefined ||
-    context !== undefined
+    context !== undefined ||
+    automaticClose
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
     // #42853: git-super refuses a retain root that does not exist, so only its owner creates one. The queue's own
@@ -4162,7 +4175,7 @@ export async function closeEnvironment(
       }
     }
     try {
-      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined) {
+      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined || automaticClose) {
         if (context !== undefined) closeWorkRemaining(context.budget)
         let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({
@@ -4185,6 +4198,7 @@ export async function closeEnvironment(
           ...(options.noRehome === undefined ? {} : { noRehome: options.noRehome }),
           ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
           preserved: preservedRefs,
+          ...(automaticClose ? { keepIgnoredPayload: true } : {}),
           beforeRemove: async (target) => {
             // A refused refresh may become an unknown publication verdict inside
             // GitSuper. Retaining a copy does not authorize this caller's close.

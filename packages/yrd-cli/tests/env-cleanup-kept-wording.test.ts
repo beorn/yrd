@@ -54,6 +54,7 @@ vi.mock("removely", async (importOriginal) => {
   return {
     ...actual,
     inspectProcessCwds: vi.fn(async () => ({ mechanism: "proc", complete: true, rows: [], unreadable: [] })),
+    inspectProcessCensus: vi.fn(actual.inspectProcessCensus),
   }
 })
 
@@ -211,6 +212,72 @@ async function runRound(
   // Rounds share one journal, so only the rows THIS round wrote are its own.
   return cleanupRows(w.workdir).filter((row) => row.run === run)
 }
+
+/** @failure Both automatic close routes could remove a merged worktree with ignored notes.
+ * @level l2 @consumer Yrd standing close requests and sweeps @testonly none */
+it.each([
+  { route: "request", ignored: true },
+  { route: "request", ignored: false },
+  { route: "sweep", ignored: true },
+  { route: "sweep", ignored: false },
+])("checks ignored payload on the $route path (ignored=$ignored)", async ({ route, ignored }) => {
+  const w = await world(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString())
+  const real = await vi.importActual<typeof import("../src/env-commands.ts")>("../src/env-commands.ts")
+  const realCensus = await vi.importActual<typeof import("removely")>("removely")
+  const projected = await realCensus.inspectProcessCensus({
+    scope: "same-uid",
+    sources: ["cwd", "fd"],
+    deadlineMs: 2000,
+  })
+  const census = vi.mocked(removely.inspectProcessCensus)
+  census.mockResolvedValue({
+    ...projected,
+    rows: [],
+    coverage: { ...projected.coverage, complete: true, unreadable: [] },
+  })
+  const closer = vi.mocked(closeEnvironment)
+  closer.mockImplementation(real.closeEnvironment)
+  try {
+    const relative = "generated/nested/notes.txt"
+    const note = join(w.env, relative)
+    if (ignored) {
+      writeFileSync(join(w.repo, ".git", "info", "exclude"), "/generated/\n")
+      mkdirSync(join(w.env, "generated", "nested"), { recursive: true })
+      writeFileSync(note, "authored bytes\n")
+    }
+    if (route === "request") {
+      const uid = process.getuid?.()
+      if (uid === undefined) throw new Error("the close request requires a Unix uid")
+      writeCloseRequest(w.workdir, {
+        name: "env-fresh",
+        path: w.env,
+        requester: "@dev/4",
+        uid,
+        at: new Date().toISOString(),
+        intent: "close",
+        predicate: "direct-admission",
+        options: { noRehome: true },
+        head: w.head,
+      })
+    }
+    const rows = await runRound(w, createEnvironmentCleanup(), `ignored-${route}`, [])
+    const result = rows.find((row) => row.path === w.env && row.result === (ignored ? "kept" : "closed"))
+    expect(result, JSON.stringify(rows)).toBeDefined()
+    if (ignored) {
+      expect(result?.why).toContain(`ignored payload at ${JSON.stringify(relative)}`)
+      expect(readFileSync(note, "utf8")).toBe("authored bytes\n")
+      expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${w.env}\n`)
+    } else {
+      expect(existsSync(w.env)).toBe(false)
+    }
+  } finally {
+    closer.mockImplementation(async (path, _options, io) => {
+      io.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+    census.mockImplementation(realCensus.inspectProcessCensus)
+  }
+})
 
 it("writes a refused registry once across fresh processes, with the environments still protected", async () => {
   const at = new Date().toISOString()
@@ -681,7 +748,6 @@ it("keeps a custody-unknown close request standing past the bound, counting no a
     expect(existsSync(w.env), "no removal was certified").toBe(true)
   }
 })
-
 
 /**
  * Add a real submodule `packages/alpha` to `w.repo` and `w.env` so `inspectComponentCustodyFreshness`
