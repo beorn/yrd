@@ -832,6 +832,40 @@ describe("yrd env open prepares the retained environment", () => {
     expect((await bay(["config", "--worktree", "--get", "branch.autoSetupMerge"])).trim()).toBe("false")
   })
 
+  /**
+   * @failure branch.autoSetupMerge=false was written only when an environment was provisioned, so an environment
+   *          opened before that change kept the default, and `git branch X origin/main` there still wrote the shared
+   *          config (@cto pmr-1211-K LOW-3).
+   * @level l2 (real clone, an environment registered the old way, then `yrd env open` of another)
+   * @consumer every environment opened before the hh#43896 2c pin
+   * @testonly none
+   */
+  it("env open writes autoSetupMerge=false into an older environment that lacks it (hh#43896)", async () => {
+    const w = await world("true")
+    await w.git(["config", "extensions.worktreeConfig", "true"])
+    await w.git(["fetch", "--quiet", "origin"])
+    const old = join(isolateHome(w.work), "older")
+    await w.git(["worktree", "add", "--quiet", "--detach", old, "HEAD"])
+    const kept = join(isolateHome(w.work), "kept")
+    await w.git(["worktree", "add", "--quiet", "--detach", kept, "HEAD"])
+    await gitIn(kept)(["config", "--worktree", "branch.autoSetupMerge", "true"])
+    const shared = join(w.work, ".git", "config")
+    const run = capture(w.work)
+
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "newer", "--expires", "1d"], run.io),
+      run.stderr(),
+    ).toBe(0)
+
+    const older = gitIn(old)
+    expect((await older(["config", "--worktree", "--get", "branch.autoSetupMerge"])).trim()).toBe("false")
+    expect((await gitIn(kept)(["config", "--worktree", "--get", "branch.autoSetupMerge"])).trim()).toBe("true")
+    expect(run.stderr()).toContain(`${old}: set branch.autoSetupMerge=false`)
+    const before = readFileSync(shared, "utf8")
+    await older(["branch", "probe/from-origin", "origin/main"])
+    expect(readFileSync(shared, "utf8")).toBe(before)
+  })
+
   it("binds a fresh issue before setup and reports the exact binding head", async () => {
     const w = await world("printf '%s\\n' \"$YRD_CANDIDATE_SHA\" > setup-head.txt")
     const before = (await w.git(["rev-parse", "HEAD"])).trim()

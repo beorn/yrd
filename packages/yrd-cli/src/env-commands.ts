@@ -778,6 +778,39 @@ async function pinDeclaredIdentity(
 }
 
 /**
+ * hh#43896 2c (@cto pmr-1211-K LOW-3): provision writes branch.autoSetupMerge=false into each new environment's own
+ * config.worktree, so a branch made there from a remote-tracking ref writes no upstream into the shared config. An
+ * environment opened before that never got the key. Every open writes it into each registered environment under the
+ * bays root whose config.worktree lacks it, so the older ones converge with no run of their own; one that already
+ * says anything keeps its value. Without extensions.worktreeConfig there is no per-worktree file and Git refuses
+ * `config --worktree`, so there is nothing to write. A failure is said on stderr and leaves the open standing: the
+ * next open tries again.
+ */
+async function scopeEnvironmentsBranchTracking(gitAt: GitAt, root: string, io: YrdCliIO): Promise<void> {
+  const git = gitAt(root)
+  const scoped = (
+    await git(["config", "--local", "--type=bool", "--get", "--default=false", "extensions.worktreeConfig"])
+  ).trim()
+  if (scoped !== "true") return
+  const bays = `${resolve(baysRootOf(root))}/`
+  for (const { path } of await registeredWorktrees(git)) {
+    if (!resolve(path).startsWith(bays) || !existsSync(path)) continue
+    try {
+      const at = gitAt(path)
+      if ((await at(["config", "--worktree", "--get", "--default=", "branch.autoSetupMerge"])).trim() !== "") continue
+      await at(["config", "--worktree", "branch.autoSetupMerge", "false"])
+      io.stderr(`${path}: set branch.autoSetupMerge=false in its config.worktree (opened before env open set it)\n`)
+    } catch (error) {
+      io.stderr(
+        `${path}: could not set branch.autoSetupMerge=false in its config.worktree: ` +
+          `${error instanceof Error ? error.message : String(error)}; a branch made there from origin/<x> still ` +
+          "writes the shared config, and the next env open tries again\n",
+      )
+    }
+  }
+}
+
+/**
  * A top-level declaration key this checkout's Yrd postdates reads as a warning
  * for `env open` and `env close`, never a refusal (27796). Both run only the
  * `setup:`/`teardown:` they know, so a mechanism newer than this parser is one
@@ -1639,6 +1672,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   await pinSubmoduleConfiguration(path, gitIn(path, process, selection), declaredIdentity, io)
   await pinDeclaredIdentity(path, gitIn(path, process, selection), declaredIdentity, io)
   await recordOpenedLifetime(path, root, process, selection, options, expiresAt, io)
+  await scopeEnvironmentsBranchTracking((cwd) => gitIn(cwd, process, selection), root, io)
   if (options.hold !== undefined) {
     try {
       await createLocalGitWorktreeStore({ repo: root }).lock(path, options.hold)

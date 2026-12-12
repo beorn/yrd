@@ -220,7 +220,9 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
         // A branch made later in the environment from a remote-tracking ref (`git branch X origin/main`) would write
         // its upstream into the config every worktree shares (branch.autoSetupMerge defaults on), which a sandboxed
         // seat cannot write and an environment must not (hh#43896 2c). The environment's own config.worktree turns
-        // that off; without the extension there is no such file, and nothing is written to the shared one.
+        // that off. Without extensions.worktreeConfig there is no such file (Git refuses `config --worktree` once a
+        // repository has linked worktrees), so nothing is set here, and such a branch still writes its upstream into
+        // the shared config. An environment opened before this step gets the key from env open's sweep.
         const scoped = await worktreeScopedConfig(git, path)
         if (scoped) await git.run(path, ["config", "--worktree", "branch.autoSetupMerge", "false"])
         const omissions = await componentOmissions(git, path, input.omitCheckoutDirectories ?? [])
