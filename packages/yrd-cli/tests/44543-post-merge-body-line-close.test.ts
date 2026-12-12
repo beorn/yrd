@@ -142,11 +142,39 @@ it.each([
   180_000,
 )
 
-it("a prose mention and a Closes: line that names no issue close nothing", async () => {
-  const message = `fix: the reader\n\nthis closes the gap in the reader\n\nCloses: the gap in the reader\n\n${CO_AUTHOR}`
-  const { closeCalls, said } = await land("task/prose", message, (diagnostics) =>
-    expect(diagnostics).toContain("closer did not run"),
-  )
-  expect(closedKeys(closeCalls)).toEqual([])
-  expect(said).not.toContain("closed from a body line")
-}, 180_000)
+it.each([
+  ["a prose mention", "this closes the gap in the reader"],
+  ["a quoted closing line", "> Closes: #44486"],
+  [
+    "a revert's quoted message",
+    "This reverts commit 0123456789abcdef0123456789abcdef01234567, whose message read:\nCloses: #44486",
+  ],
+])(
+  "%s closes nothing (hh 44543)",
+  async (shape, body) => {
+    const subject = shape.startsWith("a revert") ? 'Revert "fix: the reader"' : "fix: the reader"
+    const message = `${subject}\n\n${body}\n\n${CO_AUTHOR}`
+    // The revert carries an unquoted-looking closing line, so the closer says it did not run (or, unfixed, closes it);
+    // the other two carry no closing line at all, so the landing ends with its merged event naming no issue.
+    const settledBy = shape.startsWith("a revert") ? /closer did not run|closed from a body line/u : /names no issue/u
+    const { closeCalls, said } = await land(`task/${shape.replace(/[^a-z]+/gu, "-")}`, message, (diagnostics) =>
+      expect(diagnostics).toMatch(settledBy),
+    )
+    expect(closedKeys(closeCalls)).toEqual([])
+    expect(said).not.toContain("closed from a body line")
+  },
+  180_000,
+)
+
+it.each(["Closes: the gap in the reader", "Fixes: flake", "Closes: it"])(
+  "a body line %s names no issue key, so submit refuses it before the merge (hh 44543)",
+  async (line) => {
+    const fixture = await world()
+    const branch = "task/no-issue-key"
+    await fixture.git(["checkout", "--quiet", "-b", branch, "origin/main"])
+    await fixture.git(["commit", "--quiet", "--allow-empty", "-m", `fix: the reader\n\n${line}\n\n${CO_AUTHOR}`])
+    await expect(
+      submit(fixture.git, "origin", { branch, submitter: "fixture", target: { remote: "origin", branch: "main" } }),
+    ).rejects.toThrow(`issue binding ${JSON.stringify(line.slice(line.indexOf(": ") + 2))} at `)
+  },
+)

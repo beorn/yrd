@@ -304,6 +304,8 @@ export {
   closingReferencesOf,
   refuseUntargetableClosingValues,
   refuseUntargetableBinding,
+  refuseUntargetableBodyLineClosings,
+  isBodyLineIssueKey,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"

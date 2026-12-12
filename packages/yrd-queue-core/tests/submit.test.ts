@@ -27,6 +27,7 @@ import {
   inspectSubmit,
   issueOf,
   issueBindingsOf,
+  bodyLineClosingReferencesOf,
   closingReferencesOf,
   refuseUntargetableClosingValues,
   refuseUntargetableBinding,
@@ -1145,7 +1146,13 @@ describe("event submit", () => {
       source: "binding",
       commit: head5,
     })
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing trailer\n\nFixes everything\n\nCloses: 43662, 43663"])
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "closing trailer\n\nFixes everything\n\nCloses: 43662, 43663",
+    ])
     const head6 = (await w.git(["rev-parse", "HEAD"])).trim()
     const closing = []
     for await (const field of closingReferencesOf(w.git, [`${w.target}..${head6}`], "task/prose-refs")) {
@@ -1188,7 +1195,9 @@ describe("event submit", () => {
       { value: "43539", commit: listed, trailer: "Closes" },
       { value: "43347", commit: listed, trailer: "Closes" },
     ])
-    await expect(refuseUntargetableClosingValues(w.git, [`${w.target}..${listed}`], "task/comma-bindings")).resolves.toBeUndefined()
+    await expect(
+      refuseUntargetableClosingValues(w.git, [`${w.target}..${listed}`], "task/comma-bindings"),
+    ).resolves.toBeUndefined()
     // A value the split cannot make one issue per entry refuses at submit, by name, while the author is present.
     await branchWithCommit(w, "task/closing-prose", "change2.txt")
     await w.git(["checkout", "--quiet", "task/closing-prose"])
@@ -1202,9 +1211,9 @@ describe("event submit", () => {
     ).rejects.toThrow('Closes: "43539 and 43347"')
     await w.git(["commit", "--quiet", "--allow-empty", "-m", "closing blanks\n\nCloses: 43539,, 43347"])
     const blanked = (await w.git(["rev-parse", "HEAD"])).trim()
-    await expect(refuseUntargetableClosingValues(w.git, [`${w.target}..${blanked}`], "task/closing-prose")).rejects.toThrow(
-      "one entry is empty",
-    )
+    await expect(
+      refuseUntargetableClosingValues(w.git, [`${w.target}..${blanked}`], "task/closing-prose"),
+    ).rejects.toThrow("one entry is empty")
   })
 
   it("audits historical orphan closing lines separately from native close intent (29527)", async () => {
@@ -2166,7 +2175,6 @@ describe("event submit", () => {
   })
 })
 
-
 describe("an issue target that is not one issue refuses at submit (hh 44544)", () => {
   it("names prose and a multi-key value by source, and allows one key", () => {
     expect(() => refuseUntargetableBinding(undefined, "task/x")).not.toThrow()
@@ -2177,13 +2185,90 @@ describe("an issue target that is not one issue refuses at submit (hh 44544)", (
       refuseUntargetableBinding({ issue: "pill team", issues: ["pill team"], source: "declared" }, "task/x"),
     ).toThrow('declared issue "pill team" in task/x is not one issue target')
     expect(() =>
-      refuseUntargetableBinding(
-        { issue: "#1, #2", issues: ["#1, #2"], source: "binding", commit: "abc123" },
-        "task/x",
-      ),
+      refuseUntargetableBinding({ issue: "#1, #2", issues: ["#1, #2"], source: "binding", commit: "abc123" }, "task/x"),
     ).toThrow('issue binding "#1, #2" at abc123 in task/x is not one issue target')
-    expect(() =>
-      refuseUntargetableBinding({ issue: "#1 #2", issues: ["#1 #2"], source: "binding" }, "task/x"),
-    ).toThrow('at an unrecorded commit in task/x')
+    expect(() => refuseUntargetableBinding({ issue: "#1 #2", issues: ["#1 #2"], source: "binding" }, "task/x")).toThrow(
+      "at an unrecorded commit in task/x",
+    )
+  })
+})
+
+const CO_AUTHOR = "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+
+/** @failure A body line `Fixes: flake` passed submit (only native trailers were checked) and then reached the provider
+ *          as close target "flake" after the merge; a quoted `> Closes: #N` or a revert's quoted message could close
+ *          an issue nobody meant to close (hh 44543, @cto pmr-1211-H row 5).
+ * @level l2 @consumer Yrd submit's body-line refusal and post-merge's body-line closer
+ */
+describe("a body closing line must name an issue key, at submit and after the merge (hh 44543)", () => {
+  it.each(["Fixes: flake", "Closes: it"])("%s in a body line closes nothing and refuses at submit", async (line) => {
+    const w = await world()
+    const branch = `task/body-${line.split(":")[0]?.toLowerCase()}`
+    await branchWithCommit(w, branch, "change.txt")
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: the change\n\n${line}\n\n${CO_AUTHOR}`])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    const closing = []
+    for await (const reference of bodyLineClosingReferencesOf(w.git, [`${w.target}..${head}`], branch)) {
+      closing.push(reference.value)
+    }
+    expect(closing).toEqual([])
+    const value = line.split(": ")[1] ?? ""
+    await expect(
+      submit(w.git, "origin", { branch, submitter: "author", target: { remote: "origin", branch: "main" } }),
+    ).rejects.toThrow(`issue binding ${JSON.stringify(value)} at ${head} in ${branch} is not one issue target`)
+  })
+
+  it("a quoted line and a revert's quoted message close nothing and pass submit; today's shapes still close", async () => {
+    const w = await world()
+    const branch = "task/body-quoted"
+    await branchWithCommit(w, branch, "change.txt")
+    await w.git(["checkout", "--quiet", branch])
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      `docs: quote the old note\n\n> Closes: #44486\n\n${CO_AUTHOR}`,
+    ])
+    const quoted = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      `Revert "fix: the change"\n\nThis reverts commit ${quoted}, whose message read:\nCloses: #44487\n\n${CO_AUTHOR}`,
+    ])
+    const reverted = (await w.git(["rev-parse", "HEAD"])).trim()
+    // Neither the quoted line nor the revert's quoted message is refused at submit.
+    await w.git(["checkout", "--quiet", "main"])
+    await expect(
+      submit(w.git, "origin", { branch, submitter: "author", target: { remote: "origin", branch: "main" } }),
+    ).resolves.toBeDefined()
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: hightea\n\nCloses: #44486\n\n${CO_AUTHOR}`])
+    const hightea = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: dev\n\nCloses: 44456\n\n${CO_AUTHOR}`])
+    const dev = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      `fix: km\n\nResolves: @hh/tooling/44543-yrds-post-merge-closer-close\n\n${CO_AUTHOR}`,
+    ])
+    const km = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["checkout", "--quiet", "main"])
+    const closing = []
+    for await (const reference of bodyLineClosingReferencesOf(w.git, [`${w.target}..${km}`], branch)) {
+      closing.push({ value: reference.value, commit: reference.commit })
+    }
+    expect(closing).toEqual([
+      { value: "@hh/tooling/44543-yrds-post-merge-closer-close", commit: km },
+      { value: "44456", commit: dev },
+      { value: "#44486", commit: hightea },
+    ])
+    expect(closing.map((reference) => reference.commit)).not.toContain(reverted)
   })
 })

@@ -922,6 +922,8 @@ async function admitSubmitAtHead(
   await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
   // hh 44544: whatever key remains is the target of the change's own events, so it must be one issue too.
   refuseUntargetableBinding(issue, request.branch)
+  // hh 44543: a body closing line closes after the merge too, so its value must be an issue key now, the same way.
+  await refuseUntargetableBodyLineClosings(git, [`${base}..${head}`], request.branch)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1839,20 +1841,85 @@ export async function* closingReferencesOf(
 /**
  * hh 44543 (@cto 184cf09e): a `Closes:`, `Fixes:` or `Resolves:` line that Git left in the body — a later paragraph,
  * often `Co-Authored-By:`, ends the trailer block above it — is closing intent all the same. Line-anchored and
- * case-exact, read only from the given commits' messages, and only when every comma-separated value is one issue
- * token: "this closes the gap" never matches, and "Closes: the gap" names no issue, so neither yields a close.
+ * case-exact, read only from the given commits' messages, and only when every comma-separated value is one issue key
+ * ({@link isBodyLineIssueKey}): "this closes the gap" never matches, and "Closes: the gap" or "Fixes: flake" names no
+ * issue, so neither yields a close. Submit refuses those lines ({@link refuseUntargetableBodyLineClosings}); this
+ * reader still skips them for commits admitted before that refusal.
  */
 export async function* bodyLineClosingReferencesOf(
   git: Git,
   revisions: readonly string[],
   branch: string,
 ): AsyncGenerator<Readonly<{ value: string; commit: string; trailer: string; bodyLine: true }>, void> {
+  for await (const line of bodyLineClosingLinesOf(git, revisions, branch)) {
+    if (!line.targetable) continue
+    for (const value of line.targets) {
+      yield { value, commit: line.commit, trailer: line.trailer, bodyLine: true }
+    }
+  }
+}
+
+/**
+ * hh 44543 (@cto pmr-1211-H row 5): one issue key, as a body line must spell it to close: `#44486`, `44456`, or a
+ * km ref (`@hh/tooling/44543-…`, an `@` and at least two path segments). A trailer keeps its one-token rule; a body
+ * line is weaker evidence of intent, so it must also look like an issue key — "Fixes: flake" and "Closes: it" do not.
+ */
+export function isBodyLineIssueKey(value: string): boolean {
+  return /^#?\d+$/u.test(value) || /^@[^\s,/]+(?:\/[^\s,/]+)+$/u.test(value)
+}
+
+/**
+ * hh 44543 (@cto pmr-1211-H row 5): a body closing line whose value is not an issue key at every comma would close
+ * nothing after the merge. Refuse it here, with {@link refuseUntargetableBinding}'s message, while the author can
+ * rewrite the line; a quoted (`>`) line or a revert's quoted message is not the author's intent and is not read.
+ */
+export async function refuseUntargetableBodyLineClosings(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+): Promise<void> {
+  for await (const line of bodyLineClosingLinesOf(git, revisions, branch)) {
+    if (line.targetable) continue
+    refuseUntargetableBinding(
+      { issue: line.value, issues: [line.value], source: "binding", commit: line.commit },
+      branch,
+      () => false,
+    )
+  }
+}
+
+/** The body closing lines of non-revert commits, each judged against {@link isBodyLineIssueKey} at every comma. */
+async function* bodyLineClosingLinesOf(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+): AsyncGenerator<
+  Readonly<{ value: string; commit: string; trailer: string; targets: readonly string[]; targetable: boolean }>,
+  void
+> {
+  const reverts = new Map<string, boolean>()
   for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
     if (reference.source !== "orphan-line" || !/^(?:Closes|Fixes|Resolves)$/u.test(reference.trailer)) continue
+    let revert = reverts.get(reference.commit)
+    if (revert === undefined) {
+      revert = isRevertMessage(await git(["log", "-1", "--format=%B", reference.commit, "--"]))
+      reverts.set(reference.commit, revert)
+    }
+    if (revert) continue
     const { targets, emptyEntry } = splitIssueTargets(reference.value)
-    if (emptyEntry || targets.some((target) => /\s/u.test(target))) continue
-    for (const value of targets) yield { value, commit: reference.commit, trailer: reference.trailer, bodyLine: true }
+    yield {
+      value: reference.value,
+      commit: reference.commit,
+      trailer: reference.trailer,
+      targets,
+      targetable: !emptyEntry && targets.every(isBodyLineIssueKey),
+    }
   }
+}
+
+/** Git's revert form (`Revert "<subject>"`, "This reverts commit <sha>."): its body quotes the reverted change. */
+function isRevertMessage(message: string): boolean {
+  return /^Revert "/u.test(message) || /^This reverts commit [0-9a-f]{7,64}\b/mu.test(message)
 }
 
 /**
@@ -1889,10 +1956,14 @@ const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu
  * reaches the provider as an unresolvable target, and its event is then held after the merge, when nobody can
  * rewrite the message any more. Refuse it here, by name, with the commit that carries it, while the author can fix it.
  */
-export function refuseUntargetableBinding(resolution: IssueResolution | undefined, branch: string): void {
+export function refuseUntargetableBinding(
+  resolution: IssueResolution | undefined,
+  branch: string,
+  isTarget: (key: string) => boolean = (key) => !/[,\s]/u.test(key),
+): void {
   if (resolution === undefined) return
   for (const key of resolution.issues) {
-    if (!/[,\s]/u.test(key)) continue
+    if (isTarget(key)) continue
     throw new Error(
       resolution.source === "declared"
         ? `declared issue ${JSON.stringify(key)} in ${branch} is not one issue target; Yrd records one key for the ` +
