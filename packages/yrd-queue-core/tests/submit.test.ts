@@ -2220,6 +2220,46 @@ describe("a body closing line must name an issue key, at submit and after the me
     ).rejects.toThrow(`issue binding ${JSON.stringify(value)} at ${head} in ${branch} is not one issue target`)
   })
 
+  // @cto pmr-1211-K LOW-2: a seat name has a km ref's `@a/b` shape; read as a key it became a close target after the
+  // merge. km's bead grammar (a numbered last segment) tells them apart.
+  it.each(["Fixes: @dev/13", "Resolves: @cto/review"])(
+    "%s in a body line names a seat, closes nothing and refuses at submit",
+    async (line) => {
+      const w = await world()
+      const branch = `task/body-seat-${line.split(":")[0]?.toLowerCase()}`
+      await branchWithCommit(w, branch, "change.txt")
+      await w.git(["checkout", "--quiet", branch])
+      await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: the change\n\n${line}\n\n${CO_AUTHOR}`])
+      const head = (await w.git(["rev-parse", "HEAD"])).trim()
+      await w.git(["checkout", "--quiet", "main"])
+      const closing = []
+      for await (const reference of bodyLineClosingReferencesOf(w.git, [`${w.target}..${head}`], branch)) {
+        closing.push(reference.value)
+      }
+      expect(closing).toEqual([])
+      const value = line.split(": ")[1] ?? ""
+      await expect(
+        submit(w.git, "origin", { branch, submitter: "author", target: { remote: "origin", branch: "main" } }),
+      ).rejects.toThrow(`issue binding ${JSON.stringify(value)} at ${head} in ${branch} is not one issue target`)
+    },
+  )
+
+  // @cto pmr-1211-K LOW-2: a branch in flight before the refusal may carry "Fixes: flake" in an older commit; the
+  // closer skips it, so submit refuses only the head commit's lines and asks for no history rewrite.
+  it("an older commit's prose body line passes submit; only the head commit's is refused", async () => {
+    const w = await world()
+    const branch = "task/body-older"
+    await branchWithCommit(w, branch, "change.txt")
+    await w.git(["checkout", "--quiet", branch])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: the flake\n\nFixes: flake\n\n${CO_AUTHOR}`])
+    await w.git(["commit", "--quiet", "--allow-empty", "-m", `fix: the follow-up\n\n${CO_AUTHOR}`])
+    await w.git(["checkout", "--quiet", "main"])
+
+    await expect(
+      submit(w.git, "origin", { branch, submitter: "author", target: { remote: "origin", branch: "main" } }),
+    ).resolves.toBeDefined()
+  })
+
   it("a quoted line and a revert's quoted message close nothing and pass submit; today's shapes still close", async () => {
     const w = await world()
     const branch = "task/body-quoted"

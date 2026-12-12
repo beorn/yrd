@@ -9,7 +9,8 @@
     "./run-index": "./src/run-index.ts",
     "./git": "./src/git.ts",
     "./service-health": "./src/service-health.ts",
-    "./remote": "./src/remote.ts"
+    "./remote": "./src/remote.ts",
+    "./bead-number": "./src/bead-number.ts"
   },
   "dependencies": {
     "@bearly/durable-file": "0.2.0",

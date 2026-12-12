@@ -74,6 +74,7 @@ import { verifyCandidate, type Verification, type SettledGitlink } from "./verif
 import { revertedPathsFinding } from "./revert-guard.ts"
 import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
+import { beadNumberFromPath } from "./bead-number.ts"
 import type { SubmitIntent } from "./withdraw-intents.ts"
 
 /** Outward submission evidence observes the candidate rather than relabelling the producer's claims. */
@@ -923,7 +924,9 @@ async function admitSubmitAtHead(
   // hh 44544: whatever key remains is the target of the change's own events, so it must be one issue too.
   refuseUntargetableBinding(issue, request.branch)
   // hh 44543: a body closing line closes after the merge too, so its value must be an issue key now, the same way.
-  await refuseUntargetableBodyLineClosings(git, [`${base}..${head}`], request.branch)
+  // Only the head commit (@cto pmr-1211-K LOW-2): an older commit of a branch already in flight may carry a prose line
+  // such as "Fixes: flake" that the closer skips harmlessly, and refusing it would force a history rewrite.
+  await refuseUntargetableBodyLineClosings(git, ["-1", head], request.branch)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1843,8 +1846,8 @@ export async function* closingReferencesOf(
  * often `Co-Authored-By:`, ends the trailer block above it — is closing intent all the same. Line-anchored and
  * case-exact, read only from the given commits' messages, and only when every comma-separated value is one issue key
  * ({@link isBodyLineIssueKey}): "this closes the gap" never matches, and "Closes: the gap" or "Fixes: flake" names no
- * issue, so neither yields a close. Submit refuses those lines ({@link refuseUntargetableBodyLineClosings}); this
- * reader still skips them for commits admitted before that refusal.
+ * issue, so neither yields a close. Submit refuses those lines in the head commit
+ * ({@link refuseUntargetableBodyLineClosings}); this reader still skips them in every other commit.
  */
 export async function* bodyLineClosingReferencesOf(
   git: Git,
@@ -1861,11 +1864,14 @@ export async function* bodyLineClosingReferencesOf(
 
 /**
  * hh 44543 (@cto pmr-1211-H row 5): one issue key, as a body line must spell it to close: `#44486`, `44456`, or a
- * km ref (`@hh/tooling/44543-…`, an `@` and at least two path segments). A trailer keeps its one-token rule; a body
- * line is weaker evidence of intent, so it must also look like an issue key — "Fixes: flake" and "Closes: it" do not.
+ * km bead ref (`@hh/tooling/44543-…`: an `@` path whose last segment carries the bead number, km's own grammar,
+ * {@link beadNumberFromPath}). A trailer keeps its one-token rule; a body line is weaker evidence of intent, so it
+ * must also look like an issue key — "Fixes: flake" and "Closes: it" do not. A seat name has the same `@a/b` shape
+ * as a km ref but no numbered last segment, so `Fixes: @dev/13` or `Resolves: @cto/review` is not a key either
+ * (@cto pmr-1211-K LOW-2).
  */
 export function isBodyLineIssueKey(value: string): boolean {
-  return /^#?\d+$/u.test(value) || /^@[^\s,/]+(?:\/[^\s,/]+)+$/u.test(value)
+  return /^#?\d+$/u.test(value) || (!/[\s,]/u.test(value) && beadNumberFromPath(value) !== null)
 }
 
 /**
