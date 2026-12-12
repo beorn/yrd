@@ -10,6 +10,7 @@
     "./runner-publication": "./src/runner-publication.ts",
     "./env-commands": "./src/env-commands.ts",
     "./env-close-requests": "./src/env-close-requests.ts",
+    "./env-custody-ref": "./src/env-custody-ref.ts",
     "./branch-retirement": "./src/branch-retirement.ts",
     "./post-merge": "./src/post-merge.ts",
     "./types": "./src/types.ts"

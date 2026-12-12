@@ -4,6 +4,7 @@ import { gitTransportEnvironment } from "@yrd/process"
 
 import { findArchiveRefFor } from "git-super/archive-ref"
 import { changedCommitGitlinks } from "git-super/commit-graph"
+import type { RefDeleteEnvLink } from "git-super/ref-delete-requests"
 import { createGitWorktreeStore, worktreeOperationBranch } from "git-super/worktree"
 import { inspectCheckoutGitMetadata } from "git-super"
 import {
@@ -34,6 +35,12 @@ export type LocalBranchRetirement = Readonly<{
   worktreeLess?: boolean
   /** Exact attached checkout retained by the GitSuper detach/delete/restore operation. */
   retainedCheckout?: string
+  /**
+   * hh#44466 part 4: the environment this branch belongs to, read before the environment is removed. With it, a
+   * delete git refuses only for the common dir's `packed-refs.lock` (a sandboxed seat) is filed for the shared-main
+   * updater and reported `queued`; the updater proves the environment and the tip's custody itself before it deletes.
+   */
+  queueRefDelete?: Readonly<{ env: RefDeleteEnvLink }>
   log: Pick<QueueRunLog, "write">
   /** Caller-owned holds, leases and live use, including detached rebase/bisect use.
    * Required: missing or unreadable authority must never mean unprotected.
@@ -71,7 +78,9 @@ export type LocalBranchRetirement = Readonly<{
 }>
 
 export type LocalBranchRetirementResult = Readonly<{
-  outcome: "removed" | "kept" | "failed" | "eligible"
+  /** `queued`: the delete is filed for the shared-main updater at `request`; the branch still exists. */
+  outcome: "removed" | "kept" | "failed" | "eligible" | "queued"
+  request?: string
   archiveRef?: string
   archiveLocation?: "local"
   /** The change chain at origin and the event on it (`tip`) that keeps the removed tip (30683). */
@@ -320,10 +329,13 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         detail: `already retired: ${completedArchive} holds ${tip}; this run deleted no ref`,
       }
     } else {
-      await store.removeBranch({
+      const removal = await store.removeBranch({
         branch,
         tip,
         ...(input.retainedCheckout === undefined ? {} : { retainedCheckout: input.retainedCheckout }),
+        ...(input.queueRefDelete === undefined
+          ? {}
+          : { deferral: { requester: actor, reason, env: input.queueRefDelete.env } }),
         beforeRemove: async () => {
           const held = await protection()
           if (held !== undefined) throw new RetirementKept(held)
@@ -369,12 +381,24 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
           })
         },
       })
-      result = {
-        outcome: "removed",
-        ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
-        ...(archiveLocation === undefined ? {} : { archiveLocation }),
-        reason,
-      }
+      result =
+        removal.kind === "queued"
+          ? {
+              outcome: "queued",
+              request: removal.request,
+              ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
+              reason,
+              detail:
+                `queued for the shared-main updater: git could not create ${removal.lock}, so the delete of ` +
+                `refs/heads/${branch} at ${tip} ${removal.alreadyStood ? "already stands" : "was filed"} at ${removal.request}; ` +
+                "the branch stays until the updater proves its custody and deletes it",
+            }
+          : {
+              outcome: "removed",
+              ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
+              ...(archiveLocation === undefined ? {} : { archiveLocation }),
+              reason,
+            }
     }
   } catch (error) {
     if (error instanceof RetirementKept) {
@@ -399,6 +423,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     issue,
     ...(input.supersededBy === undefined ? {} : { supersededBy: input.supersededBy }),
     ...(result.archiveRef === undefined ? {} : { archive: result.archiveRef }),
+    ...(result.request === undefined ? {} : { request: result.request }),
     reason: result.reason,
     ...(result.detail === undefined ? {} : { detail: result.detail }),
     outcome: result.outcome,

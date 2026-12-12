@@ -13,6 +13,7 @@ import { createHash } from "node:crypto"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
 import { shellQuote } from "git-super/shell-command"
+import type { RefDeleteEnvLink } from "git-super/ref-delete-requests"
 import { createGitWorktreeStore } from "git-super/worktree"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { inspectCheckoutGitMetadata, verifyRetainedCopy } from "git-super"
@@ -63,6 +64,7 @@ import {
   type QueueConfig,
   type SameIssue,
 } from "@yrd/queue-core"
+import { readEnvOpenRecord } from "./env-open-record.ts"
 import { samenessDetail } from "./issue-sameness.ts"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
 import type { CloseExecutionBudget, LocalBranchProtectionResult, YrdCliIO } from "./types.ts"
@@ -2291,6 +2293,8 @@ export async function retireMergedRootAuthor(
     log: LocalBranchRetirement["log"]
     store: QueueLocation
     queue: string
+    /** The closing environment, read before its removal: a sandboxed delete is then queued for the updater. */
+    env?: RefDeleteEnvLink
   }>,
 ): Promise<LocalBranchRetirementResult> {
   const { change, branch, git, repo, log } = input
@@ -2349,6 +2353,7 @@ export async function retireMergedRootAuthor(
     issue: change.issue,
     reason: withdrawn ? "withdrawn" : ancestry ? "merged" : "merged by content (patch-id)",
     log,
+    ...(input.env === undefined ? {} : { queueRefDelete: { env: input.env } }),
     protections: async () => {
       const history = await readValidatedChangeHistory(input.store, input.queue, branch)
       const current = history.state
@@ -2482,7 +2487,20 @@ export async function prepareAuthorRelease(
     const config = await readConfig(treeGit, author.head, { branch: "HEAD", remote: "origin" })
     reads.push(`queue workdir and merged history: ${primary.path} branch ${author.branch}`)
     const workdir = options.workdir ?? (await workdirOf(git, { cwd: primary.path }))
+    // hh#44466 part 4: the environment link a queued branch delete carries, read now because close removes it.
+    reads.push(`environment open record: ${metadata.gitDirectory}`)
+    const opening = readEnvOpenRecord(metadata.gitDirectory)
+    const env: RefDeleteEnvLink | undefined =
+      opening.status === "recorded"
+        ? {
+            path,
+            admin: basename(metadata.gitDirectory),
+            bay: opening.record.bay ?? basename(path),
+            openedAt: opening.record.at,
+          }
+        : undefined
     return await captureAuthorRelease({
+      ...(env === undefined ? {} : { env }),
       repo: primary.path,
       git,
       selection,
@@ -2548,6 +2566,7 @@ async function captureAuthorRelease(
     checkout: string
     metadata: Readonly<{ gitDirectory: string; commonDirectory: string }>
     reads: string[]
+    env?: RefDeleteEnvLink
   }>,
 ): Promise<AuthorReleaseResult> {
   const { branch, tip } = input
@@ -2677,7 +2696,15 @@ async function captureAuthorRelease(
                     : `tip is on ${queue} at ${freshTarget.slice(0, 12)}`
               input.io.stderr(`yrd: branch ${branch}@${tip} removed (${root.reason}); ${kept}\n`)
             }
-            if (root.outcome !== "removed" && !(root.outcome === "kept" && root.reason === "unreached")) {
+            // hh#44466 part 4: a sandboxed delete is queued, never reported deleted; the updater decides and logs it.
+            if (root.outcome === "queued") {
+              input.io.stderr(`yrd: branch ${branch}@${tip} ${root.detail ?? root.reason}\n`)
+            }
+            if (
+              root.outcome !== "removed" &&
+              root.outcome !== "queued" &&
+              !(root.outcome === "kept" && root.reason === "unreached")
+            ) {
               input.io.stderr(
                 `yrd: ${branch}@${tip} ${root.outcome === "failed" ? "retirement failed; inspect ref and custody" : "kept after release"}: ${root.detail ?? root.reason}\n`,
               )
