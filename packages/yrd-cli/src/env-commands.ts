@@ -115,6 +115,7 @@ import {
 import {
   custodyOwner,
   custodyStoreUniverse,
+  envCustodyLease,
   findEnvCustodyGroup,
   lenderCustodyRefs,
   listRetainedCustody,
@@ -1260,10 +1261,12 @@ async function runFreshEnvironmentSetup(
   const file = envOpenRecordPath(opening.gitDir)
   const expected = `${JSON.stringify(opening.record)}\n`
   const registered = async () => (await registeredWorktrees(git)).find((entry) => entry.path === path)
-  const assertOpening = async () => {
+  const assertIsolation = async () => {
     await assertNoLiveEnvironmentUse(path, io)
     const census = await admitEnvironmentClose(path, io)
     if (census.kind !== "admitted") throw new Error(`setup isolation could not be verified: ${census.refusal}`)
+  }
+  const assertOpening = async () => {
     const row = await registered()
     if (row?.locked !== reason || row.head !== input.head || row.branch !== input.branch) {
       throw new Error("registration, hold or HEAD changed during setup")
@@ -1279,13 +1282,16 @@ async function runFreshEnvironmentSetup(
     )
   }
   let ownsHold = false
+  let lease: ReturnType<typeof envCustodyLease> | undefined
   try {
     let before: Readonly<{ worktree: string; admin: string; opening: string | undefined }> | undefined
     try {
+      lease = envCustodyLease((await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())
       if (input.hold === undefined) {
         await store.lock(path, reason)
         ownsHold = true
       }
+      await assertIsolation()
       await assertOpening()
       before = {
         worktree: openingDirectoryWitness(path),
@@ -1299,23 +1305,37 @@ async function runFreshEnvironmentSetup(
       report(error)
     }
     await input.setup()
-    if (before === undefined) return
+    if (before === undefined || lease === undefined) return
+    const original = before
     try {
       const hashes = await store.readIgnoredOutputHashesV1(path)
-      await assertOpening()
-      if (
-        openingDirectoryWitness(path) !== before.worktree ||
-        openingDirectoryWitness(opening.gitDir) !== before.admin ||
-        openingFileWitness(opening.gitDir) !== before.opening
-      ) {
-        throw new Error("worktree or opening identity changed during setup")
-      }
-      writeEnvOpenRecord(opening.gitDir, { ...opening.record, setupOutputHashesV1: hashes })
+      await assertIsolation()
+      await lease.run(
+        async () => {
+          await assertOpening()
+          if (
+            openingDirectoryWitness(path) !== original.worktree ||
+            openingDirectoryWitness(opening.gitDir) !== original.admin ||
+            openingFileWitness(opening.gitDir) !== original.opening
+          ) {
+            throw new Error("worktree or opening identity changed during setup")
+          }
+          writeEnvOpenRecord(opening.gitDir, { ...opening.record, setupOutputHashesV1: hashes })
+        },
+        { holder: `record setup proof for ${path}` },
+      )
     } catch (error) {
       report(error)
     }
   } finally {
-    if (ownsHold && (await registered())?.locked === reason) await store.unlock(path)
+    if (ownsHold && lease !== undefined) {
+      await lease.run(
+        async () => {
+          if ((await registered())?.locked === reason) await git(["worktree", "unlock", path])
+        },
+        { holder: `release setup hold for ${path}` },
+      )
+    }
   }
 }
 
