@@ -801,6 +801,37 @@ describe("yrd env open prepares the retained environment", () => {
     expect((await bay(["config", "--worktree", "--get", "submodule.alternateLocation"])).trim()).toBe("superproject")
   })
 
+  /**
+   * @failure A branch a seat made in its environment from a remote-tracking ref (`git branch X origin/main`) wrote
+   *          branch.X.remote/merge into the config every worktree shares (branch.autoSetupMerge defaults on): seen in
+   *          shared main's .git/config on 2026-12-11, and under the read-only grant the same command exits 1 on
+   *          config.lock (hh#43896 2c, witness b1).
+   * @level l2 (real clone, fresh env open, then plain git in the environment)
+   * @consumer every seat that branches from origin/main inside a yrd environment
+   * @testonly none
+   */
+  it("a branch made in the environment from origin/main writes no tracking into the shared config (hh#43896)", async () => {
+    const w = await world("true")
+    await addMaterializedDependency(w)
+    await w.git(["config", "extensions.worktreeConfig", "true"])
+    const base = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["fetch", "--quiet", "origin"])
+    const shared = join(w.work, ".git", "config")
+    const before = readFileSync(shared, "utf8")
+    await using process = createProcess({ cwd: w.work })
+    const workspace = await createGitWorkspace({ repo: w.work, baysRoot: isolateHome(w.work), process })
+
+    const result = await workspace.provision({ bay: "fresh", name: "fresh", branch: "task/fresh", base })
+    expect(result).toMatchObject({ conclusion: "success", output: { adoption: "fresh" } })
+    const bay = gitIn(join(isolateHome(w.work), "fresh"))
+    await bay(["branch", "probe/from-origin", "origin/main"])
+    await bay(["switch", "--quiet", "-c", "probe/switched", "origin/main"])
+
+    expect(readFileSync(shared, "utf8")).toBe(before)
+    expect(readFileSync(shared, "utf8")).not.toMatch(/\[branch "probe\//u)
+    expect((await bay(["config", "--worktree", "--get", "branch.autoSetupMerge"])).trim()).toBe("false")
+  })
+
   it("binds a fresh issue before setup and reports the exact binding head", async () => {
     const w = await world("printf '%s\\n' \"$YRD_CANDIDATE_SHA\" > setup-head.txt")
     const before = (await w.git(["rev-parse", "HEAD"])).trim()
