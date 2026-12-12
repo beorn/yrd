@@ -3638,6 +3638,13 @@ export async function closeEnvironment(
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
   const opening = readEnvOpenRecord(adminDir)
+  const automaticClose = onIncompleteCensus === "refuse"
+  if (automaticClose && opening.status === "unreadable") throw new Error(`environment ${path} kept: ${opening.why}`)
+  const ignoredOutputHashesV1 = automaticClose
+    ? opening.status === "recorded"
+      ? (opening.record.setupOutputHashesV1 ?? [])
+      : []
+    : undefined
   // #39966 (CTO 9cfa65b4): resolve the whole group while the environment still exists — each component store resolves
   // through its checkout and its alternates. What survives the removal is retired exact-value afterwards.
   let openedCustody: readonly MintedCustodyRef[] = []
@@ -4089,7 +4096,8 @@ export async function closeEnvironment(
     options.preserve === true ||
     options.componentCustody !== undefined ||
     env.GIT_SUPER_AUTH_POLICY !== undefined ||
-    context !== undefined
+    context !== undefined ||
+    automaticClose
   ) {
     const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
     // #42853: git-super refuses a retain root that does not exist, so only its owner creates one. The queue's own
@@ -4162,7 +4170,7 @@ export async function closeEnvironment(
       }
     }
     try {
-      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined) {
+      if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined || automaticClose) {
         if (context !== undefined) closeWorkRemaining(context.budget)
         let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({
@@ -4185,7 +4193,19 @@ export async function closeEnvironment(
           ...(options.noRehome === undefined ? {} : { noRehome: options.noRehome }),
           ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
           preserved: preservedRefs,
+          ...(ignoredOutputHashesV1 === undefined ? {} : { ignoredOutputHashesV1 }),
           beforeRemove: async (target) => {
+            if (automaticClose) {
+              const currentAdminDir = (await treeGit(["rev-parse", "--absolute-git-dir"])).trim()
+              if (
+                currentAdminDir !== adminDir ||
+                JSON.stringify(readEnvOpenRecord(adminDir)) !== JSON.stringify(opening)
+              ) {
+                throw new Error(
+                  `environment ${path} kept: its Git administration or opening proof changed during close`,
+                )
+              }
+            }
             // A refused refresh may become an unknown publication verdict inside
             // GitSuper. Retaining a copy does not authorize this caller's close.
             if (authRefusal !== undefined) {
