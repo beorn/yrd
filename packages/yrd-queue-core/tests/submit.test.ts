@@ -29,6 +29,7 @@ import {
   issueBindingsOf,
   closingReferencesOf,
   refuseUntargetableClosingValues,
+  refuseUntargetableBinding,
   listChangeHistories,
   lookupRunIndex,
   queueFormat,
@@ -2165,3 +2166,24 @@ describe("event submit", () => {
   })
 })
 
+
+describe("an issue target that is not one issue refuses at submit (hh 44544)", () => {
+  it("names prose and a multi-key value by source, and allows one key", () => {
+    expect(() => refuseUntargetableBinding(undefined, "task/x")).not.toThrow()
+    expect(() =>
+      refuseUntargetableBinding({ issue: "#44544", issues: ["#44544"], source: "declared" }, "task/x"),
+    ).not.toThrow()
+    expect(() =>
+      refuseUntargetableBinding({ issue: "pill team", issues: ["pill team"], source: "declared" }, "task/x"),
+    ).toThrow('declared issue "pill team" in task/x is not one issue target')
+    expect(() =>
+      refuseUntargetableBinding(
+        { issue: "#1, #2", issues: ["#1, #2"], source: "binding", commit: "abc123" },
+        "task/x",
+      ),
+    ).toThrow('issue binding "#1, #2" at abc123 in task/x is not one issue target')
+    expect(() =>
+      refuseUntargetableBinding({ issue: "#1 #2", issues: ["#1 #2"], source: "binding" }, "task/x"),
+    ).toThrow('at an unrecorded commit in task/x')
+  })
+})

@@ -302,6 +302,7 @@ export {
   auditIssueReferencesOf,
   closingReferencesOf,
   refuseUntargetableClosingValues,
+  refuseUntargetableBinding,
 } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"

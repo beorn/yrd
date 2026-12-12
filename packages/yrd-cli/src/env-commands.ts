@@ -46,6 +46,7 @@ import {
   listRefs,
   issueBindingsOf,
   issueOf,
+  refuseUntargetableBinding,
   readConfig,
   readRemoteCommit,
   readRemoteCommits,
@@ -1328,6 +1329,7 @@ export async function bindBranchToIssue(
   }
   const binding = await issueOf(git, branch, head, input.target, issue, input.sameIssue)
   if (binding === undefined) throw new Error(`no issue resolved for requested binding ${issue}`)
+  refuseUntargetableBinding(binding, branch)
   const boundKey = await requestedBindingKey(binding.issues, issue, input.sameIssue)
   if (binding.source === "binding") {
     const current = (await git(["rev-parse", "HEAD"])).trim()

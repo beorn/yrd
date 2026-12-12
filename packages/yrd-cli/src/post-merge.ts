@@ -1866,7 +1866,10 @@ async function recordMergedEvents(
             ...identity,
             issue,
             recovery: true,
-            ...(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock)),
+            ...endRefusedIssueTarget(
+              await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock),
+              { kind: "merged", opId: providerId, issue, workdir: input.workdir },
+            ),
           }),
         })
         continue
@@ -2303,11 +2306,35 @@ async function recoverSubmittedEvent(
   const retried = await retrySubmittedNoteOnAuthoredTarget(input, branch, head, issue, outcome, (authored) =>
     recoverIssueEvent(launchInput(authored), observedAt, input.launchEvent, input.stop, clock),
   )
-  return { ...identity, ...retried }
+  return {
+    ...identity,
+    ...endRefusedIssueTarget(retried, { kind: "submitted", opId: payload.opId, issue, workdir: input.workdir }),
+  }
 }
 
 /** The provider's own words when the raw it was handed answers to nothing (hh 41164, @cto 34d0eb41). */
 const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
+
+/**
+ * hh 44544: a target the provider proved names nothing (retryable:false) can never land, and holding it asks again on
+ * every pass, forever. End it, named: the provider refused this event's own target, so there is nothing to replay.
+ * The row is information and never counts as held, in this service or after a restart (hh 41283's ended path).
+ */
+export function endRefusedIssueTarget(
+  outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
+  input: Readonly<{ kind: "submitted" | "merged"; opId: string; issue: string; workdir: string }>,
+): Awaited<ReturnType<typeof recoverIssueEvent>> {
+  if (outcome.status !== "failed") return outcome
+  if (!noteTargetRefused({ workdir: input.workdir, opId: input.opId }, input.issue)) return outcome
+  return {
+    status: "ended",
+    outcome: "refused",
+    note:
+      `the ${input.kind} event ${input.opId} ended as refused: its target ${JSON.stringify(input.issue)} names ` +
+      `nothing at the provider (the write was refused as not retryable), so nothing is replayed and nothing is held; ` +
+      `a change that needs this note must name a real issue in its Refs or Closes trailer`,
+  }
+}
 
 /** Whether the child's own log proves the provider refused this exact raw because nothing answers to it. */
 function noteTargetRefused(input: Readonly<{ workdir: string; opId: string }>, issue: string): boolean {
