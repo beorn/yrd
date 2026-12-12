@@ -3342,9 +3342,14 @@ export async function coreQueueCommand(
         detail?: string
         archiveRef?: string
         recovery?: string
+        /** A queued delete's request file and the dropped ref that holds its tip (hh#43896 2c). */
+        request?: string
+        held?: string
       }
       const eligible: Row[] = []
       const removed: Row[] = []
+      /** Filed for the shared-main updater: the name still exists, its tip already held under dropped/. */
+      const queued: Row[] = []
       const kept: Row[] = []
       const failed: Row[] = []
       let excluded = 0
@@ -3464,9 +3469,12 @@ export async function coreQueueCommand(
                 `refs/remotes/${config.target.remote}/`,
               ])
             ).trim() !== ""
-          const localCustody = originHolds
-            ? undefined
-            : { commonDirectory: (await inspectCheckoutGitMetadata(authorRepo)).commonDirectory }
+          const { commonDirectory } = await inspectCheckoutGitMetadata(authorRepo)
+          const localCustody = originHolds ? undefined : { commonDirectory }
+          // hh#43896 2c (@cto 1c964529): a seat whose sandbox may not create packed-refs.lock queues the delete for the
+          // shared-main updater once the dropped namespace holds the tip. The updater drains only a superproject's
+          // store, so a component checkout's drop stays the loud failure, never a request nobody reads.
+          const superproject = (await authorGit(["rev-parse", "--show-superproject-working-tree"])).trim()
           const result = await retireLocalBranch({
             repo: authorRepo,
             git: authorGit,
@@ -3480,6 +3488,9 @@ export async function coreQueueCommand(
             ...(supersededBy === undefined ? {} : { supersededBy }),
             dryRun: false,
             log,
+            ...(superproject === ""
+              ? { queueRefDelete: { hold: { commonDirectory, queue: config.target.branch } } }
+              : {}),
             protections: async () => {
               const read = await readBranchProtections(io, {
                 repo: authorRepo,
@@ -3542,7 +3553,9 @@ export async function coreQueueCommand(
           if (result.outcome === "eligible") eligible.push(output)
           else if (result.outcome === "removed") removed.push(output)
           else if (result.outcome === "failed") failed.push({ ...output, reason: "failed", detail: result.reason })
-          else kept.push({ ...output, reason: "held" })
+          else if (result.outcome === "queued" && result.held !== undefined && result.request !== undefined) {
+            queued.push({ ...output, reason: "queued", request: result.request, held: result.held })
+          } else kept.push({ ...output, reason: "held" })
         }
       } finally {
         log.finish()
@@ -3563,6 +3576,7 @@ export async function coreQueueCommand(
         excluded,
         eligible,
         removed,
+        ...(queued.length === 0 ? {} : { queued }),
         kept,
         failed,
         ...(bindingUnresolved === undefined ? {} : { bindingUnresolved }),
@@ -3571,15 +3585,23 @@ export async function coreQueueCommand(
         io,
         options.json,
         report,
-        `branch ${request.branch}: inspected ${heads.size} local branches in ${authorRepo}; excluded ${excluded} target or out-of-scope branches; eligible ${eligible.length}, retired ${removed.length}, kept ${kept.length}, failed ${failed.length}\n${report.mode}` +
+        `branch ${request.branch}: inspected ${heads.size} local branches in ${authorRepo}; excluded ${excluded} target or out-of-scope branches; eligible ${eligible.length}, retired ${removed.length}${queued.length === 0 ? "" : `, queued ${queued.length}`}, kept ${kept.length}, failed ${failed.length}\n${report.mode}` +
           [...eligible, ...removed, ...kept, ...failed]
             .map((row) => `\n${row.branch}: ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`)
+            .join("") +
+          // hh#43896 2c (@cto 1c964529): the name is not deleted yet, so the line says who deletes it and what holds the tip.
+          queued
+            .map(
+              (row) =>
+                `\nqueued: ${row.branch} at ${row.head} held at ${row.held}; the updater deletes the name (request ${row.request})`,
+            )
             .join(""),
       )
       // 30266 — a kept branch is not a retirement. A caller that trusts exit 0 records
       // the branch as retired while it still resolves, so the receipt must not report
       // success when the requested deletion did not happen.
-      const deleted = removed.length > 0
+      // A queued delete is not kept: its tip is held under dropped/ and the updater deletes the name (hh#43896 2c).
+      const deleted = removed.length > 0 || queued.length > 0
       return failed.length === 0 && (kept.length === 0 || deleted) ? 0 : 1
     }
     case "drop": {

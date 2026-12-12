@@ -1,5 +1,5 @@
 import { closeSync, fsyncSync, openSync, realpathSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { gitTransportEnvironment } from "@yrd/process"
 
 import { findArchiveRefFor } from "git-super/archive-ref"
@@ -39,8 +39,12 @@ export type LocalBranchRetirement = Readonly<{
    * hh#44466 part 4: the environment this branch belongs to, read before the environment is removed. With it, a
    * delete git refuses only for the common dir's `packed-refs.lock` (a sandboxed seat) is filed for the shared-main
    * updater and reported `queued`; the updater proves the environment and the tip's custody itself before it deletes.
+   * hh#43896 2c (@cto 1c964529): a `yrd drop --local` has no environment, so `hold` names the common dir and queue
+   * whose dropped namespace (`localCustodyRef`) must hold the tip first; the request then rests on that ref.
    */
-  queueRefDelete?: Readonly<{ env: RefDeleteEnvLink }>
+  queueRefDelete?:
+    | Readonly<{ env: RefDeleteEnvLink }>
+    | Readonly<{ hold: Readonly<{ commonDirectory: string; queue: string }> }>
   log: Pick<QueueRunLog, "write">
   /** Caller-owned holds, leases and live use, including detached rebase/bisect use.
    * Required: missing or unreadable authority must never mean unprotected.
@@ -81,6 +85,8 @@ export type LocalBranchRetirementResult = Readonly<{
   /** `queued`: the delete is filed for the shared-main updater at `request`; the branch still exists. */
   outcome: "removed" | "kept" | "failed" | "eligible" | "queued"
   request?: string
+  /** A queued delete's holder: the dropped ref that keeps the tip while the updater deletes the name. */
+  held?: string
   archiveRef?: string
   archiveLocation?: "local"
   /** The change chain at origin and the event on it (`tip`) that keeps the removed tip (30683). */
@@ -333,9 +339,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         branch,
         tip,
         ...(input.retainedCheckout === undefined ? {} : { retainedCheckout: input.retainedCheckout }),
-        ...(input.queueRefDelete === undefined
-          ? {}
-          : { deferral: { requester: actor, reason, env: input.queueRefDelete.env } }),
+        ...(input.queueRefDelete === undefined ? {} : { deferral: refDeleteDeferral(input, input.queueRefDelete) }),
         beforeRemove: async () => {
           const held = await protection()
           if (held !== undefined) throw new RetirementKept(held)
@@ -386,12 +390,15 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
           ? {
               outcome: "queued",
               request: removal.request,
+              ...(removal.held === undefined ? {} : { held: removal.held }),
               ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
               reason,
               detail:
                 `queued for the shared-main updater: git could not create ${removal.lock}, so the delete of ` +
                 `refs/heads/${branch} at ${tip} ${removal.alreadyStood ? "already stands" : "was filed"} at ${removal.request}; ` +
-                "the branch stays until the updater proves its custody and deletes it",
+                (removal.held === undefined
+                  ? "the branch stays until the updater proves its custody and deletes it"
+                  : `${removal.held} holds the tip, and the branch stays until the updater proves that hold and deletes the name`),
             }
           : {
               outcome: "removed",
@@ -424,6 +431,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     ...(input.supersededBy === undefined ? {} : { supersededBy: input.supersededBy }),
     ...(result.archiveRef === undefined ? {} : { archive: result.archiveRef }),
     ...(result.request === undefined ? {} : { request: result.request }),
+    ...(result.held === undefined ? {} : { held: result.held }),
     reason: result.reason,
     ...(result.detail === undefined ? {} : { detail: result.detail }),
     outcome: result.outcome,
@@ -474,17 +482,56 @@ async function writeLocalCustody(
   const parents = [...keeps, ...(previous === undefined ? [] : [previous])].flatMap((parent) => ["-p", parent])
   const message = `yrd local drop ${event.branch}\n\n${body}`
   const commit = (await git([...LOCAL_CUSTODY_IDENTITY, ...at, "commit-tree", tree, ...parents, "-m", message])).trim()
-  // The all-zero old value means "must not exist yet", so two writers cannot both start this branch's custody.
+  // The all-zero old value means "must not exist yet", so two writers cannot both start this branch's custody. The
+  // reflog names who dropped it and why (@cto 1c964529); git keeps no reflog under refs/yrd-local/ unless asked.
   await git([
     ...at,
     "update-ref",
+    "--create-reflog",
     "-m",
-    `yrd local drop ${event.branch}`,
+    `yrd local drop ${event.branch} by ${event.actor}: ${event.reason}`,
     ref,
     commit,
     previous ?? "0".repeat(commit.length),
   ])
   return { queue: event.queue, branch: event.branch, head: event.tip, ref, event: commit }
+}
+
+/** What removeBranch files a refused delete on: the branch's environment, or the dropped ref holdDroppedTip writes. */
+function refDeleteDeferral(
+  input: LocalBranchRetirement,
+  queue: NonNullable<LocalBranchRetirement["queueRefDelete"]>,
+): Parameters<ReturnType<typeof createGitWorktreeStore>["removeBranch"]>[0]["deferral"] {
+  const { git, branch, tip, actor, issue, reason } = input
+  if ("env" in queue) return { requester: actor, reason, env: queue.env }
+  const event = { queue: queue.hold.queue, branch, tip, actor, ...(issue === undefined ? {} : { issue }), reason }
+  return { requester: actor, reason, hold: () => holdDroppedTip(git, queue.hold.commonDirectory, event) }
+}
+
+/**
+ * hh#43896 2c (@cto 1c964529): before a sandboxed seat queues a branch delete, the dropped namespace holds the tip, so
+ * the shared-main updater has a durable holder to prove. A dropped event that already keeps the tip (this drop's own
+ * local custody) is that holder; otherwise one is written, chained onto any earlier drop of the name. Creating the
+ * loose ref takes no packed-refs.lock. A write that fails is loud, naming the ref's path, and nothing is queued.
+ */
+async function holdDroppedTip(
+  git: Git,
+  commonDirectory: string,
+  event: Readonly<{ queue: string; branch: string; tip: string; actor: string; issue?: string; reason: string }>,
+): Promise<string> {
+  const ref = localCustodyRef(event.queue, event.branch)
+  try {
+    // The exact ref, as the updater reads it: for-each-ref would also match a dropped ref below this name.
+    const held = await refAt(git, ref)
+    if (held !== undefined && (await isAncestor(git, event.tip, held))) return ref
+    return (await writeLocalCustody(git, commonDirectory, event)).ref
+  } catch (cause) {
+    throw new Error(
+      `could not hold ${event.tip} at ${join(commonDirectory, ref)}: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}; branch ${event.branch} kept and no delete queued`,
+      { cause },
+    )
+  }
 }
 
 async function readLocalCustody(

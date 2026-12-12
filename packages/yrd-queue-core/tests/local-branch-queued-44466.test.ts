@@ -1,15 +1,16 @@
 /**
  * @failure `yrd env close` under the seat sandbox could not delete the environment's branch: git takes the common
  * dir's packed-refs.lock for every ref delete and the sandbox keeps that directory read-only, so the retirement failed
- * and the branch was left with nothing recording it (hh#44466 part 4).
+ * and the branch was left with nothing recording it (hh#44466 part 4). `yrd drop --local` failed the same way, with
+ * no environment to file on; it now holds the tip under refs/yrd-local/<queue>/dropped/<branch> first (hh#43896 2c).
  * @level l2 (real repository, a common dir git may not create packed-refs.lock in, the shared retirement policy over
  * git-super's removeBranch)
- * @consumer `yrd env close` (retireMergedRootAuthor); the shared-main updater drains the filed request
+ * @consumer `yrd env close` (retireMergedRootAuthor) and `yrd drop --local`; the shared-main updater drains the request
  * @testonly none
  * retire-when: the seat sandbox grants ref deletes in the common dir, or env close stops retiring its branch.
  * The run.test.ts retirement cases always take the lock, so none sees a queued outcome or its report.
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
@@ -86,6 +87,59 @@ describe.skipIf(process.getuid?.() === 0)(
       // The journal row says queued and names the request, so a reader of the run never sees a deletion.
       const rows = readRunLog(logs, log.id).filter((row) => row.kind === "local-branch-retirement")
       expect(rows.at(-1)).toMatchObject({ outcome: "queued", request })
+    })
+
+    // hh#43896 2c (@cto 1c964529): `yrd drop --local` in a sandboxed seat has no environment. It holds the tip under
+    // refs/yrd-local/<queue>/dropped/<branch> (a loose ref, reflog naming seat and reason) and queues on that hold.
+    it("holds the tip under the dropped namespace, then queues the delete on that hold", async () => {
+      const { work, git, branch, tip, log, input, logs } = await deniedLockRepository()
+      const gitDir = join(work, ".git")
+      const config = readFileSync(join(gitDir, "config"), "utf8")
+      const dropped = `refs/yrd-local/main/dropped/${branch}`
+
+      const result = await retireLocalBranch({
+        ...input,
+        actor: "@dev/fixer",
+        reason: "scratch work",
+        queueRefDelete: { hold: { commonDirectory: gitDir, queue: "main" } },
+      })
+      log.finish()
+
+      expect(result).toMatchObject({ outcome: "queued", held: dropped })
+      expect(result.detail).toContain(`${dropped} holds the tip`)
+      expect(await refAt(git, `refs/heads/${branch}`)).toBe(tip)
+      await git(["merge-base", "--is-ancestor", tip, dropped])
+      expect(existsSync(join(gitDir, dropped))).toBe(true)
+      const reflog = readFileSync(join(gitDir, "logs", dropped), "utf8")
+      expect(reflog).toContain(`yrd local drop ${branch} by @dev/fixer: scratch work`)
+      expect(existsSync(join(gitDir, "packed-refs"))).toBe(false)
+      expect(readFileSync(join(gitDir, "config"), "utf8")).toBe(config)
+      const [request] = listRefDeleteRequests(gitDir)
+      const filed = readRefDeleteRequest(request ?? "")
+      expect(filed).toMatchObject({ ref: `refs/heads/${branch}`, tip, requester: "@dev/fixer", held: dropped })
+      expect(filed.env).toBeUndefined()
+      const rows = readRunLog(logs, log.id).filter((row) => row.kind === "local-branch-retirement")
+      expect(rows.at(-1)).toMatchObject({ outcome: "queued", request, held: dropped })
+    })
+
+    it("fails loudly, naming the dropped ref's path, and queues nothing when the hold cannot be written", async () => {
+      const { work, git, branch, tip, input } = await deniedLockRepository()
+      const gitDir = join(work, ".git")
+      const dropped = `refs/yrd-local/main/dropped/${branch}`
+      // An earlier drop of a branch named `task` holds the ref's parent path, so git cannot create this one.
+      await git(["update-ref", "refs/yrd-local/main/dropped/task", tip])
+
+      const result = await retireLocalBranch({
+        ...input,
+        queueRefDelete: { hold: { commonDirectory: gitDir, queue: "main" } },
+      })
+      input.log.finish()
+
+      expect(result.outcome).toBe("failed")
+      expect(result.reason).toContain(join(gitDir, dropped))
+      expect(result.reason).toContain("no delete queued")
+      expect(await refAt(git, `refs/heads/${branch}`)).toBe(tip)
+      expect(listRefDeleteRequests(gitDir)).toEqual([])
     })
 
     it("stays a loud failure with no environment link, and files nothing", async () => {
