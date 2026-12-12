@@ -6204,7 +6204,13 @@ export async function coreQueueCommand(
           let notifyDue = false
           try {
             notifyDue = notifyDrainDue(workdir)
-          } catch {
+          } catch (error: unknown) {
+            // The drain journal only decides how soon this round sleeps again, so its failure keeps the full
+            // interval instead of failing the round; name it here rather than swallowing it.
+            // delete-fallback-allow: notifyDue is read only by sleepAfter; a failed read cannot add a worktree or a check ref, so the cleanup deletes never grow
+            io.stderr(
+              `yrd: drain journal in ${workdir} was not read; this round keeps the full interval: ${error instanceof Error ? error.message : String(error)}\n`,
+            )
             notifyDue = false
           }
           const sleepMs = sleepAfter(outcome, interval, Date.now(), notifyDue)
