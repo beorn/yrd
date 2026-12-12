@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it, vi } from "vitest"
 import { tryAcquireFlock } from "@bearly/flock"
 import { parseConfig, type Workflow } from "../src/config.ts"
 import { assertPlainEventQueueConfig } from "../src/event-config.ts"
@@ -268,25 +268,36 @@ describe("a workflow run", () => {
   })
 
   it("a killed run releases the repository lock and leaves a hold", async () => {
-    const root = workdir()
-    const release = workflow(root, "sleep 30")
-    const { runner, journal, pump } = harness(root, [release])
-    runner.nudge(merge(1))
-    const running = pump(release)
-    let pid: number | undefined
-    for (let wait = 0; wait < 100 && pid === undefined; wait++) {
-      const started = journal.find((row) => row.kind === "workflow-started")
-      pid = started?.kind === "workflow-started" ? started.pid : undefined
-      await sleep(20)
+    // #42032 follow-up (@dev/fixer 2026-12-11): the SIGKILL reaches only the direct child, so the `sleep` it left
+    // keeps the pipe open and the runner says so. That warning is this test's verdict: captured and asserted, never
+    // printed — the root `--project vendor` guard fails any test that writes to the console.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {})
+    try {
+      const root = workdir()
+      const release = workflow(root, "sleep 30")
+      const { runner, journal, pump } = harness(root, [release])
+      runner.nudge(merge(1))
+      const running = pump(release)
+      let pid: number | undefined
+      for (let wait = 0; wait < 100 && pid === undefined; wait++) {
+        const started = journal.find((row) => row.kind === "workflow-started")
+        pid = started?.kind === "workflow-started" ? started.pid : undefined
+        await sleep(20)
+      }
+      expect(pid).toBeTypeOf("number")
+      process.kill(pid as number, "SIGKILL")
+      await running
+      expect(readWorkflowState(root, "release").hold?.reason).toMatch(/^exited \d+/u)
+      expect(warn.mock.calls.map((args) => args.map(String).join(" ")).join("\n")).toContain(
+        "exited, but a child process kept its output open",
+      )
+      const lock = tryAcquireFlock(workflowLockPath(root), { createParent: true })
+      expect(lock).not.toBeNull()
+      lock?.release()
+      await runner[Symbol.asyncDispose]()
+    } finally {
+      warn.mockRestore()
     }
-    expect(pid).toBeTypeOf("number")
-    process.kill(pid as number, "SIGKILL")
-    await running
-    expect(readWorkflowState(root, "release").hold?.reason).toMatch(/^exited \d+/u)
-    const lock = tryAcquireFlock(workflowLockPath(root), { createParent: true })
-    expect(lock).not.toBeNull()
-    lock?.release()
-    await runner[Symbol.asyncDispose]()
   })
 
   it("a hold clears only by clear-hold, which journals who; the merge waiting behind it then runs", async () => {
@@ -419,7 +430,13 @@ describe("a workflow run", () => {
       })}\n`,
     )
     const journal: WorkflowJournalRow[] = []
-    clearWorkflowHold(root, "release", "@cto/hightea", (row) => journal.push(row), () => new Date("2026-12-08T05:10:00.000Z"))
+    clearWorkflowHold(
+      root,
+      "release",
+      "@cto/hightea",
+      (row) => journal.push(row),
+      () => new Date("2026-12-08T05:10:00.000Z"),
+    )
     await runner.recover()
     await runner.recover()
     const first = `${merge(2).mergeSha}-resume-20261208T051000000Z`
@@ -433,7 +450,13 @@ describe("a workflow run", () => {
         hold: { since: "2026-12-08T05:20:00.000Z", reason: "manual again", mergeSha: merge(1).mergeSha },
       })}\n`,
     )
-    clearWorkflowHold(root, "release", "@cto/hightea", (row) => journal.push(row), () => new Date("2026-12-08T05:30:00.000Z"))
+    clearWorkflowHold(
+      root,
+      "release",
+      "@cto/hightea",
+      (row) => journal.push(row),
+      () => new Date("2026-12-08T05:30:00.000Z"),
+    )
     await runner.recover()
     const second = `${merge(2).mergeSha}-resume-20261208T053000000Z`
     expect(emitIds).toEqual([first, first, second])
