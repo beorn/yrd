@@ -242,7 +242,11 @@ async function resolveRaw(
   raw: string,
   resolveOnce: (raw: string) => Promise<Resolution>,
 ): Promise<Resolution> {
-  const asked = qualifiedIssueKey(raw) ?? raw
+  // #44737: the raw is asked AS WRITTEN. A project word (`hh #42797`) is spelling only when a
+  // component's binding recorded for its superproject cannot be read with it; a provider that
+  // answers the qualified raw, or that answers its issue is missing, keeps that answer, so
+  // another project's `#42797` never aliases the local store.
+  let asked = raw
   let said = ""
   const run = (projectRoot: string) =>
     runIssuesVerb({
@@ -257,13 +261,50 @@ async function resolveRaw(
         input.stderr?.(text)
       },
     })
+  // The provider's answer line for the last ask: KM's freshness footer is skipped, and only then.
+  const answerLine = (): string | undefined => {
+    const lines = said
+      .split(/\r?\n/u)
+      .map((text) => text.trim())
+      .filter((text) => text !== "")
+    const last = lines.at(-1)
+    const preceding = lines.at(-2)
+    // The saved-index diagnostic omits KM's vault prefix and file extension.
+    const locator = asked.replace(/^pm\//u, "").replace(/\.md$/u, "")
+    // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
+    // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
+    // already read as not found; behind the footer it was dropped, and one such trailer refused every open.
+    const lastWord = locator.split(/\s+/u).at(-1)
+    const notFound = (name: string): string => `${JSON.stringify(name)}: ${ISSUE_NOT_FOUND}`
+    return last !== undefined &&
+      KM_STORE_REVISION_NOTICE.test(last) &&
+      (preceding === notFound(locator) || (lastWord !== undefined && preceding === notFound(lastWord)))
+      ? preceding
+      : last
+  }
   let declaredAt = input.projectRoot
   let outcome = await run(declaredAt)
   if (!outcome.ok && outcome.code === ISSUES_CODES.declarationMissing) {
     const outer = outerStoreOf(input.projectRoot)
     if (outer !== undefined) {
       declaredAt = outer
-      outcome = await run(outer)
+      said = ""
+      const outerOutcome = await run(outer)
+      outcome = outerOutcome
+      // A component declares no issues.yml of its own; its recorded binding names the superproject
+      // store (`Refs: hh #42797`), which may not read the project word. Ask the bare key only when
+      // the provider could not read the qualified spelling: its own not-found answer stands as it is.
+      const key = qualifiedIssueKey(raw)
+      const line = answerLine()
+      const answeredNotFound =
+        !outerOutcome.ok &&
+        outerOutcome.code === ISSUES_CODES.providerFailed &&
+        line?.includes(ISSUE_NOT_FOUND) === true
+      if (!outerOutcome.ok && !answeredNotFound && key !== undefined) {
+        asked = key
+        said = ""
+        outcome = await run(outer)
+      }
     }
   }
   if (!outcome.ok) {
@@ -272,27 +313,7 @@ async function resolveRaw(
         why: `${raw} was not checked against an issues store, because ${declaredAt} declares none for it: ${outcome.message}`,
       }
     }
-    const lines = said
-      .split(/\r?\n/u)
-      .map((text) => text.trim())
-      .filter((text) => text !== "")
-    const last = lines.at(-1)
-    const preceding = lines.at(-2)
-    // KM prints its freshness advisory after the result. Skip only that footer,
-    // and only when the immediately preceding result names this exact locator.
-    // The saved-index diagnostic omits KM's vault prefix and file extension.
-    const locator = asked.replace(/^pm\//u, "").replace(/\.md$/u, "")
-    // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
-    // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
-    // already read as not found; behind the footer it was dropped, and one such trailer refused every open.
-    const lastWord = locator.split(/\s+/u).at(-1)
-    const notFound = (name: string): string => `${JSON.stringify(name)}: ${ISSUE_NOT_FOUND}`
-    const line =
-      last !== undefined &&
-      KM_STORE_REVISION_NOTICE.test(last) &&
-      (preceding === notFound(locator) || (lastWord !== undefined && preceding === notFound(lastWord)))
-        ? preceding
-        : last
+    const line = answerLine()
     if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
       return notFoundResolution(raw, line, resolveOnce)
     }

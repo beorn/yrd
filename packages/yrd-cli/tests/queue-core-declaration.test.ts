@@ -74,6 +74,7 @@ import {
   readEventListing,
 } from "../src/queue-core-commands.ts"
 import { runYrdProcess } from "../src/cli.ts"
+import { issueComparer } from "../src/issue-sameness.ts"
 import { markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
 import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
 import { createProcess } from "@yrd/process"
@@ -3872,7 +3873,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         'const key = raw.replace(/^#/u, "")',
         'if (key === "42797") process.stdout.write(JSON.stringify({ keys: ["src_km/42797-example"] }))',
         "else {",
-        "  process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`)",
+        "  process.stderr.write(`no item matches ${JSON.stringify(raw)}\\n`)",
         "  process.exit(1)",
         "}",
       ].join("\n"),
@@ -3941,6 +3942,162 @@ describe("a queue is the selected origin branch carrying config", () => {
     const report = JSON.parse(out.stdout()) as { removed: { branch: string }[] }
     expect(report.removed).toEqual([expect.objectContaining({ branch })])
     expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe("")
+  }, 60_000)
+
+  /** @failure #44737: the comparer strips a project word before asking, so another project's `#42797`
+   *          (or an unknown project) reads the same as the local store, and a batch is taught the spelling.
+   * @level l2 @consumer `yrd drop`'s recorded-binding check, submit paths, and every comparer caller
+   */
+  it("keeps another project's qualified key distinct from the local store, prime path included (#44737)", async () => {
+    const root = await world("checks: []\n")
+    const calls = join(root, "calls.log")
+    const script = join(root, "resolve-projects.mjs")
+    writeFileSync(
+      script,
+      [
+        'import { appendFileSync } from "node:fs"',
+        "const row = process.argv.slice(2)",
+        `appendFileSync(${JSON.stringify(calls)}, JSON.stringify(row) + "\\n")`,
+        'const key = (value) => value === "hh #42797" || value === "42797" ? "hh/42797" : value === "external #42797" ? "external/42797" : undefined',
+        'if (row[0] === "--each") {',
+        '  const entries = row[1].split("\\n").map((raw) => {',
+        "    const found = key(raw.trim())",
+        "    return found === undefined ? { raw, error: `${JSON.stringify(raw)}: issue not found in saved state` } : { raw, keys: [found] }",
+        "  })",
+        "  process.stdout.write(JSON.stringify({ entries }))",
+        "} else {",
+        "  const found = key(row[0])",
+        "  if (found === undefined) {",
+        "    process.stderr.write(`${JSON.stringify(row[0])}: issue not found in saved state\\n`)",
+        "    process.exit(1)",
+        "  }",
+        "  process.stdout.write(JSON.stringify({ keys: [found] }))",
+        "}",
+      ].join("\n"),
+    )
+    const resolve = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    const resolveEach = [process.execPath, script, "--each", "<raws>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${resolve}]\nresolve-each: [${resolveEach}]\n`)
+    const rootGit = gitIn(root)
+    await rootGit(["add", "issues.yml"])
+    await rootGit(["commit", "--quiet", "-m", "declare the issue store"])
+    await rootGit(["push", "--quiet", "origin", "main"])
+    const compare = issueComparer({ projectRoot: root, cwd: root, stderr: () => {} })
+    await compare.prime(["hh #42797", "external #42797", "42797"])
+    expect(await compare("hh #42797", "42797")).toEqual({ same: true })
+    expect(await compare("external #42797", "42797")).toEqual({ same: false, resolved: true })
+    expect(await compare("other #42797", "42797")).toEqual(
+      expect.objectContaining({ same: false, absent: ["other #42797"] }),
+    )
+    // The batch is never taught the spelling: a qualified raw is asked one at a time.
+    const batched = readFileSync(calls, "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith('["--each"'))
+    expect(batched.length).toBeGreaterThan(0)
+    expect(batched.join("\n")).not.toContain("#42797")
+  }, 60_000)
+
+  /** @failure #44737: a drop whose recorded binding names another project's `#42797` proceeds as if the
+   *          local store's `42797` were the same issue.
+   * @level l3 @consumer `yrd drop --local --discard` with `--issue` on a root-store branch
+   */
+  it("refuses a drop whose recorded binding names another project's key (#44737)", async () => {
+    const root = await world("checks: []\n")
+    const rootGit = gitIn(root)
+    const script = join(root, "resolve-projects.mjs")
+    writeFileSync(
+      script,
+      [
+        'const raw = process.argv[2] ?? ""',
+        'const key = (value) => value === "hh #42797" || value === "42797" ? "hh/42797" : value === "external #42797" ? "external/42797" : undefined',
+        'if (process.argv[2] === "--each") {',
+        '  const entries = process.argv[3].split("\\n").map((line) => {',
+        "    const found = key(line.trim())",
+        "    return found === undefined ? { raw: line, error: `${JSON.stringify(line)}: issue not found in saved state` } : { raw: line, keys: [found] }",
+        "  })",
+        "  process.stdout.write(JSON.stringify({ entries }))",
+        "} else {",
+        "  const found = key(raw)",
+        "  if (found === undefined) {",
+        "    process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`)",
+        "    process.exit(1)",
+        "  }",
+        "  process.stdout.write(JSON.stringify({ keys: [found] }))",
+        "}",
+      ].join("\n"),
+    )
+    const argv = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
+    const resolveEach = [process.execPath, script, "--each", "<raws>"].map((word) => JSON.stringify(word)).join(", ")
+    writeFileSync(join(root, "issues.yml"), `resolve: [${argv}]\nresolve-each: [${resolveEach}]\n`)
+    const seed = await world(undefined, "component")
+    await rootGit([
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      "--quiet",
+      join(dirname(seed), "remote.git"),
+      "vendor/child",
+    ])
+    await rootGit(["add", "."])
+    await rootGit(["commit", "--quiet", "-m", "queue with a root issues store and one component"])
+    const target = (await rootGit(["rev-parse", "HEAD"])).trim()
+    await rootGit(["push", "--quiet", "origin", "main"])
+    await createQueue(root, "main", target, new Date())
+    const component = join(root, "vendor/child")
+    const git = gitIn(component)
+    const branch = "fix/external-42797"
+    await git(["checkout", "--quiet", "-b", branch])
+    writeFileSync(join(component, "fix.txt"), "fix\n")
+    await git(["add", "fix.txt"])
+    await git([
+      "-c",
+      "user.name=fixture",
+      "-c",
+      "user.email=fixture@test.invalid",
+      "commit",
+      "--quiet",
+      "-m",
+      `fix\n\nRefs: external #42797`,
+    ])
+    const tip = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const out = capture(root)
+    const code = await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "drop",
+        branch,
+        "--local",
+        "--discard",
+        "--repo",
+        component,
+        "--tip",
+        tip,
+        "--issue",
+        "42797",
+        "--queue",
+        "main",
+        "--submitter",
+        "fixture",
+        "--reason",
+        "superseded",
+        "--json",
+      ],
+      out.io,
+    )
+    expect(code).not.toBe(0)
+    const report = JSON.parse(out.stdout()) as {
+      removed: unknown[]
+      kept: { branch: string; reason: string; detail: string }[]
+    }
+    expect(report.removed).toEqual([])
+    expect(report.kept).toEqual([expect.objectContaining({ branch, reason: "held" })])
+    expect(report.kept[0]?.detail).toContain("exact-tip issue binding external #42797 differs from supplied 42797")
+    expect((await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).trim()).toBe(
+      `refs/heads/${branch}`,
+    )
   }, 60_000)
 
   /** @failure An inapplicable --discard silently selects ordinary drop, origin retirement, issue cleanup, or checkout release.
