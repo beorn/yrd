@@ -3516,6 +3516,14 @@ async function judgeDropBranch(
     return (await contains(store.repo, tip, target)) ? { ref: mainRef, tip: target } : undefined
   }
   const head = local?.tip ?? (await fetchRefs(store.repo, branchRef, store.remote)).get(branchRef)
+  // #44482: origin lacking the ref is not the whole answer. When the local repo still has the branch, name the
+  // --local form and the tip it found, so the reader is never left guessing the working command.
+  const localOnlyTip =
+    head === undefined && local === undefined ? (await listRefs(branchRef, store)).get(branchRef) : undefined
+  const localOnlyHint =
+    localOnlyTip === undefined
+      ? ""
+      : `; local ${branchRef} is at ${localOnlyTip}, so retry with --local --tip ${localOnlyTip} --issue <id> --reason <why> --submitter <seat>`
   if (request.retire !== undefined && head !== request.retire.tip) {
     const wanted = request.retire.tip
     if (head === undefined && state.ending !== undefined && (await listRefs(ref, store)).get(ref) === selectedTip) {
@@ -3620,7 +3628,7 @@ async function judgeDropBranch(
         ? "there is no branch to drop"
         : `its change already ended ${state.ending.kind} at ${state.ending.id}; there is no branch to drop`
     throw new Error(
-      `${branchRef} in ${store.repo}${store.remote === undefined ? "" : ` at ${store.remote}`} is absent; ${disposition}`,
+      `${branchRef} in ${store.repo}${store.remote === undefined ? "" : ` at ${store.remote}`} is absent; ${disposition}${localOnlyHint}`,
     )
   }
   const judgedHead = head ?? state.commit
@@ -3715,7 +3723,7 @@ async function judgeDropBranch(
               ? `there is no branch to drop`
               : `its change already ended ${state.ending.kind} at ${state.ending.id}; there is no branch to drop`
           throw new Error(
-            `${branchRef} in ${store.repo}${store.remote === undefined ? "" : ` at ${store.remote}`} is absent; ${disposition}`,
+            `${branchRef} in ${store.repo}${store.remote === undefined ? "" : ` at ${store.remote}`} is absent; ${disposition}${localOnlyHint}`,
           )
         }
       }

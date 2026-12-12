@@ -2212,6 +2212,34 @@ describe("the queue-format boundary", () => {
     expect((await chain.events()).at(-1)).toMatchObject({ id: dropped.event, type: "cancelled", links: [head] })
   })
 
+  // @failure a branch that exists only in the local repo is refused as a bare "absent", hiding the --local form
+  //          and the tip the reader needs to drop it (#44482).
+  it("names --local and the found tip when the branch exists only in the local repo", async () => {
+    const { store, location } = remoteMemStore("yrd-event-drop-local-only")
+    const target = await open({ ...store, ref: "refs/heads/lab" })
+    const base = (await target.transact(async (map) => map.set("base", "one"), "base")).oid
+    await seedEventQueue(location, "lab", base, new Date("2026-09-22T14:00:00.000Z"))
+    const branch = await open({ ...store, ref: "refs/heads/task/local-only" })
+    const tip = (await branch.transact(async (map) => map.set("work", "one"), "work")).oid
+    // This fixture's origin is its local store. Make origin lack just this ref, as a branch created only locally does.
+    const branchRef = "refs/heads/task/local-only"
+    const backend = location.backend
+    if (backend?.fetchRefs === undefined) throw new Error("fixture backend lacks fetchRefs")
+    const originLacksBranch = {
+      ...location,
+      backend: {
+        ...backend,
+        fetchRefs: (name: string, refs: string | readonly string[], remote: string, options?: unknown) =>
+          refs === branchRef
+            ? Promise.resolve(new Map())
+            : backend.fetchRefs!(name, refs, remote, options as never),
+      },
+    }
+    await expect(drop(originLacksBranch, { queue: "lab", branch: "task/local-only", by: "@dev/2" })).rejects.toThrow(
+      new RegExp(`local refs/heads/task/local-only is at ${tip}.*--local --tip ${tip}`),
+    )
+  })
+
   // @failure a change's multi-line failure text threw at the Reason trailer and stopped the whole queue (#38594).
   it("records a failure whose reason spans lines as one escaped Reason line", async () => {
     const { store, location } = remoteMemStore("yrd-event-multiline-reason")
