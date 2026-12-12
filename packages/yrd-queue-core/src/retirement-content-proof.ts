@@ -1,19 +1,24 @@
 /**
  * @failure A rebuilt landing keeps its branch forever because reachability ignores equivalent patches, so
- * retirement judges a landed branch unreached (34265).
+ * retirement judges a landed branch unreached (34265); or a whitespace-only difference (a space inside a string
+ * literal) passes for the same change, so retirement deletes a branch whose program the target never received
+ * (44682).
  * @level l2 (real Git; the fixture lives in packages/yrd-cli/tests/retirement-content-proof.test.ts)
- * @consumer Yrd post-merge local and root retirement, and the powered drop's failed-change guard
+ * @consumer Yrd post-merge local and root retirement, the powered drop's failed-change guard, and the shared-main updater's ref-delete drain
  * @testonly none
  */
 import type { Git } from "./git.ts"
 
 /**
- * Whether every commit the target lacks from `tip` already has a patch-equivalent commit in the target
- * (`git cherry`): the branch was rebuilt (re-landed as its own commits) before landing, so it carries no
- * content the target never received without sharing ancestry (34265). The claim is about patch-equivalent
- * commits in the target's history, never about the target's current tree and never about a multi-commit
- * squash. Deliberately narrower than a tree comparison: a merge, and a commit with no patch of its own, are
- * never proven this way, so they stay unique to the branch and the call answers false.
+ * Whether every commit the target lacks from `tip` already has a commit in the target making the byte-identical
+ * change: the branch was rebuilt (re-landed as its own commits) before landing, so it carries no content the
+ * target never received without sharing ancestry (34265). `git cherry` finds the candidates, but its patch-id
+ * ignores whitespace, so "NewYork" and "New York" match there (44682); the proof is an exact comparison of each
+ * commit's patch, whitespace and binary bytes included, ignoring only hunk line numbers and blob ids, as a
+ * rebuild onto a moved target shifts them. The claim is about such commits in the target's history, never about
+ * the target's current tree and never about a multi-commit squash. Deliberately narrower than a tree
+ * comparison: a merge, and a commit with no patch of its own, are never proven this way, so they stay unique to
+ * the branch and the call answers false.
  */
 export async function patchEquivalentOffTarget(git: Git, target: string, tip: string): Promise<boolean> {
   // `git cherry` never lists a merge, so anything a merge introduced — a conflict resolution, a submodule
@@ -32,12 +37,69 @@ export async function patchEquivalentOffTarget(git: Git, target: string, tip: st
   // deleted with its own history (@dev/4, 34265). A range holding a commit whose tree equals its parent's is
   // not proven, whatever its paths are called.
   if (await holdsEmptyCommit(git, commits)) return false
+  // Lookup: any commit git cherry finds no candidate for (`+ `) is unique to the branch.
   const listed = (await git(["cherry", target, tip]))
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line !== "")
-  if (listed.length === 0) return false
-  return listed.every((line) => line.startsWith("- "))
+  if (listed.length === 0 || !listed.every((line) => line.startsWith("- "))) return false
+  // Proof: each branch commit's exact patch is some target commit's exact patch (44682).
+  const paths = (
+    await git(["log", "--no-merges", "--no-renames", "--name-only", "-z", "--format=", `${target}..${tip}`])
+  )
+    .split("\0")
+    .filter((path) => path !== "")
+  // A path holding a newline cannot be passed on the pathspec stdin below; keep rather than guess.
+  if (paths.length === 0 || paths.some((path) => path.includes("\n"))) return false
+  const own = await exactPatches(git, `^${target}\n${tip}\n`)
+  const onTarget = new Set(
+    (
+      await exactPatches(
+        git,
+        `^${tip}\n${target}\n--\n${[...new Set(paths)].map((path) => `:(literal)${path}`).join("\n")}\n`,
+      )
+    ).values(),
+  )
+  return own.size === commits.length && [...own.values()].every((patch) => patch !== "" && onTarget.has(patch))
+}
+
+/**
+ * Each non-merge commit's patch against its parent, keyed by commit, for the revisions (and, after `--`, the
+ * literal paths) on `stdin`. `--full-diff` keeps a path-selected commit's whole patch, so a target commit that
+ * also changed other paths never passes for a branch commit that changed one. Every byte stays except `index`
+ * lines (blob ids) and hunk-header line numbers, which a rebuild onto a moved target changes; `--binary` puts a
+ * binary change's own bytes in the patch, where a bare "Binary files differ" would equate any two.
+ */
+async function exactPatches(git: Git, stdin: string): Promise<Map<string, string>> {
+  const out = await git(
+    [
+      "log",
+      "--stdin",
+      "--no-merges",
+      "--full-diff",
+      "--patch",
+      "--binary",
+      "--no-renames",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--format=%x00%H",
+    ],
+    stdin,
+  )
+  const patches = new Map<string, string>()
+  for (const record of out.split("\0").slice(1)) {
+    const newline = record.indexOf("\n")
+    const commit = newline === -1 ? record : record.slice(0, newline)
+    const patch = (newline === -1 ? "" : record.slice(newline + 1))
+      .split("\n")
+      .filter((line) => !line.startsWith("index "))
+      .map((line) => (line.startsWith("@@ ") ? "@@" : line))
+      .join("\n")
+      .replace(/^\n+|\n+$/gu, "")
+    patches.set(commit, patch)
+  }
+  return patches
 }
 
 /**
