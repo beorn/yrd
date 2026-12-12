@@ -129,13 +129,9 @@ async function exists(path: string): Promise<boolean> {
  * keys go to the environment's own config.worktree first, which git merges into every upstream lookup made there.
  * Without the extension a linked worktree has no file of its own, so the shared write stays.
  */
-async function createBranch(git: Git, path: string, branch: string, tracking: boolean): Promise<void> {
+async function createBranch(git: Git, path: string, branch: string, tracking: boolean, scoped: boolean): Promise<void> {
   if (tracking) {
-    const scoped = await git.run(path, ["config", "--type=bool", "--get", "extensions.worktreeConfig"], true)
-    if (scoped.code !== 0 && scoped.code !== 1) {
-      throw new Error(`could not read extensions.worktreeConfig in ${path}: ${scoped.stderr.trim()}`)
-    }
-    if (scoped.stdout.trim() !== "true") {
+    if (!scoped) {
       await git.run(path, ["switch", "--quiet", "--track", "-c", branch, `refs/remotes/origin/${branch}`])
       return
     }
@@ -143,6 +139,15 @@ async function createBranch(git: Git, path: string, branch: string, tracking: bo
     await git.run(path, ["config", "--worktree", `branch.${branch}.merge`, `refs/heads/${branch}`])
   }
   await git.run(path, ["switch", "--quiet", "--no-track", "-c", branch])
+}
+
+/** Whether the environment has a config.worktree of its own (`extensions.worktreeConfig`), read once per open. */
+async function worktreeScopedConfig(git: Git, path: string): Promise<boolean> {
+  const scoped = await git.run(path, ["config", "--type=bool", "--get", "extensions.worktreeConfig"], true)
+  if (scoped.code !== 0 && scoped.code !== 1) {
+    throw new Error(`could not read extensions.worktreeConfig in ${path}: ${scoped.stderr.trim()}`)
+  }
+  return scoped.stdout.trim() === "true"
 }
 
 function safeBayPath(root: string, bay: string): string {
@@ -212,6 +217,12 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
           madeWorktree = true
           newBranch = { tracking: tracking.code === 0 }
         }
+        // A branch made later in the environment from a remote-tracking ref (`git branch X origin/main`) would write
+        // its upstream into the config every worktree shares (branch.autoSetupMerge defaults on), which a sandboxed
+        // seat cannot write and an environment must not (hh#43896 2c). The environment's own config.worktree turns
+        // that off; without the extension there is no such file, and nothing is written to the shared one.
+        const scoped = await worktreeScopedConfig(git, path)
+        if (scoped) await git.run(path, ["config", "--worktree", "branch.autoSetupMerge", "false"])
         const omissions = await componentOmissions(git, path, input.omitCheckoutDirectories ?? [])
         await worktrees.materializeSubmodules(path, {
           ...(input.excludedSubmodules === undefined ? {} : { excludedSubmodules: input.excludedSubmodules }),
@@ -220,7 +231,7 @@ export async function createGitWorkspace(options: GitWorkspaceOptions): Promise<
         await verifyOmitted(git, path, omissions)
         const headSha = await git.commit(path, "HEAD")
         // The one step after which a rollback would owe a ref delete, so nothing fallible follows it.
-        if (newBranch !== undefined) await createBranch(git, path, input.branch, newBranch.tracking)
+        if (newBranch !== undefined) await createBranch(git, path, input.branch, newBranch.tracking, scoped)
         return { status: "completed", conclusion: "success", output: { path, headSha, baseSha, adoption } }
       } catch (cause) {
         if (!madeWorktree) return failure("provision-failed", cause)
