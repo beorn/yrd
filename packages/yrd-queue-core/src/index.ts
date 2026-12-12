@@ -300,6 +300,7 @@ export {
   issueCandidatesOf,
   issueBindingsOf,
   auditIssueReferencesOf,
+  bodyLineClosingReferencesOf,
   closingReferencesOf,
   refuseUntargetableClosingValues,
   refuseUntargetableBinding,

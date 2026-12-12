@@ -1837,6 +1837,25 @@ export async function* closingReferencesOf(
 }
 
 /**
+ * hh 44543 (@cto 184cf09e): a `Closes:`, `Fixes:` or `Resolves:` line that Git left in the body — a later paragraph,
+ * often `Co-Authored-By:`, ends the trailer block above it — is closing intent all the same. Line-anchored and
+ * case-exact, read only from the given commits' messages, and only when every comma-separated value is one issue
+ * token: "this closes the gap" never matches, and "Closes: the gap" names no issue, so neither yields a close.
+ */
+export async function* bodyLineClosingReferencesOf(
+  git: Git,
+  revisions: readonly string[],
+  branch: string,
+): AsyncGenerator<Readonly<{ value: string; commit: string; trailer: string; bodyLine: true }>, void> {
+  for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
+    if (reference.source !== "orphan-line" || !/^(?:Closes|Fixes|Resolves)$/u.test(reference.trailer)) continue
+    const { targets, emptyEntry } = splitIssueTargets(reference.value)
+    if (emptyEntry || targets.some((target) => /\s/u.test(target))) continue
+    for (const value of targets) yield { value, commit: reference.commit, trailer: reference.trailer, bodyLine: true }
+  }
+}
+
+/**
  * hh 43662: a closing trailer names issues, never prose. Git hands a value back whole, so `Closes: #43539, #43347`
  * used to reach `km event add` as one ref and hold its event; {@link splitIssueTargets} now separates the comma list.
  * What the split still cannot make one target per entry — `Closes: #1 #2`, `Closes: #1 and #2`, a continuation line —
@@ -1861,7 +1880,6 @@ export async function refuseUntargetableClosingValues(
   }
 }
 
-
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
 const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu
 
@@ -1878,12 +1896,12 @@ export function refuseUntargetableBinding(resolution: IssueResolution | undefine
     throw new Error(
       resolution.source === "declared"
         ? `declared issue ${JSON.stringify(key)} in ${branch} is not one issue target; Yrd records one key for the ` +
-          `change's timeline, so pass exactly one issue id to --issue (for example #44544), and put any note in ` +
-          `the commit body`
+            `change's timeline, so pass exactly one issue id to --issue (for example #44544), and put any note in ` +
+            `the commit body`
         : `issue binding ${JSON.stringify(key)} at ${resolution.commit ?? "an unrecorded commit"} in ${branch} is ` +
-          `not one issue target; the event Yrd writes after the merge names one issue id per trailer, so write ` +
-          `"Closes: <id>" (or "Refs: <id>") with exactly one id, one issue per commit, and keep a prose ` +
-          `follow-up on a plain "Follow-up:" line`,
+            `not one issue target; the event Yrd writes after the merge names one issue id per trailer, so write ` +
+            `"Closes: <id>" (or "Refs: <id>") with exactly one id, one issue per commit, and keep a prose ` +
+            `follow-up on a plain "Follow-up:" line`,
     )
   }
 }

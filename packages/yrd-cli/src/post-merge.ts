@@ -5,6 +5,7 @@ import { atomicWriteFileSync } from "@bearly/durable-file"
 import { createProcess } from "@yrd/process"
 import {
   auditIssueReferencesOf,
+  bodyLineClosingReferencesOf,
   changesRef,
   closingReferencesOf,
   enumerateChangeSegments,
@@ -579,6 +580,8 @@ type ClosingReference = Readonly<{
   component?: string
   /** Present only when the commit's change did not survive: the closer leaves the issue open and says why. */
   superseded?: Superseded
+  /** hh 44543: read from a body line Git did not treat as a trailer; the close says so when it lands. */
+  bodyLine?: true
 }>
 
 /**
@@ -902,6 +905,12 @@ async function closeMergedIssues(
           const references = async function* (): AsyncGenerator<ClosingReference | ComponentUnread, void> {
             yield* closingReferencesOf(input.git, [`${base}..${observed ? segment.head : mergeSha}`], branch)
             if (observed && mergeSha !== segment.head) yield* closingReferencesOf(input.git, ["-1", mergeSha], branch)
+            // hh 44543 (@cto 184cf09e): a closing line a later paragraph pushed out of the trailer block closes too.
+            // After the trailers, so a value both carry is closed once, as a trailer.
+            yield* bodyLineClosingReferencesOf(input.git, [`${base}..${observed ? segment.head : mergeSha}`], branch)
+            if (observed && mergeSha !== segment.head) {
+              yield* bodyLineClosingReferencesOf(input.git, ["-1", mergeSha], branch)
+            }
             // 29630: every component range this landing moved, from the same base the root range starts at.
             yield* componentClosingReferences(input.git, input.store.repo, base, mergeSha, branch)
           }
@@ -1204,6 +1213,12 @@ async function closeMergedIssues(
                 outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
               }
             }
+            if (reference.bodyLine === true && keysClosed) {
+              input.report(
+                `${branch}@${mergeSha}: ${reference.trailer}: ${reference.value} at ${reference.commit} closed from a ` +
+                  "body line, not a trailer (a later paragraph, often Co-Authored-By, ends Git's trailer block)",
+              )
+            }
             // A trailer effect requires proof for every key. Scoped recovery can still prove each close it applied.
             if (scoped && !selectedHere) continue
             const effects: Array<{ providerId: string; issueKey: string; trailer?: string }> = [
@@ -1267,9 +1282,10 @@ async function closeMergedIssues(
             }
           }
           if (input.stop?.aborted) return { outcomes, queue: completed }
-          // A closing line Git did not treat as a trailer is body text `closingReferencesOf` cannot read, so this
-          // landing yields no reference at all. Saying so is the difference between "closed" and "nobody closed it"
-          // (hh 41103, first seen as hightea #41065: the issue stayed todo while the merge said succeeded).
+          // A closing line Git did not treat as a trailer, and whose value names no issue, yields no reference at
+          // all (a body line that names one closes since hh 44543). Saying so is the difference between "closed" and
+          // "nobody closed it" (hh 41103, first seen as hightea #41065: the issue stayed todo while the merge said
+          // succeeded).
           const stranded =
             closingReferences === 0
               ? [
@@ -1866,10 +1882,12 @@ async function recordMergedEvents(
             ...identity,
             issue,
             recovery: true,
-            ...endRefusedIssueTarget(
-              await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock),
-              { kind: "merged", opId: providerId, issue, workdir: input.workdir },
-            ),
+            ...endRefusedIssueTarget(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock), {
+              kind: "merged",
+              opId: providerId,
+              issue,
+              workdir: input.workdir,
+            }),
           }),
         })
         continue

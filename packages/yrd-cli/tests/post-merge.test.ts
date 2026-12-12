@@ -3235,7 +3235,7 @@ const KM_WRITER_STOPPED =
  * mode file). The mode file says how each start's close ends: `fail` exits 1 with a provider error, `hang` waits for
  * the queue's stop to abort it, and no file closes. Each start runs one service until its close ended, then stops it.
  */
-const closeAcrossStarts = async (issue: string) => {
+const closeAcrossStarts = async (issue: string, declared: Record<string, unknown> = {}) => {
   const fixtureRoot = world()
   const mode = join(fixtureRoot, "close-mode")
   const started = join(fixtureRoot, "close-started")
@@ -3263,6 +3263,7 @@ const closeAcrossStarts = async (issue: string) => {
       mode,
       started,
     ],
+    ...declared,
   }))
   const { repo, workdir, git } = queue
   const branch = `task/${issue}`
@@ -3339,6 +3340,26 @@ it("a close that fails on three starts is given up on by name, and no later star
   await fixture.start("fail", () => expect(fixture.abandonedRecords()).toHaveLength(1))
   expect(fixture.diagnostics.join("")).toContain(`${fixture.branch} failed 3 attempts and is no longer carried`)
   expect(existsSync(fixture.calls), "no start closed the issue").toBe(false)
+}, 120000)
+
+/**
+ * @failure Yrd paged "gave up closing" for dev #44456 at 18:02 and again at 18:18 although its submitter had closed it
+ *   by hand at 18:08 (hh 44543): the give-up never asked whether the issue still owed a close. An issue the provider
+ *   already shows closed is said once on stderr as already closed, and nobody is paged.
+ * @level l2 @consumer Yrd post-merge-abandoned notice @testonly none
+ */
+it("a close given up on for an issue already closed pages nobody and says already closed", async () => {
+  const fixture = await closeAcrossStarts("issue-closed-by-hand", {
+    view: ["sh", "-c", `printf '{"key":"%s","status":"closed"}\\n' "$1"`, "view", "<key>"],
+  })
+  await fixture.start("fail")
+  await fixture.start("fail")
+  const told = () => expect(fixture.diagnostics.join("")).toMatch(/is already closed|was given up on/u)
+  await fixture.start("fail", told)
+  const said = fixture.diagnostics.join("")
+  expect(said).toContain(`${fixture.branch} failed 3 attempts and is no longer carried`)
+  expect(said).toContain("issue issue-closed-by-hand is already closed")
+  expect(said, "the give-up is handed to no notify entry").not.toContain("was given up on")
 }, 120000)
 
 /**

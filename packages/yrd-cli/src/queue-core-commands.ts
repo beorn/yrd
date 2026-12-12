@@ -29,6 +29,7 @@ import {
 } from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
 import { createEnvironmentCleanup, environmentBytes, type ClosedEnvironment } from "./env-cleanup.ts"
+import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
 import {
@@ -497,6 +498,12 @@ const RELAUNCH_DRAIN_WAIT_CAP_MS = 60_000
  * @cto bf5a0524). Until then rounds go on on the loaded code; a busy line still gets the new code within this bound.
  */
 const RELAUNCH_DEFER_CAP_MS = 30 * 60_000
+
+/**
+ * The bound on the one provider read that asks whether a given-up close's issue already ended (hh 44543). A read past
+ * it answers "unreadable", and the give-up pages as before.
+ */
+const ABANDONED_ISSUE_READ_TIMEOUT_MS = 30_000
 
 // Observe this module's checkout when it loads, before declaration fetching or
 // any later queue call. A later disk HEAD is projection state, not loaded code.
@@ -2002,6 +2009,15 @@ export async function coreQueueCommand(
               given,
               (branch) => readClosedChange(eventStore, config.target.branch, branch),
               io,
+              // hh 44543: the give-up asks the provider first, so an issue closed by hand meanwhile pages nobody.
+              (issue) =>
+                readEnvIssueState({
+                  issue,
+                  projectRoot: context.projectRoot ?? repo,
+                  cwd: repo,
+                  ...(env === undefined ? {} : { env }),
+                  timeoutMs: ABANDONED_ISSUE_READ_TIMEOUT_MS,
+                }),
             ),
           cleanup: async (
             context: {
@@ -8182,6 +8198,7 @@ async function tellPostMergeAbandoned(
   given: readonly AbandonedPostMerge[],
   readChange: (branch: string) => Promise<EventChange | undefined>,
   io: YrdCliIO,
+  readIssueState: (issue: string) => Promise<EnvIssueState>,
 ): Promise<void> {
   const notices: PostMergeAbandonedNotice[] = []
   for (const each of given) {
@@ -8190,6 +8207,18 @@ async function tellPostMergeAbandoned(
       change = await readChange(each.branch)
     } catch (error) {
       io.stderr(`yrd: could not read ${each.branch}'s change for its post-merge-abandoned notice: ${String(error)}\n`)
+    }
+    // hh 44543: dev #44456 was paged twice after its submitter had closed it by hand. An issue the provider shows
+    // ended owes no close, so it is said here and paged to nobody; any other answer, unreadable included, still pages.
+    if (change?.issue !== undefined) {
+      const state = await readIssueState(change.issue)
+      if (state.kind !== "keep") {
+        io.stderr(
+          `yrd: ${each.branch}'s issue ${change.issue} is already ${state.kind}, so its given-up post-merge update ` +
+            `pages nobody (evidence ${each.evidence})\n`,
+        )
+        continue
+      }
     }
     notices.push({
       record: "post-merge-abandoned",
@@ -8204,6 +8233,7 @@ async function tellPostMergeAbandoned(
       attempts: each.attempts,
     })
   }
+  if (notices.length === 0) return
   const branchOf = (each: TellDelivery): string =>
     each.notice?.record === "post-merge-abandoned" ? each.notice.change : given.map(({ branch }) => branch).join(", ")
   await handToEntries(
