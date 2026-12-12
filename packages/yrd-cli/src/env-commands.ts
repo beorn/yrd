@@ -21,6 +21,7 @@ import { shellQuote } from "git-super/shell-command"
 import { statusWithGit } from "git-super/status"
 import { runCli as runGitSuper } from "git-super/cli"
 import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
+import { createHash, randomUUID } from "node:crypto"
 import {
   existsSync,
   lstatSync,
@@ -104,6 +105,7 @@ import { discardRetainedEntry, type SuperRun } from "./retained-discard.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import {
   envOpenRecordFromFlags,
+  envOpenRecordPath,
   parseEnvExpires,
   readEnvOpenRecord,
   writeEnvOpenRecord,
@@ -1185,7 +1187,7 @@ async function recordOpenedLifetime(
   /** The parsed instant from `--expires`; recorded beside the flags it came from. */
   expiresAt?: string,
   io?: YrdCliIO,
-): Promise<void> {
+): Promise<Readonly<{ gitDir: string; record: EnvOpenRecord }>> {
   const gitAt: GitAt = (cwd) => gitIn(cwd, process, selection)
   const gitDir = (await gitAt(path)(["rev-parse", "--absolute-git-dir"])).trim()
   const record: EnvOpenRecord = {
@@ -1219,6 +1221,102 @@ async function recordOpenedLifetime(
   }
   // The opening is registered now; sweep every bay, not just this one.
   await sweepCustodyRegistry(gitAt, root, io, path)
+  return { gitDir, record }
+}
+
+function openingFileWitness(gitDir: string): string | undefined {
+  const path = envOpenRecordPath(gitDir)
+  const before = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (before === undefined) return undefined
+  if (!before.isFile()) throw new Error(`opening record ${path} is not a regular file`)
+  const stamp = (stat: typeof before) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`
+  const hash = createHash("sha256").update(readFileSync(path)).digest("hex")
+  if (stamp(before) !== stamp(lstatSync(path, { bigint: true }))) throw new Error(`opening record ${path} changed`)
+  return `${stamp(before)}:${hash}`
+}
+
+function openingDirectoryWitness(path: string): string {
+  const stat = lstatSync(path, { bigint: true })
+  if (!stat.isDirectory()) throw new Error(`opening directory ${path} changed kind`)
+  return `${stat.dev}:${stat.ino}`
+}
+
+async function runFreshEnvironmentSetup(
+  input: Readonly<{
+    path: string
+    git: Git
+    treeGit: Git
+    store: ReturnType<typeof createGitWorktreeStore>
+    opening: Awaited<ReturnType<typeof recordOpenedLifetime>>
+    head: string
+    branch: string | undefined
+    hold: string | undefined
+    io: YrdCliIO
+    setup: () => Promise<unknown>
+  }>,
+): Promise<void> {
+  const { path, git, treeGit, store, opening, io } = input
+  const reason = input.hold ?? `yrd setup ${randomUUID()}`
+  const file = envOpenRecordPath(opening.gitDir)
+  const expected = `${JSON.stringify(opening.record)}\n`
+  const registered = async () => (await registeredWorktrees(git)).find((entry) => entry.path === path)
+  const assertOpening = async () => {
+    await assertNoLiveEnvironmentUse(path, io)
+    const census = await admitEnvironmentClose(path, io)
+    if (census.kind !== "admitted") throw new Error(`setup isolation could not be verified: ${census.refusal}`)
+    const row = await registered()
+    if (row?.locked !== reason || row.head !== input.head || row.branch !== input.branch) {
+      throw new Error("registration, hold or HEAD changed during setup")
+    }
+    if ((await treeGit(["rev-parse", "--absolute-git-dir"])).trim() !== opening.gitDir) {
+      throw new Error("Git administration changed during setup")
+    }
+    if (readFileSync(file, "utf8") !== expected) throw new Error("opening record changed during setup")
+  }
+  const report = (error: unknown) => {
+    io.stderr(
+      `${path}: ignored setup outputs not certified: ${error instanceof Error ? error.message : String(error)}\n`,
+    )
+  }
+  let ownsHold = false
+  try {
+    let before: Readonly<{ worktree: string; admin: string; opening: string | undefined }> | undefined
+    try {
+      if (input.hold === undefined) {
+        await store.lock(path, reason)
+        ownsHold = true
+      }
+      await assertOpening()
+      before = {
+        worktree: openingDirectoryWitness(path),
+        admin: openingDirectoryWitness(opening.gitDir),
+        opening: openingFileWitness(opening.gitDir),
+      }
+      await requireClean(treeGit, path)
+      await store.readIgnoredOutputHashesV1(path, [])
+    } catch (error) {
+      before = undefined
+      report(error)
+    }
+    await input.setup()
+    if (before === undefined) return
+    try {
+      const hashes = await store.readIgnoredOutputHashesV1(path)
+      await assertOpening()
+      if (
+        openingDirectoryWitness(path) !== before.worktree ||
+        openingDirectoryWitness(opening.gitDir) !== before.admin ||
+        openingFileWitness(opening.gitDir) !== before.opening
+      ) {
+        throw new Error("worktree or opening identity changed during setup")
+      }
+      writeEnvOpenRecord(opening.gitDir, { ...opening.record, setupOutputHashesV1: hashes })
+    } catch (error) {
+      report(error)
+    }
+  } finally {
+    if (ownsHold && (await registered())?.locked === reason) await store.unlock(path)
+  }
 }
 
 /**
@@ -1671,7 +1769,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       : undefined
   await pinSubmoduleConfiguration(path, gitIn(path, process, selection), declaredIdentity, io)
   await pinDeclaredIdentity(path, gitIn(path, process, selection), declaredIdentity, io)
-  await recordOpenedLifetime(path, root, process, selection, options, expiresAt, io)
+  const opening = await recordOpenedLifetime(path, root, process, selection, options, expiresAt, io)
   await scopeEnvironmentsBranchTracking((cwd) => gitIn(cwd, process, selection), root, io)
   if (options.hold !== undefined) {
     try {
@@ -1726,13 +1824,36 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       name,
       runId(),
     )
-    try {
-      await runSetup({
+    const executeSetup = () =>
+      runSetup({
         cwd: path,
         process,
         setup: { logDir: join(artifacts, "logs"), run: setup, tmpdir: join(artifacts, "tmp") },
         tree,
       })
+    try {
+      if (reused) {
+        await executeSetup()
+      } else {
+        const env = io.commandEnv ?? globalThis.process.env
+        await runFreshEnvironmentSetup({
+          path,
+          git,
+          treeGit: gitIn(path, process, selection),
+          store: createGitWorktreeStore({
+            repo: root,
+            gitProcess: adaptProcessGit(process, { env, executable: selection.executable }),
+            env: gitTransportEnvironment(env),
+            report: (line) => io.stderr(line),
+          }),
+          opening,
+          head: headSha,
+          branch,
+          hold: options.hold,
+          io,
+          setup: executeSetup,
+        })
+      }
     } catch (error) {
       handleOpenSetupFailure(error, { artifacts, io, name, path, setup })
     }
@@ -3637,9 +3758,21 @@ export async function closeEnvironment(
   // knows it (the launched seat, else "unknown"); it is never the owner. No yrd ownership evidence exists yet, so
   // the owner stays null (unknown), never inferred from the path, the issue or the closer. The opening record
   // supplies the issue and the entry's own metadata only when present.
-  const opening = readEnvOpenRecord(adminDir)
   const automaticClose = onIncompleteCensus === "refuse"
+  const initialAdminWitness = automaticClose ? openingDirectoryWitness(adminDir) : undefined
+  const initialOpeningWitness = automaticClose ? openingFileWitness(adminDir) : undefined
+  const opening = readEnvOpenRecord(adminDir)
   if (automaticClose && opening.status === "unreadable") throw new Error(`environment ${path} kept: ${opening.why}`)
+  const assertAutomaticOpening = async () => {
+    const currentAdminDir = (await treeGit(["rev-parse", "--absolute-git-dir"])).trim()
+    if (
+      currentAdminDir !== adminDir ||
+      openingDirectoryWitness(adminDir) !== initialAdminWitness ||
+      openingFileWitness(adminDir) !== initialOpeningWitness
+    ) {
+      throw new Error(`environment ${path} kept: its Git administration or opening proof changed during close`)
+    }
+  }
   const ignoredOutputHashesV1 = automaticClose
     ? opening.status === "recorded"
       ? (opening.record.setupOutputHashesV1 ?? [])
@@ -3990,6 +4123,18 @@ export async function closeEnvironment(
   }
   await beforeRemove?.()
   if (config?.teardown !== undefined) {
+    if (ignoredOutputHashesV1 !== undefined) {
+      await assertAutomaticOpening()
+      const store = createGitWorktreeStore({
+        repo: root,
+        gitProcess: adaptProcessGit(process, { env }),
+        env: gitTransportEnvironment(env),
+        ...(context === undefined
+          ? {}
+          : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
+      })
+      await store.readIgnoredOutputHashesV1(path, ignoredOutputHashesV1)
+    }
     const artifacts = join(workdir, "logs", "environments", basename(path), runId())
     const result = await runCheck({
       cwd: path,
@@ -4195,17 +4340,7 @@ export async function closeEnvironment(
           preserved: preservedRefs,
           ...(ignoredOutputHashesV1 === undefined ? {} : { ignoredOutputHashesV1 }),
           beforeRemove: async (target) => {
-            if (automaticClose) {
-              const currentAdminDir = (await treeGit(["rev-parse", "--absolute-git-dir"])).trim()
-              if (
-                currentAdminDir !== adminDir ||
-                JSON.stringify(readEnvOpenRecord(adminDir)) !== JSON.stringify(opening)
-              ) {
-                throw new Error(
-                  `environment ${path} kept: its Git administration or opening proof changed during close`,
-                )
-              }
-            }
+            if (automaticClose) await assertAutomaticOpening()
             // A refused refresh may become an unknown publication verdict inside
             // GitSuper. Retaining a copy does not authorize this caller's close.
             if (authRefusal !== undefined) {
