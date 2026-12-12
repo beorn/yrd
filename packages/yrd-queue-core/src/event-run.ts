@@ -3013,6 +3013,10 @@ async function eventQueueRound(
     head: string,
     review: Extract<NonNullable<Awaited<ReturnType<typeof reviewPublication>>>, { kind: "go" }>,
   ): void => {
+    const authority =
+      review.delegation === undefined
+        ? "verified CTO verdict"
+        : `verified delegated CTO verdict by ${review.delegation.reviewer} under ${review.delegation.verdictId}`
     const equivalence =
       review.approvedHead === head
         ? ""
@@ -3024,7 +3028,7 @@ async function eventQueueRound(
       head,
       approvedHead: review.approvedHead,
       verdictId: review.receipt,
-      reason: `verified CTO verdict ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
+      reason: `${authority} ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
     })
   }
   const publish = async (
