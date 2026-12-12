@@ -2368,7 +2368,8 @@ const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string)
               const actions = eventActionsIn(workdir).filter(
                 ({ recovery, providerId }) => recovery === true && providerId === expectedId,
               )
-              expect(actions.some(({ status }) => status === "fulfilled" || status === "failed")).toBe(true)
+              // hh 44544: a note whose own target the provider proved unknown ends (`ended`, refused), it does not fail.
+              expect(actions.some(({ status }) => status === "fulfilled" || status === "failed" || status === "ended")).toBe(true)
             },
             { timeout: 20000 },
           )
@@ -2426,7 +2427,7 @@ it("does not retry a submitted note when the authored head names more than one R
   const actions = eventActionsIn(workdir).filter(
     ({ recovery, providerId }) => recovery === true && providerId === expectedId,
   )
-  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
+  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "ended" })])
 }, 60000)
 
 it("does not retry a submitted note when the refusal names another reference", async () => {
