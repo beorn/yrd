@@ -209,7 +209,7 @@ describe("local submit request (hh 40878)", () => {
       const w = await gated()
       const refs = git(w.clone, "for-each-ref", "--format=%(refname) %(objectname)")
       const asked: { id: string; head: string; equivalence: Readonly<Record<string, string>> }[] = []
-      w.useReader(async (id, head, _prove, equivalence) => {
+      w.useReader(async (id, head, _prove, _readAuthorship, equivalence) => {
         asked.push({ id, head, equivalence })
         return { kind: "go", journalPath: "/test/tribe.db", approvedHead: head }
       })

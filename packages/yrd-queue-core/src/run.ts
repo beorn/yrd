@@ -80,6 +80,18 @@ export type QueueRunOptions = Readonly<{
       name: string,
     ) => Promise<{ kind: "equivalent"; head: string } | { kind: "refuse"; reason: string }>,
     /**
+     * The commits the submitted head carries, repository by repository (#40714, @cto d1671064): the reader
+     * checks a delegated verdict's reviewer against them, so authorship is proven rather than taken on trust.
+     */
+    readAuthorship: () => Promise<
+      readonly {
+        repository: string
+        commit: string
+        author: string
+        actorSessions: readonly string[]
+      }[]
+    >,
+    /**
      * What `proveEquivalent` closes over, as plain values (#41679, @cto 76f9dcca): a host that judges in a child
      * process from the current revision proves equivalence there itself, read-only, with `proveCommitEquivalence`.
      */
@@ -91,6 +103,10 @@ export type QueueRunOptions = Readonly<{
         kind: "go"
         journalPath: string
         approvedHead: string
+        /** The reviewer and verdict a delegated GO rests on (#40714). */ delegation?: {
+          reviewer: string
+          verdictId: string
+        }
         /** The revision the reader ran from (#41679). */ readerRevision?: string
       }
     | { kind: "refuse"; reason: string }

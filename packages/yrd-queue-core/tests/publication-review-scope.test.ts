@@ -274,7 +274,7 @@ describe("reviewPublication", () => {
       scopeGit([".yrd.yml"]),
       {
         publicationReviewPaths: ["**/.yrd.yml"],
-        readPublicationVerdict: async (receipt, head, _prove, equivalence) => {
+        readPublicationVerdict: async (receipt, head, _prove, _readAuthorship, equivalence) => {
           asked.push(`${receipt}@${head}`)
           handed.push(equivalence)
           return go()
@@ -296,7 +296,7 @@ describe("reviewPublication", () => {
         {
           publicationReviewPaths: ["**/.yrd.yml"],
           ...(verdictSeat === undefined ? {} : { verdictSeat }),
-          readPublicationVerdict: async (_receipt, _head, _prove, _equivalence, seat) => {
+          readPublicationVerdict: async (_receipt, _head, _prove, _readAuthorship, _equivalence, seat) => {
             seats.push(seat)
             return go()
           },
@@ -305,6 +305,37 @@ describe("reviewPublication", () => {
       )
     }
     expect(seats).toEqual(["@cto/hightea", undefined])
+  })
+
+  it("hands the reader the change's own commits as authorship (#40714)", async () => {
+    const commit = "a".repeat(40)
+    const git: Git = async (args) => {
+      if (args[0] === "merge-base") return `${BASE}\n`
+      if (args.join(" ") === "rev-parse --absolute-git-dir") return "/repo/.git\n"
+      if (args.includes("super"))
+        return JSON.stringify({ paths: [".yrd.yml"], notCompared: [], consultedRepositories: [{ path: "." }] })
+      if (args.includes("log")) {
+        // The change's own range, read with the root's trailers, never a second repository.
+        expect(args).toContain(`^${TARGET}`)
+        expect(args.slice(-1)).toEqual(["--"])
+        return `${commit}\0Bun Author\0sess-1\x1fsess-2\0`
+      }
+      throw new Error(`unexpected git invocation: ${args.join(" ")}`)
+    }
+    let authorship: unknown
+    const verdict = await reviewPublication(
+      git,
+      {
+        publicationReviewPaths: ["**/.yrd.yml"],
+        readPublicationVerdict: async (_receipt, _head, _prove, readAuthorship) => {
+          authorship = await readAuthorship()
+          return go()
+        },
+      },
+      change(VERDICT),
+    )
+    expect(authorship).toEqual([{ repository: ".", commit, author: "Bun Author", actorSessions: ["sess-1", "sess-2"] }])
+    expect(verdict).toMatchObject({ kind: "go", receipt: VERDICT })
   })
 
   it("propagates a verdict reader's refusal", async () => {
