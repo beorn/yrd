@@ -7,6 +7,7 @@
  * Shape, agreed with the paged reader (@dev/3, #37793): `list-page` rows are `{path, version, row}` and the columns
  * go inside `row`; `view` is one flat issue object and the columns go beside `status`/`owner`.
  */
+import { beadNumberFromPath } from "@yrd/queue-core/bead-number"
 import type { IssuesVerb } from "./declaration.ts"
 
 /** One environment that names an issue; while it is open, that issue is in progress. */
@@ -97,26 +98,6 @@ function openHolds(
     if (!byIssue.has(identity)) byIssue.set(identity, hold.name)
   }
   return byIssue
-}
-
-/**
- * The bead number a path carries, or null when it is not a bead file's. The same grammar as km's own
- * `numericBeadIdFromPath` (#37793 AC2, @cto 10:48) — the number survives a `km mv`, the storage id does not — and
- * Hightea's `beadNumberFromPath` pins the same cases. km owns the rule; this copy exists because yrd must not
- * depend on km.
- */
-export function beadNumberFromPath(path: string): number | null {
-  const stripped = path.startsWith("./") ? path.slice(2) : path
-  const normalized = stripped.endsWith(".md") ? stripped.slice(0, -3) : stripped
-  if (!normalized.startsWith("@")) return null
-  const leafStart = normalized.lastIndexOf("/")
-  if (leafStart < 0) return null
-  const leaf = normalized.slice(leafStart + 1)
-  if (/^\d{4}-\d{2}-\d{2}/u.test(leaf)) return null
-  const match = /^(\d{4,})-.+$/u.exec(leaf)
-  if (match === null) return null
-  const number = Number.parseInt(match[1] as string, 10)
-  return Number.isInteger(number) && number >= 0 ? number : null
 }
 
 /** The key a row and a journal record share: the bead number when both carry one, else the path as it stood. */
@@ -230,7 +211,9 @@ export function activityEventOf(record: unknown, where: string): IssuesActivityE
   const actor = record.actor
   const ts = record.ts
   if (path === null) return undefined
-  if (typeof path !== "string" || path === "") throw new Error(`${where} names no path and no null: ${JSON.stringify(path)}`)
+  if (typeof path !== "string" || path === "") {
+    throw new Error(`${where} names no path and no null: ${JSON.stringify(path)}`)
+  }
   if (typeof actor !== "string" || actor === "") return undefined
   if (typeof ts !== "number" || !Number.isFinite(ts)) {
     throw new Error(`${where} names ${path} with no numeric ts`)
