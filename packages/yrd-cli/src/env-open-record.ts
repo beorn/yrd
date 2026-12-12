@@ -22,7 +22,6 @@ export type EnvOpenRecord = Readonly<{
   /** ISO instant after which the automatic pass may close the bay; recorded at open, never inferred from age. */
   expiresAt?: string
   at: string
-  setupOutputHashesV1?: readonly string[]
 }>
 
 /** The longest expiry `env open --expires` accepts; named in the refusal so the cap is never a surprise. */
@@ -154,17 +153,6 @@ export function readEnvOpenRecord(gitDir: string): EnvOpenRecordRead {
   if (row.expiresAt !== undefined && typeof row.expiresAt !== "string") {
     return unreadableOpenRecord(path, `expiresAt must be an ISO instant string (got ${JSON.stringify(row.expiresAt)})`)
   }
-  const hashes = row.setupOutputHashesV1
-  if (
-    hashes !== undefined &&
-    (!Array.isArray(hashes) ||
-      !hashes.every(
-        (hash: unknown, index: number) =>
-          typeof hash === "string" && /^[0-9a-f]{64}$/u.test(hash) && (index === 0 || hashes[index - 1] < hash),
-      ))
-  ) {
-    return unreadableOpenRecord(path, "setupOutputHashesV1 must contain sorted, distinct lowercase SHA-256 hashes")
-  }
   return {
     status: "recorded",
     record: {
@@ -174,7 +162,6 @@ export function readEnvOpenRecord(gitDir: string): EnvOpenRecordRead {
       ...(typeof row.bay === "string" ? { bay: row.bay } : {}),
       ...(typeof row.issue === "string" ? { issue: row.issue } : {}),
       ...(typeof row.expiresAt === "string" ? { expiresAt: row.expiresAt } : {}),
-      ...(hashes === undefined ? {} : { setupOutputHashesV1: hashes }),
     },
   }
 }

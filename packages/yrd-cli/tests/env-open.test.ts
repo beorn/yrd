@@ -9,18 +9,7 @@
  * @reach    fs-walk <fixture-only: lists the temp fixture bay's private submodule directory and its reference store (27147)>
  */
 
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { shellQuote } from "git-super/shell-command"
@@ -32,10 +21,10 @@ import { createProcess } from "@yrd/process"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { useFixtureService } from "./support/yrd-entry.ts"
-import { envOpenRecordPath, readEnvOpenRecord } from "../src/env-open-record.ts"
+import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { formatYrdRuntimeVersion } from "../src/version.ts"
 import type { YrdCliIO } from "../src/types.ts"
-import { closeEnvironment, environmentProvisioningProcess, sharedIdentityMoved } from "../src/env-commands.ts"
+import { environmentProvisioningProcess, sharedIdentityMoved } from "../src/env-commands.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
@@ -153,83 +142,6 @@ async function addMaterializedDependency(w: World): Promise<void> {
 }
 
 describe("yrd env open prepares the retained environment", () => {
-  /** @failure #44861 Automatic close treated ignored author data as setup output.
-   * @level l2 (real setup, worktree registration, and native Git Super removal)
-   * @consumer fresh Yrd openings and automatic close callers with no auth policy or execution context
-   */
-  it.each([
-    "unchanged",
-    "edited",
-    "new note",
-    "teardown",
-    "redirected link",
-    "legacy opening",
-    "empty legacy opening",
-    "malformed opening",
-  ] as const)("certifies only setup output and preserves unknown ignored data (%s)", async (change) => {
-    const w = await world("mkdir -p cache && printf 'installed\\n' > cache/output && ln -s output cache/link")
-    writeFileSync(join(w.work, ".gitignore"), "cache/\n")
-    if (change === "teardown") {
-      const config = join(w.work, ".yrd.yml")
-      writeFileSync(config, `${readFileSync(config, "utf8")}teardown: "rm -f cache/note"\n`)
-      await w.git(["add", ".yrd.yml"])
-    }
-    await w.git(["add", ".gitignore"])
-    await w.git(["commit", "--quiet", "-m", "ignore fixture setup cache"])
-    await w.git(["push", "--quiet", "origin", "main"])
-    const opened = capture(w.work)
-    expect(await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "proof", "--expires", "1d"], opened.io)).toBe(0)
-    const path = opened.stdout().trim()
-    const admin = (await gitIn(path)(["rev-parse", "--absolute-git-dir"])).trim()
-    expect(readEnvOpenRecord(admin), opened.stderr()).toMatchObject({
-      status: "recorded",
-      record: { setupOutputHashesV1: Array.from({ length: 2 }, () => expect.stringMatching(/^[a-f0-9]{64}$/u)) },
-    })
-    const close = () =>
-      closeEnvironment(
-        path,
-        {},
-        { ...capture(w.work).io, commandEnv: { ...process.env, GIT_SUPER_AUTH_POLICY: undefined } },
-        undefined,
-        "refuse",
-      )
-    if (change === "unchanged") {
-      expect(await close()).toBe(0)
-      expect(existsSync(path)).toBe(false)
-      return
-    }
-    if (change === "redirected link") {
-      const link = join(path, "cache/link")
-      unlinkSync(link)
-      symlinkSync("elsewhere", link)
-      await expect(close()).rejects.toThrow("cache/link")
-      expect(readlinkSync(link)).toBe("elsewhere")
-    } else if (change === "legacy opening" || change === "empty legacy opening" || change === "malformed opening") {
-      const file = envOpenRecordPath(admin)
-      const { setupOutputHashesV1: _proof, ...opening } = JSON.parse(readFileSync(file, "utf8"))
-      const record = change === "malformed opening" ? { ...opening, setupOutputHashesV1: ["invalid"] } : opening
-      writeFileSync(file, JSON.stringify(record))
-      if (change === "empty legacy opening") {
-        unlinkSync(join(path, "cache/output"))
-        unlinkSync(join(path, "cache/link"))
-        expect(await close()).toBe(0)
-        expect(existsSync(path)).toBe(false)
-        return
-      }
-      await expect(close()).rejects.toThrow(
-        change === "legacy opening" ? "unproven ignored output" : "opening record unreadable",
-      )
-      expect(readFileSync(join(path, "cache/output"), "utf8")).toBe("installed\n")
-    } else {
-      const relative = change === "edited" ? "cache/output" : "cache/note"
-      const note = join(path, relative)
-      writeFileSync(note, "author bytes\n")
-      await expect(close()).rejects.toThrow(relative)
-      expect(readFileSync(note, "utf8")).toBe("author bytes\n")
-    }
-    expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${path}\n`)
-  })
-
   /**
    * @failure An older reference calls a target-added submodule removed and advises discarding valid work (26975).
    * @level l2 (real reference history, target gitlink, and env-open materialization)
@@ -1397,9 +1309,6 @@ describe("yrd env open prepares the retained environment", () => {
 
     const path = join(w.work, ".bays", "held")
     expect(existsSync(path)).toBe(true)
-    const admin = (await gitIn(path)(["rev-parse", "--absolute-git-dir"])).trim()
-    expect(readEnvOpenRecord(admin)).toMatchObject({ status: "recorded" })
-    expect(readEnvOpenRecord(admin)).not.toHaveProperty("record.setupOutputHashesV1")
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`locked ${reason}`)
 
     const listed = capture(w.work)
