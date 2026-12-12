@@ -11,7 +11,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { patchEquivalentOffTarget } from "../src/retirement-content-proof.ts"
+import { patchEquivalentOffTarget } from "@yrd/queue-core"
 
 describe("patch equivalence off the target", () => {
   // @failure A parentless graph-only root is admitted when a missing tree reply is read as an object id.

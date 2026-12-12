@@ -35,6 +35,7 @@ import {
   keptLinkAdmits,
   listRefs,
   openLog,
+  patchEquivalentOffTarget,
   readRunLog,
   readBranchHistory,
   readEventQueue,
@@ -68,7 +69,6 @@ import { readEnvOpenRecord } from "./env-open-record.ts"
 import { samenessDetail } from "./issue-sameness.ts"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
 import type { CloseExecutionBudget, LocalBranchProtectionResult, YrdCliIO } from "./types.ts"
-import { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
 import { workdirOf } from "./workdir.ts"
 import {
@@ -3353,12 +3353,23 @@ export async function advancedDrop(
         detail: `; whether ${input.head} descends from ${recorded} is unknown (${error instanceof Error ? error.message : String(error)})`,
       }
     }
-    // 37360: only an advance past the failed tip is dropped here; a rewritten branch is a different change.
+    // 37360: only an advance past the failed tip is dropped here, unless the rewrite is the same change rebuilt
+    // (44388). A rebuilt tip with every patch already on the target is pure residue: re-submitting it is a no-op.
     if (!descends) {
-      return {
-        detail:
-          `; ${input.head} does not descend from the recorded change tip ${recorded}, so this is not an advance past ` +
-          `its failed change: submit it as its own change, or name the tip the failure recorded`,
+      let rebuilt: boolean
+      try {
+        rebuilt = await patchEquivalentOffTarget(git, input.target, input.head)
+      } catch (error) {
+        return {
+          detail: `; whether ${input.targetLabel} carries the rebuilt tip's patches is unknown (${error instanceof Error ? error.message : String(error)})`,
+        }
+      }
+      if (!rebuilt) {
+        return {
+          detail:
+            `; ${input.head} does not descend from the recorded change tip ${recorded}, so this is not an advance past ` +
+            `its failed change: submit it as its own change, or name the tip the failure recorded`,
+        }
       }
     }
   }

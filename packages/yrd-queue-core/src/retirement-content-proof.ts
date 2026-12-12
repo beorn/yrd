@@ -1,11 +1,11 @@
 /**
  * @failure A rebuilt landing keeps its branch forever because reachability ignores equivalent patches, so
  * retirement judges a landed branch unreached (34265).
- * @level l2 (real Git; the fixture lives in tests/retirement-content-proof.test.ts)
- * @consumer Yrd post-merge local and root retirement
+ * @level l2 (real Git; the fixture lives in packages/yrd-cli/tests/retirement-content-proof.test.ts)
+ * @consumer Yrd post-merge local and root retirement, and the powered drop's failed-change guard
  * @testonly none
  */
-import type { Git } from "@yrd/queue-core"
+import type { Git } from "./git.ts"
 
 /**
  * Whether every commit the target lacks from `tip` already has a patch-equivalent commit in the target

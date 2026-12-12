@@ -187,6 +187,7 @@ export {
   type ReconstructedCommit,
   type Reconstruction,
 } from "./git.ts"
+export { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 export {
   checkLogPath,
   checkTrailer,

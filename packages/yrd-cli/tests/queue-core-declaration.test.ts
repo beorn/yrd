@@ -4624,6 +4624,140 @@ describe("a queue is the selected origin branch carrying config", () => {
     60_000,
   )
 
+  /** @failure 44388: a failed change rebuilt to a patch-equivalent tip was refused and told to submit again, so a
+   *          pure-residue branch could never retire even though the re-submit is a no-op.
+   * @level l2 @consumer an owner retiring a failed change whose patch already landed on main
+   */
+  it("drops a failed change rebuilt to a patch-equivalent tip into the existing dropped event (44388)", async () => {
+    const repo = await world("checks: []\n")
+    const git = gitIn(repo)
+    const branch = "task/44388-failed-rebuilt"
+    const base = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "-b", "recorded-tip"])
+    writeFileSync(join(repo, "rebuilt.txt"), "landed content\n")
+    await git(["add", "rebuilt.txt"])
+    await git(["commit", "--quiet", "-m", "the submitted change the queue refused"])
+    const recorded = (await git(["rev-parse", "HEAD"])).trim()
+    // The same patch lands on main independently, so the rebuilt tip carries no content main never received.
+    await git(["checkout", "--quiet", "main"])
+    writeFileSync(join(repo, "rebuilt.txt"), "landed content\n")
+    await git(["add", "rebuilt.txt"])
+    await git(["commit", "--quiet", "-m", "re-land the refused patch on main"])
+    await git(["push", "--quiet", "origin", "main"])
+    const queueTip = await createQueue(repo, "main", base, new Date())
+    const store = createEventStore(repo, "origin", git.selection)
+    await (
+      await openEvents({ ...store, ref: changesRef("main", branch), writer: "fixture" })
+    ).append(
+      [
+        changeInput("opened", { queueTip, at: new Date(), commit: recorded, by: "fixture", issue: "@example/44388" }),
+        changeInput("failed", { queueTip, at: new Date(), commit: recorded, reason: "gitlink-compose-refused" }),
+      ],
+      { expect: null },
+    )
+    // The owner rebuilds the change after the failure: same patch, new sha, no descent from the failed tip.
+    await git(["checkout", "--quiet", "-b", branch, base])
+    writeFileSync(join(repo, "rebuilt.txt"), "landed content\n")
+    await git(["add", "rebuilt.txt"])
+    await git(["commit", "--quiet", "-m", "rebuilt submission after the failure"])
+    const head = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const out = capture(repo)
+    const code = await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "drop",
+        branch,
+        "--local",
+        "--discard",
+        "--tip",
+        head,
+        "--reason",
+        "the patch already landed; this branch is residue",
+        "--submitter",
+        "@dev/4",
+        "--json",
+      ],
+      out.io,
+    )
+    expect(code, `${out.stderr()} ${out.stdout()}`).toBe(0)
+    expect(await git(["for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])).toBe("")
+    const report = JSON.parse(out.stdout()) as {
+      removed: { branch: string; head: string }[]
+      kept: { reason: string; detail?: string }[]
+    }
+    expect(report.kept).toEqual([])
+    expect(report.removed).toEqual([expect.objectContaining({ branch, head })])
+    const after = (await readBranchHistory(store, "main", branch)).history
+    expect(after?.events.at(-1)).toMatchObject({
+      type: "cancelled",
+      links: expect.arrayContaining([recorded, head]),
+    })
+  }, 60_000)
+
+  /** @failure 44388 acceptance: the rebuilt-tip proof must not weaken the refusal when main does not hold the
+   *          rewritten patches.
+   * @level l2 @consumer an owner reading why a rewritten failed tip still cannot retire
+   */
+  it("still refuses a rebuilt failed tip whose patches main does not hold (44388)", async () => {
+    const repo = await world("checks: []\n")
+    const git = gitIn(repo)
+    const branch = "task/44388-failed-rebuilt-unlanded"
+    const base = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "-b", "recorded-tip"])
+    writeFileSync(join(repo, "unlanded.txt"), "wanted content\n")
+    await git(["add", "unlanded.txt"])
+    await git(["commit", "--quiet", "-m", "the submitted change the queue refused"])
+    const recorded = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const queueTip = await createQueue(repo, "main", base, new Date())
+    const store = createEventStore(repo, "origin", git.selection)
+    await (
+      await openEvents({ ...store, ref: changesRef("main", branch), writer: "fixture" })
+    ).append(
+      [
+        changeInput("opened", { queueTip, at: new Date(), commit: recorded, by: "fixture", issue: "@example/44388" }),
+        changeInput("failed", { queueTip, at: new Date(), commit: recorded, reason: "gitlink-compose-refused" }),
+      ],
+      { expect: null },
+    )
+    await git(["checkout", "--quiet", "-b", branch, base])
+    writeFileSync(join(repo, "unlanded.txt"), "a different change main never received\n")
+    await git(["add", "unlanded.txt"])
+    await git(["commit", "--quiet", "-m", "rebuilt submission after the failure"])
+    const head = (await git(["rev-parse", "HEAD"])).trim()
+    await git(["checkout", "--quiet", "main"])
+    const out = capture(repo)
+    const code = await runYrdProcess(
+      [
+        "bun",
+        "yrd",
+        "drop",
+        branch,
+        "--local",
+        "--discard",
+        "--tip",
+        head,
+        "--reason",
+        "superseded; this content will never be submitted",
+        "--submitter",
+        "@dev/4",
+        "--json",
+      ],
+      out.io,
+    )
+    expect(code).not.toBe(0)
+    expect((await git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(head)
+    const report = JSON.parse(out.stdout()) as {
+      removed: { branch: string; head: string }[]
+      kept: { reason: string; detail?: string }[]
+    }
+    expect(report.kept).toEqual([expect.objectContaining({ reason: "advanced" })])
+    expect(report.kept[0]?.detail).toContain(`does not descend from the recorded change tip ${recorded}`)
+    expect(report.kept[0]?.detail).not.toContain("--discard")
+  }, 60_000)
+
   /** @failure 33188 follow-up: every discard reads as a foreign decision, so a receipt cannot tell an owner's own
    *          withdrawal from one another seat made on its branch.
    * @level l2 @consumer an owner reading the receipt of its own discard

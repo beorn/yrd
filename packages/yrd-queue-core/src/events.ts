@@ -33,6 +33,7 @@ export { changesRef } from "./refs.ts"
 import type { PauseRecord } from "./pause.ts"
 import { assertPlainEventQueueConfig } from "./event-config.ts"
 import { createLegacyBackend, gitIn, seamProcess, isAncestor, mergeChangesNothing } from "./git.ts"
+import { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 import type { Git, GitSelection } from "./git.ts"
 import type { QueueConfig } from "./config.ts"
 import { checkTrailer, readCheckTrailer } from "./check.ts"
@@ -3494,9 +3495,14 @@ async function judgeDropBranch(
       `${branch}: an advanced drop needs a cancelled, merged or failed change whose recorded commit differs from ${local?.tip}, and a nonempty --reason`,
     )
   }
-  // A failed change advances only by descent: a rewritten branch past it is a different change (37360, 30683 V1).
+  // A failed change advances only by descent or by a rebuild whose patches the target already holds: a rewritten
+  // branch past it is a different change (37360, 30683 V1; 44388 proves a pure-residue rebuild).
   if (advanced !== undefined && state.status === "failed" && state.commit !== undefined && local !== undefined) {
-    if (!(await isAncestor(gitIn(store.repo, undefined, store.selection), state.commit, local.tip))) {
+    const git = gitIn(store.repo, undefined, store.selection)
+    if (
+      !(await isAncestor(git, state.commit, local.tip)) &&
+      !(await patchEquivalentOffTarget(git, advanced.target.tip, local.tip))
+    ) {
       throw new Error(
         `${branch}@${local.tip}: an advanced drop past a failed change needs its recorded commit ${state.commit} as an ancestor; this is a different change`,
       )
