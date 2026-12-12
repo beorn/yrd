@@ -920,6 +920,8 @@ async function admitSubmitAtHead(
   // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
   // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
   await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
+  // hh 44544: whatever key remains is the target of the change's own events, so it must be one issue too.
+  refuseUntargetableBinding(issue, request.branch)
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1862,6 +1864,29 @@ export async function refuseUntargetableClosingValues(
 
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
 const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu
+
+/**
+ * hh 44544: the key a submit records becomes the target of that change's submitted and merged events after it
+ * lands. A value that is not one issue — prose such as "pill team", or several keys in one trailer ("#1, #2") —
+ * reaches the provider as an unresolvable target, and its event is then held after the merge, when nobody can
+ * rewrite the message any more. Refuse it here, by name, with the commit that carries it, while the author can fix it.
+ */
+export function refuseUntargetableBinding(resolution: IssueResolution | undefined, branch: string): void {
+  if (resolution === undefined) return
+  for (const key of resolution.issues) {
+    if (!/[,\s]/u.test(key)) continue
+    throw new Error(
+      resolution.source === "declared"
+        ? `declared issue ${JSON.stringify(key)} in ${branch} is not one issue target; Yrd records one key for the ` +
+          `change's timeline, so pass exactly one issue id to --issue (for example #44544), and put any note in ` +
+          `the commit body`
+        : `issue binding ${JSON.stringify(key)} at ${resolution.commit ?? "an unrecorded commit"} in ${branch} is ` +
+          `not one issue target; the event Yrd writes after the merge names one issue id per trailer, so write ` +
+          `"Closes: <id>" (or "Refs: <id>") with exactly one id, one issue per commit, and keep a prose ` +
+          `follow-up on a plain "Follow-up:" line`,
+    )
+  }
+}
 
 type AuditIssueReference = Readonly<{
   commit: string
