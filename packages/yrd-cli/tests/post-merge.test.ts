@@ -2312,7 +2312,11 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
  *   itself says `Refs: 41017`, so the note never lands and the detached exit reads as an unowned fault.
  * @level l2 @consumer the issue a submitted branch's note names
  */
-const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string) => string) => {
+const authoredNoteFixture = async (
+  trailers: string,
+  refusedRaw: (prose: string) => string,
+  ending: { status: string; outcome?: string },
+) => {
   const PROSE = "@chief f82bb483 state-offhost-copy App token 2026-12-09"
   const fixture = await eventQueue((calls) => recoverableEvents(calls, "absent"))
   const { repo, workdir, store, git } = fixture
@@ -2368,8 +2372,13 @@ const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string)
               const actions = eventActionsIn(workdir).filter(
                 ({ recovery, providerId }) => recovery === true && providerId === expectedId,
               )
-              // hh 44544: a note whose own target the provider proved unknown ends (`ended`, refused), it does not fail.
-              expect(actions.some(({ status }) => status === "fulfilled" || status === "failed" || status === "ended")).toBe(true)
+              // hh 44544: the ending this test proves, and only it — a widened set lets the old code satisfy the wait.
+              expect(
+                actions.some(
+                  ({ status, outcome }) =>
+                    status === ending.status && (ending.outcome === undefined || outcome === ending.outcome),
+                ),
+              ).toBe(true)
             },
             { timeout: 20000 },
           )
@@ -2409,7 +2418,9 @@ const authoredNoteFixture = async (trailers: string, refusedRaw: (prose: string)
 }
 
 it("retries a submitted note whose opening target answers to nothing, using the authored head's one Refs:", async () => {
-  const { PROSE, launched, said, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", (prose) => prose)
+  const { PROSE, launched, said, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", (prose) => prose, {
+    status: "fulfilled",
+  })
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
   const actions = eventActionsIn(workdir).filter(
     ({ recovery, providerId }) => recovery === true && providerId === expectedId,
@@ -2422,6 +2433,7 @@ it("does not retry a submitted note when the authored head names more than one R
   const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture(
     "Refs: 41017\nRefs: 41018",
     (prose) => prose,
+    { status: "ended", outcome: "refused" },
   )
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
   const actions = eventActionsIn(workdir).filter(
@@ -2431,7 +2443,9 @@ it("does not retry a submitted note when the authored head names more than one R
 }, 60000)
 
 it("does not retry a submitted note when the refusal names another reference", async () => {
-  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else")
+  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else", {
+    status: "failed",
+  })
   expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
   const actions = eventActionsIn(workdir).filter(
     ({ recovery, providerId }) => recovery === true && providerId === expectedId,
