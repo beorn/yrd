@@ -83,7 +83,7 @@ import { archiveRefFor } from "git-super/archive-ref"
 import { shellQuote } from "git-super/shell-command"
 import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { SERVICE } from "../src/queue-health.ts"
-import { resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
+import { outermostRepository, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import { parseQueueAddress, queueDirectory } from "../src/address.ts"
 import { eventHistoryEntries } from "../src/watch-change.ts"
 import type { LocalBranchProtectionResult, YrdCliIO } from "../src/types.ts"
@@ -99,9 +99,10 @@ vi.mock("node:fs", async (original) => {
 
 vi.mock("removely", async (original) => ({ ...(await original<typeof import("removely")>()) }))
 
-vi.mock("../src/queue-location.ts", async (original) => ({
-  ...(await original<typeof import("../src/queue-location.ts")>()),
-}))
+vi.mock("../src/queue-location.ts", async (original) => {
+  const actual = await original<typeof import("../src/queue-location.ts")>()
+  return { ...actual, outermostRepository: vi.fn(actual.outermostRepository) }
+})
 useFixtureService()
 
 const roots: string[] = []
@@ -4099,6 +4100,28 @@ describe("a queue is the selected origin branch carrying config", () => {
       `refs/heads/${branch}`,
     )
   }, 60_000)
+
+  /** @failure Superproject discovery faults are reported as an undeclared issues store and hide the actual error.
+   * @level l2 @consumer Yrd callers comparing a recorded issue binding against a requested issue
+   */
+  it("preserves the superproject discovery error in an unresolved issue comparison", async () => {
+    const root = await world()
+    const compare = issueComparer({ projectRoot: root, cwd: root })
+    await vi.mocked(outermostRepository).withImplementation(
+      () => {
+        throw new Error("cannot read the parent Git repository")
+      },
+      async () => {
+        const result = await compare("hh #42797", "42797")
+        expect(result).toMatchObject({
+          same: false,
+          resolved: false,
+          why: expect.stringContaining("cannot read the parent Git repository"),
+        })
+        expect(result).not.toHaveProperty("absent")
+      },
+    )
+  })
 
   /** @failure #44742: a component store's qualified ask fails (provider unavailable, malformed JSON, or a
    *          whole-raw not-found), and the resolver retried the bare number and reported a false match.

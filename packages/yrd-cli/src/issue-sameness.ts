@@ -177,16 +177,6 @@ function keyScope(key: string): string | undefined {
   return /^@([A-Za-z][A-Za-z0-9_.-]*)\//u.exec(key)?.[1]
 }
 
-/** The superproject holding a component checkout, when one exists and differs from the component itself. */
-function outerStoreOf(projectRoot: string): string | undefined {
-  try {
-    const outer = outermostRepository(projectRoot)
-    return outer === projectRoot ? undefined : outer
-  } catch {
-    return undefined
-  }
-}
-
 /** A provider's keys for one raw: one issue only when it answered exactly one key. */
 function keysResolution(raw: string, keys: readonly string[]): Resolution {
   const [key] = keys
@@ -302,8 +292,15 @@ async function resolveRaw(
   let declaredAt = input.projectRoot
   let outcome = await run(declaredAt)
   if (!outcome.ok && outcome.code === ISSUES_CODES.declarationMissing) {
-    const outer = outerStoreOf(input.projectRoot)
-    if (outer !== undefined) {
+    let outer: string
+    try {
+      outer = outermostRepository(input.projectRoot)
+    } catch (error) {
+      return {
+        why: `resolve ${raw}: cannot find the superproject for ${input.projectRoot}: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+    if (outer !== input.projectRoot) {
       declaredAt = outer
       said = ""
       const outerOutcome = await run(outer)
