@@ -1895,6 +1895,95 @@ const RETAINED_BATCH_TIMEOUT_MS = 7_200_000
  */
 const RETAINED_CHUNK_SIZE = 50
 
+/**
+ * #42248: upper bound on settling the Process owner after SIGTERM/SIGINT/SIGHUP in `yrd env retained`.
+ * Covers a normal child settlement (5s killGraceMs + 10s postKillReapGraceMs + 2s postExitDrainGraceMs = 17s)
+ * while guaranteeing the CLI re-raises the signal instead of hanging indefinitely if close() wedges.
+ */
+const RETAINED_TERMINATE_SETTLE_BOUND_MS = 20_000
+
+/**
+ * #35047, #42248: bind a termination signal handler that closes the retained batch's Process owner within a
+ * bounded wait, names what it is waiting for, and always re-raises the signal once settled or expired.
+ */
+export function bindRetainedTermination(
+  input: Readonly<{
+    retentionRoot: string
+    terminate: TerminatePort
+    close: () => Promise<void>
+    describeWaiting: () => string
+    stderr: (text: string) => void
+    settleBoundMs?: number
+  }>,
+): () => void {
+  const settleBoundMs = input.settleBoundMs ?? RETAINED_TERMINATE_SETTLE_BOUND_MS
+  const offTerminate = input.terminate.on((received) => {
+    offTerminate()
+    const signal = received ?? "SIGTERM"
+    input.stderr(
+      `retained batch under ${input.retentionRoot}: ${signal} received; settling ${input.describeWaiting()} (bound ${settleBoundMs} ms) before exit\n`,
+    )
+    let finished = false
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      clearTimeout(timer)
+      input.terminate.reraise(signal)
+    }
+    const timer = setTimeout(() => {
+      if (finished) return
+      input.stderr(
+        `retained batch under ${input.retentionRoot}: settle bound (${settleBoundMs} ms) expired waiting for ${input.describeWaiting()}; re-raising ${signal}\n`,
+      )
+      finish()
+    }, settleBoundMs)
+    void input.close().then(
+      () => finish(),
+      (error) => {
+        input.stderr(
+          `retained batch under ${input.retentionRoot}: settling ${input.describeWaiting()} failed before ${signal}: ${String(error)}\n`,
+        )
+        finish()
+      },
+    )
+  })
+  return offTerminate
+}
+
+function trackRetainedProcess(inner: Process): Readonly<{ process: Process; describeWaiting: () => string }> {
+  const activeRuns = new Map<number, { command: string; pid?: number }>()
+  let nextRunId = 1
+  const process: Process = {
+    async run(request) {
+      const id = nextRunId++
+      const command = request.argv.slice(0, 6).join(" ") + (request.argv.length > 6 ? " ..." : "")
+      const record: { command: string; pid?: number } = { command }
+      activeRuns.set(id, record)
+      try {
+        return await inner.run({
+          ...request,
+          onStart: (pid) => {
+            record.pid = pid
+            request.onStart?.(pid)
+          },
+        })
+      } finally {
+        activeRuns.delete(id)
+      }
+    },
+    close: () => inner.close(),
+    [Symbol.asyncDispose]: () => inner[Symbol.asyncDispose](),
+  }
+  const describeWaiting = (): string => {
+    if (activeRuns.size === 0) return "no live child process (process owner close)"
+    const items = [...activeRuns.values()].map((entry) =>
+      entry.pid === undefined ? `starting ${entry.command}` : `pid ${entry.pid} (${entry.command})`,
+    )
+    return `${items.length} child process(es): ${items.join(", ")}`
+  }
+  return { process, describeWaiting }
+}
+
 /** Keep retention on GitSuper's parser and renderer with this command's supervised Git owner. */
 function retainedRunner(
   root: string,
@@ -2218,7 +2307,8 @@ export async function retainedEnvironments(
   const root = requireRepository(io)
   const env = io.commandEnv ?? globalThis.process.env
   const selection = await resolveGitSelection(root, { env })
-  await using process = createProcess({ cwd: root, env })
+  await using rawProcess = createProcess({ cwd: root, env })
+  const { process, describeWaiting } = trackRetainedProcess(rawProcess)
   const git = gitIn(root, process, selection, { env })
   const workdir = await workdirOf(git, { cwd: root, env: io.commandEnv })
   const retentionRoot =
@@ -2228,23 +2318,15 @@ export async function retainedEnvironments(
   const publishedBranch = /~([^/]+)$/u.exec(workdir)?.[1]
   const census = censusRetainedStores(retentionRoot, Date.now())
   if (options.retireExpired === true) {
-    // #35047: a TERM, INT or HUP to this CLI closes its Process owner before the process dies of the signal, so the
-    // GitSuper batch's detached process group gets the owner's TERM-then-KILL settlement instead of outliving the CLI
-    // and writing evidence after the caller's deadline (observed 2026-11-19: twice). A SIGKILL runs no handler.
-    const terminate = options.terminate ?? processTerminate
-    const offTerminate = terminate.on((received) => {
-      offTerminate()
-      const signal = received ?? "SIGTERM"
-      io.stderr(`retained batch under ${retentionRoot}: ${signal} received; settling the GitSuper child before exit\n`)
-      void process.close().then(
-        () => terminate.reraise(signal),
-        (error) => {
-          io.stderr(
-            `retained batch under ${retentionRoot}: settling the child failed before ${signal}: ${String(error)}\n`,
-          )
-          terminate.reraise(signal)
-        },
-      )
+    // #35047, #42248: a TERM, INT or HUP to this CLI closes its Process owner within a bounded wait before the process
+    // dies of the signal, so any detached Git/GitSuper child gets TERM-then-KILL settlement while a signal with no live
+    // child or a wedged drain cannot trap the CLI until a second signal arrives. A SIGKILL runs no handler.
+    const offTerminate = bindRetainedTermination({
+      retentionRoot,
+      terminate: options.terminate ?? processTerminate,
+      close: () => process.close(),
+      describeWaiting,
+      stderr: io.stderr,
     })
     try {
       return await retireExpiredBatch()

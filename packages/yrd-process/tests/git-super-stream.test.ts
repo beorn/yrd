@@ -206,4 +206,26 @@ describe("adaptProcessGit stream", () => {
     expect(abortedOutcome.code).not.toBe(0)
     expect(() => assertStreamComplete(abortedOutcome, MESSAGES)).toThrow("incomplete")
   })
+
+  test("process.close() settles an abandoned backpressured stream after its child exits (#42248)", async () => {
+    const { repo, sha } = await bigBlobRepo()
+    const process = createProcess({ cwd: repo, killGraceMs: 200, postKillReapGraceMs: 200, inject: { log: silentLog } })
+    const adapted = adaptProcessGit(process)
+    try {
+      const stream = streaming(adapted)({ repo, args: ["cat-file", "blob", sha] })
+      // Stop reading after one line while the child is still writing past QUEUE_LINES, leaving onOutput parked in
+      // waitForCapacity. Closing the Process owner must settle within the post-exit drain grace instead of wedging.
+      for await (const _line of stream.lines) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        break
+      }
+      const outcome = await Promise.race([
+        process.close().then(() => "closed" as const),
+        new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 4_000)),
+      ])
+      expect(outcome).toBe("closed")
+    } finally {
+      safeRemoveSync(repo, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  }, 10_000)
 })

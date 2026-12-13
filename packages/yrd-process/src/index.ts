@@ -1216,7 +1216,18 @@ async function drainBytes(
       const { done, value } = outcome
       if (done) return true
       // Awaited: a consumer that cannot keep up must slow the pipe, not grow a copy of the output.
-      await onChunk(value)
+      // Race against `abandon` too: if the child already exited and the post-exit drain grace expired
+      // while `onChunk` is parked on backpressure (e.g. a stream consumer that stopped reading),
+      // abandoning the drain must unblock `capturesDone` and `process.close()` instead of wedging `active` (#42248).
+      const delivered = onChunk(value)
+      if (delivered !== undefined) {
+        const delivery = abandoned === undefined ? await delivered : await Promise.race([delivered, abandoned])
+        if (delivery === ABANDONED || abandon?.aborted) {
+          void Promise.resolve(delivered).catch(onCancelError)
+          void reader.cancel().catch(onCancelError)
+          return false
+        }
+      }
     }
   } finally {
     reader.releaseLock()
