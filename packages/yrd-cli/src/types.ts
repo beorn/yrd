@@ -120,4 +120,11 @@ export type YrdCliIO = {
         budget?: CloseExecutionBudget,
       ) => Promise<LocalBranchProtectionResult>)
     | null
+  /**
+   * Git common directories (matched by real path) whose ref-delete spool an updater actually drains (hh#43896 2c,
+   * @cto a43b5c73). A sandboxed `yrd drop --local` holds the tip under dropped/ and queues the delete ONLY when the
+   * repository's real commonDirectory is listed here; standalone clones, components and callers that omit this keep
+   * the loud packed-refs.lock failure instead of promising an updater that does not read that store.
+   */
+  refDeleteDrainStores?: readonly string[]
 }

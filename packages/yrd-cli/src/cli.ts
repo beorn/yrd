@@ -3034,6 +3034,7 @@ export async function runYrdExecutable(
     | "readPublicationVerdict"
     | "reportGitAuthCure"
     | "callerCwd"
+    | "refDeleteDrainStores"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)

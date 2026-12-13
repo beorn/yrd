@@ -3471,10 +3471,14 @@ export async function coreQueueCommand(
             ).trim() !== ""
           const { commonDirectory } = await inspectCheckoutGitMetadata(authorRepo)
           const localCustody = originHolds ? undefined : { commonDirectory }
-          // hh#43896 2c (@cto 1c964529): a seat whose sandbox may not create packed-refs.lock queues the delete for the
-          // shared-main updater once the dropped namespace holds the tip. The updater drains only a superproject's
-          // store, so a component checkout's drop stays the loud failure, never a request nobody reads.
-          const superproject = (await authorGit(["rev-parse", "--show-superproject-working-tree"])).trim()
+          // hh#43896 2c (@cto 1c964529, follow-up a43b5c73): a seat whose sandbox may not create packed-refs.lock
+          // queues the delete for the shared-main updater once the dropped namespace holds the tip — ONLY when
+          // commonDirectory is a store an updater actually drains, matched by real path. Standalone clones and
+          // component checkouts keep the loud failure instead of promising an updater that never reads their spool.
+          const realCommonDirectory = realpathSync(commonDirectory)
+          const updaterDrainsStore = (io.refDeleteDrainStores ?? []).some(
+            (store) => existsSync(store) && realpathSync(store) === realCommonDirectory,
+          )
           const result = await retireLocalBranch({
             repo: authorRepo,
             git: authorGit,
@@ -3488,7 +3492,7 @@ export async function coreQueueCommand(
             ...(supersededBy === undefined ? {} : { supersededBy }),
             dryRun: false,
             log,
-            ...(superproject === ""
+            ...(updaterDrainsStore
               ? { queueRefDelete: { hold: { commonDirectory, queue: config.target.branch } } }
               : {}),
             protections: async () => {
