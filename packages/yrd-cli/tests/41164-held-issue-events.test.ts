@@ -200,4 +200,114 @@ describe("a head submitted twice (hh 41168)", () => {
     )
     expect([...conflictingSubmittedHeads(other)]).toEqual([head])
   })
+
+  // hh 44099: duplicate openings whose segments have ALL ended (both cancelled, or withdrawn + merged) cannot be
+  // withdrawn or resubmitted, so they leave the live conflict set while genuinely live conflicts stay held.
+  it("does not hold a conflicting pair whose openings are all terminal, while keeping live conflicts held (hh 44099)", () => {
+    const cancelledPair = new Map([
+      [
+        "feat/43878-f6-seams",
+        [
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#43878", By: "@dev/1", Base: sha("1") }),
+              },
+              { type: "cancelled", props: Object.entries({ Reason: "withdrawn" }) },
+            ],
+          },
+        ],
+      ],
+      [
+        "feat/43878-f6-seams-2",
+        [
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#43878", By: "@dev/1", Base: sha("1") }),
+              },
+              { type: "cancelled", props: Object.entries({ Reason: "resubmitted" }) },
+            ],
+          },
+          {
+            head: sha("a"),
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: sha("a"), Issue: "#43878", By: "@dev/1", Base: sha("2") }),
+              },
+            ],
+          },
+        ],
+      ],
+    ])
+    expect([...conflictingSubmittedHeads(cancelledPair)]).toEqual([])
+
+    const withdrawnThenMerged = new Map([
+      [
+        "fix/44658-undo-total",
+        [
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#44658", By: "@dev/20", Base: sha("1") }),
+              },
+              { type: "cancelled", props: Object.entries({ Reason: "withdrawn" }) },
+            ],
+          },
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#44658", By: "@chief", Base: sha("2") }),
+              },
+              { type: "merged", props: Object.entries({ Merge: sha("3") }) },
+            ],
+          },
+        ],
+      ],
+    ])
+    expect([...conflictingSubmittedHeads(withdrawnThenMerged)]).toEqual([])
+
+    // Genuine live conflict: one opening is cancelled, the other is still open -> still held.
+    const oneStillOpen = new Map([
+      [
+        "feat/43878-f6-seams",
+        [
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#43878", By: "@dev/1", Base: sha("1") }),
+              },
+              { type: "cancelled", props: Object.entries({ Reason: "withdrawn" }) },
+            ],
+          },
+        ],
+      ],
+      [
+        "feat/43878-f6-seams-2",
+        [
+          {
+            head,
+            events: [
+              {
+                type: "opened",
+                props: Object.entries({ Commit: head, Issue: "#43878", By: "@dev/1", Base: sha("1") }),
+              },
+            ],
+          },
+        ],
+      ],
+    ])
+    expect([...conflictingSubmittedHeads(oneStillOpen)]).toEqual([head])
+  })
 })

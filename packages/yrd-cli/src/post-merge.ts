@@ -20,9 +20,11 @@ import {
   trailerEffectId,
   writeQueueEvent,
   isAncestor,
+  isOpen,
   remoteUrl,
   trailer,
   type AppliedIssueEffect,
+  type ChangeStatus,
   type EventQueue,
   type GitRunner,
   type HeldIssueEvents,
@@ -1753,7 +1755,7 @@ async function recordMergedEvents(
       input.report(`startup issue events held: cannot read retained history for ${input.queue}: ${String(error)}`)
     }
   }
-  const submittedConflicts = conflictingSubmittedHeads(retained)
+  const submittedConflicts = classifyConflictingSubmittedHeads(retained)
   let recorded = 0
   // hh 41249: recoveries are collected here and run after the walk, under one budget, least-asked and oldest first.
   const recoveries: Array<
@@ -2221,22 +2223,47 @@ function prunePostMergeEvidence(
   }
 }
 
-/** What a retained segment must show to be compared: its head and its events' types and properties. */
+/** What a retained segment must show to be compared: its head, optional folded status, and its events' types and properties. */
 type RetainedOpening = Readonly<{
   head: string
+  state?: Readonly<{ status: ChangeStatus }>
   events: ReadonlyArray<Parameters<typeof trailer>[0] & Readonly<{ type: string }>>
 }>
 
-/**
- * The per-head key cannot distinguish two retained openings of one head that carry different requests.
- *
- * A request is the head, its branch, Issue, By and provenance. Base is where the target stood at that submit: a
- * fact about the moment, recorded on the opening and never compared, so a head submitted again after the target
- * moved is the same request (hh 41168, @cto 036481e5).
- */
-export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly RetainedOpening[]>): Set<string> {
-  const signatures = new Map<string, string>()
-  const conflicts = new Set<string>()
+type TerminalOpeningStatus = "cancelled" | "merged" | "failed"
+
+function retainedOpeningTerminalStatus(segment: RetainedOpening): TerminalOpeningStatus | undefined {
+  if (segment.state !== undefined) {
+    if (isOpen(segment.state.status)) return undefined
+    if (
+      segment.state.status === "cancelled" ||
+      segment.state.status === "merged" ||
+      segment.state.status === "failed"
+    ) {
+      return segment.state.status
+    }
+    return undefined
+  }
+  const ending = segment.events.findLast(
+    (event) => event.type === "cancelled" || event.type === "merged" || event.type === "failed",
+  )
+  return ending === undefined ? undefined : (ending.type as TerminalOpeningStatus)
+}
+
+type SubmittedHeadConflicts = Readonly<{
+  /** Heads with conflicting retained openings where at least one opening is still open: held with withdraw/resubmit cure. */
+  live: ReadonlySet<string>
+  /**
+   * hh 44099: heads with conflicting retained openings where every retained opening already ended (cancelled, failed, or
+   * merged). Recovery records their terminal disposition as an ended row with no withdraw/resubmit instruction.
+   */
+  terminal: ReadonlyMap<string, readonly string[]>
+}>
+
+function classifyConflictingSubmittedHeads(
+  retained: ReadonlyMap<string, readonly RetainedOpening[]>,
+): SubmittedHeadConflicts {
+  const groups = new Map<string, { signatures: Set<string>; openCount: number; dispositions: string[] }>()
   for (const [branch, segments] of retained) {
     for (const segment of segments) {
       const opening = segment.events.find((event) => event.type === "opened")
@@ -2246,12 +2273,34 @@ export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly
         branch,
         ...["Issue", "By", "Submitter-Provenance"].map((field) => trailer(opening, field)),
       ])
-      const previous = signatures.get(head)
-      if (previous === undefined) signatures.set(head, signature)
-      else if (previous !== signature) conflicts.add(head)
+      const terminalStatus = retainedOpeningTerminalStatus(segment)
+      const group = groups.get(head) ?? { signatures: new Set<string>(), openCount: 0, dispositions: [] }
+      group.signatures.add(signature)
+      if (terminalStatus === undefined) group.openCount++
+      else group.dispositions.push(`${branch} (${terminalStatus})`)
+      groups.set(head, group)
     }
   }
-  return conflicts
+  const live = new Set<string>()
+  const terminal = new Map<string, readonly string[]>()
+  for (const [head, group] of groups) {
+    if (group.signatures.size <= 1) continue
+    if (group.openCount > 0) live.add(head)
+    else terminal.set(head, group.dispositions)
+  }
+  return { live, terminal }
+}
+
+/**
+ * The per-head key cannot distinguish two retained openings of one head that carry different requests.
+ *
+ * A request is the head, its branch, Issue, By and provenance. Base is where the target stood at that submit: a
+ * fact about the moment, recorded on the opening and never compared, so a head submitted again after the target
+ * moved is the same request (hh 41168, @cto 036481e5). When every conflicting opening for a head has already ended
+ * (cancelled, failed, or merged), no withdraw or resubmit action remains (hh 44099), so only live conflicts stay here.
+ */
+export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly RetainedOpening[]>): Set<string> {
+  return new Set(classifyConflictingSubmittedHeads(retained).live)
 }
 
 /** An event the way a change segment hands it back: its Type, its identity, and the properties recovery reads. */
@@ -2284,7 +2333,7 @@ async function recoverSubmittedEvent(
   branch: string,
   segment: ReturnType<typeof enumerateChangeSegments>[number],
   url: string,
-  conflicts: ReadonlySet<string>,
+  conflicts: SubmittedHeadConflicts,
   clock: IssueEventRecoveryClock | undefined = input.issueEventClock,
 ): Promise<
   (Omit<IssueDiagnostic, "diagnostic"> & { recovery: true } & Awaited<ReturnType<typeof recoverIssueEvent>>) | undefined
@@ -2312,7 +2361,20 @@ async function recoverSubmittedEvent(
     status: "unavailable" as const,
     diagnostic: `${payload.opId}: ${diagnostic}`,
   })
-  if (conflicts.has(head)) return held("retained openings describe different requests for this original operation key")
+  if (conflicts.live.has(head)) {
+    return held("retained openings describe different requests for this original operation key")
+  }
+  const terminalDispositions = conflicts.terminal.get(head)
+  if (terminalDispositions !== undefined) {
+    return {
+      ...identity,
+      status: "ended" as const,
+      outcome: "conflict" as const,
+      note:
+        `the submitted event ${payload.opId} ended without replay: conflicting retained openings for ${head} are all ` +
+        `terminal (${terminalDispositions.join(", ")}); nothing is held`,
+    }
+  }
   const base = trailer(opening, "Base")
   if (base === undefined) {
     // hh 41999: `yrd drop` gives a never-submitted branch its first chain by writing this opening itself; no

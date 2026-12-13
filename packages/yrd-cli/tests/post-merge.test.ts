@@ -5297,3 +5297,198 @@ it("records non-succeeded rows naming branch, reason, and retry route on not-yet
   expect(String(stoppedRow?.reason ?? "")).toContain("stop")
   expect(String(stoppedRow?.reason ?? "")).toMatch(/startup recovery retries/iu)
 }, 60000)
+
+/**
+ * @failure hh 44099: Yrd startup recovery held duplicate same-head submissions as conflicting even after every
+ *   conflicting opening had already ended (both cancelled, or withdrawn + merged), keeping a persistent withdraw/
+ *   resubmit instruction in service health.
+ * @level l2 (real Git event queue, real startup recovery via createPostMerge, synthetic provider scripts)
+ * @consumer service-health heldIssueEvents and queue list post-merge diagnostics
+ */
+it("hh 44099: startup recovery ends terminal duplicate submissions without holding them, while keeping replacement submissions, live conflicts, and merged events", async () => {
+  const root = world()
+  const eventCalls = join(root, "event-calls.tsv")
+  const fixture = await eventQueue((providerCalls) => ({
+    ...eventDeclared(eventCalls),
+    receipt: [
+      process.execPath,
+      "-e",
+      'const key=process.argv.at(-1); console.log(JSON.stringify({status:"absent",key,asOf:new Date().toISOString()}))',
+      "<key>",
+    ],
+    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\n" "$1" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const { repo, workdir, git, store } = fixture
+  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
+  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
+
+  // 1) Both-cancelled duplicate pair on oldHead + live replacement on replacementHead (#44099 specimen).
+  await git(["fetch", "--quiet", "origin"])
+  await git(["checkout", "--quiet", "-B", "feat/43878-f6-seams", "origin/main"])
+  writeFileSync(join(repo, "f6-seams.txt"), "first cut")
+  await git(["add", "f6-seams.txt"])
+  await git(["commit", "--quiet", "-m", "feat: f6 seams\n\nRefs: issue-43878"])
+  const oldHead = (await git(["rev-parse", "HEAD"])).trim()
+  await submit(git, "origin", {
+    branch: "feat/43878-f6-seams",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+  expect(await coreQueueCommand(repo, io, { command: "withdraw", branch: "feat/43878-f6-seams", by: "@dev/1" })).toBe(0)
+
+  await git(["checkout", "--quiet", "-B", "feat/43878-f6-seams-2", oldHead])
+  await submit(git, "origin", {
+    branch: "feat/43878-f6-seams-2",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+  writeFileSync(join(repo, "f6-seams.txt"), "replacement cut")
+  await git(["add", "f6-seams.txt"])
+  await git(["commit", "--quiet", "-m", "feat: f6 seams replacement\n\nRefs: issue-43878"])
+  const replacementHead = (await git(["rev-parse", "HEAD"])).trim()
+  await submit(git, "origin", {
+    branch: "feat/43878-f6-seams-2",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+
+  // 2) Withdrawn + merged different-submitter pair on mergedPairHead (hightea fix/44658-undo-total specimen).
+  await git(["checkout", "--quiet", "-B", "fix/44658-undo-total", "origin/main"])
+  writeFileSync(join(repo, "undo-total.txt"), "total reader")
+  await git(["add", "undo-total.txt"])
+  await git(["commit", "--quiet", "-m", "fix: undo total\n\nRefs: issue-44658"])
+  const mergedPairHead = (await git(["rev-parse", "HEAD"])).trim()
+  await submit(git, "origin", {
+    branch: "fix/44658-undo-total",
+    submitter: "@dev/20",
+    target: { remote: "origin", branch: "main" },
+  })
+  expect(await coreQueueCommand(repo, io, { command: "withdraw", branch: "fix/44658-undo-total", by: "@dev/20" })).toBe(
+    0,
+  )
+  await submit(git, "origin", {
+    branch: "fix/44658-undo-total",
+    submitter: "@chief",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      { command: "merge", branch: "fix/44658-undo-total", submitter: "@chief" },
+      merging,
+    ),
+  ).toBe(0)
+
+  // 3) Genuine live conflict pair on liveConflictHead (both openings stay open).
+  await git(["fetch", "--quiet", "origin"])
+  await git(["checkout", "--quiet", "-B", "feat/live-conflict-a", "origin/main"])
+  writeFileSync(join(repo, "live-conflict.txt"), "shared head")
+  await git(["add", "live-conflict.txt"])
+  await git(["commit", "--quiet", "-m", "feat: live conflict\n\nRefs: issue-live"])
+  const liveConflictHead = (await git(["rev-parse", "HEAD"])).trim()
+  await submit(git, "origin", {
+    branch: "feat/live-conflict-a",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "-B", "feat/live-conflict-b", liveConflictHead])
+  await submit(git, "origin", {
+    branch: "feat/live-conflict-b",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+
+  const target = (await readStatus(store, "main", "fix/44658-undo-total")).merge!
+  const reports: string[] = []
+  await using postMerge = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    report: (message: string) => reports.push(message),
+    cleanup: async () => {},
+  })
+  postMerge.nudge({
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target,
+    base: target,
+    merged: [],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+    startupEvents: { target, observedAt: Date.now() },
+  })
+  await postMerge[Symbol.asyncDispose]()
+
+  const directory = join(workdir, "post-merge")
+  const attemptFile = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .at(-1)
+  if (attemptFile === undefined) throw new Error("expected a post-merge attempt file")
+  const attempt = JSON.parse(readFileSync(join(directory, attemptFile), "utf8")) as {
+    issueActions?: Array<Record<string, unknown>>
+  }
+  const actions = attempt.issueActions ?? []
+
+  // Terminal duplicate pairs settle as `ended` with disposition and NO withdraw/resubmit instruction.
+  const oldPairRows = actions.filter((action) => action.providerId === `yrd-submitted-${oldHead}`)
+  expect(oldPairRows).toHaveLength(2)
+  for (const row of oldPairRows) {
+    expect(row.status).toBe("ended")
+    expect(row.outcome).toBe("conflict")
+    expect(String(row.note ?? "")).toContain("cancelled")
+    expect(String(row.note ?? "")).not.toMatch(/withdraw one and submit a new head/iu)
+  }
+
+  const mergedPairRows = actions.filter((action) => action.providerId === `yrd-submitted-${mergedPairHead}`)
+  expect(mergedPairRows).toHaveLength(2)
+  for (const row of mergedPairRows) {
+    expect(row.status).toBe("ended")
+    expect(row.outcome).toBe("conflict")
+    expect(String(row.note ?? "")).toContain("cancelled")
+    expect(String(row.note ?? "")).toContain("merged")
+  }
+
+  // Genuine live conflict stays held (2 rows); neither terminal pair counts as held.
+  const held = heldIssueEvents(actions)
+  expect(held.count).toBe(2)
+  expect(
+    actions.filter(
+      (action) => action.providerId === `yrd-submitted-${liveConflictHead}` && action.status === "unavailable",
+    ),
+  ).toHaveLength(2)
+
+  // Replacement head recorded its own submitted event, and fix/44658-undo-total's merged event still delivered.
+  expect(
+    actions.find((action) => action.providerId === `yrd-submitted-${replacementHead}`)?.status,
+    JSON.stringify(actions),
+  ).toBe("fulfilled")
+  expect(
+    actions.find(
+      (action) =>
+        action.branch === "fix/44658-undo-total" &&
+        typeof action.providerId === "string" &&
+        action.providerId.startsWith("yrd-merged-"),
+    )?.status,
+    JSON.stringify(actions),
+  ).toBe("fulfilled")
+}, 120000)
