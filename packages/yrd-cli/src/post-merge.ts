@@ -371,8 +371,8 @@ export const settlePlanned = (
       ...row,
       status: "not-attempted",
       reason: stopped
-        ? "the queue's stop ended the pass before this branch's closes finished"
-        : "the pass ended before this branch's close phase wrote its completion row",
+        ? "the queue's stop ended the pass before this branch's closes finished; startup recovery retries this branch"
+        : "the pass ended before this branch's close phase wrote its completion row; startup recovery retries this branch",
     }
   })
 
@@ -813,8 +813,10 @@ async function closeMergedIssues(
         branchStale.filter(({ mergedEvent }) => mergedEvent !== ""),
         ({ mergedEvent }) => mergedEvent,
       )
+      let mergedSegments = 0
       for (const segment of segments) {
         if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
+        mergedSegments++
         const mergedEvent = segment.events.findLast((event) => event.type === "merged")
         const mergeSha = segment.state.merge
         if (mergedEvent === undefined || mergeSha === undefined) {
@@ -1324,6 +1326,26 @@ async function closeMergedIssues(
         }
       }
       if (input.stop?.aborted) return { outcomes, queue: completed }
+      if (mergedSegments === 0) {
+        const observed =
+          segments.length === 0
+            ? "0 segments"
+            : segments.map((segment) => `${segment.opened.slice(0, 12)}:${segment.state.status}`).join(", ")
+        const diagnostic =
+          `${branch}: post-merge close read no merged segment (${observed}); ` +
+          `the next attempt or startup recovery retries once the merged event is visible`
+        outcomes.push({
+          branch,
+          mergedEvent: "",
+          mergeSha: "",
+          providerId: "",
+          status: "unavailable",
+          reason: "no-merged-segment",
+          diagnostic,
+        })
+        input.report(diagnostic)
+        continue
+      }
       outcomes.push({ branch, mergedEvent: "", mergeSha: "", providerId: "", status: "fulfilled", phase: "complete" })
     } catch (error) {
       const diagnostic = String(error)

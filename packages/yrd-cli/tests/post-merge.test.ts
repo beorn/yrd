@@ -5174,3 +5174,126 @@ it("prunes nothing on a start where any record read failed, and says so (hh 4353
   expect(reports.join("\n")).toContain("post-merge evidence not pruned: 1 record(s) could not be read")
   expect(reports.join("\n")).not.toContain("post-merge evidence pruned")
 }, 60000)
+
+/**
+ * @failure closeMergedIssues recorded status: "succeeded" with zero close rows when a merged branch had no merged
+ *   segment visible at read time, or left no retry route named when stop aborted the pass (hh 40858).
+ * @level l2 @consumer Yrd post-merge close on not-yet-merged segment and aborted stop @testonly none
+ */
+it("records non-succeeded rows naming branch, reason, and retry route on not-yet-merged segment and aborted stop (hh 40858)", async () => {
+  const fixtureRoot = world()
+  const { repo, workdir, git, store } = await eventQueue((providerCalls) => ({
+    ...eventDeclared(join(fixtureRoot, "event-calls")),
+    resolve: ["sh", "-c", 'printf \'{"keys":["issue-40858"]}\\n\'', "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+      providerCalls,
+    ],
+  }))
+  const mainHead = (await git(["rev-parse", "origin/main"])).trim()
+  const pendingBranch = "task/40858-pending-segment"
+  await git(["checkout", "--quiet", "-b", pendingBranch, "origin/main"])
+  writeFileSync(join(repo, "pending-40858.txt"), "pending segment change")
+  await git(["add", "pending-40858.txt"])
+  await git(["commit", "--quiet", "-m", "pending segment\n\nCloses: issue-40858"])
+  await submit(git, "origin", {
+    branch: pendingBranch,
+    issue: "issue-40858",
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+
+  // Case 1: segment is opened (not yet merged at read time) when closeMergedIssues runs for pendingBranch.
+  const reports: string[] = []
+  const directory = join(workdir, "post-merge")
+  {
+    await using pendingRunner = createPostMerge({
+      workdir,
+      git,
+      store,
+      cwd: repo,
+      launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
+      report: (message) => reports.push(message),
+      cleanup: async () => {},
+    })
+    pendingRunner.nudge({
+      code: repo,
+      config: "",
+      repo: "origin",
+      queue: "main",
+      queueBranch: "main",
+      projectRoot: repo,
+      target: mainHead,
+      merged: [pendingBranch],
+    })
+  }
+  const pendingAttemptFile = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .at(-1)
+  if (pendingAttemptFile === undefined) throw new Error("expected a post-merge attempt file for pending segment")
+  const pendingAttempt = JSON.parse(readFileSync(join(directory, pendingAttemptFile), "utf8")) as {
+    status: string
+    issueActions?: Array<Record<string, unknown>>
+  }
+  expect(pendingAttempt.status, JSON.stringify(pendingAttempt)).not.toBe("succeeded")
+  const pendingRow = (pendingAttempt.issueActions ?? []).find(
+    (action) =>
+      action.branch === pendingBranch && action.status === "unavailable" && action.reason === "no-merged-segment",
+  )
+  expect(pendingRow, JSON.stringify(pendingAttempt.issueActions)).toBeDefined()
+  expect(String(pendingRow?.diagnostic ?? "")).toContain(pendingBranch)
+  expect(String(pendingRow?.diagnostic ?? "")).toContain("no merged segment")
+  expect(String(pendingRow?.diagnostic ?? "")).toMatch(/retr(y|ies)/iu)
+
+  // Case 2: an aborted stop before closeMergedIssues settles pendingBranch records interrupted + retry route.
+  const aborted = new AbortController()
+  aborted.abort()
+  {
+    await using stoppedRunner = createPostMerge({
+      workdir,
+      git,
+      store,
+      cwd: repo,
+      stop: aborted.signal,
+      launchEvent: testLauncher,
+      issueEventClock: NO_ATTEMPT_WINDOW,
+      report: () => {},
+      cleanup: async () => {},
+    })
+    stoppedRunner.nudge({
+      code: repo,
+      config: "",
+      repo: "origin",
+      queue: "main",
+      queueBranch: "main",
+      projectRoot: repo,
+      target: mainHead,
+      merged: [pendingBranch],
+    })
+  }
+  const stoppedAttemptFile = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .at(-1)
+  if (stoppedAttemptFile === undefined) throw new Error("expected a post-merge attempt file for aborted stop")
+  const stoppedAttempt = JSON.parse(readFileSync(join(directory, stoppedAttemptFile), "utf8")) as {
+    status: string
+    issueActions?: Array<Record<string, unknown>>
+  }
+  expect(stoppedAttempt.status, JSON.stringify(stoppedAttempt)).toBe("interrupted")
+  const stoppedRow = (stoppedAttempt.issueActions ?? []).find(
+    (action) => action.branch === pendingBranch && action.status === "not-attempted",
+  )
+  expect(stoppedRow, JSON.stringify(stoppedAttempt.issueActions)).toBeDefined()
+  expect(String(stoppedRow?.reason ?? "")).toContain("stop")
+  expect(String(stoppedRow?.reason ?? "")).toMatch(/startup recovery retries/iu)
+}, 60000)
