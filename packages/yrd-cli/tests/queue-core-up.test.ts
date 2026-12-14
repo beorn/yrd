@@ -8790,10 +8790,22 @@ esac
       const diagnostic = `${run.stdout()}\n${run.stderr()}`
       if (mode === "exhaust-run" || mode === "exhaust-up") {
         const logs = join(w.workdir, "logs")
-        const journals = readdirSync(logs)
-          .filter((name) => name.startsWith("q-") && name.endsWith(".jsonl"))
-          .map((name) => readRunLog(logs, name.slice(0, -".jsonl".length)))
-        expect(journals).toHaveLength(mode === "exhaust-up" ? 2 : 1)
+        const expectedJournals = mode === "exhaust-up" ? 2 : 1
+        // 42502: the second read-failed round's journal is written by its own round end,
+        // which under parallel load lands after queueCommand returns; wait for the writer
+        // instead of reading the directory once.
+        const readJournals = () =>
+          readdirSync(logs)
+            .filter((name) => name.startsWith("q-") && name.endsWith(".jsonl"))
+            .map((name) => readRunLog(logs, name.slice(0, -".jsonl".length)))
+        let journals = readJournals()
+        await vi.waitFor(
+          () => {
+            journals = readJournals()
+            expect(journals).toHaveLength(expectedJournals)
+          },
+          { timeout: 15_000, interval: 50 },
+        )
         for (const journal of journals) {
           const failures = journal.filter((row) => row.subject === "round-read-failed")
           expect(failures).toHaveLength(1)
