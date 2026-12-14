@@ -862,8 +862,11 @@ function buildProgram(
     const [declaredAt] = targets
     if (declaredAt === undefined) {
       io.stderr(
-        `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths and any --cto-verdict were not checked at submit; the merge gate still checks them\n`,
+        `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
       )
+      // Without a local target the queue's `verdict-seat:` is unreadable here, so the reader judges alone: @cto,
+      // its own default.
+      if (options.ctoVerdict !== undefined) await judgeCitedVerdict(io, git, options.ctoVerdict, head, undefined)
     } else {
       const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
@@ -894,13 +897,16 @@ function buildProgram(
           env: localEnv,
         })
       } else if (options.ctoVerdict !== undefined) {
-        // hh 42762: the merge gate reads a verdict only for a gated change, so an unread one is said, never kept quietly.
+        // hh 45064 (@chief; @cto/hightea 8ffdcef0): the merge gate reads a verdict only for a gated change, so a
+        // citation here would otherwise ride the request as `review` and read as an approval afterwards. It is read
+        // now; only a GO for the submitted head keeps it.
+        await judgeCitedVerdict(io, git, options.ctoVerdict, head, declared?.verdictSeat)
         io.stderr(
-          `yrd: --cto-verdict ${options.ctoVerdict} was not read: ${
+          `yrd: --cto-verdict ${options.ctoVerdict} is a GO for ${head.slice(0, 12)}, checked at submit; the merge gate reads a verdict only for a change that hits ${
             paths === undefined
               ? `the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares no review-gated paths`
               : `this change touches none of the review-gated paths the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares`
-          }, and the merge gate reads a verdict only for a change that does\n`,
+          }\n`,
         )
       }
     }
@@ -2748,6 +2754,50 @@ type QueueMarkOptions = Readonly<{
 }>
 
 /**
+ * hh 45064 (@chief request; @cto/hightea ruling 8ffdcef0): a cited verdict is read at submit even when the change
+ * touches no review-gated path. Left unread, the id still rides the request as `review` and reads afterwards as an
+ * approval nobody checked (hightea main 66c229f4 merged #45002 citing an answer, "Then send the clean head").
+ * Refuse unless the reader says the verdict's own text is a GO for the submitted head; its refusal names the verdict
+ * and what it says. A gated change keeps the merge gate's judge, which also proves a deliberate carry.
+ */
+async function judgeCitedVerdict(
+  io: Pick<YrdCliIO, "readPublicationVerdict">,
+  git: Git,
+  receipt: string,
+  head: string,
+  verdictSeat: string | undefined,
+): Promise<void> {
+  if (io.readPublicationVerdict === undefined) {
+    throw new Error(
+      `--cto-verdict ${receipt} cannot be read here: this host provides no verdict reader; nothing was submitted`,
+    )
+  }
+  const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
+  const decision = await io.readPublicationVerdict(
+    receipt,
+    head,
+    // An ungated change has no target landing here for the merge judge to prove a carry onto, so this path asks
+    // the plain rule only: the verdict's summary must be the GO for the submitted head itself.
+    async (approved) => ({
+      kind: "refuse" as const,
+      reason: `does not approve the exact submitted head ${head} (it names ${approved}), and a change that touches no review-gated path proves no carry; ask for a GO of ${head}`,
+    }),
+    async () => {
+      // Only a delegated GO asks, and its author proof reads the target's landing, which this path does not build.
+      throw new Error("a delegated GO's author proof is read only for a review-gated change")
+    },
+    { gitDir, submitted: head, base: head, candidate: head },
+    ...(verdictSeat === undefined ? [] : [verdictSeat]),
+  )
+  if (decision.kind === "refuse") throw new Error(`${decision.reason}; nothing was submitted`)
+  if (decision.approvedHead !== head) {
+    throw new Error(
+      `Tribe verdict ${receipt} approves ${decision.approvedHead}, not the submitted head ${head}; nothing was submitted`,
+    )
+  }
+}
+
+/**
  * `yrd queue mark` (queue-30s phase 0(e), @cto d3797538): files, shows or clears the one `fixes-main` mark in the queue
  * workdir (fixes-main-mark.ts) and wakes the running queue. #43911: any seat may mark; the journal line is the audit
  * record, and a mark on another branch never names a different seat than the one that filed it.
@@ -2805,7 +2855,12 @@ async function judgeSubmittedVerdict(
     },
     { head, targetParent: target, candidate, receipt },
   )
-  if (review === undefined) return
+  if (review === undefined) {
+    // The submit-time list said this change is gated but the merge judge's own scope saw no protected path, so it
+    // reads nothing: the citation is read as the plain rule instead, never kept unread (hh 45064).
+    await judgeCitedVerdict(io, git, receipt, head, declared.verdictSeat)
+    return
+  }
   if (review.kind === "refuse") throw new Error(`${review.reason}; nothing was submitted`)
   if (review.approvedHead !== head) {
     await refuseUnreadableCarry(git, review.approvedHead, head, receipt, queue)

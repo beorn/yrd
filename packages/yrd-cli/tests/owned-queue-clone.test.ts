@@ -170,7 +170,7 @@ describe("local submit request (hh 40878)", () => {
     }
     const review = "bb555e0c-1111-2222-3333-444444444444"
 
-    it("says a --cto-verdict on a change that touches no gated path was not read, and asks no reader", async () => {
+    it("reads a --cto-verdict on a change that touches no gated path too (hh 45064)", async () => {
       const w = await fixture()
       markQueueServed(w.workdir)
       writeFileSync(join(w.clone, ".yrd.yml"), "publication-review-paths: ['gated.ts']\n")
@@ -182,17 +182,22 @@ describe("local submit request (hh 40878)", () => {
       writeFileSync(join(w.clone, "own.ts"), "an ungated change\n")
       git(w.clone, "add", "own.ts")
       git(w.clone, "-c", "user.name=t", "-c", "user.email=t@t.invalid", "commit", "-q", "-m", "own")
-      let asked = 0
-      w.useReader(async () => {
-        asked += 1
-        return { kind: "refuse", reason: "never asked" }
+      const head = git(w.clone, "rev-parse", "HEAD")
+      const asked: string[] = []
+      w.useReader(async (id) => {
+        asked.push(id)
+        return { kind: "go", journalPath: "/test/tribe.db", approvedHead: head }
       })
       const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
       expect(filed.exitCode, filed.stderr).toBe(0)
-      expect(filed.stderr).toContain(
-        `--cto-verdict ${review} was not read: this change touches none of the review-gated paths the queue's .yrd.yml at ${declared.slice(0, 12)} declares`,
-      )
-      expect(asked).toBe(0)
+      expect(filed.stderr).toContain(`--cto-verdict ${review} is a GO for ${head.slice(0, 12)}, checked at submit`)
+      expect(asked).toEqual([review])
+
+      w.useReader(async (id) => ({ kind: "refuse", reason: `Tribe verdict ${id} is an answer, not a GO` }))
+      const refused = await w.run("submit", "task/local-submit", "--cto-verdict", review)
+      expect(refused.exitCode, refused.stderr).not.toBe(0)
+      expect(refused.stderr).toContain(`Tribe verdict ${review} is an answer, not a GO`)
+      expect(refused.stderr).toContain("nothing was submitted")
     })
 
     it("refuses before filing when the gate's reader refuses, naming its reason", async () => {
