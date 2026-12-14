@@ -2197,6 +2197,7 @@ export async function coreQueueCommand(
         ...baseOptions,
         reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
+        ...(io.readLatestVerdict === undefined ? {} : { readLatestVerdict: io.readLatestVerdict }),
         ...(onRecord === undefined
           ? {}
           : {

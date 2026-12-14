@@ -111,6 +111,25 @@ export type QueueRunOptions = Readonly<{
       }
     | { kind: "refuse"; reason: string }
   >
+  /**
+   * hh #45105 (@cto e4907ce9): the newest verified Tribe verdict per reviewer for a head, asked only where the
+   * round carries no verdict receipt of its own, so a REVISE sitting on record is not invisible to the merge
+   * (ea3c9218 merged 15 s after one). `rows` is newest first, one per reviewer, and already classified by the
+   * host from a verdict's leading word: only `GO`, `REVISE` or `NO-GO` followed by the full head sha counts, so a
+   * prose mention of another head, or a verdict naming a branch, never blocks or clears this head.
+   * Any reviewer's newest REVISE or NO-GO blocks; only that same reviewer's later GO clears it. Undefined, or a
+   * reader that throws, merges as today: a reader fault must never refuse every head that carries no verdict.
+   */
+  readLatestVerdict?: (
+    head: string,
+    gitDir: string,
+  ) => Promise<
+    | { kind: "none" }
+    | {
+        kind: "verdicts"
+        rows: readonly Readonly<{ verdictId: string; author: string; word: "GO" | "REVISE" | "NO-GO" }>[]
+      }
+  >
   /** The target's `setup:`: one shell command run in every worktree this run makes, before any check runs in it. */
   setup?: string
   /** The target's `derive:`: run once in each composed merge before it is verified (derive.ts). */

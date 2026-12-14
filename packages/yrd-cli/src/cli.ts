@@ -2813,7 +2813,7 @@ async function judgeCitedVerdict(
  * already in this host's queue clone, asked read-only as hh 42525's landed probe asks, never the author's store.
  */
 async function judgeSubmittedVerdict(
-  io: Pick<YrdCliIO, "readPublicationVerdict" | "stderr">,
+  io: Pick<YrdCliIO, "readPublicationVerdict" | "readLatestVerdict" | "stderr">,
   git: Git,
   declared: QueueConfig,
   receipt: string,
@@ -2852,6 +2852,7 @@ async function judgeSubmittedVerdict(
     {
       ...declared,
       ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
+      ...(io.readLatestVerdict === undefined ? {} : { readLatestVerdict: io.readLatestVerdict }),
     },
     { head, targetParent: target, candidate, receipt },
   )
@@ -3087,6 +3088,7 @@ export async function runYrdExecutable(
     | "formatYrdCommand"
     | "recoverStagedWorktrees"
     | "readPublicationVerdict"
+    | "readLatestVerdict"
     | "reportGitAuthCure"
     | "callerCwd"
     | "refDeleteDrainStores"

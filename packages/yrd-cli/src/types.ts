@@ -83,6 +83,8 @@ export type YrdCliIO = {
   ) => Promise<readonly Readonly<{ path: string; reason: string }>[]>
   /** Read the host review authority for an exact submitted head, only on matching publication paths. */
   readPublicationVerdict?: import("@yrd/queue-core").QueueRunOptions["readPublicationVerdict"]
+  /** hh #45105: the newest verified verdict per reviewer for a head, read on paths that carry no receipt. */
+  readLatestVerdict?: import("@yrd/queue-core").QueueRunOptions["readLatestVerdict"]
   /** The host's existing staged-removal executor, called after an admitted retention pass. */
   recoverStagedWorktrees?: (
     input: Readonly<{

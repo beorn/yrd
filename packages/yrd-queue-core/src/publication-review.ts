@@ -733,12 +733,57 @@ function publicationAuthorship(git: Git, change: ReviewInput, repositories: read
   }
 }
 
+/**
+ * hh #45105 (@cto e4907ce9): a change that touches no verdict-gated path still may not merge over a verdict
+ * already on record. Ask the host for the newest classified verdict per reviewer for this head: any reviewer's
+ * newest REVISE or NO-GO refuses by its id and author, and only that same reviewer's later GO clears it (the
+ * reader keeps the newest row per reviewer, `rows` newest first). A reader that cannot answer is a fault in the
+ * reader, not in the head: say so loudly and merge as today, so one broken journal never stops the whole line.
+ */
+async function latestVerdictReview(
+  git: Git,
+  options: Pick<QueueRunOptions, "readLatestVerdict">,
+  change: ReviewInput,
+): Promise<PublicationReview | undefined> {
+  if (options.readLatestVerdict === undefined) return undefined
+  let latest: Awaited<ReturnType<NonNullable<QueueRunOptions["readLatestVerdict"]>>>
+  try {
+    const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
+    latest = await options.readLatestVerdict(change.head, gitDir)
+  } catch (error) {
+    process.stderr.write(
+      `yrd: #45105 the latest-verdict reader failed for ${change.head}: ${
+        error instanceof Error ? error.message : String(error)
+      }; merging as today\n`,
+    )
+    return undefined
+  }
+  if (latest.kind === "none") return undefined
+  const newest = new Map<string, (typeof latest.rows)[number]>()
+  for (const row of latest.rows) if (!newest.has(row.author)) newest.set(row.author, row)
+  for (const row of newest.values()) {
+    if (row.word === "GO") continue
+    return {
+      kind: "refuse",
+      reason:
+        `nothing to review here, but the newest verdict for ${change.head} is ` +
+        `${row.word} ${row.verdictId} from ${row.author}`,
+    }
+  }
+  return undefined
+}
+
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
   options: Pick<
     QueueRunOptions,
-    "publicationReviewPaths" | "verdictPaths" | "verdictSeat" | "readPublicationVerdict" | "deriveRootPaths"
+    | "publicationReviewPaths"
+    | "verdictPaths"
+    | "verdictSeat"
+    | "readPublicationVerdict"
+    | "readLatestVerdict"
+    | "deriveRootPaths"
   >,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
@@ -746,7 +791,7 @@ export async function reviewPublication(
   if (paths === undefined) return undefined
   try {
     const { path: match, submittedRepositories } = await publicationScope(git, paths, change)
-    if (match === undefined) return undefined
+    if (match === undefined) return latestVerdictReview(git, options, change)
     if (change.receipt === undefined) {
       return { kind: "refuse", reason: missingVerdictReason(match) }
     }
