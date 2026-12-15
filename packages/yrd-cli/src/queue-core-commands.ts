@@ -10445,11 +10445,10 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
   reportUnavailable?: (message: string) => void,
   diagnosticsNotBefore?: Date,
 ): EventListingResult<Run> {
-  const failures = readPostMergeIssueDiagnostics(
-    workdir,
-    reportUnavailable,
-    diagnosticsNotBefore === undefined ? {} : { notBefore: diagnosticsNotBefore },
-  )
+  const failures = readPostMergeIssueDiagnostics(workdir, reportUnavailable, {
+    includeRefusals: true,
+    ...(diagnosticsNotBefore === undefined ? {} : { notBefore: diagnosticsNotBefore }),
+  })
   if (failures.length === 0) return reading
   type Failure = (typeof failures)[number]
   const matches = (failure: Failure, row: Row, events: readonly { id: string }[]) => {
@@ -10464,7 +10463,8 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
       fact === undefined
         ? `merged event ${failure.mergedEvent} at ${failure.mergeSha}`
         : `submitted event ${fact.event} at ${fact.head}`
-    return `issuesProvider call failed for ${historical}${event} (${failure.providerId}): ${failure.diagnostic}`
+    const outcome = failure.refused === true ? "refused" : "failed"
+    return `issuesProvider call ${outcome} for ${historical}${event} (${failure.providerId}): ${failure.diagnostic}`
   }
   const byBranch = new Map<string, typeof failures>()
   for (const failure of failures) byBranch.set(failure.branch, [...(byBranch.get(failure.branch) ?? []), failure])

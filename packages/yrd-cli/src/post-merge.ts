@@ -291,7 +291,10 @@ type IssueDiagnostic = Readonly<{
   providerId: string
   submitted?: Readonly<{ event: string; head: string }>
   diagnostic: string
+  refused?: true
 }>
+
+type RefusedIssueTarget = Readonly<{ reason: string; declarationCommit: string; log: string }>
 
 type StaleClose = Pick<IssueDiagnostic, "branch" | "mergedEvent" | "providerId"> & {
   /**
@@ -324,7 +327,7 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
      * The provider settled the event without it landing (hh 41283, issue-event-edge's ended receipt, e.g. `withdrawn`):
      * recorded as information, never held, so it is a settled ending here.
      */
-    | { status: "ended"; outcome: string; note: string; receiptDeclaredAt?: string }
+    | { status: "ended"; outcome: string; note: string; receiptDeclaredAt?: string; refusal?: RefusedIssueTarget }
     | { status: "failed" | "unavailable" | "record-failed"; diagnostic: string }
   )
 
@@ -380,6 +383,9 @@ export const settlePlanned = (
 
 const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
   JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId, item.submitted])
+
+const refusedTargetIdentity = (item: Omit<IssueDiagnostic, "diagnostic">, declarationCommit: string): string =>
+  `${issueActionIdentity(item)}@${declarationCommit}`
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -440,6 +446,19 @@ function readPostMergeAttempt(
       if (typeof item.outcome !== "string" || typeof item.note !== "string") {
         throw new Error(`post-merge attempt evidence malformed at ${path}: ended issue action lacks outcome or note`)
       }
+      const refusal = item.refusal as Partial<RefusedIssueTarget> | null | undefined
+      if (
+        refusal !== undefined &&
+        (item.outcome !== "refused" ||
+          refusal === null ||
+          typeof refusal.reason !== "string" ||
+          typeof refusal.declarationCommit !== "string" ||
+          typeof refusal.log !== "string")
+      ) {
+        throw new Error(
+          `post-merge attempt evidence malformed at ${path}: refused issue action lacks reason, pin, or log`,
+        )
+      }
       continue
     }
     if (item.status !== "failed" && item.status !== "unavailable" && item.status !== "record-failed") {
@@ -465,7 +484,7 @@ function postMergeAttemptOpenedAt(name: string): Date | undefined {
 export function readPostMergeIssueDiagnostics(
   workdir: string,
   reportUnavailable?: (message: string) => void,
-  options: Readonly<{ notBefore?: Date }> = {},
+  options: Readonly<{ notBefore?: Date; includeRefusals?: boolean }> = {},
 ): readonly IssueDiagnostic[] {
   const directory = join(workdir, "post-merge")
   if (!existsSync(directory)) return []
@@ -519,6 +538,19 @@ export function readPostMergeIssueDiagnostics(
       // event's newest pass result, so an older pass's failure for it is no longer shown; it adds no failure of its own.
       if (item.status === "unavailable" && item.diagnostic.startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT)) {
         found.delete(identity)
+        continue
+      }
+      if (options.includeRefusals && item.status === "ended" && item.refusal !== undefined) {
+        const { reason, declarationCommit, log } = item.refusal
+        found.set(identity, {
+          branch: item.branch,
+          mergedEvent: item.mergedEvent,
+          mergeSha: item.mergeSha,
+          providerId: item.providerId,
+          ...(item.submitted === undefined ? {} : { submitted: item.submitted }),
+          refused: true,
+          diagnostic: `${reason}\nDeclaration ${declarationCommit}; refusal note ${path}; provider log ${log}`,
+        })
         continue
       }
       // A planned close is a placeholder, not a judgement about the issue (hh 41228): it settles before it is read.
@@ -1672,6 +1704,7 @@ async function recordMergedEvents(
     issueEventClock?: IssueEventRecoveryClock
     /** What earlier passes of this service already settled or asked, so a later pass continues instead of repeating. */
     recovery?: IssueEventRecoveryProgress
+    refusedTargets: ReadonlySet<string>
     report: (message: string) => void
     stop?: AbortSignal
   }>,
@@ -1794,24 +1827,31 @@ async function recordMergedEvents(
       if (startup !== undefined && retainedOpenings.has(segment.opened)) {
         const opening = segment.events.find((event) => event.id === segment.opened)
         const head = (opening === undefined ? undefined : trailer(opening, "Commit")) ?? segment.head
-        recoveries.push({
-          key: `submitted:${branch}:${segment.opened}`,
-          at: Date.parse((opening === undefined ? undefined : trailer(opening, "Time")) ?? "") || 0,
-          branch,
-          merged: false,
-          ...(opening?.type !== "opened"
-            ? {}
-            : {
-                identity: {
-                  branch,
-                  mergedEvent: "",
-                  mergeSha: "",
-                  providerId: issueEventOperationId("submitted", head),
-                  submitted: { event: opening.id, head },
-                },
-              }),
-          run: (clock) => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts, clock),
-        })
+        const identity =
+          opening?.type === "opened"
+            ? {
+                branch,
+                mergedEvent: "",
+                mergeSha: "",
+                providerId: issueEventOperationId("submitted", head),
+                submitted: { event: opening.id, head },
+              }
+            : undefined
+        const pin = opening === undefined ? undefined : trailer(opening, "Base")
+        if (
+          identity === undefined ||
+          pin === undefined ||
+          !input.refusedTargets.has(refusedTargetIdentity(identity, pin))
+        ) {
+          recoveries.push({
+            key: `submitted:${branch}:${segment.opened}`,
+            at: Date.parse((opening === undefined ? undefined : trailer(opening, "Time")) ?? "") || 0,
+            branch,
+            merged: false,
+            ...(identity === undefined ? {} : { identity }),
+            run: (clock) => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts, clock),
+          })
+        }
       }
       if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
       const mergedEvent = segment.events.findLast((event) => event.type === "merged")
@@ -1830,6 +1870,7 @@ async function recordMergedEvents(
         observedAt.getTime() >= startup.observedAt - READ_HORIZON_MS &&
         observedAt.getTime() <= startup.observedAt
       if (!recovering && (!liveBranches.has(branch) || !declared)) continue
+      if (recovering && input.refusedTargets.has(refusedTargetIdentity(identity, mergeSha))) continue
       if (recovering) {
         try {
           if (!(await declaresEvent(input.git, mergeSha))) continue
@@ -1911,6 +1952,7 @@ async function recordMergedEvents(
               opId: providerId,
               issue,
               workdir: input.workdir,
+              declarationCommit: mergeSha,
             }),
           }),
         })
@@ -1971,7 +2013,9 @@ async function recordMergedEvents(
       // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
       if (action?.status !== "unavailable") progress.settled.add(item.key)
       // Only a provider answer is durable: a launch's outcome is its child's, and a stop may have killed it (hh #42618).
-      if (action?.status === "fulfilled" || action?.status === "ended") progress.answered.add(item.key)
+      if (action?.status === "fulfilled" || (action?.status === "ended" && action.refusal === undefined)) {
+        progress.answered.add(item.key)
+      }
       if (action === undefined) continue
       if (action.status === "fulfilled") {
         if (item.merged) recorded++
@@ -2410,7 +2454,13 @@ async function recoverSubmittedEvent(
   )
   return {
     ...identity,
-    ...endRefusedIssueTarget(retried, { kind: "submitted", opId: payload.opId, issue, workdir: input.workdir }),
+    ...endRefusedIssueTarget(retried, {
+      kind: "submitted",
+      opId: payload.opId,
+      issue,
+      workdir: input.workdir,
+      declarationCommit: base,
+    }),
   }
 }
 
@@ -2424,13 +2474,21 @@ const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
  */
 export function endRefusedIssueTarget(
   outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
-  input: Readonly<{ kind: "submitted" | "merged"; opId: string; issue: string; workdir: string }>,
-): Awaited<ReturnType<typeof recoverIssueEvent>> {
+  input: Readonly<{
+    kind: "submitted" | "merged"
+    opId: string
+    issue: string
+    workdir: string
+    declarationCommit: string
+  }>,
+) {
   if (outcome.status !== "failed") return outcome
-  if (!noteTargetRefused({ workdir: input.workdir, opId: input.opId }, input.issue)) return outcome
+  const reason = noteTargetRefusal(input, input.issue)
+  if (reason === undefined) return outcome
   return {
-    status: "ended",
+    status: "ended" as const,
     outcome: "refused",
+    refusal: { reason, declarationCommit: input.declarationCommit, log: issueEventEvidencePath(input, "log") },
     note:
       `the ${input.kind} event ${input.opId} ended as refused: its target ${JSON.stringify(input.issue)} names ` +
       `nothing at the provider (the write was refused as not retryable), so nothing is replayed and nothing is held; ` +
@@ -2438,14 +2496,17 @@ export function endRefusedIssueTarget(
   }
 }
 
-/** Whether the child's own log proves the provider refused this exact raw because nothing answers to it. */
-function noteTargetRefused(input: Readonly<{ workdir: string; opId: string }>, issue: string): boolean {
+/** The complete reason when the child's own log proves the provider permanently refused this exact target. */
+function noteTargetRefusal(input: Readonly<{ workdir: string; opId: string }>, issue: string): string | undefined {
   let log: string
   try {
     log = readFileSync(issueEventEvidencePath(input, "log"), "utf8")
-  } catch {
-    // catch-cause-allow: no readable log proves nothing, so the note keeps its current disposition.
-    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      console.warn(`issue-event refusal evidence unreadable at ${issueEventEvidencePath(input, "log")}: ${String(error)}`)
+    }
+    // silent-fallback-allow: an absent child log keeps the existing failed disposition, which names its evidence path.
+    return undefined
   }
   for (const line of log.split(/\r?\n/u)) {
     if (!line.startsWith("{")) continue
@@ -2457,10 +2518,17 @@ function noteTargetRefused(input: Readonly<{ workdir: string; opId: string }>, i
       continue
     }
     const refusal = (record as { refusal?: { reason?: unknown; retryable?: unknown } }).refusal
-    if (refusal === undefined || refusal.retryable !== false) continue
-    if (refusal.reason === `${NOTE_TARGET_NOT_FOUND}${issue}`) return true
+    if (refusal?.retryable !== false || typeof refusal.reason !== "string") continue
+    const target = `${NOTE_TARGET_NOT_FOUND}${issue}`
+    if (
+      refusal.reason === target ||
+      refusal.reason.startsWith(`${target}\n`) ||
+      refusal.reason.startsWith(`${target}\r\n`)
+    ) {
+      return refusal.reason
+    }
   }
-  return false
+  return undefined
 }
 
 /** The one issue the authored head names in its explicit `Refs:` trailer, never a number lifted out of prose. */
@@ -2491,7 +2559,9 @@ async function retrySubmittedNoteOnAuthoredTarget(
   recover: (issue: string) => Promise<Awaited<ReturnType<typeof recoverIssueEvent>>>,
 ): Promise<Awaited<ReturnType<typeof recoverIssueEvent>>> {
   if (outcome.status !== "failed") return outcome
-  if (!noteTargetRefused({ workdir: input.workdir, opId: issueEventOperationId("submitted", head) }, issue)) {
+  if (
+    noteTargetRefusal({ workdir: input.workdir, opId: issueEventOperationId("submitted", head) }, issue) === undefined
+  ) {
     return outcome
   }
   const authored = await singleAuthoredRefs(input.git, head, branch)
@@ -2554,6 +2624,7 @@ export function createPostMerge<C extends Context>(
   }>,
 ) {
   const directory = join(options.workdir, "post-merge")
+  const refusedTargets = new Set<string>()
   const evidenceFailures = new Set<string>()
   const evidence = (path: string, write: () => void): void => {
     try {
@@ -2618,6 +2689,9 @@ export function createPostMerge<C extends Context>(
         }
         for (const action of actions) {
           const identity = issueActionIdentity(action)
+          if (action.status === "ended" && action.refusal !== undefined) {
+            refusedTargets.add(refusedTargetIdentity(action, action.refusal.declarationCommit))
+          }
           // hh 41228: a close planned for a branch the pass never reached names no event yet, so the next start resumes
           // every merged segment of its branch, exactly as 41156's aborted resolve does. One row per branch, stable
           // across attempts, so a later attempt's fulfilled plan row retires it.
@@ -2914,6 +2988,7 @@ export function createPostMerge<C extends Context>(
           launchEvent: options.launchEvent ?? launchIssueEvent,
           ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
           recovery: recoveryProgress,
+          refusedTargets,
           report: options.report,
           stop: options.stop,
         })

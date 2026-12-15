@@ -2306,6 +2306,75 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
   60000,
 )
 
+/** @failure hh 45477: KM's two-line permanent refusal left both startup issue events held. */
+it("ends both retained issue events when KM appends a directory diagnostic to the refusal", async () => {
+  const fixture = await eventQueue((calls) => recoverableEvents(calls))
+  const { repo, workdir, store, git } = fixture
+  const branch = "task/refused"
+  const issue = "hh-km/45159"
+  const reason =
+    "State rail target not found: hh-km/45159\nDirectory hh-km not found for number 45159; nearest candidate: none"
+  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
+  const options = { workdir, json: true as const, projectRoot: repo, issueEventClock: NO_ATTEMPT_WINDOW }
+  await submitChange(fixture, branch, issue, "refused")
+  const head = (await git(["rev-parse", branch])).trim()
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      { command: "merge", branch, submitter: "fixture" },
+      {
+        ...options,
+        launchEvent: testLauncher,
+      },
+    ),
+  ).toBe(0)
+  const operationIds = [`yrd-submitted-${head}`, await mergedIdOf(store, branch)]
+  for (const operationId of operationIds) recordStoppedEventWriter(workdir, operationId)
+
+  const stop = new AbortController()
+  const recoveryRows = () => eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+  expect(
+    await coreQueueCommand(
+      repo,
+      io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterRound: async () => {
+          try {
+            await vi.waitFor(() => expect(recoveryRows()).toHaveLength(operationIds.length), { timeout: 15000 })
+          } finally {
+            stop.abort()
+          }
+        },
+      },
+      {
+        ...options,
+        launchEvent: (input) => {
+          const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
+          writeFileSync(
+            log,
+            JSON.stringify({
+              kmOutcome: 1,
+              verb: "event add",
+              ref: input.issue,
+              operationId: input.opId,
+              status: "refused",
+              refusal: { kind: "refused", reason, retryable: false },
+            }) + "\n",
+          )
+          return { launched: true, log, exited: Promise.resolve(1) }
+        },
+      },
+    ),
+  ).toBe(0)
+  expect(recoveryRows().map(({ providerId, status, outcome }) => ({ providerId, status, outcome }))).toEqual(
+    operationIds.map((providerId) => ({ providerId, status: "ended", outcome: "refused" })),
+  )
+}, 30000)
+
 /**
  * @failure hh 41164 (@cto 34d0eb41): a submitted note whose opening recorded a prose Issue — "@chief f82bb483
  *   state-offhost-copy App token 2026-12-09" — is refused by the provider at every pass although the authored head
