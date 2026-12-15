@@ -423,7 +423,9 @@ it("quick-first pass runs every expired store under its time budget and refuses 
   expect(limited.stderr()).toContain("--entry and --limit do not apply")
   const run = capture(w.work)
   expect(await runYrdProcess([...base, "--quick-first-seconds", "60"], run.io), run.stderr()).toBe(0)
-  expect(run.stderr()).toMatch(/quick-first pass: 1 expired store\(s\) in seeded order \(seed \d{4}-\d{2}-\d{2}\), budget 60 s/u)
+  expect(run.stderr()).toMatch(
+    /quick-first pass: 1 expired store\(s\) in seeded order \(seed \d{4}-\d{2}-\d{2}\), budget 60 s/u,
+  )
   const report = JSON.parse(run.stdout()) as {
     estateScan?: { budgetMs?: number }
     chunks?: readonly { apply: boolean; rows: readonly { entry: string; outcome: string }[] }[]
