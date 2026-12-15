@@ -6,6 +6,7 @@
  * @testonly none
  */
 import {
+  appendFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -2306,6 +2307,28 @@ it.each(["absent", "applied", "refused", "active writer", "applied, one read a p
   60000,
 )
 
+function issueRefusalLog(
+  kind: "merged" | "submitted",
+  issue: string,
+  opId: string,
+  pin: string,
+  reason: string,
+): string {
+  return [
+    `# yrd issues event ${kind} ${issue} ${opId} launched 2026-12-14T09:47:54.229Z`,
+    `yrd issues: event bound 180000 ms (Yrd's default; ${pin}:issues.yml declares no event-timeout-ms)`,
+    JSON.stringify({
+      kmOutcome: 1,
+      verb: "event add",
+      ref: issue,
+      operationId: opId,
+      status: "refused",
+      refusal: { kind: "refused", reason, retryable: false },
+    }),
+    "",
+  ].join("\n")
+}
+
 /** @failure hh 45477: KM's two-line permanent refusal left both startup issue events held. */
 it("ends both retained issue events when KM appends a directory diagnostic to the refusal", async () => {
   const fixture = await eventQueue((calls) => recoverableEvents(calls))
@@ -2316,6 +2339,7 @@ it("ends both retained issue events when KM appends a directory diagnostic to th
     "State rail target not found: hh-km/45159\nDirectory hh-km not found for number 45159; nearest candidate: none"
   const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
   const options = { workdir, json: true as const, projectRoot: repo, issueEventClock: NO_ATTEMPT_WINDOW }
+  const openingBase = (await git(["rev-parse", "origin/main"])).trim()
   await submitChange(fixture, branch, issue, "refused")
   const head = (await git(["rev-parse", branch])).trim()
   expect(
@@ -2330,10 +2354,23 @@ it("ends both retained issue events when KM appends a directory diagnostic to th
     ),
   ).toBe(0)
   const operationIds = [`yrd-submitted-${head}`, await mergedIdOf(store, branch)]
+  const target = (await git(["rev-parse", "origin/main"])).trim()
+  const pins = [openingBase, target]
+  const writeRefusalLogs = (outputDir: string, declaredAt: readonly string[]) => {
+    for (const [index, operationId] of operationIds.entries()) {
+      const kind = index === 0 ? "submitted" : "merged"
+      writeFileSync(
+        join(outputDir, "logs", "issue-events", `${operationId}.log`),
+        issueRefusalLog(kind, issue, operationId, `${store.repo}@${declaredAt[index]}`, reason),
+      )
+    }
+  }
   for (const operationId of operationIds) recordStoppedEventWriter(workdir, operationId)
+  writeRefusalLogs(workdir, pins)
 
   const stop = new AbortController()
   const recoveryRows = () => eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
+  const initialDispatch: string[] = []
   expect(
     await coreQueueCommand(
       repo,
@@ -2353,26 +2390,140 @@ it("ends both retained issue events when KM appends a directory diagnostic to th
       {
         ...options,
         launchEvent: (input) => {
-          const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
-          writeFileSync(
-            log,
-            JSON.stringify({
-              kmOutcome: 1,
-              verb: "event add",
-              ref: input.issue,
-              operationId: input.opId,
-              status: "refused",
-              refusal: { kind: "refused", reason, retryable: false },
-            }) + "\n",
-          )
-          return { launched: true, log, exited: Promise.resolve(1) }
+          initialDispatch.push(input.opId)
+          return testLauncher(input)
         },
       },
     ),
   ).toBe(0)
-  expect(recoveryRows().map(({ providerId, status, outcome }) => ({ providerId, status, outcome }))).toEqual(
-    operationIds.map((providerId) => ({ providerId, status: "ended", outcome: "refused" })),
+  expect(initialDispatch).toEqual([])
+  expect(recoveryRows()).toMatchObject(
+    operationIds.map((providerId, index) => ({
+      providerId,
+      status: "ended",
+      outcome: "refused",
+      refusal: {
+        reason,
+        declarationCommit: pins[index],
+        log: join(workdir, "logs", "issue-events", `${providerId}.log`),
+      },
+    })),
   )
+  const postMerge = join(workdir, "post-merge")
+  const refusalFile = readdirSync(postMerge).find(
+    (name) =>
+      name.endsWith(".json") && readFileSync(join(postMerge, name), "utf8").includes("Directory hh-km not found"),
+  )
+  if (refusalFile === undefined) throw new Error("fixture did not retain the refusal attempt")
+  const note = join(postMerge, refusalFile)
+  const show = async (outputDir: string) => {
+    let stdout = ""
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          ...io,
+          stdout: (line) => {
+            stdout += line
+          },
+        },
+        { command: "show", branch },
+        { ...options, workdir: outputDir },
+      ),
+    ).toBe(0)
+    const shown = JSON.parse(stdout) as { published: { changes: Array<{ diagnostic?: string }> } }
+    return shown.published.changes.map((row) => row.diagnostic).join("\n")
+  }
+  const diagnostic = await show(workdir)
+  expect(diagnostic).toContain(`refusal note ${note}`)
+  for (const providerId of operationIds) expect(diagnostic).toContain(providerId)
+  for (const pin of pins) expect(diagnostic).toContain(`Declaration ${pin}`)
+  expect(diagnostic).toContain(reason)
+
+  const resumed: string[] = []
+  const restart = async (outputDir: string) => {
+    await using runner = createPostMerge({
+      workdir: outputDir,
+      git,
+      store,
+      cwd: repo,
+      cleanup: async () => {},
+      report: () => {},
+      issueEventClock: NO_ATTEMPT_WINDOW,
+      launchEvent: (input) => {
+        resumed.push(input.opId)
+        const declaration = input.declaration
+        if (declaration === undefined) throw new Error("fixture launch lost its original declaration")
+        const log = join(outputDir, "logs", "issue-events", `${input.opId}.log`)
+        appendFileSync(
+          log,
+          issueRefusalLog(
+            input.kind,
+            input.issue,
+            input.opId,
+            `${declaration.repository}@${declaration.commit}`,
+            reason,
+          ),
+        )
+        return { launched: true, log, exited: Promise.resolve(1) }
+      },
+    })
+    runner.recover()
+    runner.nudge({
+      code: "code-oid",
+      config: "config-oid",
+      repo,
+      queue: "main",
+      target,
+      base: target,
+      merged: [],
+      queueBranch: "main",
+      remote: "origin",
+      projectRoot: repo,
+      startupEvents: { target, observedAt: Date.now() },
+    })
+    await runner[Symbol.asyncDispose]()
+  }
+  await restart(workdir)
+  expect(resumed).toEqual([])
+  expect(await show(workdir)).toContain(`refusal note ${note}`)
+
+  // Seed another disposable queue directory with a refusal made under a different declaration.
+  const changed = join(fixture.root, "queue-changed-declaration")
+  mkdirSync(join(changed, "post-merge"), { recursive: true })
+  mkdirSync(join(changed, "logs", "issue-events"), { recursive: true })
+  for (const operationId of operationIds) recordStoppedEventWriter(changed, operationId)
+  const differentPin = head
+  const attempt = JSON.parse(readFileSync(note, "utf8")) as {
+    issueActions: Array<{ refusal?: { declarationCommit: string } }>
+  }
+  for (const row of attempt.issueActions) if (row.refusal !== undefined) row.refusal.declarationCommit = differentPin
+  const priorNote = join(changed, "post-merge", refusalFile)
+  const priorEvidence = JSON.stringify(attempt) + "\n"
+  writeFileSync(priorNote, priorEvidence)
+  writeRefusalLogs(changed, [differentPin, differentPin])
+  await restart(changed)
+  expect(resumed).toEqual(operationIds)
+  expect(readFileSync(priorNote, "utf8")).toBe(priorEvidence)
+  const changedRows = eventActionsIn(changed).filter(({ recovery }) => recovery === true)
+  expect(changedRows).toHaveLength(4)
+  for (const [index, providerId] of operationIds.entries()) {
+    expect(changedRows).toContainEqual(
+      expect.objectContaining({
+        providerId,
+        status: "ended",
+        outcome: "refused",
+        refusal: expect.objectContaining({ reason, declarationCommit: pins[index] }),
+      }),
+    )
+  }
+  const updatedNotes = readdirSync(join(changed, "post-merge")).filter((file) => file.endsWith(".json"))
+  expect(updatedNotes).toHaveLength(2)
+  const newNote = updatedNotes.find((file) => file !== refusalFile)
+  if (newNote === undefined) throw new Error("the new declaration has no separate refusal note")
+  const changedDiagnostic = await show(changed)
+  expect(changedDiagnostic).toContain(`refusal note ${priorNote}`)
+  expect(changedDiagnostic).toContain(`refusal note ${join(changed, "post-merge", newNote)}`)
 }, 30000)
 
 /**
@@ -2462,20 +2613,17 @@ const authoredNoteFixture = async (
         launched.push(input.issue)
         const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
         if (input.issue === PROSE) {
+          const declaration = input.declaration
+          if (declaration === undefined) throw new Error("the submitted retry has no provider declaration")
           writeFileSync(
             log,
-            JSON.stringify({
-              kmOutcome: 1,
-              verb: "event add",
-              ref: PROSE,
-              operationId: input.opId,
-              status: "refused",
-              refusal: {
-                kind: "refused",
-                reason: `State rail target not found: ${refusedRaw(PROSE)}`,
-                retryable: false,
-              },
-            }) + "\n",
+            issueRefusalLog(
+              "submitted",
+              PROSE,
+              input.opId,
+              `${declaration.repository}@${declaration.commit}`,
+              `State rail target not found: ${refusedRaw(PROSE)}`,
+            ),
           )
           return { launched: true, log, exited: Promise.resolve(1) }
         }

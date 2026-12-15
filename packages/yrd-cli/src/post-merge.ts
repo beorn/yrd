@@ -542,7 +542,8 @@ export function readPostMergeIssueDiagnostics(
       }
       if (options.includeRefusals && item.status === "ended" && item.refusal !== undefined) {
         const { reason, declarationCommit, log } = item.refusal
-        found.set(identity, {
+        found.delete(identity)
+        found.set(refusedTargetIdentity(item, declarationCommit), {
           branch: item.branch,
           mergedEvent: item.mergedEvent,
           mergeSha: item.mergeSha,
@@ -1937,6 +1938,14 @@ async function recordMergedEvents(
         fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
       }
       if (recovering) {
+        const refusalTarget = {
+          kind: "merged" as const,
+          opId: providerId,
+          issue,
+          workdir: input.workdir,
+          declarationCommit: mergeSha,
+          declarationRepository: input.store.repo,
+        }
         recoveries.push({
           key: `merged:${providerId}`,
           at: observedAt.getTime(),
@@ -1947,13 +1956,16 @@ async function recordMergedEvents(
             ...identity,
             issue,
             recovery: true,
-            ...endRefusedIssueTarget(await recoverIssueEvent(event, observedAt, input.launchEvent, input.stop, clock), {
-              kind: "merged",
-              opId: providerId,
-              issue,
-              workdir: input.workdir,
-              declarationCommit: mergeSha,
-            }),
+            ...endRefusedIssueTarget(
+              await recoverIssueEvent(
+                event,
+                observedAt,
+                skipRefusedIssueTarget(input.launchEvent, refusalTarget),
+                input.stop,
+                clock,
+              ),
+              refusalTarget,
+            ),
           }),
         })
         continue
@@ -2448,24 +2460,49 @@ async function recoverSubmittedEvent(
     ...(submitter === undefined ? {} : { submitter }),
     ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
   })
-  const outcome = await recoverIssueEvent(launchInput(issue), observedAt, input.launchEvent, input.stop, clock)
-  const retried = await retrySubmittedNoteOnAuthoredTarget(input, branch, head, issue, outcome, (authored) =>
+  const refusalTarget = {
+    kind: "submitted" as const,
+    opId: payload.opId,
+    issue,
+    workdir: input.workdir,
+    declarationCommit: base,
+    declarationRepository: input.store.repo,
+  }
+  const outcome = await recoverIssueEvent(
+    launchInput(issue),
+    observedAt,
+    skipRefusedIssueTarget(input.launchEvent, refusalTarget),
+    input.stop,
+    clock,
+  )
+  const retried = await retrySubmittedNoteOnAuthoredTarget(input, branch, head, refusalTarget, outcome, (authored) =>
     recoverIssueEvent(launchInput(authored), observedAt, input.launchEvent, input.stop, clock),
   )
   return {
     ...identity,
-    ...endRefusedIssueTarget(retried, {
-      kind: "submitted",
-      opId: payload.opId,
-      issue,
-      workdir: input.workdir,
-      declarationCommit: base,
-    }),
+    ...endRefusedIssueTarget(retried, refusalTarget),
   }
 }
 
 /** The provider's own words when the raw it was handed answers to nothing (hh 41164, @cto 34d0eb41). */
 const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
+
+type IssueRefusalTarget = Readonly<{
+  kind: "submitted" | "merged"
+  opId: string
+  issue: string
+  workdir: string
+  declarationCommit: string
+  declarationRepository: string
+}>
+
+/** Recovery invokes its launcher only with writer custody and a receipt proving absence. */
+function skipRefusedIssueTarget(launch: IssueEventLauncher, target: IssueRefusalTarget): IssueEventLauncher {
+  return (input, writer) =>
+    noteTargetRefusal(target) === undefined
+      ? launch(input, writer)
+      : { launched: false, why: `the existing writer log proves ${target.issue} was permanently refused` }
+}
 
 /**
  * hh 44544: a target the provider proved names nothing (retryable:false) can never land, and holding it asks again on
@@ -2474,20 +2511,14 @@ const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
  */
 export function endRefusedIssueTarget(
   outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
-  input: Readonly<{
-    kind: "submitted" | "merged"
-    opId: string
-    issue: string
-    workdir: string
-    declarationCommit: string
-  }>,
+  input: IssueRefusalTarget,
 ) {
   if (outcome.status !== "failed") return outcome
-  const reason = noteTargetRefusal(input, input.issue)
+  const reason = noteTargetRefusal(input)
   if (reason === undefined) return outcome
   return {
     status: "ended" as const,
-    outcome: "refused",
+    outcome: "refused" as const,
     refusal: { reason, declarationCommit: input.declarationCommit, log: issueEventEvidencePath(input, "log") },
     note:
       `the ${input.kind} event ${input.opId} ended as refused: its target ${JSON.stringify(input.issue)} names ` +
@@ -2497,18 +2528,36 @@ export function endRefusedIssueTarget(
 }
 
 /** The complete reason when the child's own log proves the provider permanently refused this exact target. */
-function noteTargetRefusal(input: Readonly<{ workdir: string; opId: string }>, issue: string): string | undefined {
+function noteTargetRefusal(input: IssueRefusalTarget): string | undefined {
   let log: string
   try {
     log = readFileSync(issueEventEvidencePath(input, "log"), "utf8")
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn(`issue-event refusal evidence unreadable at ${issueEventEvidencePath(input, "log")}: ${String(error)}`)
+      console.warn(
+        `issue-event refusal evidence unreadable at ${issueEventEvidencePath(input, "log")}: ${String(error)}`,
+      )
     }
     // silent-fallback-allow: an absent child log keeps the existing failed disposition, which names its evidence path.
     return undefined
   }
-  for (const line of log.split(/\r?\n/u)) {
+  const lines = log.split(/\r?\n/u)
+  const launch = lines.findLastIndex((line) => line.startsWith("# yrd issues event "))
+  const header = `# yrd issues event ${input.kind} ${input.issue} ${input.opId} launched `
+  if (launch === -1 || !lines[launch]?.startsWith(header)) return undefined
+  const pin = `${input.declarationRepository}@${input.declarationCommit}:issues.yml`
+  const latest = lines.slice(launch + 1)
+  if (
+    !latest.some(
+      (line) =>
+        line.startsWith("yrd issues: event bound ") &&
+        (line.endsWith(`(declared event-timeout-ms in ${pin})`) ||
+          line.endsWith(`(Yrd's default; ${pin} declares no event-timeout-ms)`)),
+    )
+  ) {
+    return undefined
+  }
+  for (const line of latest) {
     if (!line.startsWith("{")) continue
     let record: unknown
     try {
@@ -2517,9 +2566,16 @@ function noteTargetRefusal(input: Readonly<{ workdir: string; opId: string }>, i
       // catch-cause-allow: a half-written line is not a refusal; the next one may be.
       continue
     }
-    const refusal = (record as { refusal?: { reason?: unknown; retryable?: unknown } }).refusal
+    const event = record as {
+      operationId?: unknown
+      ref?: unknown
+      status?: unknown
+      refusal?: { reason?: unknown; retryable?: unknown }
+    } | null
+    if (event?.operationId !== input.opId || event.ref !== input.issue || event.status !== "refused") continue
+    const { refusal } = event
     if (refusal?.retryable !== false || typeof refusal.reason !== "string") continue
-    const target = `${NOTE_TARGET_NOT_FOUND}${issue}`
+    const target = `${NOTE_TARGET_NOT_FOUND}${input.issue}`
     if (
       refusal.reason === target ||
       refusal.reason.startsWith(`${target}\n`) ||
@@ -2554,16 +2610,13 @@ async function retrySubmittedNoteOnAuthoredTarget(
   input: Parameters<typeof recordMergedEvents>[0],
   branch: string,
   head: string,
-  issue: string,
+  target: IssueRefusalTarget,
   outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
   recover: (issue: string) => Promise<Awaited<ReturnType<typeof recoverIssueEvent>>>,
 ): Promise<Awaited<ReturnType<typeof recoverIssueEvent>>> {
   if (outcome.status !== "failed") return outcome
-  if (
-    noteTargetRefusal({ workdir: input.workdir, opId: issueEventOperationId("submitted", head) }, issue) === undefined
-  ) {
-    return outcome
-  }
+  if (noteTargetRefusal(target) === undefined) return outcome
+  const { issue } = target
   const authored = await singleAuthoredRefs(input.git, head, branch)
   if (authored === undefined || authored === issue) return outcome
   const retried = await recover(authored)
