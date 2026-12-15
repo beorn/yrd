@@ -7487,20 +7487,24 @@ export async function coreQueueCommand(
     }
     case "show": {
       const scopeFile = request.currentDeliveryScope
-      if (
-        scopeFile !== undefined &&
-        (request.compact !== true ||
+      let currentOpenIssues: EventListingOptions["currentOpenIssues"]
+      if (scopeFile !== undefined) {
+        const resolveScope = io.resolveCurrentDeliveryScope
+        if (
+          request.compact !== true ||
           request.all !== true ||
           options.json !== true ||
           localStatus === undefined ||
           request.branch !== undefined ||
           request.markdown === true ||
-          io.resolveCurrentDeliveryScope === undefined)
-      ) {
-        io.stderr(
-          "yrd: queue show --current-delivery-scope requires --all --json --compact and a host scope reader on the local queue mirror\n",
-        )
-        return 2
+          resolveScope === undefined
+        ) {
+          io.stderr(
+            "yrd: queue show --current-delivery-scope requires --all --json --compact and a host scope reader on the local queue mirror\n",
+          )
+          return 2
+        }
+        currentOpenIssues = (archivedIssueIds) => resolveScope(scopeFile, archivedIssueIds)
       }
       if (request.compact === true && (request.all !== true || options.json !== true || request.branch !== undefined)) {
         io.stderr("yrd: queue show --compact requires --all --json without a branch\n")
@@ -7528,12 +7532,7 @@ export async function coreQueueCommand(
           onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
           all: true,
           directHistory: request.all === true,
-          ...(scopeFile === undefined
-            ? {}
-            : {
-                currentOpenIssues: (archivedIssueIds: ReadonlySet<string>) =>
-                  io.resolveCurrentDeliveryScope!(scopeFile, archivedIssueIds),
-              }),
+          ...(currentOpenIssues === undefined ? {} : { currentOpenIssues }),
           ...(request.compact === true ? { skipJournals: true } : {}),
           ...(request.noAnnotations === true ? { noAnnotations: true } : {}),
           ...(request.all === true ? {} : { branch: request.branch }),
@@ -10469,7 +10468,7 @@ export async function readEventListing(
         }),
   }
 
-  if (currentOpenIssues === undefined)
+  if (currentOpenIssues === undefined) {
     eventListingCaches.set(cacheKey, {
       queuePrefix,
       queueRefs,
@@ -10479,6 +10478,7 @@ export async function readEventListing(
       reading,
       draftWindow,
     })
+  }
 
   return annotate(reading, options.issueDiagnosticsNotBefore)
 }
