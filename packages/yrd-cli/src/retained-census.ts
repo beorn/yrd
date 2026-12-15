@@ -4,7 +4,7 @@
  * size walk. A store past its deadline is a retirement candidate for git-super's own remover, which re-proves it
  * per entry; this census decides nothing.
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
 export type RetainedCensus =
@@ -53,8 +53,25 @@ export function retainedCloseLine(root: string): string {
   return `${stores} retained store(s) under ${root}; yrd env retained counts the expired ones`
 }
 
+/**
+ * #44485 (@cto 197865ab): absent means the root does not exist, nothing else. existsSync answers false for a root it
+ * cannot stat (EACCES on a parent, ELOOP), which made a nightly report "0 expired" when it had read nothing; any
+ * failure but ENOENT now refuses by name.
+ */
+function rootAbsent(root: string): boolean {
+  try {
+    statSync(root)
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
+    throw new Error(`retained census: cannot read the retention root ${root}: ${(error as Error).message}`, {
+      cause: error,
+    })
+  }
+}
+
 export function censusRetainedStores(root: string, now: number): RetainedCensus {
-  if (!existsSync(root)) return { root, state: "absent" }
+  if (rootAbsent(root)) return { root, state: "absent" }
   let live = 0
   let expired = 0
   let expiredLegacy = 0

@@ -49,6 +49,7 @@ import { useFixtureService } from "./support/yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
 import { closeEnvironment, retainedBudgetSeconds, retainedDeadlineAt, seededOrder } from "../src/env-commands.ts"
+import { censusRetainedStores } from "../src/retained-census.ts"
 import {
   custodyOwner,
   custodyStoreUniverse,
@@ -434,6 +435,51 @@ it("quick-first pass runs every expired store under its time budget and refuses 
   expect(report.estateScan?.budgetMs).toBe(60_000)
   expect(report.chunks?.[0]).toMatchObject({ apply: false, rows: [{ entry: join(retain, "old"), outcome: "kept" }] })
   expect(existsSync(join(retain, "old", "manifest.json"))).toBe(true)
+})
+
+// #44485 (@cto 197865ab): a retention root the census cannot stat is not "absent": both passes refuse it by name with a
+// non-zero exit, where existsSync used to read it as "0 expired" and the nightly reported nothing to retire. A root
+// that truly does not exist is named, not silently empty.
+it("retire-expired refuses an unreadable retention root by name in both passes and names an absent one", async () => {
+  const w = await world(":")
+  mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
+  writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
+  const fence = join(dirname(w.work), "fenced")
+  const retain = join(fence, "retained-modules")
+  mkdirSync(join(retain, "old"), { recursive: true })
+  const base = (root: string): string[] => [
+    "bun",
+    "yrd",
+    "env",
+    "retained",
+    "--retire-expired",
+    "--retain",
+    root,
+    "--namespace",
+    dirname(w.work),
+    "--artifact-dir",
+    join(dirname(w.work), "proof"),
+    "--json",
+  ]
+  chmodSync(fence, 0o000)
+  try {
+    for (const pass of [["--quick-first-seconds", "60"], []]) {
+      const run = capture(w.work)
+      const code = await runYrdProcess([...base(retain), ...pass], run.io).catch(() => 1)
+      expect(code, run.stderr()).not.toBe(0)
+      expect(run.stderr()).not.toContain("expired store(s)")
+    }
+    // Thrown, so the refusal names the root: read it from the census directly.
+    expect(() => censusRetainedStores(retain, Date.now())).toThrow(`cannot read the retention root ${retain}`)
+  } finally {
+    chmodSync(fence, 0o755)
+  }
+  const missing = join(dirname(w.work), "never-closed")
+  for (const pass of [["--quick-first-seconds", "60"], []]) {
+    const run = capture(w.work)
+    expect(await runYrdProcess([...base(missing), ...pass], run.io), run.stderr()).toBe(0)
+    expect(run.stderr()).toContain(`no retained stores: ${missing} does not exist`)
+  }
 })
 
 // @cto 34920-retention-calls-r1 item 2: a batch GitSuper stops on unreadable cold evidence reaches the Yrd caller as

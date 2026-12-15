@@ -2413,6 +2413,10 @@ export async function retainedEnvironments(
     let names: string[] = []
     let rankMs: number | undefined
     const quickSeed = new Date().toISOString().slice(0, 10)
+    if (census.state === "absent") {
+      // Named in both passes: a root that does not exist is not a pass that read nothing and found nothing.
+      io.stderr(`no retained stores: ${retentionRoot} does not exist (no environment has closed into it)\n`)
+    }
     if (quick !== undefined) {
       names = census.state === "read" ? seededOrder(census.expiredEntries, quickSeed) : []
       io.stderr(
