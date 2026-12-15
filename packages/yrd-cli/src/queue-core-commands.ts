@@ -816,7 +816,14 @@ export type CoreQueueCommand =
       /** Include unsubmitted branch heads on event queues. */
       drafts?: boolean
     }>
-  | Readonly<{ command: "show"; branch?: string; all?: boolean; markdown?: boolean; compact?: boolean }>
+  | Readonly<{
+      command: "show"
+      branch?: string
+      all?: boolean
+      markdown?: boolean
+      compact?: boolean
+      noAnnotations?: boolean
+    }>
   | Readonly<{
       command: "stats"
       /** `3h`, an instant, or a commit: rows decided before it and refs whose tip is older are outside the window. */
@@ -1039,6 +1046,18 @@ export async function coreQueueCommand(
   // its environment. A dry run pushes nothing and is not counted.
   using traced = submitCalls(request, options.env, io)
   const env = { ...(traced.env ?? process.env) }
+  if (
+    request.command === "show" &&
+    request.noAnnotations === true &&
+    (request.compact !== true ||
+      request.all !== true ||
+      options.json !== true ||
+      request.branch !== undefined ||
+      request.markdown === true)
+  ) {
+    io.stderr("yrd: queue show --no-annotations requires --all --json --compact without a branch or --markdown\n")
+    return 2
+  }
   if (
     request.command === "show" &&
     request.markdown === true &&
@@ -7491,6 +7510,7 @@ export async function coreQueueCommand(
           all: true,
           directHistory: request.all === true,
           ...(request.compact === true ? { skipJournals: true } : {}),
+          ...(request.noAnnotations === true ? { noAnnotations: true } : {}),
           ...(request.all === true ? {} : { branch: request.branch }),
         })
         if (reading.observation.contract === "root-v1" && reading.observation.outcome === "invalid") {
@@ -7554,6 +7574,7 @@ export async function coreQueueCommand(
               ...statusFact(),
               queue: name,
               detail: "compact",
+              ...(request.noAnnotations === true ? { omitted: ["subjects", "postMergeIssueDiagnostics"] } : {}),
               published: {
                 // The event chains and their ids only: a compact reading names what the
                 // refs record, and its scope says neither checks nor journals were read.
@@ -9731,6 +9752,7 @@ type EventListingOptions = Readonly<{
   journalDetail?: "include" | "omit"
   /** Compact history uses only the event chains and their IDs. */
   skipJournals?: boolean
+  noAnnotations?: boolean
   /**
    * The rows this listing will print, when it knows them (#38870). Handing them over is also how a caller asks for a
    * narrow journal read: only the rounds these rows name are opened, and the rest are counted in `unread`, never read
@@ -9815,8 +9837,12 @@ export async function readEventListing(
   const changePrefix = `${queuePrefix}changes/`
   const coldPrefix = archivedChangesPrefix(config.target.branch)
   const recent = options.all === true || options.branch !== undefined ? undefined : options.recent
-  const cacheKey = `${repo}#${config.target.remote}#${config.target.branch}#all:${options.all === true}#recent:${recent !== undefined}#directHistory:${options.directHistory === true}#drafts:${options.drafts === true}#branch:${JSON.stringify(options.branch)}#journalDetail:${options.skipJournals === true ? "skip" : (options.journalDetail ?? "include")}`
+  const cacheKey = `${repo}#${config.target.remote}#${config.target.branch}#all:${options.all === true}#recent:${recent !== undefined}#directHistory:${options.directHistory === true}#drafts:${options.drafts === true}#branch:${JSON.stringify(options.branch)}#journalDetail:${options.skipJournals === true ? "skip" : (options.journalDetail ?? "include")}#noAnnotations:${options.noAnnotations === true}`
   const cache = eventListingCaches.get(cacheKey)
+  const annotate = (reading: EventListingResult<JournalSummary>, notBefore?: Date) =>
+    options.noAnnotations === true
+      ? reading
+      : withPostMergeIssueDiagnostics(reading, workdir, options.onIssueDiagnosticsUnavailable, notBefore)
   const nowMs =
     typeof options.now === "number" ? options.now : options.now instanceof Date ? options.now.getTime() : Date.now()
   const draftWindow = options.draftWindow ?? "7d"
@@ -10061,16 +10087,12 @@ export async function readEventListing(
     !undatedDraftsFetched &&
     !draftWindowChanged
   ) {
-    return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, cache.branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
-      workdir,
-      options?.onIssueDiagnosticsUnavailable,
-    )
+    return annotate({
+      ...cache.reading,
+      ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+      observation: await observe(cache.queueRefs, cache.branchRefs),
+      ...(await journalsFor(cache.reading.history, cache.reading.all)),
+    })
   }
 
   // 3. Head listing: runs at most once a minute, or when event-ref fetch reports a change
@@ -10101,16 +10123,12 @@ export async function readEventListing(
     !draftWindowChanged
   ) {
     cache.lastHeadListingAt = headListingAt
-    return withPostMergeIssueDiagnostics(
-      {
-        ...cache.reading,
-        ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
-        observation: await observe(cache.queueRefs, branchRefs),
-        ...(await journalsFor(cache.reading.history, cache.reading.all)),
-      },
-      workdir,
-      options?.onIssueDiagnosticsUnavailable,
-    )
+    return annotate({
+      ...cache.reading,
+      ...(runnerTip === undefined ? { runnerTip: undefined } : { runnerTip }),
+      observation: await observe(cache.queueRefs, branchRefs),
+      ...(await journalsFor(cache.reading.history, cache.reading.all)),
+    })
   }
 
   // 4. Full read
@@ -10322,11 +10340,13 @@ export async function readEventListing(
       subject: commit.subject,
     }))
     .sort((left, right) => (right.at?.getTime() ?? 0) - (left.at?.getTime() ?? 0))
-  const projected = [...selected.table, ...selected.document, ...directRows]
-  const titles = await subjects(
-    git,
-    projected.map((row) => row.head),
-  )
+  const titles =
+    options.noAnnotations === true
+      ? new Map<string, string>()
+      : await subjects(
+          git,
+          [...selected.table, ...selected.document, ...directRows].map((row) => row.head),
+        )
   const titled = (rows: readonly Row[]) =>
     rows.map((row) => ({
       ...row,
@@ -10414,12 +10434,7 @@ export async function readEventListing(
     draftWindow,
   })
 
-  return withPostMergeIssueDiagnostics(
-    reading,
-    workdir,
-    options?.onIssueDiagnosticsUnavailable,
-    options?.issueDiagnosticsNotBefore,
-  )
+  return annotate(reading, options.issueDiagnosticsNotBefore)
 }
 
 function withPostMergeIssueDiagnostics<Run extends JournalSummary>(

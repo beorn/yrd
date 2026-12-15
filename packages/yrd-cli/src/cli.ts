@@ -1837,6 +1837,7 @@ function buildProgram(
     .option("--markdown", "emit one complete event history of at most 50 events as Markdown")
     .option("--all", "all branches and their change segments as JSON")
     .option("--compact", "with --all --json, read every segment and event ID without checks or journals")
+    .option("--no-annotations", "with --all --json --compact, skip display annotations")
     .option("--json", "emit stable JSON")
     .option("--fresh", "ask the remote instead of the queue-owned local status store")
     .option("--queue <value>", QUEUE_HELP)
@@ -1846,8 +1847,9 @@ function buildProgram(
         "(yrd issues view, killed at 10 s); --all and an absent root make no issue reads",
     )
     .action(async (branch, options) => {
-      const { all, compact, json, queue, fresh, projectRoot, markdown } = options as {
+      const { all, annotations, compact, json, queue, fresh, projectRoot, markdown } = options as {
         all?: boolean
+        annotations?: boolean
         compact?: boolean
         json?: boolean
         queue?: string
@@ -1863,6 +1865,7 @@ function buildProgram(
           command: "show",
           ...(markdown === true ? { markdown } : {}),
           ...(compact === true ? { compact } : {}),
+          ...(annotations === false ? { noAnnotations: true } : {}),
           ...(branch === undefined ? {} : { branch: branch as string }),
           ...(all === true ? { all } : {}),
         },

@@ -1149,10 +1149,13 @@ describe("a queue is the selected origin branch carrying config", () => {
         JSON.parse(cliBulk.stdout()) as { published: { changes: readonly { branch: string }[] } }
       ).published.changes.filter((row) => row.branch === branch),
     ).toEqual(history)
+    const reduced = capture(repo)
+    const compactArgs = ["bun", "yrd", "queue", "show", "--all", "--json", "--compact", "--fresh", "--queue", "main"]
+    expect(await runYrdProcess([...compactArgs, "--no-annotations"], reduced.io), reduced.stderr()).toBe(0)
     const compact = capture(repo)
     expect(
       await runYrdProcess(
-        ["bun", "yrd", "queue", "show", "--all", "--json", "--compact", "--fresh", "--queue", "main"],
+        compactArgs,
         compact.io,
       ),
       compact.stderr(),
@@ -1163,6 +1166,15 @@ describe("a queue is the selected origin branch carrying config", () => {
       execution: { local: boolean; why?: string }
     }
     expect(compactHistory).toMatchObject({ detail: "compact", published: { stopped: null } })
+    expect(compactHistory).not.toHaveProperty("omitted")
+    const reducedHistory = JSON.parse(reduced.stdout()) as typeof compactHistory & { omitted: string[] }
+    expect(reducedHistory.omitted).toEqual(["subjects", "postMergeIssueDiagnostics"])
+    const withoutSubjects = (rows: readonly unknown[]) =>
+      rows.map((row) => {
+        const { subject: _subject, ...facts } = row as Record<string, unknown>
+        return facts
+      })
+    expect(withoutSubjects(reducedHistory.published.changes)).toEqual(withoutSubjects(compactHistory.published.changes))
     // Compact history reads event ids only, and says so instead of carrying an
     // execution slot a reader could mistake for an unread journal.
     expect(compactHistory.execution).toEqual({ local: false, why: "Compact history did not read run journals" })
