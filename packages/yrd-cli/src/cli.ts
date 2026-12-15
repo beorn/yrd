@@ -2365,6 +2365,17 @@ function buildProgram(
       Number,
     )
     .option(
+      "--quick-first-seconds <seconds>",
+      "quick-first pass (#44485): every expired store in an order seeded by the UTC date, kept by name unless the " +
+        "redundancy fast path proves it, never walked, stopping by name at this many seconds; --apply needs --max-delete-bytes",
+      Number,
+    )
+    .option(
+      "--max-delete-bytes <bytes>",
+      "byte cap on what this run deletes, measured before each delete; the delete that would cross it stops the run by name",
+      Number,
+    )
+    .option(
       "--discard <entry>",
       "preview the exact un-witnessed loss of one retained entry (commit roots, root pins, attribution); with --apply, " +
         "record the decision in the Yrd log and remove the entry through GitSuper; never with --retire-expired",

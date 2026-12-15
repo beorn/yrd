@@ -48,7 +48,7 @@ import { runYrdProcess } from "../src/cli.ts"
 import { useFixtureService } from "./support/yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
-import { closeEnvironment, retainedBudgetSeconds, retainedDeadlineAt } from "../src/env-commands.ts"
+import { closeEnvironment, retainedBudgetSeconds, retainedDeadlineAt, seededOrder } from "../src/env-commands.ts"
 import {
   custodyOwner,
   custodyStoreUniverse,
@@ -375,6 +375,62 @@ it("retained drain uses the production CLI in dry-run mode and requires its name
   ).toBe(2)
   expect(incomplete.stdout(), incomplete.stderr()).toContain(join(w.work, "missing-borrowers"))
   expect(incomplete.stdout(), incomplete.stderr()).toContain("inventory cannot be proven complete")
+  expect(existsSync(join(retain, "old", "manifest.json"))).toBe(true)
+})
+
+// #44485 (@cto 9463d1c2): the quick pass replays from its printed seed, and a new night reorders the stores, so a class
+// that never passes does not sit at the head of every night.
+it("seeds the quick-first order by date: the same seed replays, another seed reorders, nothing is lost", () => {
+  const names = Array.from({ length: 40 }, (_, index) => `store-${String(index).padStart(2, "0")}`)
+  const first = seededOrder(names, "2026-12-15")
+  expect(seededOrder([...names].reverse(), "2026-12-15")).toEqual(first)
+  expect(seededOrder(names, "2026-12-16")).not.toEqual(first)
+  expect([...first].sort()).toEqual(names)
+  expect(first).not.toEqual(names)
+})
+
+// #44485 (@cto 9463d1c2, 6fc31882): the quick pass is bounded by time and, when it deletes, by bytes. It runs the
+// production CLI in dry-run mode on a manifest-only store, which keeps its existing refusal, and refuses the two misuses.
+it("quick-first pass runs every expired store under its time budget and refuses an uncapped apply", async () => {
+  const w = await world(":")
+  mkdirSync(join(w.work, ".git", "yrd-worktree-mutations"), { recursive: true })
+  writeFileSync(join(w.work, ".git", "yrd-worktree-mutations", "writer.lock"), "")
+  const retain = retainedRoot(dirname(w.work))
+  mkdirSync(join(retain, "old"), { recursive: true })
+  writeFileSync(
+    join(retain, "old", "manifest.json"),
+    JSON.stringify({ retainUntil: "2020-01-01T00:00:00Z", writerLocks: [], notCompared: [] }),
+  )
+  const base = [
+    "bun",
+    "yrd",
+    "env",
+    "retained",
+    "--retire-expired",
+    "--retain",
+    retain,
+    "--namespace",
+    dirname(w.work),
+    "--artifact-dir",
+    join(dirname(w.work), "proof"),
+    "--json",
+  ]
+  const uncapped = capture(w.work)
+  expect(await runYrdProcess([...base, "--quick-first-seconds", "60", "--apply"], uncapped.io)).toBe(2)
+  expect(uncapped.stderr()).toContain("--quick-first-seconds --apply needs --max-delete-bytes")
+  const limited = capture(w.work)
+  expect(await runYrdProcess([...base, "--quick-first-seconds", "60", "--limit", "4"], limited.io)).toBe(2)
+  expect(limited.stderr()).toContain("--entry and --limit do not apply")
+  const run = capture(w.work)
+  expect(await runYrdProcess([...base, "--quick-first-seconds", "60"], run.io), run.stderr()).toBe(0)
+  expect(run.stderr()).toMatch(/quick-first pass: 1 expired store\(s\) in seeded order \(seed \d{4}-\d{2}-\d{2}\), budget 60 s/u)
+  const report = JSON.parse(run.stdout()) as {
+    estateScan?: { budgetMs?: number }
+    chunks?: readonly { apply: boolean; rows: readonly { entry: string; outcome: string }[] }[]
+  }
+  // The budget the caller named, not the command's two hours.
+  expect(report.estateScan?.budgetMs).toBe(60_000)
+  expect(report.chunks?.[0]).toMatchObject({ apply: false, rows: [{ entry: join(retain, "old"), outcome: "kept" }] })
   expect(existsSync(join(retain, "old", "manifest.json"))).toBe(true)
 })
 

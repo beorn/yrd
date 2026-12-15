@@ -1882,7 +1882,40 @@ export type EnvRetainedOptions = Readonly<{
    * ends the run with real retirements behind it instead of discarding what it proved. 0 keeps the single batch.
    */
   chunkSize?: number
+  /**
+   * #44485 (@cto 9463d1c2, 6fc31882): the quick-first pass. Every expired store, in an order seeded by the run's UTC
+   * date, through GitSuper's quick-only batch with this many seconds as its deadline; a store its fast path does not
+   * prove is kept by name and never walked. With --apply it needs --max-delete-bytes.
+   */
+  quickFirstSeconds?: number
+  /** #44485 (@cto 6fc31882): byte cap on what this run deletes, checked by GitSuper before each delete. */
+  maxDeleteBytes?: number
 }>
+
+/**
+ * #44485 (@cto 9463d1c2): the quick pass's order, a shuffle seeded by the night's date, so a class of stores that
+ * never passes does not sit at the head of every night, and a run can be replayed from its printed seed.
+ */
+export function seededOrder(names: readonly string[], seed: string): string[] {
+  let state = 2166136261
+  for (const char of seed) state = Math.imul(state ^ char.charCodeAt(0), 16777619) >>> 0
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0
+    let value = state
+    value = Math.imul(value ^ (value >>> 15), value | 1)
+    value ^= value + Math.imul(value ^ (value >>> 7), value | 61)
+    return ((value ^ (value >>> 14)) >>> 0) / 4294967296
+  }
+  const order = [...names].sort()
+  for (let index = order.length - 1; index > 0; index--) {
+    const pick = Math.floor(next() * (index + 1))
+    ;[order[index], order[pick]] = [order[pick] as string, order[index] as string]
+  }
+  return order
+}
+
+/** #44485: entries per quick-first chunk; one chunk's held re-proofs (seconds each) fit its 60 s lease window. */
+const RETAINED_QUICK_CHUNK_SIZE = 10
 
 // One budget for the whole retained batch (#41781, @cto 27f7d9a5): the custody adapters' deadline, and GitSuper's proof
 // and batch deadlines below, less the rank headroom. On 12-07 the estate scan alone read 264,981 alternates files in
@@ -2285,7 +2318,36 @@ export async function retainedEnvironments(
   if (options.apply === true && options.retireExpired !== true) {
     throw new Error("--apply requires --retire-expired; no retained stores were touched")
   }
-  if (options.apply === true && !options.entry?.length) {
+  const quick = options.quickFirstSeconds
+  if (quick !== undefined) {
+    if (options.retireExpired !== true) {
+      throw new Error("--quick-first-seconds requires --retire-expired; no retained stores were touched")
+    }
+    if (!Number.isInteger(quick) || quick < 1 || quick * 1000 > RETAINED_BATCH_TIMEOUT_MS) {
+      throw new Error(
+        `--quick-first-seconds must be a whole number from 1 to ${String(RETAINED_BATCH_TIMEOUT_MS / 1000)}; no retained stores were touched`,
+      )
+    }
+    if (options.entry?.length || options.limit !== undefined) {
+      throw new Error(
+        "--quick-first-seconds takes every expired store in seeded order and is bounded by time; --entry and --limit do not apply; no retained stores were touched",
+      )
+    }
+    if (options.apply === true && options.maxDeleteBytes === undefined) {
+      throw new Error(
+        "--quick-first-seconds --apply needs --max-delete-bytes; an uncapped quick pass is refused; no retained stores were touched",
+      )
+    }
+  }
+  if (
+    options.maxDeleteBytes !== undefined &&
+    (options.retireExpired !== true || !Number.isSafeInteger(options.maxDeleteBytes) || options.maxDeleteBytes < 0)
+  ) {
+    throw new Error(
+      "--max-delete-bytes needs --retire-expired and a whole number of bytes; no retained stores were touched",
+    )
+  }
+  if (options.apply === true && quick === undefined && !options.entry?.length) {
     throw new Error(
       "--apply requires explicit --entry names from the granted dry-run list; no retained stores were touched",
     )
@@ -2350,7 +2412,15 @@ export async function retainedEnvironments(
     ]
     let names: string[] = []
     let rankMs: number | undefined
-    if (options.entry?.length) {
+    const quickSeed = new Date().toISOString().slice(0, 10)
+    if (quick !== undefined) {
+      names = census.state === "read" ? seededOrder(census.expiredEntries, quickSeed) : []
+      io.stderr(
+        `quick-first pass: ${String(names.length)} expired store(s) in seeded order (seed ${quickSeed}), budget ${String(quick)} s` +
+          (options.maxDeleteBytes === undefined ? "" : `, byte cap ${String(options.maxDeleteBytes)} B`) +
+          "\n",
+      )
+    } else if (options.entry?.length) {
       // An explicit list is the granted list: never reranked, truncated or measured.
       names = [...options.entry]
     } else if (census.state === "read" && census.expiredEntries.length > 0) {
@@ -2390,10 +2460,12 @@ export async function retainedEnvironments(
       )
       return 0
     }
-    const chunkSize = options.chunkSize ?? RETAINED_CHUNK_SIZE
-    if (!Number.isInteger(chunkSize) || chunkSize < 0) {
-      throw new Error("--chunk-size must be zero or a positive whole number")
+    const chunkSize = options.chunkSize ?? (quick === undefined ? RETAINED_CHUNK_SIZE : RETAINED_QUICK_CHUNK_SIZE)
+    if (!Number.isInteger(chunkSize) || chunkSize < 0 || (quick !== undefined && chunkSize === 0)) {
+      throw new Error("--chunk-size must be zero or a positive whole number (a quick-first pass is always chunked)")
     }
+    const budgetSeconds =
+      quick === undefined ? retainedBudgetSeconds(deadlineAt) : Math.min(quick, retainedBudgetSeconds(deadlineAt))
     const args = [
       "super",
       ...(options.json === true ? ["--json"] : []),
@@ -2410,9 +2482,11 @@ export async function retainedEnvironments(
       // #41781: GitSuper's 960 s default would bound the batch below this command's own budget, so what is left of it is
       // handed down.
       "--proof-deadline-seconds",
-      String(retainedBudgetSeconds(deadlineAt)),
+      String(budgetSeconds),
       // GitSuper's one-pass batch (chunk size 0) has no batch deadline and refuses one by name.
-      ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(retainedBudgetSeconds(deadlineAt))]),
+      ...(chunkSize === 0 ? [] : ["--batch-deadline-seconds", String(budgetSeconds)]),
+      ...(quick === undefined ? [] : ["--quick-only"]),
+      ...(options.maxDeleteBytes === undefined ? [] : ["--max-delete-bytes", String(options.maxDeleteBytes)]),
       ...entries,
     ]
     let result: Awaited<ReturnType<SuperRun>> | undefined
