@@ -1838,6 +1838,10 @@ function buildProgram(
     .option("--all", "all branches and their change segments as JSON")
     .option("--compact", "with --all --json, read every segment and event ID without checks or journals")
     .option("--no-annotations", "with --all --json --compact, skip display annotations")
+    .option(
+      "--current-delivery-scope <file>",
+      "with --all --json --compact, read live changes and archive chains for the supplied open issue scope",
+    )
     .option("--json", "emit stable JSON")
     .option("--fresh", "ask the remote instead of the queue-owned local status store")
     .option("--queue <value>", QUEUE_HELP)
@@ -1847,16 +1851,18 @@ function buildProgram(
         "(yrd issues view, killed at 10 s); --all and an absent root make no issue reads",
     )
     .action(async (branch, options) => {
-      const { all, annotations, compact, json, queue, fresh, projectRoot, markdown } = options as {
-        all?: boolean
-        annotations?: boolean
-        compact?: boolean
-        json?: boolean
-        queue?: string
-        fresh?: boolean
-        projectRoot?: string
-        markdown?: boolean
-      }
+      const { all, annotations, compact, json, queue, fresh, projectRoot, markdown, currentDeliveryScope } =
+        options as {
+          all?: boolean
+          annotations?: boolean
+          compact?: boolean
+          json?: boolean
+          queue?: string
+          fresh?: boolean
+          projectRoot?: string
+          markdown?: boolean
+          currentDeliveryScope?: string
+        }
       const location = await resolveQueueLocation(cwd(), queue, env, "reader")
       const taken = await coreQueueCommand(
         location.repo,
@@ -1866,6 +1872,7 @@ function buildProgram(
           ...(markdown === true ? { markdown } : {}),
           ...(compact === true ? { compact } : {}),
           ...(annotations === false ? { noAnnotations: true } : {}),
+          ...(currentDeliveryScope === undefined ? {} : { currentDeliveryScope }),
           ...(branch === undefined ? {} : { branch: branch as string }),
           ...(all === true ? { all } : {}),
         },
@@ -3095,6 +3102,7 @@ export async function runYrdExecutable(
     | "reportGitAuthCure"
     | "callerCwd"
     | "refDeleteDrainStores"
+    | "resolveCurrentDeliveryScope"
   >,
 ): Promise<never> {
   const color = process.env.NO_COLOR === undefined && (process.stdout.isTTY || process.env.FORCE_COLOR !== undefined)

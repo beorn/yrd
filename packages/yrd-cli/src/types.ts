@@ -61,6 +61,11 @@ export type YrdCliIO = {
    * the nearest directory above it in the same repository, is the repository:
    * no command takes a repository operand and none resolves an alias. */
   cwd: string
+  /** Resolve explicitly supplied current-delivery scope against the issues present in the archive. */
+  resolveCurrentDeliveryScope?: (
+    scopeFile: string,
+    archivedIssueIds: ReadonlySet<string>,
+  ) => Promise<ReadonlySet<string>>
   /** hh #42849: the directory the person stood in when a host wrapper ran Yrd in `cwd` instead (hh's @in place). Read
    * only to name a mismatch: a local drop whose branch is absent in the checkout it read, but present here, fails and
    * names `--repo` rather than answering "already gone". Never selects a repository. */

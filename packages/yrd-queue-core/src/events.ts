@@ -4221,8 +4221,12 @@ export async function readEventQueueWithChanges(
   queue: string,
   recent?: RecentEventReadOptions,
   listed?: ReadonlyMap<string, Oid>,
-  current?: Readonly<{ openIssueIds: ReadonlySet<string>; git: Git }>,
-): Promise<Readonly<{ queue: EventQueue; currentScope?: { openIssueCount: number; archivedChainCount: number } } & ChangeHistories>> {
+  current?: Readonly<{ openIssueIds: Parameters<typeof selectCurrentChangeRefs>[2]; git: Git }>,
+): Promise<
+  Readonly<
+    { queue: EventQueue; currentScope?: { openIssueCount: number; archivedChainCount: number } } & ChangeHistories
+  >
+> {
   const archivePrefix = archivedChangesPrefix(queue)
   const prefixes = [`${queueRefPrefix(queue)}/changes/`, archivePrefix]
   let inventory = listed
@@ -4231,11 +4235,14 @@ export async function readEventQueueWithChanges(
     if (recent !== undefined || store.remote !== undefined) {
       throw new TypeError("current delivery history requires the full local mirror listing")
     }
-    inventory = await selectCurrentChangeRefs(listed ?? await listRefs("refs/", store), archivePrefix, current.openIssueIds, current.git)
-    currentScope = {
-      openIssueCount: current.openIssueIds.size,
-      archivedChainCount: [...inventory.keys()].filter((ref) => ref.startsWith(archivePrefix)).length,
-    }
+    const { refs, ...scope } = await selectCurrentChangeRefs(
+      listed ?? (await listRefs("refs/", store)),
+      archivePrefix,
+      current.openIssueIds,
+      current.git,
+    )
+    inventory = refs
+    currentScope = scope
   }
   // One after the other: run together, the whole queue chain and every tip's metadata were live at once, which set
   // the read's high-water mark even with a collection between phases (28925). The queue is read LAST: the chain read
@@ -4244,7 +4251,11 @@ export async function readEventQueueWithChanges(
   // that moved after the listing's inventory is caught by the listing's fence, which reads it again.
   const chains = await readEventChains(prefixes, store, recent, undefined, inventory)
   const queueState = await readEventQueue(store, queue)
-  return { queue: queueState, ...projectChangeHistories(chains, prefixes, store.repo), ...(currentScope === undefined ? {} : { currentScope }) }
+  return {
+    queue: queueState,
+    ...projectChangeHistories(chains, prefixes, store.repo),
+    ...(currentScope === undefined ? {} : { currentScope }),
+  }
 }
 
 /** Branch histories and projections from one batched remote fetch. */

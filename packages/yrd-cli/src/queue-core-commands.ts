@@ -823,6 +823,7 @@ export type CoreQueueCommand =
       markdown?: boolean
       compact?: boolean
       noAnnotations?: boolean
+      currentDeliveryScope?: string
     }>
   | Readonly<{
       command: "stats"
@@ -7485,6 +7486,22 @@ export async function coreQueueCommand(
       return 0
     }
     case "show": {
+      const scopeFile = request.currentDeliveryScope
+      if (
+        scopeFile !== undefined &&
+        (request.compact !== true ||
+          request.all !== true ||
+          options.json !== true ||
+          localStatus === undefined ||
+          request.branch !== undefined ||
+          request.markdown === true ||
+          io.resolveCurrentDeliveryScope === undefined)
+      ) {
+        io.stderr(
+          "yrd: queue show --current-delivery-scope requires --all --json --compact and a host scope reader on the local queue mirror\n",
+        )
+        return 2
+      }
       if (request.compact === true && (request.all !== true || options.json !== true || request.branch !== undefined)) {
         io.stderr("yrd: queue show --compact requires --all --json without a branch\n")
         return 2
@@ -7511,6 +7528,12 @@ export async function coreQueueCommand(
           onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
           all: true,
           directHistory: request.all === true,
+          ...(scopeFile === undefined
+            ? {}
+            : {
+                currentOpenIssues: (archivedIssueIds: ReadonlySet<string>) =>
+                  io.resolveCurrentDeliveryScope!(scopeFile, archivedIssueIds),
+              }),
           ...(request.compact === true ? { skipJournals: true } : {}),
           ...(request.noAnnotations === true ? { noAnnotations: true } : {}),
           ...(request.all === true ? {} : { branch: request.branch }),
@@ -7564,9 +7587,11 @@ export async function coreQueueCommand(
             : []
         const histories = [...changeHistories, ...directHistories]
         const scope =
-          request.all === true
-            ? `Read all event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, and direct target commits at ${config.target.remote}; draft branches are outside this reading.`
-            : `Read ${changesRef(config.target.branch, request.branch as string)} and ${archivedChangesPrefix(config.target.branch)}${request.branch as string} at ${config.target.remote}; draft branches are outside this reading.`
+          reading.currentScope !== undefined
+            ? `current: ${reading.currentScope.openIssueCount} open IDs, ${reading.currentScope.archivedChainCount} archived chains read. Read every live chain. Historical direct accounting is outside this reading.`
+            : request.all === true
+              ? `Read all event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, and direct target commits at ${config.target.remote}; draft branches are outside this reading.`
+              : `Read ${changesRef(config.target.branch, request.branch as string)} and ${archivedChangesPrefix(config.target.branch)}${request.branch as string} at ${config.target.remote}; draft branches are outside this reading.`
         if (request.compact === true) {
           emit(
             io,
@@ -9625,6 +9650,7 @@ export type EventListingResult<Run extends JournalSummary = JournalRun> = Readon
   execution: Local<Execution<Run>>
   drafts: DraftReading | undefined
   acquisition?: Readonly<{ read: number; retained: number }>
+  currentScope?: NonNullable<Awaited<ReturnType<typeof readEventQueueWithChanges>>["currentScope"]>
   pause: PauseRecord | undefined
   overrides: OverrideTable
   changes: ReadonlyMap<string, EventChange>
@@ -9741,6 +9767,7 @@ type EventListingOptions = Readonly<{
   /** The list consumer's captured environment for its live/recent history scope. */
   recent?: Readonly<{ env: NodeJS.ProcessEnv }>
   directHistory?: boolean
+  currentOpenIssues?: NonNullable<Parameters<typeof readEventQueueWithChanges>[4]>["openIssueIds"]
   drafts?: boolean
   now?: number | Date
   forceFresh?: boolean
@@ -9839,8 +9866,9 @@ export async function readEventListing(
   const changePrefix = `${queuePrefix}changes/`
   const coldPrefix = archivedChangesPrefix(config.target.branch)
   const recent = options.all === true || options.branch !== undefined ? undefined : options.recent
+  const currentOpenIssues = options.currentOpenIssues
   const cacheKey = `${repo}#${config.target.remote}#${config.target.branch}#all:${options.all === true}#recent:${recent !== undefined}#directHistory:${options.directHistory === true}#drafts:${options.drafts === true}#branch:${JSON.stringify(options.branch)}#journalDetail:${options.skipJournals === true ? "skip" : (options.journalDetail ?? "include")}#noAnnotations:${options.noAnnotations === true}`
-  const cache = eventListingCaches.get(cacheKey)
+  const cache = currentOpenIssues === undefined ? eventListingCaches.get(cacheKey) : undefined
   const annotate = (reading: EventListingResult<JournalSummary>, notBefore?: Date) =>
     options.noAnnotations === true
       ? reading
@@ -10154,7 +10182,13 @@ export async function readEventListing(
   const acquire =
     readingBranch === undefined
       ? () =>
-          readEventQueueWithChanges(store, config.target.branch, metadataRead, sharesListing ? advertised : undefined)
+          readEventQueueWithChanges(
+            store,
+            config.target.branch,
+            metadataRead,
+            sharesListing ? advertised : undefined,
+            currentOpenIssues === undefined ? undefined : { openIssueIds: currentOpenIssues, git },
+          )
       : () =>
           Promise.all([
             readEventQueue(store, config.target.branch),
@@ -10163,6 +10197,7 @@ export async function readEventListing(
             queue,
             histories: new Map(selected.history === undefined ? [] : [[readingBranch, selected.history]]),
             invalid: new Map(selected.invalid === undefined ? [] : [[readingBranch, selected.invalid]]),
+            currentScope: undefined,
           }))
   const acquired = await acquire()
   let queue = acquired.queue
@@ -10200,7 +10235,14 @@ export async function readEventListing(
           }
         }
       }
-      assertEventListingFence(config.target.branch, queue, changes, queueRefs, invalid, recent === undefined)
+      assertEventListingFence(
+        config.target.branch,
+        queue,
+        changes,
+        queueRefs,
+        invalid,
+        currentOpenIssues === undefined ? recent === undefined : "live",
+      )
       break
     } catch (error) {
       if (!(error instanceof EventListingMoved)) throw error
@@ -10253,7 +10295,7 @@ export async function readEventListing(
     }
   }
   const directMerges =
-    options.branch === undefined && recent === undefined
+    options.branch === undefined && recent === undefined && currentOpenIssues === undefined
       ? await eventDirectMergeCommits(git, config.target.branch, targetOid, queue.declaration, histories, new Set(), {
           allHistory: options.directHistory,
         })
@@ -10415,6 +10457,7 @@ export async function readEventListing(
     changes,
     invalid,
     observation,
+    ...(acquired.currentScope === undefined ? {} : { currentScope: acquired.currentScope }),
     ...(recent === undefined
       ? {}
       : {
@@ -10426,15 +10469,16 @@ export async function readEventListing(
         }),
   }
 
-  eventListingCaches.set(cacheKey, {
-    queuePrefix,
-    queueRefs,
-    targetOid,
-    branchRefs,
-    lastHeadListingAt: headListingAt,
-    reading,
-    draftWindow,
-  })
+  if (currentOpenIssues === undefined)
+    eventListingCaches.set(cacheKey, {
+      queuePrefix,
+      queueRefs,
+      targetOid,
+      branchRefs,
+      lastHeadListingAt: headListingAt,
+      reading,
+      draftWindow,
+    })
 
   return annotate(reading, options.issueDiagnosticsNotBefore)
 }
@@ -10515,7 +10559,7 @@ export function assertEventListingFence(
   changes: ReadonlyMap<string, EventChange>,
   advertised: ReadonlyMap<string, string>,
   invalid: ReadonlyMap<string, Readonly<{ ref: string; tip: string }>> = new Map(),
-  complete = true,
+  complete: boolean | "live" = true,
 ): void {
   const expected = new Map<string, string>([[queueRef(name), queue.tip]])
   for (const [branch, change] of changes) {
@@ -10534,7 +10578,10 @@ export function assertEventListingFence(
     }
   }
   for (const [ref, tip] of advertised) {
-    if (complete && (ref.startsWith(changePrefix) || ref.startsWith(coldPrefix)) && !expected.has(ref)) {
+    if (
+      !expected.has(ref) &&
+      ((complete && ref.startsWith(changePrefix)) || (complete === true && ref.startsWith(coldPrefix)))
+    ) {
       throw new EventListingMoved(ref, undefined, tip)
     }
   }

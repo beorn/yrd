@@ -1775,7 +1775,16 @@ describe("the queue-format boundary", () => {
     expect(init.status, init.stderr).toBe(0)
     const git = gitIn(repo)
     const store = { repo, backend: git.backend, selection: git.selection }
-    await git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "work"])
+    await git([
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-m",
+      "work",
+    ])
     const head = (await git(["rev-parse", "HEAD"])).trim()
     const at = new Date("2026-09-22T14:00:00.000Z")
     const queueTip = await seedEventQueue(store, "lab", head, at)
@@ -1788,10 +1797,13 @@ describe("the queue-format boundary", () => {
       [`${coldPrefix}unrelated`, "@test/closed"],
     ] as const) {
       const chain = await openEvents({ ...store, ref })
-      await chain.append([
-        changeInput("opened", { queueTip, at, commit: head, issue, by: "@dev/5" }),
-        changeInput("merged", { queueTip, at, commit: head }),
-      ], { expect: null })
+      await chain.append(
+        [
+          changeInput("opened", { queueTip, at, commit: head, issue, by: "@dev/5" }),
+          changeInput("merged", { queueTip, at, commit: head }),
+        ],
+        { expect: null },
+      )
     }
     const invalidRef = `${coldPrefix}invalid-open`
     const invalidChain = await openEvents({ ...store, ref: invalidRef })
@@ -1802,13 +1814,24 @@ describe("the queue-format boundary", () => {
     const full = await readEventQueueWithChanges(store, "lab")
     const openIssueIds = new Set([authoredOpen, "@test/open"])
     const current = await readEventQueueWithChanges(store, "lab", undefined, undefined, { openIssueIds, git })
-    expect(current.histories).toEqual(new Map([...full.histories].filter(([branch, history]) =>
-      branch === "live" || (history.state.issue !== undefined && openIssueIds.has(history.state.issue)),
-    )))
+    expect(current.histories).toEqual(
+      new Map(
+        [...full.histories].filter(
+          ([branch, history]) =>
+            branch === "live" || (history.state.issue !== undefined && openIssueIds.has(history.state.issue)),
+        ),
+      ),
+    )
     expect(current.histories.has("authored-open")).toBe(true)
     expect(current.invalid).toEqual(full.invalid)
     expect(current.invalid.get("invalid-open")?.ref).toBe(invalidRef)
     expect(current.currentScope).toEqual({ openIssueCount: 2, archivedChainCount: 3 })
+    const withAuthoredOpen = await readEventQueueWithChanges(store, "lab", undefined, undefined, {
+      openIssueIds: async (archivedIds) =>
+        new Set(["@test/open", ...[...archivedIds].filter((id) => id === authoredOpen)]),
+      git,
+    })
+    expect(withAuthoredOpen).toEqual(current)
   })
 
   /** @failure 27957: archive only old merged/cancelled chains, preserving protected states and neutral audit history.

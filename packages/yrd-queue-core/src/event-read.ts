@@ -68,21 +68,29 @@ export type RecentEventReadOptions = Parameters<typeof readEventCommitMetadata>[
 export async function selectCurrentChangeRefs(
   refs: ReadonlyMap<string, Oid>,
   archivePrefix: string,
-  openIssueIds: ReadonlySet<string>,
+  openIssues: ReadonlySet<string> | ((archivedIssueIds: ReadonlySet<string>) => Promise<ReadonlySet<string>>),
   git: Git,
-): Promise<ReadonlyMap<string, Oid>> {
+): Promise<{ refs: ReadonlyMap<string, Oid>; openIssueCount: number; archivedChainCount: number }> {
   const archived = [...refs].filter(([ref]) => ref.startsWith(archivePrefix))
-  if (archived.length === 0) return refs
   const selected = new Map([...refs].filter(([ref]) => !ref.startsWith(archivePrefix)))
-  if (openIssueIds.size === 0) return selected
+  if (archived.length === 0 || (typeof openIssues !== "function" && openIssues.size === 0)) {
+    const ids = typeof openIssues === "function" ? await openIssues(new Set()) : openIssues
+    return { refs: selected, openIssueCount: ids.size, archivedChainCount: 0 }
+  }
 
   const input = [...new Set(archived.map(([, tip]) => tip))].join("\n") + "\n"
   const [graph, metadata] = await Promise.all([
     git(["rev-list", "--first-parent", "--parents", "--stdin"], input),
-    git([
-      "log", "--first-parent", "--stdin", "--grep=^Issue:",
-      "--format=%H%x00%(trailers:key=Issue,valueonly,separator=%x1f)%x00",
-    ], input),
+    git(
+      [
+        "log",
+        "--first-parent",
+        "--stdin",
+        "--grep=^Issue:",
+        "--format=%H%x00%(trailers:key=Issue,valueonly,separator=%x1f)%x00",
+      ],
+      input,
+    ),
   ])
   const oidPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
   const parents = new Map<Oid, Oid | undefined>()
@@ -98,13 +106,23 @@ export async function selectCurrentChangeRefs(
   if ((fields.length - 1) % 2 !== 0 || fields.at(-1)?.trim()) {
     throw new Error("current delivery archive returned malformed Git issue records")
   }
-  const relevant = new Set<Oid>()
+  const issuesByEvent = new Map<Oid, readonly string[]>()
+  const archivedIssueIds = new Set<string>()
   for (let index = 0; index + 1 < fields.length; index += 2) {
     const id = fields[index]?.trim() ?? ""
     if (!parents.has(id)) throw new Error(`current delivery archive has issue metadata for unadvertised event ${id}`)
-    const issues = fields[index + 1]?.trim() ?? ""
+    const issues = (fields[index + 1] ?? "")
+      .split("\x1f")
+      .map((issue) => issue.trim())
+      .filter(Boolean)
+    for (const issue of issues) archivedIssueIds.add(issue)
+    issuesByEvent.set(id, issues)
+  }
+  const openIssueIds = typeof openIssues === "function" ? await openIssues(archivedIssueIds) : openIssues
+  const relevant = new Set<Oid>()
+  for (const [id, issues] of issuesByEvent) {
     // An Issue line Git cannot interpret as a trailer still merits the ordinary validated chain read.
-    if (issues === "" || issues.split("\x1f").some((issue) => openIssueIds.has(issue.trim()))) relevant.add(id)
+    if (issues.length === 0 || issues.some((issue) => openIssueIds.has(issue))) relevant.add(id)
   }
 
   for (const [ref, tip] of archived) {
@@ -117,7 +135,11 @@ export async function selectCurrentChangeRefs(
       id = parents.get(id)
     }
   }
-  return selected
+  return {
+    refs: selected,
+    openIssueCount: openIssueIds.size,
+    archivedChainCount: selected.size - refs.size + archived.length,
+  }
 }
 
 /** Eligibility needs scalar metadata only; complete selected chains still belong to Gitomic. */
