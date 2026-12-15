@@ -1938,14 +1938,6 @@ async function recordMergedEvents(
         fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
       }
       if (recovering) {
-        const refusalTarget = {
-          kind: "merged" as const,
-          opId: providerId,
-          issue,
-          workdir: input.workdir,
-          declarationCommit: mergeSha,
-          declarationRepository: input.store.repo,
-        }
         recoveries.push({
           key: `merged:${providerId}`,
           at: observedAt.getTime(),
@@ -1956,16 +1948,7 @@ async function recordMergedEvents(
             ...identity,
             issue,
             recovery: true,
-            ...endRefusedIssueTarget(
-              await recoverIssueEvent(
-                event,
-                observedAt,
-                skipRefusedIssueTarget(input.launchEvent, refusalTarget),
-                input.stop,
-                clock,
-              ),
-              refusalTarget,
-            ),
+            ...(await recoverPinnedIssueEvent(event, observedAt, input.launchEvent, input.stop, clock)),
           }),
         })
         continue
@@ -2460,27 +2443,11 @@ async function recoverSubmittedEvent(
     ...(submitter === undefined ? {} : { submitter }),
     ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
   })
-  const refusalTarget = {
-    kind: "submitted" as const,
-    opId: payload.opId,
-    issue,
-    workdir: input.workdir,
-    declarationCommit: base,
-    declarationRepository: input.store.repo,
-  }
-  const outcome = await recoverIssueEvent(
-    launchInput(issue),
-    observedAt,
-    skipRefusedIssueTarget(input.launchEvent, refusalTarget),
-    input.stop,
-    clock,
-  )
-  const retried = await retrySubmittedNoteOnAuthoredTarget(input, branch, head, refusalTarget, outcome, (authored) =>
-    recoverIssueEvent(launchInput(authored), observedAt, input.launchEvent, input.stop, clock),
-  )
+  const recover = (destination: string) =>
+    recoverPinnedIssueEvent(launchInput(destination), observedAt, input.launchEvent, input.stop, clock)
   return {
     ...identity,
-    ...endRefusedIssueTarget(retried, refusalTarget),
+    ...(await retrySubmittedNoteOnAuthoredTarget(input, branch, head, issue, await recover(issue), recover)),
   }
 }
 
@@ -2496,12 +2463,37 @@ type IssueRefusalTarget = Readonly<{
   declarationRepository: string
 }>
 
-/** Recovery invokes its launcher only with writer custody and a receipt proving absence. */
-function skipRefusedIssueTarget(launch: IssueEventLauncher, target: IssueRefusalTarget): IssueEventLauncher {
-  return (input, writer) =>
-    noteTargetRefusal(target) === undefined
-      ? launch(input, writer)
-      : { launched: false, why: `the existing writer log proves ${target.issue} was permanently refused` }
+/** The recovery launcher runs under writer custody. Capture the result before its lease is released. */
+async function recoverPinnedIssueEvent(
+  event: IssueEventLaunchInput,
+  observedAt: Date,
+  launch: IssueEventLauncher,
+  stop: AbortSignal | undefined,
+  clock: IssueEventRecoveryClock | undefined,
+) {
+  const declaration = event.declaration
+  if (declaration === undefined) return recoverIssueEvent(event, observedAt, launch, stop, clock)
+  const target = { ...event, declarationCommit: declaration.commit, declarationRepository: declaration.repository }
+  let reason: string | undefined
+  const outcome = await recoverIssueEvent(
+    event,
+    observedAt,
+    (input, writer) => {
+      reason = noteTargetRefusal(target)
+      if (reason !== undefined)
+        return { launched: false, why: `the existing writer log proves ${target.issue} was permanently refused` }
+      const result = launch(input, writer)
+      if (!result.launched || result.exited === undefined) return result
+      const exited = result.exited.then((exitCode) => {
+        if (exitCode !== 0) reason = noteTargetRefusal(target)
+        return exitCode
+      })
+      return { ...result, exited }
+    },
+    stop,
+    clock,
+  )
+  return endRefusedIssueTarget(outcome, target, { reason })
 }
 
 /**
@@ -2512,9 +2504,10 @@ function skipRefusedIssueTarget(launch: IssueEventLauncher, target: IssueRefusal
 export function endRefusedIssueTarget(
   outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
   input: IssueRefusalTarget,
+  captured?: Readonly<{ reason: string | undefined }>,
 ) {
   if (outcome.status !== "failed") return outcome
-  const reason = noteTargetRefusal(input)
+  const reason = captured === undefined ? noteTargetRefusal(input) : captured.reason
   if (reason === undefined) return outcome
   return {
     status: "ended" as const,
@@ -2610,13 +2603,11 @@ async function retrySubmittedNoteOnAuthoredTarget(
   input: Parameters<typeof recordMergedEvents>[0],
   branch: string,
   head: string,
-  target: IssueRefusalTarget,
-  outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
-  recover: (issue: string) => Promise<Awaited<ReturnType<typeof recoverIssueEvent>>>,
-): Promise<Awaited<ReturnType<typeof recoverIssueEvent>>> {
-  if (outcome.status !== "failed") return outcome
-  if (noteTargetRefusal(target) === undefined) return outcome
-  const { issue } = target
+  issue: string,
+  outcome: Awaited<ReturnType<typeof recoverPinnedIssueEvent>>,
+  recover: (issue: string) => ReturnType<typeof recoverPinnedIssueEvent>,
+): ReturnType<typeof recoverPinnedIssueEvent> {
+  if (!("refusal" in outcome)) return outcome
   const authored = await singleAuthoredRefs(input.git, head, branch)
   if (authored === undefined || authored === issue) return outcome
   const retried = await recover(authored)

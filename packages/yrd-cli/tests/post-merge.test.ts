@@ -2536,6 +2536,7 @@ const authoredNoteFixture = async (
   trailers: string,
   refusedRaw: (prose: string) => string,
   ending: { status: string; outcome?: string },
+  refusedAuthored?: string,
 ) => {
   const PROSE = "@chief f82bb483 state-offhost-copy App token 2026-12-09"
   const fixture = await eventQueue((calls) => recoverableEvents(calls, "absent"))
@@ -2594,9 +2595,10 @@ const authoredNoteFixture = async (
               )
               // hh 44544: the ending this test proves, and only it — a widened set lets the old code satisfy the wait.
               expect(
-                actions.some(
-                  ({ status, outcome }) =>
-                    status === ending.status && (ending.outcome === undefined || outcome === ending.outcome),
+                actions.some(({ status, outcome }) =>
+                  refusedAuthored !== undefined
+                    ? status === "failed" || status === "ended"
+                    : status === ending.status && (ending.outcome === undefined || outcome === ending.outcome),
                 ),
               ).toBe(true)
             },
@@ -2612,17 +2614,17 @@ const authoredNoteFixture = async (
       launchEvent: (input) => {
         launched.push(input.issue)
         const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
-        if (input.issue === PROSE) {
+        if (input.issue === PROSE || input.issue === refusedAuthored) {
           const declaration = input.declaration
           if (declaration === undefined) throw new Error("the submitted retry has no provider declaration")
-          writeFileSync(
+          appendFileSync(
             log,
             issueRefusalLog(
               "submitted",
-              PROSE,
+              input.issue,
               input.opId,
               `${declaration.repository}@${declaration.commit}`,
-              `State rail target not found: ${refusedRaw(PROSE)}`,
+              `State rail target not found: ${input.issue === PROSE ? refusedRaw(PROSE) : input.issue}`,
             ),
           )
           return { launched: true, log, exited: Promise.resolve(1) }
@@ -2631,7 +2633,7 @@ const authoredNoteFixture = async (
       },
     },
   )
-  return { PROSE, launched, said, expectedId, workdir }
+  return { PROSE, launched, said, expectedId, fixture, queueTip, workdir }
 }
 
 it("retries a submitted note whose opening target answers to nothing, using the authored head's one Refs:", async () => {
@@ -2658,6 +2660,59 @@ it("does not retry a submitted note when the authored head names more than one R
   )
   expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "ended" })])
 }, 60000)
+
+it("ends a submitted note when both its opening and its authored Refs target are permanently refused", async () => {
+  const { PROSE, launched, expectedId, fixture, queueTip, workdir } = await authoredNoteFixture(
+    "Refs: 41017",
+    (prose) => prose,
+    { status: "ended", outcome: "refused" },
+    "41017",
+  )
+  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
+  expect(
+    eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId),
+  ).toMatchObject([
+    {
+      status: "ended",
+      outcome: "refused",
+      refusal: {
+        reason: "State rail target not found: 41017",
+        declarationCommit: queueTip,
+      },
+    },
+  ])
+  const { repo, store, git } = fixture
+  const resumed: string[] = []
+  await using runner = createPostMerge({
+    workdir,
+    git,
+    store,
+    cwd: repo,
+    cleanup: async () => {},
+    report: () => {},
+    issueEventClock: NO_ATTEMPT_WINDOW,
+    launchEvent: (input) => {
+      resumed.push(input.opId)
+      return testLauncher(input)
+    },
+  })
+  runner.recover()
+  runner.nudge({
+    code: "code-oid",
+    config: "config-oid",
+    repo,
+    queue: "main",
+    target: queueTip,
+    base: queueTip,
+    merged: [],
+    queueBranch: "main",
+    remote: "origin",
+    projectRoot: repo,
+    startupEvents: { target: queueTip, observedAt: Date.now() },
+  })
+  await runner[Symbol.asyncDispose]()
+  expect(resumed).not.toContain(expectedId)
+}, 30000)
 
 it("does not retry a submitted note when the refusal names another reference", async () => {
   const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else", {
