@@ -181,7 +181,7 @@ function event(
 
 /** Seed a queue chain in the memory backend; createEventQueue's config guard is covered against real Git. */
 async function seedEventQueue(
-  location: Readonly<{ repo: string; remote: string; backend?: GitomicBackend }>,
+  location: Readonly<{ repo: string; remote?: string; backend?: GitomicBackend }>,
   queue: string,
   commit: string,
   at: Date,
