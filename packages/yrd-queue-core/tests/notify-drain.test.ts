@@ -469,14 +469,13 @@ describe("the notify drain", () => {
         "kind",
         "launchMs",
         "lockMs",
-        "ok",
         "readMs",
         "receiptMs",
         "receipts",
         "totalMs",
       ].sort(),
     )
-    expect(sweep).toMatchObject({ ok: true, deliveries: 2, receipts: 2 })
+    expect(sweep).toMatchObject({ deliveries: 2, receipts: 2 })
     expect(sweep.launchMs as number).toBeGreaterThanOrEqual(1500)
     expect(sweep.receiptMs as number).toBeGreaterThanOrEqual(80)
     const phases = ["launchMs", "lockMs", "readMs", "deliveryMs", "receiptMs"].map((key) => sweep[key] as number)

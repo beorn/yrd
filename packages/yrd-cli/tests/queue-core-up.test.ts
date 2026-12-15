@@ -9108,6 +9108,7 @@ esac
     const reason = "helper changed; restart test-queue"
     const append = (row: object) => fs.appendFileSync(journal, JSON.stringify(row) + "\n")
     append({ kind: "delivery", at: before, outcome: "delivered" })
+    append({ kind: "receipt", at: before, reason: "x".repeat(70000) })
     append({ kind: "sweep-refused", at: first, reason })
     append({ kind: "sweep-refused", at: again, reason })
     append({ kind: "delivery", at: again, outcome: "failed" })
@@ -9127,9 +9128,15 @@ esac
           const view = capture(w.work)
           expect(await queueCommand(w.work, view.io, { command: "list" }, { workdir: w.workdir })).toBe(0)
           listings.push(view.stdout().replace(/\s+/gu, " "))
-          if (health.length === 2) return stop.abort()
+          if (health.length === 3) return stop.abort()
+          if (health.length === 2) {
+            append({ kind: "sweep-refused", at: after, reason })
+            append({ kind: "delivery", at: after, outcome: "failed" })
+            append({ kind: "sweep", at: after, launchMs: 5 })
+            return
+          }
           append({ kind: "delivery", at: after, outcome: "delivered" })
-          append({ kind: "sweep", at: after, ok: true })
+          append({ kind: "sweep", at: after, launchMs: 5 })
         },
       },
       { json: true, workdir: w.workdir },
@@ -9149,6 +9156,8 @@ esac
     })
     expect(listings[1]).toContain(`notices: last delivered ${after}`)
     expect(listings[1]).not.toContain("notices stalled")
+    expect(health[2]?.facts?.lastDelivery).toBe(after)
+    expect(listings[2]).not.toContain("restart test-queue")
   })
 
   /** @failure 25708: three unreadable publication witnesses killed the service while its health stayed stale.

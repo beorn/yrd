@@ -66,19 +66,23 @@ export function noticeHealth(workdir: string) {
     if (stat.size === offset) return
     const fd = openSync(path, "r")
     try {
-      const chunk = Buffer.alloc(64 * 1024)
+      let chunk = Buffer.alloc(64 * 1024)
       while (offset < stat.size) {
         const n = readSync(fd, chunk, 0, Math.min(chunk.length, stat.size - offset), offset)
         const end = chunk.lastIndexOf(10, n - 1)
         if (!n || end < 0) {
-          if (n === chunk.length) throw new Error(`oversized drain row at byte ${offset}`)
+          if (n === chunk.length && stat.size > offset + n) {
+            chunk = Buffer.alloc(chunk.length * 2)
+            continue
+          }
           break
         }
         for (const line of chunk.toString("utf8", 0, end).split("\n")) {
           offset += Buffer.byteLength(line) + 1
           const row = JSON.parse(line) as DrainLogRow
           if (row.kind === "delivery" && row.outcome === "delivered") lastDelivery = row.at
-          if (row.kind === "sweep" && row.ok) lastSweep = { kind: "ok", at: row.at }
+          // A timed service sweep reached the drain. Individual delivery failures have their own warning.
+          if (row.kind === "sweep" && row.launchMs !== undefined) lastSweep = { kind: "ok", at: row.at }
           if (row.kind === "sweep-refused") {
             const since = lastSweep?.kind === "refused" ? lastSweep.since : row.at
             lastSweep = { kind: "refused", at: row.at, since, reason: row.reason }

@@ -144,6 +144,8 @@ export type RoundLockLastHolder = Readonly<{
   since: string
 }>
 
+type Sweep = { kind: "ok"; at: string } | { kind: "refused"; at: string; since: string; reason: string }
+
 /**
  * What the SERVICE's own health document says about the loop that publishes it.
  *
@@ -160,7 +162,6 @@ export type RoundLockLastHolder = Readonly<{
  *   in the WRITER and says nothing about the process, so it decides no word;
  *   the next heartbeat clears it, and until then it is loud on the detail line.
  */
-type Sweep = { kind: "ok"; at: string } | { kind: "refused"; at: string; since: string; reason: string }
 export type RunnerService =
   | Readonly<{ kind: "absent"; why: string }>
   | Readonly<{

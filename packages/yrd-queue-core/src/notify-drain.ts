@@ -78,7 +78,6 @@ export type DrainLogRow =
        * `launchWhy`. `totalMs` runs from the sweep (or, without a usable one, the entry) to the row.
        */
       kind: "sweep"
-      ok: boolean
       at: string
       launchMs?: number | null
       launchWhy?: string
@@ -261,7 +260,6 @@ export async function drainPendingNotifies(
   let unrecorded = 0
   let firstFailure: DrainSummary["firstFailure"]
   let hardError: Error | undefined
-  let ok = false
   try {
     const reading = performance.now()
     const rows = readPendingNotifies(context.workdir)
@@ -353,7 +351,6 @@ export async function drainPendingNotifies(
     // comes first among the drain's errors: the refusal it carries is the cause of the receipt errors behind it.
     const unpaged = await pageRefusals(context, fresh)
     if (unpaged !== undefined) hardError = unpaged
-    ok = hardError === undefined && failed === 0
   } finally {
     held.release()
     // The timing row is a measurement, not the drain's outcome (@cto ed51a561): a row that cannot be written (disk
@@ -362,7 +359,6 @@ export async function drainPendingNotifies(
     try {
       appendDrainLog(context.workdir, {
         kind: "sweep",
-        ok,
         at: new Date().toISOString(),
         ...launch,
         lockMs: locked - entered,
