@@ -1832,6 +1832,11 @@ describe("the queue-format boundary", () => {
       git,
     })
     expect(withAuthoredOpen).toEqual(current)
+    const missing = "f".repeat(40)
+    const unavailable = new Map(await listRefs("refs/", store)).set(`${coldPrefix}missing-open`, missing)
+    await expect(
+      readEventQueueWithChanges(store, "lab", undefined, unavailable, { openIssueIds, git }),
+    ).rejects.toThrow(missing)
   })
 
   /** @failure 27957: archive only old merged/cancelled chains, preserving protected states and neutral audit history.
