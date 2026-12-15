@@ -20,7 +20,7 @@ import { retireOriginBranch } from "../src/origin-branch-retirement.ts"
 import { transientPush5xxOf, transientPushRetry } from "../src/transient-push.ts"
 import { EventRefsAcquireExhausted, readEventChain, readEventChains } from "../src/event-read.ts"
 import { eventListRows, eventRows } from "../src/event-table.ts"
-import { classifyQueueRef, pauseRef, runIndexRef } from "../src/refs.ts"
+import { archivedChangesPrefix, classifyQueueRef, pauseRef, runIndexRef } from "../src/refs.ts"
 import { activateRunIndex, lookupRunIndex, queueReadWithRunIndex } from "../src/run-index.ts"
 import { encodeOps, type OpsState } from "../src/ops-state.ts"
 import { queueResumedAfter } from "../src/index.ts"
@@ -1769,6 +1769,48 @@ describe("ADR-0016 event fold", () => {
 })
 
 describe("the queue-format boundary", () => {
+  it("reads every live change and the archived open-issue union through the existing event decoder", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "yrd-current-delivery-"))
+    const init = spawnSync("git", ["init", "--quiet", "--initial-branch=lab", repo], { encoding: "utf8" })
+    expect(init.status, init.stderr).toBe(0)
+    const git = gitIn(repo)
+    const store = { repo, backend: git.backend, selection: git.selection }
+    await git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "work"])
+    const head = (await git(["rev-parse", "HEAD"])).trim()
+    const at = new Date("2026-09-22T14:00:00.000Z")
+    const queueTip = await seedEventQueue(store, "lab", head, at)
+    const coldPrefix = archivedChangesPrefix("lab")
+    const authoredOpen = "@ag/hab/adopt-by-respawn"
+    for (const [ref, issue] of [
+      [changesRef("lab", "live"), "@test/closed"],
+      [`${coldPrefix}authored-open`, authoredOpen],
+      [`${coldPrefix}declared-open`, "@test/open"],
+      [`${coldPrefix}unrelated`, "@test/closed"],
+    ] as const) {
+      const chain = await openEvents({ ...store, ref })
+      await chain.append([
+        changeInput("opened", { queueTip, at, commit: head, issue, by: "@dev/5" }),
+        changeInput("merged", { queueTip, at, commit: head }),
+      ], { expect: null })
+    }
+    const invalidRef = `${coldPrefix}invalid-open`
+    const invalidChain = await openEvents({ ...store, ref: invalidRef })
+    await invalidChain.append([changeInput("merged", { queueTip, at, commit: head, issue: "@test/open" })], {
+      expect: null,
+    })
+
+    const full = await readEventQueueWithChanges(store, "lab")
+    const openIssueIds = new Set([authoredOpen, "@test/open"])
+    const current = await readEventQueueWithChanges(store, "lab", undefined, undefined, { openIssueIds, git })
+    expect(current.histories).toEqual(new Map([...full.histories].filter(([branch, history]) =>
+      branch === "live" || (history.state.issue !== undefined && openIssueIds.has(history.state.issue)),
+    )))
+    expect(current.histories.has("authored-open")).toBe(true)
+    expect(current.invalid).toEqual(full.invalid)
+    expect(current.invalid.get("invalid-open")?.ref).toBe(invalidRef)
+    expect(current.currentScope).toEqual({ openIssueCount: 2, archivedChainCount: 3 })
+  })
+
   /** @failure 27957: archive only old merged/cancelled chains, preserving protected states and neutral audit history.
    * @level l1 @consumer yrd queue archive dry-run and manual publication
    * Existing cold-reader fixtures move refs by hand and do not exercise eligibility or the production transfer.

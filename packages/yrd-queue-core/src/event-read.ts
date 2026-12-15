@@ -7,6 +7,7 @@ import {
   invokeGit,
   listRefs,
   type Event,
+  type Git,
   type GitomicBackend,
   type GitSelection,
   type Oid,
@@ -62,6 +63,62 @@ export class EventRefsAcquireExhausted extends Error {
 type Chain = Awaited<ReturnType<typeof openEvents>>
 type ChainStore = Omit<Parameters<typeof chainsUnder>[1], "limit" | "complete">
 export type RecentEventReadOptions = Parameters<typeof readEventCommitMetadata>[2] & { since: number }
+
+/** Narrow an advertised local inventory using only first-parent links and native Git Issue trailers. */
+export async function selectCurrentChangeRefs(
+  refs: ReadonlyMap<string, Oid>,
+  archivePrefix: string,
+  openIssueIds: ReadonlySet<string>,
+  git: Git,
+): Promise<ReadonlyMap<string, Oid>> {
+  const archived = [...refs].filter(([ref]) => ref.startsWith(archivePrefix))
+  if (archived.length === 0) return refs
+  const selected = new Map([...refs].filter(([ref]) => !ref.startsWith(archivePrefix)))
+  if (openIssueIds.size === 0) return selected
+
+  const input = [...new Set(archived.map(([, tip]) => tip))].join("\n") + "\n"
+  const [graph, metadata] = await Promise.all([
+    git(["rev-list", "--first-parent", "--parents", "--stdin"], input),
+    git([
+      "log", "--first-parent", "--stdin", "--grep=^Issue:",
+      "--format=%H%x00%(trailers:key=Issue,valueonly,separator=%x1f)%x00",
+    ], input),
+  ])
+  const oidPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u
+  const parents = new Map<Oid, Oid | undefined>()
+  for (const line of graph.trimEnd().split("\n")) {
+    const [id, parent] = line.split(" ")
+    if (id === undefined || !oidPattern.test(id) || (parent !== undefined && !oidPattern.test(parent))) {
+      throw new Error(`current delivery archive has a malformed first-parent record: ${JSON.stringify(line)}`)
+    }
+    parents.set(id, parent)
+  }
+
+  const fields = metadata.split("\0")
+  if ((fields.length - 1) % 2 !== 0 || fields.at(-1)?.trim()) {
+    throw new Error("current delivery archive returned malformed Git issue records")
+  }
+  const relevant = new Set<Oid>()
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const id = fields[index]?.trim() ?? ""
+    if (!parents.has(id)) throw new Error(`current delivery archive has issue metadata for unadvertised event ${id}`)
+    const issues = fields[index + 1]?.trim() ?? ""
+    // An Issue line Git cannot interpret as a trailer still merits the ordinary validated chain read.
+    if (issues === "" || issues.split("\x1f").some((issue) => openIssueIds.has(issue.trim()))) relevant.add(id)
+  }
+
+  for (const [ref, tip] of archived) {
+    const seen = new Set<Oid>()
+    let id: Oid | undefined = tip
+    while (id !== undefined) {
+      if (seen.has(id) || !parents.has(id)) throw new Error(`current delivery archive cannot walk ${ref} at ${id}`)
+      seen.add(id)
+      if (relevant.has(id)) selected.set(ref, tip)
+      id = parents.get(id)
+    }
+  }
+  return selected
+}
 
 /** Eligibility needs scalar metadata only; complete selected chains still belong to Gitomic. */
 async function recentEventRefs(
