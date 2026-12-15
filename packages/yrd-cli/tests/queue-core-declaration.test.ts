@@ -1153,13 +1153,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     const compactArgs = ["bun", "yrd", "queue", "show", "--all", "--json", "--compact", "--fresh", "--queue", "main"]
     expect(await runYrdProcess([...compactArgs, "--no-annotations"], reduced.io), reduced.stderr()).toBe(0)
     const compact = capture(repo)
-    expect(
-      await runYrdProcess(
-        compactArgs,
-        compact.io,
-      ),
-      compact.stderr(),
-    ).toBe(0)
+    expect(await runYrdProcess(compactArgs, compact.io), compact.stderr()).toBe(0)
     const compactHistory = JSON.parse(compact.stdout()) as {
       detail: string
       published: { changes: readonly unknown[]; stopped: unknown }
@@ -1169,6 +1163,12 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(compactHistory).not.toHaveProperty("omitted")
     const reducedHistory = JSON.parse(reduced.stdout()) as typeof compactHistory & { omitted: string[] }
     expect(reducedHistory.omitted).toEqual(["subjects", "postMergeIssueDiagnostics"])
+    expect(compactHistory.published.changes).toContainEqual(
+      expect.objectContaining({ branch, subject: expect.any(String) }),
+    )
+    expect(
+      reducedHistory.published.changes.filter((row) => (row as { branch: string }).branch === branch),
+    ).not.toContainEqual(expect.objectContaining({ subject: expect.any(String) }))
     const withoutSubjects = (rows: readonly unknown[]) =>
       rows.map((row) => {
         const { subject: _subject, ...facts } = row as Record<string, unknown>
@@ -1204,6 +1204,14 @@ describe("a queue is the selected origin branch carrying config", () => {
     const withoutJson = capture(repo)
     expect(await coreQueueCommand(repo, withoutJson.io, { command: "show", all: true }, { queue: "main" })).toBe(2)
     expect(withoutJson.stderr()).toContain("--all requires --json")
+    const incompatible = capture(repo)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "queue", "show", "--all", "--json", "--fresh", "--queue", "main", "--no-annotations"],
+        incompatible.io,
+      ),
+    ).toBe(2)
+    expect(incompatible.stderr()).toContain("--no-annotations requires --all --json --compact")
     const human = capture(repo)
     expect(await coreQueueCommand(repo, human.io, { command: "show", branch }, { queue: "main" })).toBe(0)
     for (const head of [current, cancelled, first]) expect(human.stdout()).toContain(head.slice(0, 12))
@@ -2163,6 +2171,27 @@ describe("a queue is the selected origin branch carrying config", () => {
       good.stderr(),
     ).toBe(0)
     expect(good.stdout()).toContain("task/healthy")
+    const reduced = capture(repo)
+    expect(
+      await coreQueueCommand(
+        repo,
+        reduced.io,
+        { command: "show", all: true, compact: true, noAnnotations: true },
+        { json: true, queue: queueBranch },
+      ),
+      reduced.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(reduced.stdout())).toMatchObject({
+      published: {
+        changes: expect.arrayContaining([
+          expect.objectContaining({
+            branch: brokenBranch,
+            state: "invalid",
+            diagnostic: expect.stringContaining("needs an open change"),
+          }),
+        ]),
+      },
+    })
     // A malformed row's raw-event remedy keeps the viewing host, checkout and queue (29721).
     const watched = capture(repo)
     const remote = join(dirname(repo), "remote.git")
@@ -2325,7 +2354,11 @@ describe("a queue is the selected origin branch carrying config", () => {
     })
     let failure: unknown
     try {
-      await readEventListing(git, config, repo, workdir, head, store, { forceFresh: true })
+      await readEventListing(git, config, repo, workdir, head, store, {
+        forceFresh: true,
+        skipJournals: true,
+        noAnnotations: true,
+      })
     } catch (error) {
       failure = error
     }
@@ -2335,6 +2368,17 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect((failure as Error).message).toBe(
       `${queueRef("main")} moved from ${tip} to ${moved} during listing; retry the read`,
     )
+    const paused = capture(repo)
+    expect(
+      await coreQueueCommand(
+        repo,
+        paused.io,
+        { command: "show", all: true, compact: true, noAnnotations: true },
+        { json: true, queue: "main" },
+      ),
+      paused.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(paused.stdout())).toMatchObject({ published: { stopped: { cause: "operator", by: "yrd" } } })
   })
 
   /** @failure The queue is read before the change chains, which take most of a listing, so a queue event written
