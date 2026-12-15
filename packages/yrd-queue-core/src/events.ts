@@ -4459,14 +4459,15 @@ export function adoptedChange(event: EventShape): ChangeSegment {
 
 /** Read every opened segment while leaving the normal list's current fold unchanged. */
 export function enumerateChangeSegments(events: readonly Event[], ref: string, repo: string): readonly ChangeSegment[] {
-  project(events, ref, repo)
+  const beforeOpen: EventChange[] = []
+  const state = foldChange(events, ref, repo, beforeOpen)
   const segments: ChangeSegment[] = []
-  let state = initial
+  let openingIndex = 0
   let opened: Oid | undefined
   let ownEvents: Event[] = []
   let sources: Array<{ ref: string; oid: Oid }> = []
   const adopted: ChangeSegment[] = []
-  const retain = () => {
+  const retain = (state: EventChange) => {
     if (opened === undefined) return
     if (state.commit === undefined) throw new Error(`${ref}: opened segment ${opened} has no Commit:`)
     segments.push({ opened, head: state.commit, state, events: ownEvents, sources })
@@ -4474,12 +4475,13 @@ export function enumerateChangeSegments(events: readonly Event[], ref: string, r
   for (const event of events) {
     if (event.type === "adopted") adopted.push(adoptedChange(event))
     if (event.type === "opened") {
-      retain()
+      const previous = beforeOpen[openingIndex++]
+      if (previous === undefined) throw new Error(`${ref}: change fold is missing the state before ${event.id}`)
+      retain(previous)
       ownEvents = []
       sources = []
+      opened = event.id
     }
-    state = evolve(state, event)
-    if (event.type === "opened") opened = event.id
     if (event.type === "adopted") continue
     ownEvents.push(event)
     for (const [key, value] of event.props) {
@@ -4493,7 +4495,7 @@ export function enumerateChangeSegments(events: readonly Event[], ref: string, r
       sources.push({ ref: sourceRef, oid })
     }
   }
-  retain()
+  retain(state)
   if (adopted.length > 0) {
     const current = segments.pop()
     // Adoption is appended to the event chain. Historical Opened is data,
@@ -4516,8 +4518,19 @@ export function enumerateChangeSegments(events: readonly Event[], ref: string, r
 }
 
 export function project(events: readonly Event[], ref: string, repo: string): EventChange {
+  const state = foldChange(events, ref, repo)
+  return events.some((event) => event.type === "opened")
+    ? state
+    : diagnose(state, `${ref}: malformed history has no opened event`)
+}
+
+/** Validate a complete chain and keep segment boundaries when the caller needs history. */
+function foldChange(events: readonly Event[], ref: string, repo: string, beforeOpen?: EventChange[]): EventChange {
   assertCompleteChangeChain(events, ref, repo)
-  const state = events.reduce(evolve, initial)
+  const state = events.reduce((current, event) => {
+    if (event.type === "opened") beforeOpen?.push(current)
+    return evolve(current, event)
+  }, initial)
   const earlierMerges = new Map<string, string>()
   const issueEffectIds = new Set<string>()
   for (const event of events) {
@@ -4539,7 +4552,5 @@ export function project(events: readonly Event[], ref: string, repo: string): Ev
     }
     issueEffectIds.add(effect.providerId)
   }
-  return events.some((event) => event.type === "opened")
-    ? state
-    : diagnose(state, `${ref}: malformed history has no opened event`)
+  return state
 }
