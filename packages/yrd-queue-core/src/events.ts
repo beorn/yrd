@@ -772,9 +772,13 @@ export function readSubmitterProvenance(event: EventShape): SubmitterProvenance 
 type QueueEventShape = EventShape & Pick<Event, "parent" | "writer">
 
 function prop(event: EventShape, key: string): string | undefined {
-  const found = event.props.filter(([name]) => name === key)
-  if (found.length > 1) throw new Error(`event ${event.id} repeats ${key}:`)
-  return found[0]?.[1]
+  let found: EventShape["props"][number] | undefined
+  for (const trailer of event.props) {
+    if (trailer[0] !== key) continue
+    if (found !== undefined) throw new Error(`event ${event.id} repeats ${key}:`)
+    found = trailer
+  }
+  return found?.[1]
 }
 
 function requiredProp(event: EventShape, key: string): string {

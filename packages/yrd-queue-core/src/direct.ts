@@ -88,6 +88,12 @@ export async function eventDirectMergeCommits(
   if (targetSha !== declaration && line.at(-1)?.parents[0] !== declaration) {
     throw new Error(`${target} at ${targetSha}: queue declaration ${declaration} is not on its first-parent line`)
   }
+  // A head shared by several branch histories cannot identify a branch by itself.
+  const branchByHead = new Map<string, string | null>()
+  for (const [branch, history] of histories) {
+    const head = history.state.commit
+    if (head !== undefined) branchByHead.set(head, branchByHead.has(head) ? null : branch)
+  }
   const found: DirectMerge[] = []
   for (const row of line) {
     if (accounted.has(row.commit) || observed.has(row.commit)) {
@@ -101,11 +107,10 @@ export async function eventDirectMergeCommits(
     const named = row.changes.length === 1 ? parseChangeName(row.changes[0] ?? "") : undefined
     const fromTrailer =
       named !== undefined && (named.head === row.commit || row.parents.includes(named.head)) ? named.branch : undefined
-    const matching = [...histories].filter(([, history]) => {
-      const head = history.state.commit
-      return head !== undefined && (head === row.commit || row.parents.includes(head))
-    })
-    const branch = fromTrailer ?? (matching.length === 1 ? matching[0]?.[0] : undefined)
+    const matching = new Set([row.commit, ...row.parents].map((head) => branchByHead.get(head)))
+    matching.delete(undefined)
+    const onlyMatch = matching.size === 1 ? matching.values().next().value : undefined
+    const branch = fromTrailer ?? onlyMatch ?? undefined
     found.push({
       ...row,
       target,
