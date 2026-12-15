@@ -9094,6 +9094,63 @@ esac
     })
   }, 60_000)
 
+  /** @failure 45460: a refused sweep was invisible even after the next heartbeat.
+   * @level l2 @consumer Hab health probe and queue list/watch reader
+   */
+  it("shows the first refused sweep and last delivery in health and the listing until recovery", async () => {
+    const w = await world()
+    const journal = queueCore.notifyDrainLogPath(w.workdir)
+    mkdirSync(dirname(journal), { recursive: true })
+    const first = "2026-12-15T05:10:00.000Z"
+    const again = "2026-12-15T05:12:00.000Z"
+    const before = "2026-12-15T04:54:15.000Z"
+    const after = "2026-12-15T07:06:07.000Z"
+    const reason = "helper changed; restart test-queue"
+    const append = (row: object) => fs.appendFileSync(journal, JSON.stringify(row) + "\n")
+    append({ kind: "delivery", at: before, outcome: "delivered" })
+    append({ kind: "sweep-refused", at: first, reason })
+    append({ kind: "sweep-refused", at: again, reason })
+    append({ kind: "delivery", at: again, outcome: "failed" })
+    const stop = new AbortController()
+    const run = capture(w.work)
+    const health: QueueHealthDocument[] = []
+    const listings: string[] = []
+    const exit = await queueCommand(
+      w.work,
+      run.io,
+      {
+        command: "up",
+        intervalSeconds: 0,
+        stop: stop.signal,
+        afterHealth: async () => {
+          health.push(await readQueueHealth(w.workdir, SERVICE))
+          const view = capture(w.work)
+          expect(await queueCommand(w.work, view.io, { command: "list" }, { workdir: w.workdir })).toBe(0)
+          listings.push(view.stdout().replace(/\s+/gu, " "))
+          if (health.length === 2) return stop.abort()
+          append({ kind: "delivery", at: after, outcome: "delivered" })
+          append({ kind: "sweep", at: after, ok: true })
+        },
+      },
+      { json: true, workdir: w.workdir },
+    )
+    expect(exit, run.stderr()).toBe(0)
+    expect(health[0]).toMatchObject({
+      state: "unhealthy",
+      verdict: { kind: "running" },
+      facts: { lastDelivery: before, lastSweep: { kind: "refused", at: again, since: first, reason } },
+    })
+    expect(listings[0]).toContain(`notices: last delivered ${before}`)
+    expect(listings[0]).toContain(`notices stalled since ${first}`)
+    expect(listings[0]).toContain("restart test-queue")
+    expect(health[1]).toMatchObject({
+      state: "healthy",
+      facts: { lastDelivery: after, lastSweep: { kind: "ok", at: after } },
+    })
+    expect(listings[1]).toContain(`notices: last delivered ${after}`)
+    expect(listings[1]).not.toContain("notices stalled")
+  })
+
   /** @failure 25708: three unreadable publication witnesses killed the service while its health stayed stale.
    * @level l2 @consumer Hab health probe and queue list/watch reader
    */

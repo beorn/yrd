@@ -330,6 +330,37 @@ describe("the notify drain", () => {
     }
   })
 
+  it("warns and records a refused sweep when the detached child refuses after spawn", async () => {
+    const f = await fixture()
+    const reason = "test@main helper changed; restart test-queue"
+    const log = join(f.workdir, "logs", "notify-drain", "sweep.log")
+    const said: string[] = []
+    const original = process.stderr.write
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      said.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      detachDrain(
+        {
+          argv: ["bun", "-e", `console.error("unrelated\\nyrd notify drain: ${reason}"); process.exit(70)`],
+          cwd: f.context.repo,
+          env: process.env,
+          log,
+        },
+        f.workdir,
+      )
+      for (let i = 0; i < 100 && !existsSync(notifyDrainLogPath(f.workdir)); i++) await Bun.sleep(20)
+    } finally {
+      process.stderr.write = original
+    }
+    expect(said.join("")).toContain(`WARN yrd notify drain: ${reason}`)
+    expect(JSON.parse(readFileSync(notifyDrainLogPath(f.workdir), "utf8"))).toMatchObject({
+      kind: "sweep-refused",
+      reason,
+    })
+  })
+
   it("warns on the managed runner stream when a detached launch is refused", async () => {
     const f = await fixture()
     appendPendingNotify(f.workdir, f.row("e1:recorder", "queued"))
@@ -438,13 +469,14 @@ describe("the notify drain", () => {
         "kind",
         "launchMs",
         "lockMs",
+        "ok",
         "readMs",
         "receiptMs",
         "receipts",
         "totalMs",
       ].sort(),
     )
-    expect(sweep).toMatchObject({ deliveries: 2, receipts: 2 })
+    expect(sweep).toMatchObject({ ok: true, deliveries: 2, receipts: 2 })
     expect(sweep.launchMs as number).toBeGreaterThanOrEqual(1500)
     expect(sweep.receiptMs as number).toBeGreaterThanOrEqual(80)
     const phases = ["launchMs", "lockMs", "readMs", "deliveryMs", "receiptMs"].map((key) => sweep[key] as number)

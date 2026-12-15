@@ -8,11 +8,23 @@
  * reader it owns (@i/4-supervision/24523 D1).
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 
 import {
   absentHealthDocument,
+  notifyDrainLogPath,
+  type DrainLogRow,
   believableHealthDocument,
   parseQueueHealthDocument,
   QUEUE_HEALTH_DOCUMENT,
@@ -33,6 +45,71 @@ import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
  * queue core — the writer imports it from here, not the other way around.
  */
 export const SERVICE = "yrd"
+
+type Sweep = { kind: "ok"; at: string } | { kind: "refused"; at: string; since: string; reason: string }
+
+// The runner consumes the existing journal once at startup, then only complete appended rows.
+// Keep this outside the heartbeat's base document so recovery never clears another fault.
+export function noticeHealth(workdir: string) {
+  const path = notifyDrainLogPath(workdir)
+  let inode: number | undefined
+  let offset = 0
+  let lastDelivery: string | undefined
+  let lastSweep: Sweep | undefined
+  function refresh() {
+    const stat = statSync(path, { throwIfNoEntry: false })
+    if (!stat) return
+    if (inode !== stat.ino || stat.size < offset) {
+      inode = stat.ino
+      offset = 0
+    }
+    if (stat.size === offset) return
+    const fd = openSync(path, "r")
+    try {
+      const chunk = Buffer.alloc(64 * 1024)
+      while (offset < stat.size) {
+        const n = readSync(fd, chunk, 0, Math.min(chunk.length, stat.size - offset), offset)
+        const end = chunk.lastIndexOf(10, n - 1)
+        if (!n || end < 0) {
+          if (n === chunk.length) throw new Error(`oversized drain row at byte ${offset}`)
+          break
+        }
+        for (const line of chunk.toString("utf8", 0, end).split("\n")) {
+          offset += Buffer.byteLength(line) + 1
+          const row = JSON.parse(line) as DrainLogRow
+          if (row.kind === "delivery" && row.outcome === "delivered") lastDelivery = row.at
+          if (row.kind === "sweep" && row.ok) lastSweep = { kind: "ok", at: row.at }
+          if (row.kind === "sweep-refused") {
+            const since = lastSweep?.kind === "refused" ? lastSweep.since : row.at
+            lastSweep = { kind: "refused", at: row.at, since, reason: row.reason }
+          }
+        }
+      }
+    } finally {
+      closeSync(fd)
+    }
+  }
+  return (document: QueueHealthDocument): QueueHealthDocument => {
+    try {
+      refresh()
+    } catch (error) {
+      process.stderr.write(`WARN yrd notify drain: cannot read sweep status from ${path}: ${String(error)}\n`)
+    }
+    if (!lastDelivery && !lastSweep) return document
+    const facts = { ...document.facts, lastDelivery, lastSweep }
+    if (lastSweep?.kind !== "refused" || document.state !== "healthy") return { ...document, facts }
+    return {
+      ...document,
+      facts,
+      state: "unhealthy",
+      error: {
+        code: "yrd-notify-drain-warn",
+        cause: `notices stalled since ${lastSweep.since}: ${lastSweep.reason}`,
+        resolution: [lastSweep.reason],
+      },
+    }
+  }
+}
 
 /** Bound on the text an `unknown` document quotes back to an operator. */
 const MAX_OBSERVED = 2_000

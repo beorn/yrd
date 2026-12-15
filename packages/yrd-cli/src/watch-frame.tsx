@@ -332,12 +332,21 @@ export function RunnerTitledBox({
   const activeLine = liveDuration !== undefined ? { ...line, duration: liveDuration } : line
   const color = borderColor ?? runnerStatusColor(snap, activeLine)
   const queueUrl = snap?.queue === undefined ? undefined : formatStoredQueueAddress(snap.queue)
-  const readFailure = snap?.runner?.service.kind === "beating" ? snap.runner.service.readFailure : undefined
+  const service = snap?.runner?.service.kind === "beating" ? snap.runner.service : undefined
+  const readFailure = service?.readFailure
   const title = showQueueDigit ? `[${queueDigit}] ${STATE_WORDS.runner.word}` : STATE_WORDS.runner.word
   return (
     <Box flexDirection="column" marginTop={marginTop} marginBottom={marginBottom} minWidth={0} width="100%">
       <TitledBox title={title} titleSuffix={queueUrl} flushTop borderColor={color}>
         <RunnerRow line={activeLine} layout={layout} cursor={cursor} queueDigit={queueDigit} queueLabel={queueLabel} />
+        {service?.lastDelivery === undefined && service?.lastSweep === undefined ? null : (
+          <Text wrap="wrap" minWidth={0}>{`notices: last delivered ${service?.lastDelivery ?? "unknown"}`}</Text>
+        )}
+        {service?.lastSweep?.kind !== "refused" ? null : (
+          <Text color="$fg-error" wrap="wrap" minWidth={0}>
+            {`notices stalled since ${service.lastSweep.since}: ${service.lastSweep.reason}`}
+          </Text>
+        )}
         {readFailure === undefined ? null : (
           <Text color="$fg-error" wrap="wrap" minWidth={0}>
             {`Last round failed reading ${readFailure.ref} (${String(readFailure.count)} consecutive): ${readFailure.error}; service alive, retrying`}

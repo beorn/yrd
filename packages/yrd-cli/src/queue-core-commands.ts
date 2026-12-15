@@ -362,7 +362,7 @@ import { decisionsOfRows, type RunDecision } from "./watch-stats.ts"
 import { formatQueueStats, parseSince, queueStats, type SinceOrigin, type StatsBy } from "./queue-stats.ts"
 import { formatQueueLs, groupOfRow, queueLs, filterLsRows, LS_FILTER_FIELDS } from "./queue-ls.ts"
 import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
-import { SERVICE, writeQueueHealth } from "./queue-health.ts"
+import { SERVICE, noticeHealth, writeQueueHealth } from "./queue-health.ts"
 
 const START_SERVICE_COMMAND = `hab up ${SERVICE}`
 const CHECK_SERVICE_COMMAND = `hab ps ${SERVICE}`
@@ -4670,6 +4670,7 @@ export async function coreQueueCommand(
       }
       /** The last document written, which every heartbeat restates with its clocks and the line's flow re-judged. */
       let stated: QueueHealthDocument | undefined
+      const withNotices = noticeHealth(workdir)
       let publicationStatus = "unpublished: the runner has not attempted its remote claim"
       /**
        * THE LINE'S FLOW (25669), as the loop last knew it: read off each round's
@@ -4774,8 +4775,9 @@ export async function coreQueueCommand(
           new Date(),
         )
         stated = written
-        persistHealth(written)
-        return written
+        const health = withNotices(written)
+        persistHealth(health)
+        return health
       }
       /** The one atomic write, shared by the heartbeat's documents and the graceful stop's last one. */
       const persistHealth = (written: QueueHealthDocument): void => {

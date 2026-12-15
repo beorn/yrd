@@ -160,11 +160,14 @@ export type RoundLockLastHolder = Readonly<{
  *   in the WRITER and says nothing about the process, so it decides no word;
  *   the next heartbeat clears it, and until then it is loud on the detail line.
  */
+type Sweep = { kind: "ok"; at: string } | { kind: "refused"; at: string; since: string; reason: string }
 export type RunnerService =
   | Readonly<{ kind: "absent"; why: string }>
   | Readonly<{
       kind: "beating"
       state: string
+      lastDelivery?: string
+      lastSweep?: Sweep
       since?: Date
       flow?: RunnerFlow
       /** The service's own page sentence, when it judged the line stalled. */
@@ -439,9 +442,27 @@ export async function readRunnerService(workdir: string, now: Date = new Date())
     }
     readFailure = { ref: rawFailure.ref, error: rawFailure.error, count: rawFailure.count }
   }
+  const lastDelivery = document.facts?.lastDelivery
+  const lastSweep = document.facts?.lastSweep as Record<string, unknown> | undefined
+  if (
+    (lastDelivery !== undefined && typeof lastDelivery !== "string") ||
+    (lastSweep !== undefined &&
+      (!lastSweep ||
+        typeof lastSweep.at !== "string" ||
+        (lastSweep.kind !== "ok" &&
+          !(
+            lastSweep.kind === "refused" &&
+            typeof lastSweep.since === "string" &&
+            typeof lastSweep.reason === "string"
+          ))))
+  ) {
+    return { kind: "unreadable", why: `health document in ${workdir} has malformed notice facts` }
+  }
   return {
     kind: "beating",
     state: document.state,
+    ...(lastDelivery === undefined ? {} : { lastDelivery }),
+    ...(lastSweep === undefined ? {} : { lastSweep: lastSweep as Sweep }),
     ...(since === undefined ? {} : { since }),
     ...(flow === undefined ? {} : { flow }),
     ...(document.error?.code === "queue-line-stalled" ? { stallCause: document.error.cause } : {}),

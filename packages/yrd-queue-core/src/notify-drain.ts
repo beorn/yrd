@@ -12,7 +12,7 @@
  * `tests/boundary/run-and-merge.test.ts` and `tests/boundary/drain-spawn.test.ts` (the one real round whose detached
  * drain delivers). They went red unseen for a day when the notices left the round (2026-12-06).
  */
-import { appendFileSync, existsSync, mkdirSync, openSync, closeSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { tryAcquireFlock } from "@bearly/flock"
 import { shellQuote } from "git-super/shell-command"
@@ -47,6 +47,7 @@ export function notifyDrainLogPath(workdir: string): string {
 
 /** One row of the drain's log: a delivery (with timing), a receipt that did not land, or receipts a refusal deferred. */
 export type DrainLogRow =
+  | Readonly<{ kind: "sweep-refused"; at: string; reason: string }>
   | Readonly<{
       kind: "delivery"
       at: string
@@ -77,6 +78,7 @@ export type DrainLogRow =
        * `launchWhy`. `totalMs` runs from the sweep (or, without a usable one, the entry) to the row.
        */
       kind: "sweep"
+      ok: boolean
       at: string
       launchMs?: number | null
       launchWhy?: string
@@ -259,6 +261,7 @@ export async function drainPendingNotifies(
   let unrecorded = 0
   let firstFailure: DrainSummary["firstFailure"]
   let hardError: Error | undefined
+  let ok = false
   try {
     const reading = performance.now()
     const rows = readPendingNotifies(context.workdir)
@@ -350,6 +353,7 @@ export async function drainPendingNotifies(
     // comes first among the drain's errors: the refusal it carries is the cause of the receipt errors behind it.
     const unpaged = await pageRefusals(context, fresh)
     if (unpaged !== undefined) hardError = unpaged
+    ok = hardError === undefined && failed === 0
   } finally {
     held.release()
     // The timing row is a measurement, not the drain's outcome (@cto ed51a561): a row that cannot be written (disk
@@ -358,6 +362,7 @@ export async function drainPendingNotifies(
     try {
       appendDrainLog(context.workdir, {
         kind: "sweep",
+        ok,
         at: new Date().toISOString(),
         ...launch,
         lockMs: locked - entered,
@@ -716,7 +721,9 @@ export function sweepNotifyDrain(
   const env = { ...(input.env ?? process.env), YRD_DRAIN_SWEPT_AT: String(sweptAt) }
   const log = join(input.workdir, "logs", "notify-drain", `sweep-${String(sweptAt)}-${String(process.pid)}.log`)
   try {
-    ;(input.spawn ?? detachDrain)({ argv, cwd: input.repo, env, log })
+    const launch = { argv, cwd: input.repo, env, log }
+    if (input.spawn) input.spawn(launch)
+    else detachDrain(launch, input.workdir)
     return true
   } catch (error) {
     const retry =
@@ -739,6 +746,7 @@ export function sweepNotifyDrain(
  */
 export function detachDrain(
   input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv; log: string }>,
+  workdir?: string,
 ): void {
   mkdirSync(dirname(input.log), { recursive: true })
   const descriptor = openSync(input.log, "a")
@@ -747,6 +755,18 @@ export function detachDrain(
       cwd: input.cwd,
       env: input.env,
       stdio: ["ignore", descriptor, descriptor],
+      // A launcher refusal precedes the drain's own journal. Forward only its named, redacted line.
+      onExit(_child, code) {
+        if (code !== 70 || workdir === undefined) return
+        try {
+          const reason = /^yrd notify drain: (.+)$/mu.exec(readFileSync(input.log, "utf8"))?.[1]
+          if (!reason) return
+          process.stderr.write(`WARN yrd notify drain: ${reason}\n`)
+          appendDrainLog(workdir, { kind: "sweep-refused", at: new Date().toISOString(), reason })
+        } catch (error) {
+          process.stderr.write(`WARN yrd notify drain: cannot record refusal from ${input.log}: ${String(error)}\n`)
+        }
+      },
     }) as { unref?: () => void }
     started.unref?.()
   } finally {
