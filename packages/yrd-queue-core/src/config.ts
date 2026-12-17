@@ -220,6 +220,17 @@ export type QueueConfig = Readonly<{
    * directories a check's `omitCheckoutDirectories` takes; `yrd env open --full` keeps them for work that reads them.
    */
   environments?: Readonly<{ omitCheckoutDirectories: readonly string[] }>
+  /**
+   * Ignored outputs an automatic environment close may drop, in git super's IgnoredAllowlist form (the
+   * census's "derivable": dirs and paths from the checkout root, suffixes, and segments: a directory name at any
+   * depth). Absent, any ignored path keeps the environment, as before.
+   */
+  derivable?: Readonly<{
+    dirs?: readonly string[]
+    paths?: readonly string[]
+    suffixes?: readonly string[]
+    segments?: readonly string[]
+  }>
   /** Target-owned pre-submit policy command. Exit 1 refuses; failures to judge warn. */
   admission?: Readonly<{ run: string; timeoutMs: number }>
   /**
@@ -379,6 +390,7 @@ export function parseConfig(
   const verdictSeat = readVerdictSeat(declared["verdict-seat"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
+  const derivable = readDerivable(declared.derivable)
   const queueRoot = readQueueRoot(declared["queue-root"])
   const eventActor = readEventActor(declared["event-actor"])
   // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
@@ -410,6 +422,7 @@ export function parseConfig(
     ...(verdictSeat === undefined ? {} : { verdictSeat }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
+    ...(derivable === undefined ? {} : { derivable }),
     notify,
     ...(declared.workflows === undefined ? {} : { workflows: readWorkflows(declared.workflows) }),
     setup: setup === undefined ? undefined : inDevEnv(setup),
@@ -779,6 +792,7 @@ const TOP_KEYS = [
   "checks",
   "derive",
   "derive-root-paths",
+  "derivable",
   "dev-env",
   "environments",
   "event-actor",
@@ -900,6 +914,33 @@ function readEnvironments(value: unknown): QueueConfig["environments"] {
     )
   }
   return { omitCheckoutDirectories: [...new Set(directories as string[])].sort() }
+}
+
+const DERIVABLE_KEYS = ["dirs", "paths", "suffixes", "segments"] as const
+
+function readDerivable(value: unknown): QueueConfig["derivable"] {
+  if (value === undefined) return undefined
+  const shape = ".yrd.yml derivable: must be a mapping of dirs, paths, suffixes or segments, each a non-empty list"
+  if (!isRecord(value) || Object.keys(value).length === 0) throw new Error(shape)
+  onlyKeys(value, DERIVABLE_KEYS, ".yrd.yml derivable")
+  const derivable: Record<string, readonly string[]> = {}
+  for (const key of DERIVABLE_KEYS) {
+    const list = value[key]
+    if (list === undefined) continue
+    const valid =
+      Array.isArray(list) &&
+      list.length > 0 &&
+      list.every((entry) =>
+        key === "suffixes"
+          ? typeof entry === "string" && entry !== ""
+          : key === "segments"
+            ? typeof entry === "string" && /^[^/\0]+$/u.test(entry) && entry !== "." && entry !== ".."
+            : isLiteralCheckoutDirectory(entry),
+      )
+    if (!valid) throw new Error(`.yrd.yml derivable.${key}: ${key === "segments" ? "must be a non-empty list of single directory names" : key === "suffixes" ? "must be a non-empty list of non-empty strings" : "must be a non-empty list of literal normalized repository-relative paths"}`)
+    derivable[key] = [...new Set(list as string[])].sort()
+  }
+  return derivable
 }
 
 function readRetention(value: unknown): QueueConfig["retention"] {

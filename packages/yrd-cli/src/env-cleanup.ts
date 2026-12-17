@@ -348,6 +348,8 @@ async function consumeCloseRequests(
     primaryRoot: string
     targetBranch: string
     custodyRefusals: Map<string, PersistedCustodyRefusal>
+    /** The round's `derivable:`, handed to every close this pass makes. */
+    derivable?: QueueConfig["derivable"]
     worktrees: Git
     io: YrdCliIO
     outcome: Pick<QueueRunOutcome, "run" | "log">
@@ -786,6 +788,7 @@ async function consumeCloseRequests(
         {
           ...request.options,
           json: true,
+          ...(input.derivable === undefined ? {} : { derivable: input.derivable }),
           ...(ending === undefined
             ? {}
             : { componentCustody: { primaryRoot: input.primaryRoot, targetBranch: ending.queue } }),
@@ -1938,6 +1941,7 @@ async function cleanupEnvironments(
     primaryRoot,
     targetBranch: config.target.branch,
     custodyRefusals: progress.custodyRefusals,
+    ...(config.derivable === undefined ? {} : { derivable: config.derivable }),
     worktrees: registryGit,
     io,
     outcome,
@@ -2100,6 +2104,7 @@ async function cleanupEnvironments(
           json: true,
           noRehome: true,
           componentCustody: { primaryRoot, targetBranch: config.target.branch },
+          ...(config.derivable === undefined ? {} : { derivable: config.derivable }),
         },
         {
           ...io,

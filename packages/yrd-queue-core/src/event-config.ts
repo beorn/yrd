@@ -40,6 +40,7 @@ const QUEUE_KEYS = {
   retention: "supported",
   // hh#39162, #40861: author environments and submit composition consume the declared omissions.
   environments: "supported",
+  derivable: "supported",
   // hh#39506: names the identity the queue's own event children carry; no executor needed, the launch reads it.
   eventActor: "supported",
   // hh #42032: the `yrd queue up` service executes it (createWorkflows), outside every round; a round only hands it

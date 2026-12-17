@@ -195,6 +195,7 @@ async function runRound(
   cleanup: ReturnType<typeof createEnvironmentCleanup>,
   run: string,
   merged: readonly string[],
+  derivable?: QueueConfig["derivable"],
 ): Promise<readonly Record<string, unknown>[]> {
   readBranchHistory.mockResolvedValue({
     ref: `refs/yrd/changes/${w.branch}`,
@@ -203,7 +204,7 @@ async function runRound(
   await cleanup({
     repo: w.repo,
     git: w.git,
-    config: configFor(w.head),
+    config: derivable === undefined ? configFor(w.head) : { ...configFor(w.head), derivable },
     workdir: w.workdir,
     io: { cwd: w.repo, localBranchProtections: null, stdout: () => {}, stderr: () => {} },
     selection: w.git.selection,
@@ -213,14 +214,17 @@ async function runRound(
   return cleanupRows(w.workdir).filter((row) => row.run === run)
 }
 
-/** @failure Both automatic close routes could remove a merged worktree with ignored notes.
+/** @failure Both automatic close routes could remove a merged worktree with ignored notes; and (hh#45965) with
+ * the round's derivable: naming them, both routes still kept every installed worktree.
  * @level l2 @consumer Yrd standing close requests and sweeps @testonly none */
 it.each([
-  { route: "request", ignored: true },
-  { route: "request", ignored: false },
-  { route: "sweep", ignored: true },
-  { route: "sweep", ignored: false },
-])("checks ignored payload on the $route path (ignored=$ignored)", async ({ route, ignored }) => {
+  { route: "request", ignored: true, derivable: false },
+  { route: "request", ignored: false, derivable: false },
+  { route: "sweep", ignored: true, derivable: false },
+  { route: "sweep", ignored: false, derivable: false },
+  { route: "request", ignored: true, derivable: true },
+  { route: "sweep", ignored: true, derivable: true },
+])("checks ignored payload on the $route path (ignored=$ignored, derivable=$derivable)", async ({ route, ignored, derivable }) => {
   const w = await world(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString())
   const real = await vi.importActual<typeof import("../src/env-commands.ts")>("../src/env-commands.ts")
   const realCensus = await vi.importActual<typeof import("removely")>("removely")
@@ -260,10 +264,17 @@ it.each([
         head: w.head,
       })
     }
-    const rows = await runRound(w, createEnvironmentCleanup(), `ignored-${route}`, [])
-    const result = rows.find((row) => row.path === w.env && row.result === (ignored ? "kept" : "closed"))
+    const rows = await runRound(
+      w,
+      createEnvironmentCleanup(),
+      `ignored-${route}`,
+      [],
+      derivable ? { dirs: ["generated"] } : undefined,
+    )
+    const kept = ignored && !derivable
+    const result = rows.find((row) => row.path === w.env && row.result === (kept ? "kept" : "closed"))
     expect(result, JSON.stringify(rows)).toBeDefined()
-    if (ignored) {
+    if (kept) {
       expect(result?.why).toContain(`ignored payload at ${JSON.stringify(relative)}`)
       expect(readFileSync(note, "utf8")).toBe("authored bytes\n")
       expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${w.env}\n`)

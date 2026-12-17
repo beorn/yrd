@@ -66,6 +66,7 @@ import {
   type GitAuthCure,
   type SameIssue,
   type GitRunner,
+  type QueueConfig,
   type ReconstructedCommit,
   type Reconstruction,
 } from "@yrd/queue-core"
@@ -170,6 +171,8 @@ export type EnvCloseOptions = Readonly<{
   noRehome?: boolean
   /** Internal automatic-cleanup policy; never inferred from manual close flags. */
   componentCustody?: Readonly<{ primaryRoot: string; targetBranch: string }>
+  /** The queue round's own `derivable:`; absent, the environment head's declaration applies. */
+  derivable?: QueueConfig["derivable"]
   /**
    * 29073: an abandoned environment whose dirt cannot be committed is snapshotted to the worktree
    * tool's durable custody before the clean gate, and the close then proceeds. A preserve failure
@@ -3988,6 +3991,7 @@ export async function closeEnvironment(
       unknownNotifyEvents: (unknown) => warnUnknownNotifyEvents(path, "env close", unknown, io),
     },
   )
+  const derivable = options.derivable ?? config?.derivable
   if (options.dryRun === true) {
     const certified = uncertifiedPreview === undefined
     // 34777 (@dev/review2 nit 2, @chief cb6a790f): with no host reader wired, assertNoLiveEnvironmentUse checks nothing,
@@ -4153,7 +4157,7 @@ export async function closeEnvironment(
           ? {}
           : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
       })
-      await native.assertNoIgnoredPayload(path)
+      await native.assertNoIgnoredPayload(path, derivable)
     }
     const artifacts = join(workdir, "logs", "environments", basename(path), runId())
     const result = await runCheck({
@@ -4358,7 +4362,9 @@ export async function closeEnvironment(
           ...(options.noRehome === undefined ? {} : { noRehome: options.noRehome }),
           ...(options.componentCustody === undefined ? {} : { componentCustody: options.componentCustody }),
           preserved: preservedRefs,
-          ...(automaticClose ? { keepIgnoredPayload: true } : {}),
+          ...(automaticClose
+            ? { keepIgnoredPayload: true, ...(derivable === undefined ? {} : { derivable }) }
+            : {}),
           beforeRemove: async (target) => {
             // A refused refresh may become an unknown publication verdict inside
             // GitSuper. Retaining a copy does not authorize this caller's close.

@@ -215,6 +215,14 @@ describe("the queue declaration grammar", () => {
     },
   )
 
+  it("reads derivable: and refuses a malformed one", () => {
+    expect(parseConfig("derivable:\n  segments: [node_modules]\n", SOURCE).derivable).toEqual({ segments: ["node_modules"] })
+    expect(parseConfig("{}\n", SOURCE).derivable).toBeUndefined()
+    for (const value of ["{}", "{ paths: [/abs] }", "{ segments: [a/b] }"]) {
+      expect(() => parseConfig(`derivable: ${value}\n`, SOURCE)).toThrow(/derivable/u)
+    }
+  })
+
   it("refuses an unknown field inside environments (hh#39162)", () => {
     expect(() => parseConfig("environments:\n  omit: [a]\n", SOURCE)).toThrow(/environments/u)
   })
