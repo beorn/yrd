@@ -19,8 +19,10 @@ import { outsideRepositoryRoot } from "../../../tests/support/outside-repository
 import { runYrdProcess } from "../src/cli.ts"
 import {
   ISSUE_EVENT_WRITE_TIMEOUT_MS,
+  issueEventReceiptAskKey,
   issueEventReceiptWindow,
   readIssueEventReceipt,
+  readIssueEventReceipts,
   recoverIssueEvent,
 } from "../src/issue-event-edge.ts"
 import { tryAcquireFlock } from "@bearly/flock"
@@ -387,6 +389,57 @@ describe("yrd issues", () => {
    * @level l2
    * @consumer Yrd startup issue-event recovery
    */
+  // hh #41262 row 3 (@cto ed826353): the live km answered this exact mix on 2026-12-17 (applied with a day-precision
+  // `at`, absent with `asOf`, a refusal, and a per-line refusal for an ask it could not parse); the fake replays it.
+  const mixedEach = [
+    BUN,
+    "-e",
+    'const asks=process.argv.at(-1).split("\\n").filter(l=>l.trim()!=="").map(l=>l.trim().split(/\\s+/)); const drop=process.env.DROP_LAST==="1"; const entries=asks.map(([key,since,through])=>key.endsWith("-applied")?{key,status:"applied",at:since.slice(0,10)+"T00:00:00.000Z",atPrecision:"day"}:key.endsWith("-absent")?{key,status:"absent",asOf:through}:key.endsWith("-unparseable")?{key,status:"refused",reason:"km-receipt-batch-read-failed: needs --since and --through times"}:{key,status:"refused",reason:"coverage UNKNOWN; do not replay"}); console.log(JSON.stringify({entries:drop?entries.slice(0,-1):entries}))',
+    "<asks>",
+  ]
+  const asksFor = (root: string, keys: readonly string[], env: NodeJS.ProcessEnv = GIT_ENV) => {
+    const window = issueEventReceiptWindow(new Date(Date.now() - EVENT_AGE_PAST_WINDOW_MS))
+    return keys.map((opId) => ({ input: { opId, projectRoot: root, cwd: root, env }, window }))
+  }
+
+  /**
+   * @failure One batched read answers several events and Yrd files an answer under the wrong event, or reads a refusal as absent and re-applies a write that may have happened.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("classifies a mixed receipt-each batch per entry: applied, absent, refused and unparseable", async () => {
+    const root = project({ "issues.yml": declare({ "receipt-each": mixedEach }) })
+    const keys = ["ev-applied", "ev-absent", "ev-refused", "ev-unparseable"]
+    const asks = asksFor(root, keys)
+    const read = await readIssueEventReceipts(asks, undefined, 10_000)
+    expect(read.failure).toBeUndefined()
+    expect(read.unsupported).toBeUndefined()
+    const got = (key: string) => read.receipts.get(issueEventReceiptAskKey(key, asks[0]!.window))
+    expect(got("ev-applied")).toMatchObject({ status: "applied" })
+    expect(got("ev-absent")).toMatchObject({ status: "absent" })
+    expect(got("ev-refused")).toMatchObject({
+      status: "held",
+      reason: expect.stringContaining("ev-refused: provider refused"),
+    })
+    expect(got("ev-unparseable")).toMatchObject({
+      status: "held",
+      reason: expect.stringContaining("ev-unparseable: provider refused"),
+    })
+  })
+
+  /**
+   * @failure A batch answer short by one entry leaves the missing event read as absent, so recovery re-applies a write that may have happened.
+   * @level l2
+   * @consumer Yrd startup issue-event recovery
+   */
+  it("fails the whole receipt-each batch when an ask has no entry, answering none of it", async () => {
+    const root = project({ "issues.yml": declare({ "receipt-each": mixedEach }) })
+    const asks = asksFor(root, ["ev-applied", "ev-absent"], { ...GIT_ENV, DROP_LAST: "1" })
+    const read = await readIssueEventReceipts(asks, undefined, 10_000)
+    expect(read.failure).toContain("one receipt object per line of <asks>")
+    expect(read.receipts.size).toBe(0)
+  })
+
   it("names a receipt read that timed out as its own held cause, asked again next pass", async () => {
     const key = `yrd-merged-${"f".repeat(40)}`
     const root = project({ "issues.yml": declare({ receipt: ["sh", "-c", "sleep 20", "receipt", "<key>"] }) })
