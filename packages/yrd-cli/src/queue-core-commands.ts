@@ -58,6 +58,7 @@ import {
 } from "./log-retention.ts"
 import { RETIRED_ROOT_CUTOVER, retiredRootBeside, retiredRootSweep } from "./retired-root.ts"
 import { runAdmission } from "./admission.ts"
+import { runPreSubmit } from "./pre-submit.ts"
 import {
   CHANGE_REF_DIAGNOSTICS,
   DRAFT_WINDOW_MS,
@@ -1506,6 +1507,12 @@ export async function coreQueueCommand(
       )
   }
   const admit = admissionFor(captured)
+  const preSubmitFor = (declared: CapturedDeclaration) => {
+    const names = declared.config.preSubmit
+    if (names === undefined) return undefined
+    return (branch: string, head: string) =>
+      runPreSubmit(git, repo, declared.config.checks, names, { branch, head }, env ?? process.env)
+  }
   const invalidateStatusSnapshot = async (): Promise<void> => {
     // The queue-owned clone is the list/show reader. A remote write can leave
     // its refs and 60-second stamp behind, so its next read must fetch once.
@@ -2615,6 +2622,7 @@ export async function coreQueueCommand(
               stderr: (text) => io.stderr(text),
             }),
             admit: admissionFor(declared),
+            preSubmit: preSubmitFor(declared),
           },
           imported,
         )

@@ -308,12 +308,14 @@ export {
   refuseUntargetableBodyLineClosings,
   isBodyLineIssueKey,
 } from "./submit.ts"
+export { PRE_SUBMIT_SKIPPED } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"
 export type {
   AdmissionOutcome,
   MovedGitlink,
   AdmissionVerdict,
+  PreSubmitVerdict,
   IssueCandidate,
   IssueResolution,
   IssueSameness,

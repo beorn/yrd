@@ -285,7 +285,16 @@ export type SubmitRequest = Readonly<{
   sameIssue?: SameIssue
   /** Target-owned process policy. The host runs it; core only interprets its verdict. */
   admit?: (issue: string, branch: string, head: string, targetHead: string) => Promise<AdmissionVerdict>
+  /** Target-declared checks the host runs on the submitted head before a change opens; core only interprets the verdict. */
+  preSubmit?: (branch: string, head: string) => Promise<PreSubmitVerdict>
 }>
+
+export type PreSubmitVerdict = Readonly<
+  { kind: "pass" } | { kind: "refuse"; reason: string } | { kind: "cannot-judge"; reason: string }
+>
+
+/** The fixed prefix of every line saying a declared check was not judged, so a skip never reads as a pass. */
+export const PRE_SUBMIT_SKIPPED = "yrd: pre-submit skipped: "
 
 export type AdmissionVerdict = Readonly<
   | { kind: "admit" }
@@ -963,6 +972,27 @@ async function admitSubmitAtHead(
       default: {
         const unreachable: never = verdict
         throw new Error(`unknown admission verdict: ${String(unreachable)}`)
+      }
+    }
+  }
+  if (request.preSubmit !== undefined) {
+    let verdict: PreSubmitVerdict
+    try {
+      verdict = await request.preSubmit(request.branch, head)
+    } catch (cause) {
+      verdict = { kind: "cannot-judge", reason: `threw before a verdict: ${String(cause)}` }
+    }
+    switch (verdict.kind) {
+      case "pass":
+        break
+      case "refuse":
+        throw new Error(`pre-submit refused ${request.branch}@${head}: ${verdict.reason}`)
+      case "cannot-judge":
+        process.stderr.write(`${PRE_SUBMIT_SKIPPED}${verdict.reason}\n`)
+        break
+      default: {
+        const unreachable: never = verdict
+        throw new Error(`unknown pre-submit verdict: ${String(unreachable)}`)
       }
     }
   }
@@ -1925,7 +1955,7 @@ async function* bodyLineClosingLinesOf(
 
 /** Git's revert form (`Revert "<subject>"`, "This reverts commit <sha>."): its body quotes the reverted change. */
 function isRevertMessage(message: string): boolean {
-  return /^Revert "/u.test(message) || /^This reverts commit [0-9a-f]{7,64}\b/mu.test(message)
+  return message.startsWith('Revert "') || /^This reverts commit [0-9a-f]{7,64}\b/mu.test(message)
 }
 
 /**

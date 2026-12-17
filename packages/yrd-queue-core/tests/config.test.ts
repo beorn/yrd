@@ -89,6 +89,22 @@ describe("the queue declaration grammar", () => {
   ])("refuses %s in admission", (_name, declaration) => {
     expect(() => parseConfig(declaration, SOURCE)).toThrow(/admission/u)
   })
+  it("reads pre-submit as the checks: entry names submit runs first", () => {
+    expect(
+      parseConfig(
+        "pre-submit: [lint-ratchet]\nchecks:\n  - lint-ratchet:\n      run: bun tools/lint-ratchet.ts\n",
+        SOURCE,
+      ).preSubmit,
+    ).toEqual(["lint-ratchet"])
+    expect(parseConfig("checks:\n  - lint-ratchet:\n      run: 'true'\n", SOURCE).preSubmit).toBeUndefined()
+  })
+  it("refuses a pre-submit name no checks: entry answers, a repeat, a non-list and a declaration with no checks", () => {
+    expect(() => parseConfig("pre-submit: [lint-ratchet]\nchecks:\n  - typecheck:\n      run: 'true'\n", SOURCE))
+      .toThrow(/names no checks: entry; this declaration lists typecheck/u)
+    expect(() => parseConfig("pre-submit: [lint, lint]\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(/named twice/u)
+    expect(() => parseConfig("pre-submit: lint\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(/must be a list/u)
+    expect(() => parseConfig("pre-submit: [lint]\n", SOURCE)).toThrow(/lists no checks/u)
+  })
   // 29630 (@cto 5a66fb46 Q1, b59e0e09): issuesProvider left the parser but never refuses, because live paths read past
   // declarations that carry it; the declaration in force hears its cure through historicalKeys.
   it.each([

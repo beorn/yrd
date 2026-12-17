@@ -20,6 +20,8 @@ const QUEUE_KEYS = {
   health: "supported",
   ignore: "supported",
   admission: "supported",
+  // The submitter's own host runs these before a change opens; the round still runs the check itself.
+  preSubmit: "supported",
   publicationReviewPaths: "supported",
   verdictPaths: "supported",
   // The installed host launcher consumes this before the event runner loads.

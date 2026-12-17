@@ -222,6 +222,12 @@ export type QueueConfig = Readonly<{
   environments?: Readonly<{ omitCheckoutDirectories: readonly string[] }>
   /** Target-owned pre-submit policy command. Exit 1 refuses; failures to judge warn. */
   admission?: Readonly<{ run: string; timeoutMs: number }>
+  /**
+   * The `checks:` entries `yrd submit` runs on the submitted head in the submitter's own clean checkout, before the
+   * change opens: names only, answered by the checks this declaration lists. The queue-side check stays — this is an
+   * early copy of it, never a replacement. Absent, submit runs no check, as it always has.
+   */
+  preSubmit?: readonly string[]
   /** Root-relative Bun glob patterns protected by a review at publication. */
   publicationReviewPaths?: readonly string[]
   /** Root-relative Bun glob patterns that need the same review but may land in a batch. */
@@ -378,6 +384,12 @@ export function parseConfig(
   // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
   const devEnv = readDevEnv(declared["dev-env"])
   const inDevEnv = (run: string): string => (devEnv === "nix" ? inNixDevEnv(run) : run)
+  // One read of `checks:`, so `pre-submit:` can only name entries this declaration actually declares, and the
+  // dev-env wrapping below happens once for both moments (the submit-time run gets the same wrapped line).
+  const checks = readChecks(declared.checks).map((check) =>
+    devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
+  )
+  const preSubmit = readPreSubmit(declared["pre-submit"], checks)
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
@@ -386,13 +398,12 @@ export function parseConfig(
     blob,
     // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
     // widest reader of it matches, so no spelling of it is wrapped into a line that reader no longer knows.
-    checks: readChecks(declared.checks).map((check) =>
-      devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
-    ),
+    checks,
     ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),
     ignore: readIgnore(declared.ignore),
     ...(admission === undefined ? {} : { admission }),
+    ...(preSubmit === undefined ? {} : { preSubmit }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
@@ -760,6 +771,7 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
 // instead of every check prefixing its own `run:` with the same install.
 const TOP_KEYS = [
   "admission",
+  "pre-submit",
   "publication-review-paths",
   "verdict-paths",
   "verdict-seat",
@@ -835,6 +847,31 @@ function readAdmission(value: unknown): QueueConfig["admission"] {
     throw new Error(".yrd.yml admission.timeoutMs: must be a positive integer")
   }
   return { run: value.run, timeoutMs: value.timeoutMs as number }
+}
+
+/** `pre-submit:`'s names, each answered by a declared `checks:` entry and named once; a typo refuses here, by name. */
+function readPreSubmit(value: unknown, checks: readonly CheckSpec[]): readonly string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) {
+    throw new Error(".yrd.yml pre-submit: must be a list of checks: entry names")
+  }
+  const known = new Set(checks.map((check) => check.name))
+  const named: string[] = []
+  for (const [index, name] of value.entries()) {
+    if (typeof name !== "string" || name === "" || name !== name.trim()) {
+      throw new Error(`.yrd.yml pre-submit[${index}]: must be one checks: entry name without surrounding whitespace`)
+    }
+    if (!known.has(name)) {
+      const listed =
+        checks.length === 0 ? "this declaration lists no checks" : `this declaration lists ${[...known].join(", ")}`
+      throw new Error(`.yrd.yml pre-submit[${index}]: ${JSON.stringify(name)} names no checks: entry; ${listed}`)
+    }
+    if (named.includes(name)) {
+      throw new Error(`.yrd.yml pre-submit[${index}]: ${JSON.stringify(name)} is named twice; one check runs once`)
+    }
+    named.push(name)
+  }
+  return named
 }
 
 /**
