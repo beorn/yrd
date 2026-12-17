@@ -6,17 +6,18 @@
  *   named instead of read as a pass.
  * @failure a bounced check is only found after a place in line is lost, or a check that never ran reads as green.
  */
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { CheckSpec } from "@yrd/queue-core"
+import { safeRemoveSync } from "removely"
 import { afterAll, expect, test } from "vitest"
 import { runPreSubmit } from "../src/pre-submit.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
 const roots: string[] = []
 afterAll(() => {
-  for (const root of roots) rmSync(root, { force: true, recursive: true })
+  for (const root of roots.splice(0)) safeRemoveSync(root, { within: tmpdir(), allowMissing: true })
 })
 
 const check = (name: string, run: string): CheckSpec => ({ name, run })
