@@ -399,14 +399,14 @@ it.each(["forward", "divergent", "partial", "unmoved"] as const)(
     expect(await remoteTip(w.git, "refs/heads/main")).toBe(rootBefore)
     expect(await submoduleMain(w)).toBe(nextMain)
 
-    if (movement !== "forward") {
+    if (other !== undefined) {
+      expect((await gitIn(other.remote)(["rev-parse", "refs/heads/main"])).trim()).toBe(other.ahead)
+    }
+    if (movement === "divergent" || movement === "unmoved") {
       expect(first).toMatchObject({ exitCode: 2, merged: [], stuck: [branch] })
       const status = await readStatus(eventStore(w), "main", branch)
       expect(status.reason).toContain("frozen component publication")
       expect(status.reason).toContain("destination-changed (leased-child-push)")
-      if (other !== undefined) {
-        expect((await gitIn(other.remote)(["rev-parse", "refs/heads/main"])).trim()).toBe(other.ahead)
-      }
       return
     }
 

@@ -125,7 +125,8 @@ export async function publishCheckedChildren(
         incomplete = true
       }
     }
-    if (row.state !== "unchanged" && row.state !== "not-run" && !(row.state === "failed" && hasRefusal)) {
+    const settled = row.state === "updated" || row.state === "unchanged" || row.state === "not-run"
+    if (!settled && !(row.state === "failed" && hasRefusal)) {
       incomplete = true
     }
   }
@@ -151,9 +152,7 @@ export async function publishCheckedChildren(
   if (
     execution.exitCode === 2 &&
     result.state === "failed" &&
-    !result.partial &&
     !incomplete &&
-    moved.length === 0 &&
     refused.length > 0 &&
     isLeasedChildRefusal(detail)
   ) {
