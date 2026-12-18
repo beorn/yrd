@@ -2009,8 +2009,8 @@ async function cleanupEnvironments(
         // have to stand in it — and git's own prune then drops the registration, which only removes
         // entries whose `gitdir` backlink is unreachable. Neither verb deletes anything on disk, and a
         // row git re-reads as still registered is kept loudly rather than reported dropped.
-        if (row.hold !== null) await registryGit(["worktree", "unlock", row.path])
-        await registryGit(["worktree", "prune"])
+        if (row.hold !== null) await registryGit(["super", "worktree", "unlock", row.path])
+        await registryGit(["super", "worktree", "prune"])
         if ((await registeredWorktrees(registryGit)).some((entry) => entry.path === row.path)) {
           throw new Error(`${row.path} is gone but git kept its registration; row preserved`)
         }
