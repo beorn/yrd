@@ -733,31 +733,49 @@ function publicationAuthorship(git: Git, change: ReviewInput, repositories: read
   }
 }
 
+/** How many times a failed latest-verdict reader is asked again before the change is refused. */
+export const LATEST_VERDICT_ATTEMPTS = 3
+export const LATEST_VERDICT_RETRY_MS = 1_000
+
 /**
- * hh #45105 (@cto e4907ce9): a change that touches no verdict-gated path still may not merge over a verdict
- * already on record. Ask the host for the newest classified verdict per reviewer for this head: any reviewer's
- * newest REVISE or NO-GO refuses by its id and author, and only that same reviewer's later GO clears it (the
- * reader keeps the newest row per reviewer, `rows` newest first). A reader that cannot answer is a fault in the
- * reader, not in the head: say so loudly and merge as today, so one broken journal never stops the whole line.
+ * A change that touches no verdict-gated path may not merge over a verdict on record. A reader that cannot answer is
+ * asked again; when it still cannot, the change is refused by name.
  */
-async function latestVerdictReview(
+export async function latestVerdictReview(
   git: Git,
   options: Pick<QueueRunOptions, "readLatestVerdict">,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   if (options.readLatestVerdict === undefined) return undefined
-  let latest: Awaited<ReturnType<NonNullable<QueueRunOptions["readLatestVerdict"]>>>
-  try {
-    const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
-    latest = await options.readLatestVerdict(change.head, gitDir)
-  } catch (error) {
-    process.stderr.write(
-      `yrd: #45105 the latest-verdict reader failed for ${change.head}: ${
-        error instanceof Error ? error.message : String(error)
-      }; merging as today\n`,
-    )
-    return undefined
+  const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
+  let failure = ""
+  for (let attempt = 1; attempt <= LATEST_VERDICT_ATTEMPTS; attempt++) {
+    let latest: Awaited<ReturnType<NonNullable<QueueRunOptions["readLatestVerdict"]>>>
+    try {
+      latest = await options.readLatestVerdict(change.head, gitDir)
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+      process.stderr.write(
+        `yrd: the latest-verdict reader failed for ${change.head} (attempt ${attempt} of ${LATEST_VERDICT_ATTEMPTS}): ${failure}\n`,
+      )
+      if (attempt < LATEST_VERDICT_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, LATEST_VERDICT_RETRY_MS * attempt))
+      }
+      continue
+    }
+    return verdictReview(change, latest)
   }
+  return {
+    kind: "refuse",
+    reason: `the latest-verdict reader did not answer for ${change.head} after ${LATEST_VERDICT_ATTEMPTS} attempts: ${failure}`,
+  }
+}
+
+/** What one reader answer means: any reviewer's newest REVISE or NO-GO refuses by its id and author. */
+function verdictReview(
+  change: ReviewInput,
+  latest: Awaited<ReturnType<NonNullable<QueueRunOptions["readLatestVerdict"]>>>,
+): PublicationReview | undefined {
   if (latest.kind === "none") return undefined
   const newest = new Map<string, (typeof latest.rows)[number]>()
   for (const row of latest.rows) if (!newest.has(row.author)) newest.set(row.author, row)
