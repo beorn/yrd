@@ -215,6 +215,7 @@ const COMPONENT_RECOMPOSE_LIMIT = 3
 /** #41727 (@cto c87c2223): how far the skip check walks a moved change ref looking for receipts only. */
 const RECEIPT_WALK_LIMIT = 20
 const COMPONENT_FORWARD_MOVE_REASON = "component main moved forward after judgment: "
+const COMPONENTS_PUBLISHED_REASON = `${COMPONENT_FORWARD_MOVE_REASON}already published `
 // If all journals are live service rounds at its 120s interval, 128 cover
 // 4h16m, over 42 times the three-refusal page threshold. Manual runs and check
 // journals can shorten the span, so exhaustion is named, never a clean reset.
@@ -2815,6 +2816,48 @@ async function eventQueueRound(
       : [standing, ...markedFirst.filter((change) => change.branch !== standing.branch)]
   roundRead = line
   const failed: string[] = []
+  const endFailed = async (
+    ending: Readonly<{ site: string; branch: string; head: string; tip: string; reason: string; logReason?: string }>,
+    evidence: Partial<ChangeWrite> = {},
+    stopLine: typeof writeStuckStop = writeJudgementStuckStop,
+  ): Promise<QueueRunOutcome | undefined> => {
+    const { site, branch, head, tip, reason } = ending
+    const history = await readHistory(branch, tip, "publishedComponentsHistory")
+    const published = history
+      .slice(history.findLastIndex((event) => event.type === "opened") + 1)
+      .flatMap((event) => event.props.filter(([key]) => key === EVENT_TRAILERS.reason).map(([, value]) => value))
+      .filter((recorded) => recorded.startsWith(COMPONENTS_PUBLISHED_REASON))
+      .map((recorded) => recorded.slice(COMPONENTS_PUBLISHED_REASON.length).split("; ")[0])
+    if (published.length === 0) {
+      const ended = await appendOwnedChange(site, store, queue, branch, tip, {
+        type: "failed",
+        at: new Date(),
+        ...evidence,
+        reason,
+      })
+      await tell(branch, "failed", ended)
+      log.write({ kind: "change", branch, head, decision: "failed", reason: ending.logReason ?? reason })
+      failed.push(branch)
+      return undefined
+    }
+    const stopped = `${reason}; its components are already on their mains: ${published.join(", ")}`
+    const next = "fix or revert the named component commits, then submit a new head or withdraw the change"
+    const ended = await appendOwnedChange(site, store, queue, branch, tip, {
+      type: "stuck",
+      at: new Date(),
+      ...evidence,
+      reason: stopped,
+    })
+    await stopLine(branch, head, ended, stopped, next)
+    await tell(branch, "stuck", ended)
+    writeStuck(branch, head, {
+      code: "yrd-failed-after-publication",
+      subject: stopped,
+      via: "component publication in an earlier round",
+      next,
+    })
+    return result(2, observedMerged, failed, [branch])
+  }
   const holdTransientPublication = async (
     branch: string,
     head: string,
@@ -3060,15 +3103,12 @@ async function eventQueueRound(
     })
     if (review?.kind === "refuse") {
       const refusal = `${branch}@${head}: @gate/yrd-cto-verdict ${review.reason.replace(/\s+/gu, " ")}`
-      const ended = await appendOwnedChange("publicationReviewRefused", store, queue, branch, marker, {
-        type: "failed",
-        at: new Date(),
-        reason: refusal,
-      })
-      await tell(branch, "failed", ended)
-      log.write({ kind: "change", branch, head, decision: "failed", reason: refusal })
-      failed.push(branch)
-      return result(1, observedMerged, failed)
+      const stopped = await endFailed(
+        { site: "publicationReviewRefused", branch, head, tip: marker, reason: refusal },
+        {},
+        writeStuckStop,
+      )
+      return stopped ?? result(1, observedMerged, failed)
     }
     if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
@@ -3136,7 +3176,11 @@ async function eventQueueRound(
         const recorded = event.props.find(([key]) => key === EVENT_TRAILERS.reason)?.[1]
         return recorded?.startsWith(COMPONENT_FORWARD_MOVE_REASON) ? [recorded] : []
       })
-      const reason = trailerReason(`${COMPONENT_FORWARD_MOVE_REASON}${child.evidence}`)
+      const reason = trailerReason(
+        child.moved.length === 0
+          ? `${COMPONENT_FORWARD_MOVE_REASON}${child.evidence}`
+          : `${COMPONENTS_PUBLISHED_REASON}${child.moved.join(", ")}; ${child.evidence}`,
+      )
       if (priorMoves.length < COMPONENT_RECOMPOSE_LIMIT) {
         await appendOwnedChange("frozenComponentWrite", store, queue, branch, marker, {
           type: "verifying",
@@ -3687,15 +3731,8 @@ async function eventQueueRound(
           deferredChanges.push(branch)
           return undefined
         }
-        const ended = await appendOwnedChange("verificationFailedWrite", store, queue, branch, tip, {
-          type: "failed",
-          at: new Date(),
-          reason: verified.verifying.detail.message,
-        })
-        await tell(branch, "failed", ended)
-        log.write({ kind: "change", branch, head, decision: "failed" })
-        failed.push(branch)
-        return undefined
+        const reason = verified.verifying.detail.message
+        return await endFailed({ site: "verificationFailedWrite", branch, head, tip, reason })
       }
       const candidate = verified.verifying.candidate
       if (base !== target) {
@@ -3710,15 +3747,7 @@ async function eventQueueRound(
           error.cause instanceof UnknownConfigKey
             ? `${error.message}; the candidate is read by the running Yrd parser: if this key is intentional, land parser support first and run a Yrd version that recognizes it before submitting the config change`
             : error.message
-        const ended = await appendOwnedChange("checksFailedWrite", store, queue, branch, tip, {
-          type: "failed",
-          at: new Date(),
-          reason,
-        })
-        await tell(branch, "failed", ended)
-        log.write({ kind: "change", branch, head, decision: "failed", reason })
-        failed.push(branch)
-        return undefined
+        return await endFailed({ site: "checksFailedWrite", branch, head, tip, reason })
       }
       // #27363: the compose revert detector's durable finding, and — under an explicit
       // `revert-guard: refuse` — the named stick BEFORE the merge CAS. The two decisions are
@@ -4388,22 +4417,9 @@ async function eventQueueRound(
             return result(2, observedMerged, failed, [branch])
           }
         }
-        const ended = await appendOwnedChange("stoppedFailedWrite", store, queue, branch, tip, {
-          type: "failed",
-          at: new Date(),
-          ...evidence,
-          reason: `${stoppedCheck.name} failed (exit ${String(stoppedCheck.exit)}; log ${stoppedCheck.log})`,
-        })
-        await tell(branch, "failed", ended)
-        log.write({
-          kind: "change",
-          branch,
-          head,
-          decision: "failed",
-          reason: `${stoppedCheck.name} exited ${String(stoppedCheck.exit)}`,
-        })
-        failed.push(branch)
-        return undefined
+        const reason = `${stoppedCheck.name} failed (exit ${String(stoppedCheck.exit)}; log ${stoppedCheck.log})`
+        const logReason = `${stoppedCheck.name} exited ${String(stoppedCheck.exit)}`
+        return await endFailed({ site: "stoppedFailedWrite", branch, head, tip, reason, logReason }, evidence)
       }
       if (stoppedCheck?.result === "stuck") {
         // A bound kill is named as one (@cto dd0e43f2): "<check> killed at the 420 s bound…", never "could not judge".
@@ -4420,24 +4436,17 @@ async function eventQueueRound(
         // earlier verdict in its phase is still unmeasured ground and still
         // stops the line.
         if (boundKilled && judgedEarlierInPhase) {
-          const withdrawn = await appendOwnedChange("stoppedFailedWrite", store, queue, branch, tip, {
-            type: "failed",
-            at: new Date(),
-            ...evidence,
-            // @cto on #38908: the submitter must be told what to DO about a kill it can neither
-            // reproduce nor repair — the bound is the host's as much as the change's.
-            reason: `${reason}. Killed at its bound under that host load: resubmit when the load is lower, or the check needs a longer bound`,
-          })
-          await tell(branch, "failed", withdrawn)
-          log.write({
-            kind: "change",
-            branch,
-            head,
-            decision: "failed",
-            reason: `${stoppedCheck.name} was killed at its bound on both attempts`,
-          })
-          failed.push(branch)
-          return undefined
+          return await endFailed(
+            {
+              site: "stoppedFailedWrite",
+              branch,
+              head,
+              tip,
+              reason: `${reason}. Killed at its bound under that host load: resubmit when the load is lower, or the check needs a longer bound`,
+              logReason: `${stoppedCheck.name} was killed at its bound on both attempts`,
+            },
+            evidence,
+          )
         }
         const ended = await appendOwnedChange("retriedStuckWrite", store, queue, branch, tip, {
           type: "stuck",
