@@ -343,11 +343,11 @@ it("provides the original root and component commit authors to publication revie
  * @level l3 @consumer queue operator and component author
  * Earlier races cover movement before compose or a root lease after the child push.
  */
-it.each(["forward", "divergent", "partial", "unmoved"] as const)(
+it.each(["forward", "divergent", "partial", "partial-then-failing", "unmoved"] as const)(
   "handles a %s component main move at publication",
   async (movement) => {
     let w = await world()
-    const other = movement === "partial" ? await addSecondChild(w) : undefined
+    const other = movement.startsWith("partial") ? await addSecondChild(w) : undefined
     if (other !== undefined) w = { ...w, git: gitIn(w.work) }
     await createWorldEventQueue(w)
     const branch = `task/${movement}-component-lease`
@@ -413,6 +413,13 @@ it.each(["forward", "divergent", "partial", "unmoved"] as const)(
     expect(first).toMatchObject({ exitCode: 0, deferred: [branch], merged: [], stuck: [] })
     const deferred = await readStatus(eventStore(w), "main", branch)
     expect(deferred).toMatchObject({ status: "verifying", reason: expect.stringContaining(nextMain) })
+    if (movement === "partial-then-failing") {
+      const rejects = { run: "! grep -q authored submodule/lib.txt", on: ["merge"] as const }
+      const stopped = await queueRun({ ...(await w.options(rejects)), notify: [] })
+      expect(stopped).toMatchObject({ exitCode: 2, merged: [], stuck: [branch] })
+      expect((await readStatus(eventStore(w), "main", branch)).reason).toContain(other?.ahead.slice(0, 12))
+      return
+    }
     const second = await queueRun({ ...(await w.options(check)), notify: [] })
     expect(second).toMatchObject({ exitCode: 0, merged: [branch], stuck: [] })
     const rootAfter = await remoteTip(w.git, "refs/heads/main")
