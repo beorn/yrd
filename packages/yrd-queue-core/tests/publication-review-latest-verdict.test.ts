@@ -112,7 +112,7 @@ describe("reviewPublication on a path that carries no verdict", () => {
     expect(review).toBeUndefined()
   })
 
-  it("merges as today, loudly, when the reader cannot answer", async () => {
+  it("refuses the change, loudly, when the reader cannot answer", async () => {
     captureStderr()
     const review = await reviewPublication(
       scopeGit(["tools/fast-check.ts"]),
@@ -124,10 +124,10 @@ describe("reviewPublication on a path that carries no verdict", () => {
       },
       change(),
     )
-    expect(review).toBeUndefined()
-    expect(writes.join("")).toContain("#45105 the latest-verdict reader failed")
+    expect(review).toMatchObject({ kind: "refuse", reason: expect.stringContaining("the journal is unreadable") })
+    expect(writes.join("")).toContain("the latest-verdict reader failed")
     expect(writes.join("")).toContain("the journal is unreadable")
-  })
+  }, 15_000)
 
   it("never asks the latest-verdict reader when the head touches a gated path", async () => {
     let asked = 0

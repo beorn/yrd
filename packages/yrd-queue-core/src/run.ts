@@ -117,8 +117,9 @@ export type QueueRunOptions = Readonly<{
    * (ea3c9218 merged 15 s after one). `rows` is newest first, one per reviewer, and already classified by the
    * host from a verdict's leading word: only `GO`, `REVISE` or `NO-GO` followed by the full head sha counts, so a
    * prose mention of another head, or a verdict naming a branch, never blocks or clears this head.
-   * Any reviewer's newest REVISE or NO-GO blocks; only that same reviewer's later GO clears it. Undefined, or a
-   * reader that throws, merges as today: a reader fault must never refuse every head that carries no verdict.
+   * Any reviewer's newest REVISE or NO-GO blocks; only that same reviewer's later GO clears it. Undefined asks
+   * nothing and the change merges as today. A reader that throws is asked again, and one that still cannot answer
+   * refuses the change by name: a fault in the reader is never read as "no verdict".
    */
   readLatestVerdict?: (
     head: string,
