@@ -4,27 +4,27 @@
     {
       "name": "silvery",
       "repository": "beorn/silvery",
-      "commit": "560e33e790cd6fbe637dfcbf1b0bdab6688cfed9",
+      "commit": "9f17f22e2fe3d9343ae9d180cae3114478e2470b",
       "pack": true
     },
     {
       "name": "@silvery/ansi",
       "repository": "beorn/silvery",
-      "commit": "560e33e790cd6fbe637dfcbf1b0bdab6688cfed9",
+      "commit": "9f17f22e2fe3d9343ae9d180cae3114478e2470b",
       "pack": true,
       "directory": "packages/ansi"
     },
     {
       "name": "@silvery/commander",
       "repository": "beorn/silvery",
-      "commit": "560e33e790cd6fbe637dfcbf1b0bdab6688cfed9",
+      "commit": "9f17f22e2fe3d9343ae9d180cae3114478e2470b",
       "pack": true,
       "directory": "packages/commander"
     },
     {
       "name": "@silvery/scope",
       "repository": "beorn/silvery",
-      "commit": "560e33e790cd6fbe637dfcbf1b0bdab6688cfed9",
+      "commit": "9f17f22e2fe3d9343ae9d180cae3114478e2470b",
       "pack": true,
       "directory": "packages/scope"
     },
