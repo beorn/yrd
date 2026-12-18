@@ -118,3 +118,29 @@ it("keeps and reports an unmerged branch in a standalone checkout, pushing nothi
   expect((await world.git(["rev-parse", `refs/heads/${world.branch}`])).trim()).toBe(world.tip)
   expect(await world.git(["ls-remote", "origin"])).toBe(originBefore)
 })
+
+it("names the --repo route from the Yrd checkout when the author origin is the seat's refused transport", async () => {
+  const world = await standaloneWorld(false)
+  await world.git(["remote", "set-url", "origin", "github-refused-use-yrd-or-hallo-app://example/standalone.git"])
+  const observed = capture(world.checkout)
+  const code = await runYrdProcess(
+    [
+      "bun",
+      "yrd",
+      "drop",
+      world.branch,
+      "--local",
+      "--tip",
+      world.tip,
+      "--repo",
+      world.checkout,
+      "--submitter",
+      "fixture",
+    ],
+    observed.io,
+  )
+  expect(code, observed.stderr() + observed.stdout()).not.toBe(0)
+  expect(observed.stderr()).toContain("its origin is a seat's refused Git transport")
+  expect(observed.stderr()).toContain(`yrd drop ${world.branch} --local --tip ${world.tip} --repo ${world.checkout}`)
+  expect((await world.git(["rev-parse", `refs/heads/${world.branch}`])).trim()).toBe(world.tip)
+})

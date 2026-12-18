@@ -3858,7 +3858,7 @@ describe("a queue is the selected origin branch carrying config", () => {
             "--reason",
             reason,
             "--dry-run",
-            ...(mode === "component" ? ["--discard"] : []),
+            ...(mode === "component" ? ["--discard", "--superseded-by", tip] : []),
             "--json",
           ],
           out.io,
@@ -3876,6 +3876,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       expect(recipe).toContain(`cd ${shellQuote(repo)} &&`)
       expect(recipe).not.toContain("--dry-run")
       expect(recipe).toContain(["--reason", reason].map(shellQuote).join(" "))
+      if (mode === "component") expect(recipe).toContain(["--superseded-by", tip].map(shellQuote).join(" "))
       expect((await git(["rev-parse", "refs/heads/" + branch])).trim()).toBe(tip)
       const applied = spawnSync("/bin/sh", ["-c", recipe], {
         cwd: repo,
