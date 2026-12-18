@@ -95,6 +95,7 @@ export type GitSelection = Readonly<{
 const GIT_READINESS_MS = 5_000
 /** One root-v1 git call's bound. A callee's own wait must stay strictly under it minus its work (git-super's writer lock, 25274). */
 export const GIT_ROOT_INVOCATION_MS = 5 * 60_000
+const GIT_REMOTE_CALL_MS = 60_000
 const GIT_CONTROL_BYTES = 64 * 1024
 const PUBLICKEY_BACKOFF_MS = 3_000
 
@@ -916,7 +917,7 @@ export function createLegacyBackend(
     const backend = createShellBackend({
       baseEnv: env,
       gitExecutable,
-      remoteTimeoutMs: GIT_ROOT_INVOCATION_MS,
+      remoteTimeoutMs: GIT_REMOTE_CALL_MS,
     })
     const { fetchRefs, fetchedTip, listRefs, fetchRemote, compareAndSwapRemote, publish } = backend
     if (
