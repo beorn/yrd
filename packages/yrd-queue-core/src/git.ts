@@ -96,6 +96,8 @@ const GIT_READINESS_MS = 5_000
 /** One root-v1 git call's bound. A callee's own wait must stay strictly under it minus its work (git-super's writer lock, 25274). */
 export const GIT_ROOT_INVOCATION_MS = 5 * 60_000
 const GIT_REMOTE_CALL_MS = 60_000
+/** A read that hangs is asked again soon: most take seconds, and the retry still has the whole bound (hh 46371). */
+const GIT_FIRST_READ_MS = 15_000
 const GIT_CONTROL_BYTES = 64 * 1024
 const PUBLICKEY_BACKOFF_MS = 3_000
 
@@ -913,11 +915,11 @@ export function createLegacyBackend(
   options: Pick<GitInvocationOptions, "onReadRetry" | "signal" | "reportGitAuthCure"> = {},
 ): GitomicBackend {
   const baseEnv = gitEnvironment(source, objects)
-  const makeReader = (env: NodeJS.ProcessEnv) => {
+  const makeReader = (env: NodeJS.ProcessEnv, remoteTimeoutMs = GIT_REMOTE_CALL_MS) => {
     const backend = createShellBackend({
       baseEnv: env,
       gitExecutable,
-      remoteTimeoutMs: GIT_REMOTE_CALL_MS,
+      remoteTimeoutMs,
     })
     const { fetchRefs, fetchedTip, listRefs, fetchRemote, compareAndSwapRemote, publish } = backend
     if (
@@ -973,28 +975,28 @@ export function createLegacyBackend(
   return {
     ...first.backend,
     fetchRefs: (repo, refs, remote, fetchOptions) => {
-      const { env, reader } = readerForCall()
+      const env = seamEnvironment(baseEnv)
       return retryLegacyPublickeyRead(
         "fetch",
         repo,
         remote,
         refs,
         env,
-        () => reader.fetchRefs(repo, refs, remote, fetchOptions),
+        () => makeReader(env, GIT_FIRST_READ_MS).fetchRefs(repo, refs, remote, fetchOptions),
         (env) => makeReader(env).fetchRefs(repo, refs, remote, fetchOptions),
         options,
       )
     },
     listRefs: (repo, prefix, remote) => {
       if (remote === undefined) return first.listRefs(repo, prefix)
-      const { env, reader } = readerForCall()
+      const env = seamEnvironment(baseEnv)
       return retryLegacyPublickeyRead(
         "ls-remote",
         repo,
         remote,
         prefix,
         env,
-        () => reader.listRefs(repo, prefix, remote),
+        () => makeReader(env, GIT_FIRST_READ_MS).listRefs(repo, prefix, remote),
         (env) => makeReader(env).listRefs(repo, prefix, remote),
         options,
       )
