@@ -79,6 +79,7 @@ import {
   writeQueueEvent,
   writeQueueOverride,
   writeQueueIntent,
+  queueWakeMark,
   stageQueueIntent,
   readQueueIntent,
   listQueueIntents,
@@ -502,6 +503,47 @@ it("consumes a staged local submit before picking and archives a named source re
   const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
   expect(state.status).toBe("merged")
   expect((await author(["rev-parse", `refs/heads/${input.branch}`])).trim()).toBe(head)
+})
+
+it("merges what it has taken in before it takes in the remaining submit requests", async () => {
+  const w = await world()
+  const authorPath = join(dirname(w.work), "author")
+  await w.git(["clone", "--quiet", w.work, authorPath])
+  const author = gitIn(authorPath)
+  await identity(author)
+  for (const [i, branch] of ["task/one", "task/two"].entries()) {
+    await author(["checkout", "--quiet", "-b", branch, "origin/main"])
+    writeFileSync(join(authorPath, `${String(i)}.txt`), "x\n")
+    await author(["add", "."])
+    await author(["commit", "--quiet", "-m", branch])
+    const head = (await author(["rev-parse", "HEAD"])).trim()
+    const at = new Date(Date.now() + i * 1000).toISOString()
+    const uid = process.getuid!()
+    writeQueueIntent(w.workdir, {
+      intent: "submit",
+      queue: "main",
+      branch,
+      head,
+      authorPath,
+      submitter: "@dev/2",
+      uid,
+      at,
+    })
+  }
+  const store = createEventStore(w.work, "origin", selectionFor(w.git))
+  const round = async () => {
+    const run = capture(w.work)
+    const options = { workdir: w.workdir, populateReference: true, submitIntakeMs: 0 }
+    expect(await queueCommand(w.work, run.io, { command: "run" }, options), run.stderr()).toBe(0)
+  }
+  const wake = queueWakeMark(w.workdir)
+  await round()
+  expect((await readStatus(store, "main", "task/one")).status).toBe("merged")
+  expect(listQueueIntents(w.workdir)).toHaveLength(1)
+  expect(queueWakeMark(w.workdir)).not.toBe(wake)
+  await round()
+  expect((await readStatus(store, "main", "task/two")).status).toBe("merged")
+  expect(listQueueIntents(w.workdir)).toEqual([])
 })
 
 /** @failure A local submit left in a non-owned queue workdir aborts every ordinary round.
