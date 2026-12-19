@@ -73,6 +73,7 @@ import {
   listQueueIntentsInRequestOrder,
   listStagedQueueIntents,
   queueIntentFile,
+  readFixesMainMark,
   readQueueIntent,
   submitIntentById,
   settleQueueIntent,
@@ -2596,7 +2597,16 @@ export async function coreQueueCommand(
     }
     const until = performance.now() + (options.submitIntakeMs ?? SUBMIT_INTAKE_MS)
     let queued = 0
-    for (const file of listQueueIntentsInRequestOrder(workdir)) {
+    let marked: string | undefined
+    try {
+      marked = readFixesMainMark(workdir, queue)?.branch
+    } catch (error) {
+      io.stderr(`yrd: submit intake keeps request order: ${error instanceof Error ? error.message : String(error)}\n`)
+    }
+    const requests = listQueueIntentsInRequestOrder(workdir)
+      .map((file) => ({ file, intent: readQueueIntent(file) }))
+      .toSorted((a, b) => Number(b.intent?.branch === marked) - Number(a.intent?.branch === marked))
+    for (const { file } of requests) {
       const intent = readQueueIntent(file)
       if (intent?.intent !== "submit" || intent.queue !== queue) continue
       if (queued > 0 && performance.now() >= until) {
@@ -2620,6 +2630,7 @@ export async function coreQueueCommand(
             branch: intent.branch,
             head: intent.head,
             submitter: intent.submitter,
+            submitterProvenance: { name: intent.submitter, source: "explicit" },
             target: declared.config.target,
             expectedTargetHead: declared.oid,
             ...(intent.issue === undefined ? {} : { issue: intent.issue }),
