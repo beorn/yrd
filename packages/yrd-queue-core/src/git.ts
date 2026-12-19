@@ -30,7 +30,7 @@ import {
   type ProcessRequest,
   type ProcessResult,
 } from "@yrd/process"
-import { createShellBackend, GitSignaled, GitTimeout, type GitomicBackend } from "gitomic"
+import { createShellBackend, GitSignaled, GitTimeout, RemoteWriteOutcomeUnknown, type GitomicBackend } from "gitomic"
 import type { Event } from "gitomic/events"
 import { GIT_REPOSITORY_LOCAL_ENV_VARS } from "removely"
 import { requireFrozenGitSuper, withGitConfig } from "./git-super-selection.ts"
@@ -972,6 +972,48 @@ export function createLegacyBackend(
     const env = seamEnvironment(baseEnv)
     return { env, reader: env === baseEnv ? first : makeReader(env) }
   }
+  const pushAgainIfNothingMoved = async <T>(repo: string, remote: string, push: () => Promise<T>): Promise<T> => {
+    try {
+      return await push()
+    } catch (error) {
+      if (!(error instanceof RemoteWriteOutcomeUnknown) || options.signal?.aborted === true) throw error
+      const { reader } = readerForCall()
+      const readLeasedRefs = async () => {
+        const standing: { ref: string; expect: string | null; now: string | null }[] = []
+        for (const { ref, expect } of error.updates) {
+          standing.push({ ref, expect, now: (await reader.listRefs(repo, ref, remote)).get(ref) ?? null })
+        }
+        return standing
+      }
+      const maybeOurs = async () => {
+        const now = await readLeasedRefs().then(
+          (refs) => refs.map((row) => `${row.ref} ${String(row.now)}`).join("; "),
+          (readError: unknown) => `unreadable (${String(readError)})`,
+        )
+        return `the first push may have landed after the read; refs now at ${now}`
+      }
+      let standing: Awaited<ReturnType<typeof readLeasedRefs>>
+      try {
+        standing = await readLeasedRefs()
+      } catch (readError) {
+        console.error(`yrd: the leased refs at ${remote} could not be read after the push died: ${String(readError)}`)
+        throw error
+      }
+      if (standing.some(({ expect, now }) => now !== expect)) throw error
+      console.error(`yrd: git push ${remote} in ${repo}: ${error.message}; nothing moved, retry 2/2`)
+      let second: T
+      try {
+        second = await push()
+      } catch (secondError) {
+        if (secondError instanceof Error) secondError.message += `; ${await maybeOurs()}`
+        throw secondError
+      }
+      if (typeof second === "object" && second !== null && "landed" in second && second.landed === false) {
+        console.error(`yrd: git push ${remote} in ${repo}: lease lost on retry 2/2; ${await maybeOurs()}`)
+      }
+      return second
+    }
+  }
   return {
     ...first.backend,
     fetchRefs: (repo, refs, remote, fetchOptions) => {
@@ -1006,9 +1048,13 @@ export function createLegacyBackend(
     fetchedTip: (repo, ref, remote) => readerForCall().reader.fetchedTip(repo, ref, remote),
     fetchRemote: (repo, ref, remote) => readerForCall().reader.fetchRemote(repo, ref, remote),
     compareAndSwapRemote: (repo, ref, next, expected, remote) =>
-      readerForCall().reader.compareAndSwapRemote(repo, ref, next, expected, remote),
+      pushAgainIfNothingMoved(repo, remote, () =>
+        readerForCall().reader.compareAndSwapRemote(repo, ref, next, expected, remote),
+      ),
     publish: (repo, updates, remote) =>
-      remote === undefined ? first.publish(repo, updates) : readerForCall().reader.publish(repo, updates, remote),
+      remote === undefined
+        ? first.publish(repo, updates)
+        : pushAgainIfNothingMoved(repo, remote, () => readerForCall().reader.publish(repo, updates, remote)),
   }
 }
 

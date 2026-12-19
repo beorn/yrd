@@ -160,6 +160,44 @@ it("keeps native queue and Gitomic remote entry points behind the shared config 
   expect(boundary).toMatch(/return inner\.run\(await preflightGitRequest\(request, options\)\)/u)
 })
 
+it.each([
+  "nothing moved",
+  "the write had landed",
+  "the write lands after the read",
+  "another write lands after the read",
+] as const)("after a push that died, %s", async (remoteState) => {
+  using notes = vi.spyOn(console, "error").mockImplementation(() => {})
+  const { root, git } = fixture()
+  const remote = join(root, "remote.git")
+  const ref = "refs/yrd/main/changes/task/one"
+  const commit = (message: string) =>
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "--allow-empty", "-m", message) +
+    git("rev-parse", "HEAD").trim()
+  git("init", "--bare", "--quiet", remote)
+  const before = commit("before")
+  git("push", "--quiet", remote, `${before}:${ref}`)
+  const next = commit("next")
+  const late = remoteState === "another write lands after the read" ? commit("another") : next
+  const native = shellQuote(Bun.which("git") ?? "git")
+  const died = shellQuote(join(root, "died"))
+  const landsFirst = remoteState === "the write had landed" ? `${native} "$@"; ` : ""
+  const landsLate = remoteState.endsWith("lands after the read")
+    ? `${native} -C ${shellQuote(root)} push --quiet ${shellQuote(remote)} ${late}:${ref}; `
+    : ""
+  const executable = join(root, "dying-git")
+  writeFileSync(
+    executable,
+    `#!/bin/sh\ncase "$*" in *push*) [ -e ${died} ] || { : > ${died}; ${landsFirst}kill -9 $$; }; ${landsLate};; esac\nexec ${native} "$@"\n`,
+    { mode: 0o755 },
+  )
+  const swap = createLegacyBackend(executable, env).compareAndSwapRemote!(root, ref, next, before, remote)
+  if (remoteState === "the write had landed") await expect(swap).rejects.toThrow("remote write outcome is unknown")
+  else expect(await swap).toMatchObject({ landed: late === next })
+  const said = notes.mock.calls.flat().join("\n").includes(`may have landed after the read; refs now at ${ref} ${late}`)
+  expect(said).toBe(late !== next)
+  expect(git("ls-remote", remote, ref)).toContain(late)
+})
+
 it("checks effective config before the first clone from outside a repository", async () => {
   const { root, git } = fixture()
   const remote = join(root, "remote.git")
