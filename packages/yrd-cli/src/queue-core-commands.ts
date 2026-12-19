@@ -2630,6 +2630,7 @@ export async function coreQueueCommand(
             branch: intent.branch,
             head: intent.head,
             submitter: intent.submitter,
+            submitterProvenance: { name: intent.submitter, source: "explicit" },
             target: declared.config.target,
             expectedTargetHead: declared.oid,
             ...(intent.issue === undefined ? {} : { issue: intent.issue }),
