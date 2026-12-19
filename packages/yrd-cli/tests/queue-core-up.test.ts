@@ -78,6 +78,7 @@ import {
   watchRows,
   writeQueueEvent,
   writeQueueOverride,
+  writeFixesMainMark,
   writeQueueIntent,
   queueWakeMark,
   stageQueueIntent,
@@ -505,7 +506,10 @@ it("consumes a staged local submit before picking and archives a named source re
   expect((await author(["rev-parse", `refs/heads/${input.branch}`])).trim()).toBe(head)
 })
 
-it("merges what it has taken in before it takes in the remaining submit requests", async () => {
+it.each([
+  ["the oldest request", undefined, "task/one", "task/two"],
+  ["the marked request", "task/two", "task/two", "task/one"],
+])("takes in and merges %s before it takes in the rest", async (_, marked, first, second) => {
   const w = await world()
   const authorPath = join(dirname(w.work), "author")
   await w.git(["clone", "--quiet", w.work, authorPath])
@@ -529,6 +533,10 @@ it("merges what it has taken in before it takes in the remaining submit requests
       uid,
       at,
     })
+    if (branch === marked) {
+      const mark = { kind: "fixes-main", queue: "main", branch, head, cures: "a live fault", by: "@dev/2", at } as const
+      writeFixesMainMark(w.workdir, mark)
+    }
   }
   const store = createEventStore(w.work, "origin", selectionFor(w.git))
   const round = async () => {
@@ -538,11 +546,11 @@ it("merges what it has taken in before it takes in the remaining submit requests
   }
   const wake = queueWakeMark(w.workdir)
   await round()
-  expect((await readStatus(store, "main", "task/one")).status).toBe("merged")
+  expect((await readStatus(store, "main", first)).status).toBe("merged")
   expect(listQueueIntents(w.workdir)).toHaveLength(1)
   expect(queueWakeMark(w.workdir)).not.toBe(wake)
   await round()
-  expect((await readStatus(store, "main", "task/two")).status).toBe("merged")
+  expect((await readStatus(store, "main", second)).status).toBe("merged")
   expect(listQueueIntents(w.workdir)).toEqual([])
 })
 
