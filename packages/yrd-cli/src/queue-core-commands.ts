@@ -2642,7 +2642,6 @@ export async function coreQueueCommand(
               stderr: (text) => io.stderr(text),
             }),
             admit: admissionFor(declared),
-            preSubmit: preSubmitFor(declared),
           },
           imported,
         )
@@ -4339,6 +4338,7 @@ export async function coreQueueCommand(
         ...(request.issue === undefined ? {} : { issue: request.issue }),
         sameIssue,
         admit,
+        preSubmit: preSubmitFor(captured),
       }
       // Operator and stuck stops accept submits (the andon, operator 2026-09-16).
       // A maintenance stop refuses in the shared inspection before this echo.

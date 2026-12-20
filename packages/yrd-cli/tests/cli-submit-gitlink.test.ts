@@ -656,6 +656,48 @@ describe("queue-owned carrier preparation", () => {
 })
 
 describe("local gitlink submission and queue publication", () => {
+  it.each(["refused", "clean", "dirty"] as const)(
+    "checks the author checkout before filing a local request (%s)",
+    async (state) => {
+      const w = await world()
+      const git = gitIn(w.work)
+      writeFileSync(
+        join(w.work, ".yrd.yml"),
+        `checks:
+  - words:
+      on: [submit]
+      run: grep -q allowed root.txt || { echo "replace the two comments" >&2; exit 1; }
+pre-submit: [words]
+`,
+      )
+      await git(["commit", "-am", "declare the target check"])
+      await git(["push", "--quiet", "origin", "main"])
+      const branch = "task/check-words"
+      await git(["switch", "-c", branch])
+      writeFileSync(join(w.work, "root.txt"), state === "clean" ? "allowed\n" : "// first\n// second\n")
+      await git(["commit", "-am", "change words"])
+      if (state === "dirty") writeFileSync(join(w.work, "root.txt"), "uncommitted\n")
+      const { workdir } = await resolveQueueWorkdir(w.work, "main", process.env)
+      const send = (...args: string[]) => yrd(w.work, "submit", branch, "--submitter", "fixture", ...args)
+      const before = listQueueIntents(workdir)
+      const preview = await send("--dry-run")
+      expect(listQueueIntents(workdir)).toEqual(before)
+      const actual = await send()
+      const filed = listQueueIntents(workdir).filter((file) => !before.includes(file))
+      for (const file of filed) moveOutOfRequests(file)
+      expect(filed, actual.report).toHaveLength(state === "refused" ? 0 : 1)
+      for (const answer of [preview, actual]) {
+        if (state === "refused") {
+          expect(answer.exitCode, answer.report).not.toBe(0)
+          expect(answer.stderr).toContain("replace the two comments")
+        } else {
+          expect(answer.exitCode, answer.report).toBe(0)
+          expect(answer.stderr.includes("pre-submit skipped")).toBe(state === "dirty")
+        }
+      }
+    },
+  )
+
   /** @failure Imported provenance is dropped, appended to an unrelated pin, or changes ordinary callers' receipts.
    * @level l2 @consumer queue admission merging existing publication receipts with exact-source authorship
    */

@@ -42,6 +42,7 @@ import {
   isQueueEventShapeUnreadable,
   lookupRunIndex,
   missingVerdictReason,
+  PRE_SUBMIT_SKIPPED,
   readConfig,
   readRemoteCommits,
   resolveGitSelection,
@@ -75,6 +76,7 @@ import {
   type QueueConfig,
 } from "@yrd/queue-core"
 import type { CoreQueueCommand } from "./queue-core-commands.ts"
+import { runPreSubmit } from "./pre-submit.ts"
 import {
   bindEnvironment,
   closeEnvironment,
@@ -890,6 +892,7 @@ function buildProgram(
       // Without a local target the queue's `verdict-seat:` is unreadable here, so the reader judges alone: @cto,
       // its own default.
       if (options.ctoVerdict !== undefined) await judgeCitedVerdict(io, git, options.ctoVerdict, head, undefined)
+      io.stderr(`${PRE_SUBMIT_SKIPPED}no local ${queue} to read the target checks from\n`)
     } else {
       const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
@@ -931,6 +934,23 @@ function buildProgram(
               : `this change touches none of the review-gated paths the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares`
           }\n`,
         )
+      }
+      if (declared?.preSubmit?.length) {
+        const verdict = await runPreSubmit(
+          git,
+          authorPath,
+          declared.checks,
+          declared.preSubmit,
+          { branch: requestedBranch, head },
+          localEnv,
+        ).catch((cause: unknown) => ({
+          kind: "cannot-judge" as const,
+          reason: `threw before a verdict: ${String(cause)}`,
+        }))
+        if (verdict.kind === "refuse") {
+          throw new Error(`pre-submit refused ${requestedBranch}@${head}: ${verdict.reason}`)
+        }
+        if (verdict.kind === "cannot-judge") io.stderr(`${PRE_SUBMIT_SKIPPED}${verdict.reason}\n`)
       }
     }
     // A request is only a file the queue reads on its next round. Every round takes the round lock, and a running
