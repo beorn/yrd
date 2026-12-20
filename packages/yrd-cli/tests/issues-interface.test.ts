@@ -845,6 +845,22 @@ describe("yrd issues", () => {
     expect(ran.stderr).toContain("fake provider: applied")
   })
 
+  it("a view asks its own question only: one provider process, and no page-serve for columns nobody reads", async () => {
+    const directory = scratch()
+    const viewCalls = join(directory, "view.calls")
+    const serveCalls = join(directory, "serve.calls")
+    const root = project({
+      "issues.yml": declare({
+        view: provider("count", viewCalls, '{"id":"k","status":"todo","owner":""}'),
+        "list-page-serve": provider("count", serveCalls, "{}"),
+      }),
+    })
+    const ran = await yrd(root, "issues", "view", "k")
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(readFileSync(viewCalls, "utf8").trim().split("\n"), "the view's own question runs once").toHaveLength(1)
+    expect(existsSync(serveCalls), "no page-serve starts beside a view").toBe(false)
+  })
+
   it("reads the committed declaration, never the working tree (rule: commit read, no working-tree read)", async () => {
     const root = project({ "issues.yml": declare(ALL_READS) })
     writeFileSync(join(root, "issues.yml"), declare({ view: provider("text", "<key>") }))

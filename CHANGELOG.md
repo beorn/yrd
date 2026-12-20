@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A `yrd issues view` asks its one question again, and only that (@cto 2026-12-20): its answer carried the computed
+  `in_progress` columns although no caller printed them, so each view also read the whole environment inventory (a
+  walk of every worktree) and ran the project's `list-page-serve` provider (km's whole list and activity), then waited
+  for both — on the live service 2.2-3.3 s, once 5.2 s, where `bd show` needs 0.3 s. The columns stay on `list` and
+  `list-page`, which show them; a view starts exactly one provider process and no worktree walk.
+
 - A queue round can land a checked train of up to four changes by default (hh #39636). Each passing change keeps its own merge commit, lease and receipt. The first failure gets its own result and the suffix keeps its position. In the hh-dev baseline, merging rounds averaged 1.01 changes and submit-to-merge took 12.7 minutes at p50 and 41.5 minutes at p95.
 
 - A `#` before an issue key is notation, not a different issue (hh 38903): `yrd submit` answered `34127` and

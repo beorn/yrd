@@ -134,9 +134,9 @@ export type RunIssuesVerbOptions = Readonly<{
   /** Where the provider's stderr passes through. Defaults to this process's stderr. */
   stderr?: (text: string) => void
   /**
-   * #37838: the environments that hold an issue open, for the computed `in_progress` columns on `view`,
-   * `list-page` and `list`. Absent, the provider's JSON passes back whole: the columns cost an environment read,
-   * so a caller that does not show them (post-merge's close checks, env-close's release state) never pays it.
+   * #37838: the environments that hold an issue open, for the computed `in_progress` columns on `list-page` and
+   * `list`. Absent, the provider's JSON passes back whole: the columns cost an environment read, so a caller that
+   * does not show them (post-merge's close checks, env-close's release state) never pays it.
    */
   environments?: (input: Readonly<{ root: string; cwd: string }>) => Promise<readonly IssuesEnvironmentHold[]>
 }>
@@ -162,7 +162,7 @@ export function notJsonEvidence(stdout: string): string {
 }
 
 /** The reads whose rows Yrd can complete with its own environments (#37838). */
-const IN_PROGRESS_VERBS: ReadonlySet<string> = new Set(["view", "list-page", "list"])
+const IN_PROGRESS_VERBS: ReadonlySet<string> = new Set(["list-page", "list"])
 
 function commandText(argv: readonly string[]): string {
   return argv.map((word) => (word === "" || /[\s"'`$\\]/u.test(word) ? JSON.stringify(word) : word)).join(" ")
