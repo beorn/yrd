@@ -421,8 +421,8 @@ function checkRequest(
   if (expectedState !== undefined && verb !== "state") {
     return fail(2, ISSUES_CODES.badArguments, verb, "--expected-state applies only to state")
   }
-  if (requestedBy !== undefined && verb !== "assign" && verb !== "unassign" && verb !== "state") {
-    return fail(2, ISSUES_CODES.badArguments, verb, "--requested-by applies only to assign, unassign and state")
+  if (requestedBy !== undefined && verb !== "assign" && verb !== "unassign" && verb !== "state" && verb !== "create") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--requested-by applies only to assign, unassign, state and create")
   }
   if (expectedState !== undefined) {
     if (typeof expectedState !== "string" || expectedState === "") {
@@ -1121,6 +1121,14 @@ export async function runIssuesVerb(
       if (value !== undefined) createOptions.push(`--${field}`, value)
     }
   }
+  // hh #46642 (@cto 91d0717c): a creation made on a person's behalf names them beside the title, and only when the
+  // declaration offers it - an unoffered requester is refused by name before a provider runs, never sent to one.
+  if (verb === "create" && request.values.requester !== undefined) {
+    if (declaration.createRequester !== true) {
+      return fail(1, ISSUES_CODES.unsupported, verb, `${where} does not declare --requested-by for create`)
+    }
+    createOptions.push("--requested-by", request.values.requester)
+  }
 
   // 38182 (@cto 17:49Z, 77dd37ea): a declared long-lived reader. The declaration and its pin resolve exactly as for
   // `list-page`; then the provider gets THIS process as its parent for its lifetime. Yrd relays the client's frames
@@ -1153,6 +1161,8 @@ export async function runIssuesVerb(
     }
   }
   if (verb === "assign" || verb === "unassign" || verb === "state") {
+    // create is not here: its requester is optional by design (hh #46642), so an absent person is today's argv, never
+    // a refused call; only a supplied one has a declaration to answer to, below.
     for (const [key, flag] of [
       [
         verb === "state" ? "expected-state" : "expected-owner",

@@ -2564,6 +2564,7 @@ function buildProgram(
         .option("--status <id>", "initial status when declared by the provider")
         .option("--assignee <id>", "initial assignee when declared by the provider")
         .option("--parent <address>", "initial parent when declared by the provider")
+        .option("--requested-by <json>", "requester audit identity for the creation, when the provider declares it")
     }
     if (verb === "event") {
       // hh #38766 (@cto 15f0394a): a caller that launches this write detached cannot see its outcome, so the failing
