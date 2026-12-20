@@ -634,6 +634,37 @@ describe("yrd issues", () => {
     expect(badDeclaration.stderr).not.toContain("fake provider: applied")
   })
 
+  it("passes a declared create requester beside the title, leaves it out when absent, and refuses an undeclared one", async () => {
+    const argv = provider("json", "--operation-id", "<id>", "-d", "<body>", "--", "<title>")
+    const requester = '{"authority":"hightea:ws_a","subject":"mem_1"}'
+    const root = project({
+      "issues.yml": declare({ create: { argv, optional: { requester: ["--requested-by", "{requester}"] } } }),
+    })
+    const args = ["issues", "create", "--id", "write-1"]
+    const ran = await yrd(root, ...args, "--requested-by", requester, "--", "t", "b")
+    expect(ran.exitCode, ran.stderr).toBe(0)
+    expect(envelopeOf(ran).result).toEqual({
+      argv: ["--operation-id", "write-1", "-d", "b", "--requested-by", requester, "--", "t"],
+    })
+    const omitted = await yrd(root, ...args, "--", "t", "b")
+    expect(omitted.exitCode, omitted.stderr).toBe(0)
+    expect(envelopeOf(omitted).result).toEqual({ argv: ["--operation-id", "write-1", "-d", "b", "--", "t"] })
+    const legacy = project({ "issues.yml": declare({ create: argv }) })
+    const unsupported = await yrd(legacy, ...args, "--requested-by", requester, "--", "t", "b")
+    expect(unsupported.exitCode, unsupported.stderr).toBe(1)
+    expect(unsupported.stderr).toContain("yrd-issues-verb-unsupported")
+    expect(unsupported.stderr).toContain("--requested-by")
+    expect(unsupported.stderr).not.toContain("fake provider: applied")
+    const malformed = project({
+      "issues.yml": declare({ create: { argv, optional: { requester: ["--requester", "{requester}"] } } }),
+    })
+    const badDeclaration = await yrd(malformed, ...args, "--", "t", "b")
+    expect(badDeclaration.exitCode).toBe(1)
+    expect(badDeclaration.stderr).toContain("yrd-issues-declaration-invalid")
+    expect(badDeclaration.stderr).toContain("requester")
+    expect(badDeclaration.stderr).not.toContain("fake provider: applied")
+  })
+
   // @failure A page request is silently replaced by the flat list or dropped by the declaration.
   // @level l2 @consumer 35144 finite provider paging; existing flat list accepts no operands.
   it("runs one finite page through a declared read while preserving the flat list", async () => {

@@ -421,8 +421,8 @@ function checkRequest(
   if (expectedState !== undefined && verb !== "state") {
     return fail(2, ISSUES_CODES.badArguments, verb, "--expected-state applies only to state")
   }
-  if (requestedBy !== undefined && verb !== "assign" && verb !== "unassign" && verb !== "state") {
-    return fail(2, ISSUES_CODES.badArguments, verb, "--requested-by applies only to assign, unassign and state")
+  if (requestedBy !== undefined && verb !== "assign" && verb !== "unassign" && verb !== "state" && verb !== "create") {
+    return fail(2, ISSUES_CODES.badArguments, verb, "--requested-by applies only to assign, unassign, state and create")
   }
   if (expectedState !== undefined) {
     if (typeof expectedState !== "string" || expectedState === "") {
@@ -1120,6 +1120,12 @@ export async function runIssuesVerb(
       const value = options.createFields[field]
       if (value !== undefined) createOptions.push(`--${field}`, value)
     }
+  }
+  if (verb === "create" && request.values.requester !== undefined) {
+    if (declaration.createRequester !== true) {
+      return fail(1, ISSUES_CODES.unsupported, verb, `${where} does not declare --requested-by for create`)
+    }
+    createOptions.push("--requested-by", request.values.requester)
   }
 
   // 38182 (@cto 17:49Z, 77dd37ea): a declared long-lived reader. The declaration and its pin resolve exactly as for

@@ -75,6 +75,7 @@ export const RETIRED_ISSUES_KEYS: Readonly<Record<string, string>> = {
 export type IssuesDeclaration = Readonly<
   Partial<Record<IssuesVerb, readonly string[]>> & {
     createOptional?: readonly CreateField[]
+    createRequester?: true
     /**
      * The states a `state` write may set (hh #43347, @cto 435ad658): the project's own move policy, so a state outside
      * it (a closing one, say) is refused by name before any provider runs. Absent, the provider alone decides.
@@ -113,6 +114,7 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
   }
   const declaration: Partial<Record<IssuesVerb, readonly string[]>> & {
     createOptional?: CreateField[]
+    createRequester?: true
     stateStates?: string[]
     eventTimeoutMs?: number
   } = {}
@@ -137,6 +139,13 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
       }
       declaration.createOptional = []
       for (const [field, pair] of Object.entries(value.optional)) {
+        if (field === "requester") {
+          if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== "--requested-by" || pair[1] !== "{requester}") {
+            throw refuse("create.optional.requester must be [--requested-by, {requester}]")
+          }
+          declaration.createRequester = true
+          continue
+        }
         if (!isCreateField(field)) throw refuse(`create.optional does not support ${JSON.stringify(field)}`)
         if (!Array.isArray(pair) || pair.length !== 2 || pair[0] !== `--${field}` || pair[1] !== `{${field}}`) {
           throw refuse(`create.optional.${field} must be [--${field}, {${field}}]`)
@@ -167,7 +176,7 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
     const argv = args as string[]
     const refusal = checkIssuesArgv(key, argv)
     if (refusal !== null) throw refuse(refusal.message)
-    if (key === "create" && declaration.createOptional?.length) {
+    if (key === "create" && (declaration.createOptional?.length || declaration.createRequester === true)) {
       const delimiter = argv.indexOf("--")
       if (delimiter === -1 || delimiter !== argv.lastIndexOf("--") || delimiter > argv.indexOf("<title>")) {
         throw refuse("create with optional fields requires one -- delimiter before <title>")
