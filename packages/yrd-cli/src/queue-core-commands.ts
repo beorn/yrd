@@ -1555,7 +1555,6 @@ export async function coreQueueCommand(
     (request.command === "drop-local" && (!request.releaseCheckout || request.apply)) ||
     request.command === "ignore" ||
     request.command === "unignore" ||
-    // `merge` invalidates inside lockedRound's finally and refreshes the status store before returning (#43242, #42713).
     (request.command === "submit" && request.dryRun !== true) ||
     (request.command === "archive" && !request.dryRun) ||
     (request.command === "override" && request.action !== "list")
@@ -6286,9 +6285,6 @@ export async function coreQueueCommand(
           legacyOverrideHeld = undefined
           readFailure = undefined
           const { declared, outcome } = ran
-          // hh #42713: lockedRound's finally unlinks yrd-refreshed-at after every round so a failed round never
-          // leaves a pre-round stamp behind. Refresh here once the round completes (before idle sleep, which can
-          // last 24 h) so local-only readers see the post-round refs and a current refresh stamp.
           if (!stopped()) await refreshStatusStore(declared.config.target)
 
           // The round derived whether the line is stopped and said so on its

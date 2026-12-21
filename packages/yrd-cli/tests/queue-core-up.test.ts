@@ -9483,9 +9483,6 @@ esac
     }
   })
 
-  // hh #42713: lockedRound's finally unlinks yrd-refreshed-at at the end of every round; on an idle queue that
-  // sleeps up to 24 h (e.g. yrd-hightea), local-only readers then found no stamp (and no post-round refs) for the
-  // entire sleep. Refreshing the status store after the round completes keeps the stamp and merged refs readable.
   it("refreshes the status store and keeps yrd-refreshed-at after idle and merging up rounds (#42713)", async () => {
     const w = await world()
     const storePath = join(w.workdir, "repo")
