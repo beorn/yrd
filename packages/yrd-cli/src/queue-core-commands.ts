@@ -2861,6 +2861,7 @@ export async function coreQueueCommand(
         throw error
       }
     }
+    let needsInvalidation = false
     try {
       let declared: CapturedDeclaration | undefined
       try {
@@ -2879,22 +2880,23 @@ export async function coreQueueCommand(
       if (before !== undefined) return before
       // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
       await sweepDueDrain()
+      needsInvalidation = true
+      // A legacy withdraw request is READ by the intake, so it runs before the quarantine: set-aside is only for what
+      // no consumer can act on, and a withdraw must win or refuse loudly (#43911 follow-up, @cto c349dd247b41).
+      await consumeWithdrawIntents(declared)
+      // hh 42589 (@cto 8f87813f): a request no consumer can parse is set aside before any consumer reads one, so one
+      // corrupt file never stops every round on this host. ls and the health document name it until it is removed.
+      for (const row of quarantineUnreadableIntents(workdir)) {
+        io.stderr(
+          `yrd: set aside unreadable ${row.kind} request ${row.from} as ${row.file} (${String(row.size)} bytes, ` +
+            `written ${row.mtime}): ${row.reason}; ${quarantinedRequestEffect(row)}; find its writer in the submit ` +
+            `log by that time\n`,
+        )
+      }
+      if (round.only === undefined) await consumeSubmitIntents(declared)
+      if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
       try {
-        // A legacy withdraw request is READ by the intake, so it runs before the quarantine: set-aside is only for what
-        // no consumer can act on, and a withdraw must win or refuse loudly (#43911 follow-up, @cto c349dd247b41).
-        await consumeWithdrawIntents(declared)
-        // hh 42589 (@cto 8f87813f): a request no consumer can parse is set aside before any consumer reads one, so one
-        // corrupt file never stops every round on this host. ls and the health document name it until it is removed.
-        for (const row of quarantineUnreadableIntents(workdir)) {
-          io.stderr(
-            `yrd: set aside unreadable ${row.kind} request ${row.from} as ${row.file} (${String(row.size)} bytes, ` +
-              `written ${row.mtime}): ${row.reason}; ${quarantinedRequestEffect(row)}; find its writer in the submit ` +
-              `log by that time\n`,
-          )
-        }
-        if (round.only === undefined) await consumeSubmitIntents(declared)
-        if (round.only === undefined) await consumeRetireIntents(declared)
         outcome = await oneRound(
           declared,
           round.only,
@@ -2905,6 +2907,7 @@ export async function coreQueueCommand(
           round.onLineStop,
         )
       } finally {
+        needsInvalidation = false
         // An otherwise empty round can still publish queue observations or
         // cleanup. Long foreground runs repeat rounds before command exit.
         if (request.command === "up" || request.command === "run" || request.command === "merge") {
@@ -2991,7 +2994,16 @@ export async function coreQueueCommand(
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
       return outcome === undefined ? 2 : "kind" in outcome ? outcome : { declared, outcome }
     } finally {
-      lock?.release()
+      try {
+        if (
+          needsInvalidation &&
+          (request.command === "up" || request.command === "run" || request.command === "merge")
+        ) {
+          await invalidateStatusSnapshot()
+        }
+      } finally {
+        lock?.release()
+      }
       // #41244: merged notices left the merge step, so the round returns without them; start the detached drain
       // now that the lock is free. Detached and unref'd: the round never waits for a delivery.
       await sweepDueDrain()
