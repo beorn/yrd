@@ -2861,7 +2861,10 @@ export async function coreQueueCommand(
         throw error
       }
     }
+    const invalidatesStatus =
+      request.command === "up" || request.command === "run" || request.command === "merge"
     let needsInvalidation = false
+    let intakeError: unknown
     try {
       let declared: CapturedDeclaration | undefined
       try {
@@ -2896,6 +2899,7 @@ export async function coreQueueCommand(
       if (round.only === undefined) await consumeSubmitIntents(declared)
       if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
+      needsInvalidation = false
       try {
         outcome = await oneRound(
           declared,
@@ -2907,10 +2911,9 @@ export async function coreQueueCommand(
           round.onLineStop,
         )
       } finally {
-        needsInvalidation = false
         // An otherwise empty round can still publish queue observations or
         // cleanup. Long foreground runs repeat rounds before command exit.
-        if (request.command === "up" || request.command === "run" || request.command === "merge") {
+        if (invalidatesStatus) {
           await invalidateStatusSnapshot()
         }
       }
@@ -2993,14 +2996,27 @@ export async function coreQueueCommand(
       }
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
       return outcome === undefined ? 2 : "kind" in outcome ? outcome : { declared, outcome }
+    } catch (error) {
+      if (needsInvalidation) {
+        intakeError = error
+        io.stderr(
+          `yrd: round intake failed before round execution: ${error instanceof Error ? error.message : String(error)}\n`,
+        )
+      }
+      throw error
     } finally {
       try {
-        if (
-          needsInvalidation &&
-          (request.command === "up" || request.command === "run" || request.command === "merge")
-        ) {
+        if (needsInvalidation && invalidatesStatus) {
           await invalidateStatusSnapshot()
         }
+      } catch (finalizer) {
+        if (intakeError !== undefined) {
+          throw new AggregateError(
+            [intakeError, finalizer],
+            "round intake failed and status invalidation also failed",
+          )
+        }
+        throw finalizer
       } finally {
         lock?.release()
       }
