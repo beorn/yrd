@@ -16,7 +16,16 @@ import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { createPostMerge } from "../src/post-merge.ts"
 import type { IssueEventLaunch, IssueEventLaunchInput } from "../src/issue-event-edge.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { createEventStore, createEventQueue, readConfig, readStatus, submit } from "@yrd/queue-core"
+import { openEvents } from "../../yrd-queue-core/src/git.ts"
+import {
+  changeInput,
+  changesRef,
+  createEventStore,
+  createEventQueue,
+  readConfig,
+  readStatus,
+  submit,
+} from "@yrd/queue-core"
 
 const roots: string[] = []
 afterEach(() => {
@@ -68,12 +77,12 @@ const world = async (declaration: Record<string, unknown> = {}) => {
   const config = await readConfig(git, target, { remote: "origin", branch: "main" })
   if (config === undefined) throw new Error("fixture queue lost config")
   const store = createEventStore(repo, "origin", git.selection)
-  await createEventQueue(store, "main", target, config, new Date())
+  const queueTip = await createEventQueue(store, "main", target, config, new Date())
   const queue = async (branch: string) => {
     await git(["checkout", "--quiet", "-b", branch, "origin/main"])
     return branch
   }
-  return { root, repo, workdir, git, closeCalls, queue, store, target }
+  return { root, repo, workdir, git, closeCalls, queue, store, target, queueTip }
 }
 
 const closedKeys = (path: string): string[] =>
@@ -774,4 +783,82 @@ it("closes an issue whose closing trailer sits on the branch's merge of main", a
   expect(closedKeys(closeCalls), diagnostics.join(" ")).toEqual(["issue-merged"])
   expect(diagnostics.join(" ")).not.toContain("did not survive this landing")
   expect(launches.some((launch) => launch.opId.includes("superseded"))).toBe(false)
+}, 180_000)
+
+it("credits the first merge that delivered the same pin and closes once on a tree-identical landing", async () => {
+  const { git, queue, repo, store, target, queueTip, workdir, closeCalls } = await world()
+  const branch = "task/duplicate"
+  const pin = (sha: string) => git(["update-index", "--add", "--cacheinfo", `160000,${sha},vendor/tribe`])
+  const head = async () => (await git(["rev-parse", "HEAD"])).trim()
+  await pin(target)
+  await git(["commit", "-qm", "old pin"])
+  await git(["push", "-q", "origin", "main"])
+  const next = await head()
+  await queue(branch)
+  await pin(next)
+  await git(["commit", "-qm", "pin tribe\n\nCloses: issue-pin"])
+  const addRule = async (message: string) => {
+    writeFileSync(join(repo, "rule[1]"), "rule\n")
+    await git(["add", "--", "rule[1]"])
+    await git(["commit", "-qm", message])
+  }
+  await addRule("temporary rule\n\nCloses: issue-reverted")
+  await git(["revert", "--no-edit", "HEAD"])
+  await git(["commit", "--allow-empty", "-qm", "empty\n\nCloses: issue-empty"])
+  const submitted = await head()
+  await queue("task/earlier")
+  await pin(next)
+  await git(["commit", "-qm", "independent pin"])
+  await addRule("independent rule")
+  await git(["checkout", "-q", "main"])
+  await git(["merge", "--quiet", "--no-ff", "-m", "deliver the pin", "task/earlier"])
+  const delivery = await head()
+  writeFileSync(join(repo, "other"), "unrelated\n")
+  await git(["add", "other"])
+  await git(["commit", "-qm", "unrelated change"])
+  const base = await head()
+  await git(["merge", "--quiet", "--no-ff", "-m", "closing merge", branch])
+  const merge = await head()
+  expect(await git(["diff", "--name-only", "HEAD^1", "HEAD"])).toBe("")
+  await git(["push", "-q", "origin", "main", branch])
+  const events = await openEvents({ ...store, ref: changesRef("main", branch) })
+  const event = { queueTip, at: new Date(), commit: merge }
+  await events.append(
+    [
+      changeInput("opened", { ...event, commit: submitted, by: "fixture", base: next }),
+      changeInput("verifying", event),
+      changeInput("checking", { queueTip, at: event.at }),
+      changeInput("merging", { ...event, base }),
+      changeInput("merged", event),
+    ],
+    { expect: null },
+  )
+  const reports: string[] = []
+  for (const code of ["initial", "replay"]) {
+    await using runner = createPostMerge({
+      workdir,
+      cwd: repo,
+      git,
+      store,
+      cleanup: async () => {},
+      report: (message) => reports.push(message),
+      launchEvent: () => ({ launched: true, log: join(workdir, "event.log") }),
+    })
+    runner.nudge({
+      code,
+      config: "fixture",
+      repo,
+      queue: "origin#main",
+      target: merge,
+      base,
+      merged: [branch],
+      projectRoot: repo,
+      queueBranch: "main",
+      remote: "origin",
+    })
+  }
+  expect(closedKeys(closeCalls), reports.join(" ")).toEqual(["issue-pin"])
+  expect(reports.filter((line) => line.includes(`already on main since ${delivery}`))).toHaveLength(1)
+  expect(reports.some((line) => line.includes("issue-reverted") && line.includes("left open"))).toBe(true)
+  expect(reports.join(" ")).toContain("the landing itself changed nothing")
 }, 180_000)

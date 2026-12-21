@@ -626,11 +626,11 @@ type ClosingReference = Readonly<{
  * and then as the commits that took it back. Against the base-held parent, the merge's change is the branch's work.
  * A merge with no parent in the base keeps the first parent.
  */
-async function changedPathsOf(git: GitRunner, commit: string, base: string): Promise<readonly string[]> {
+async function changedPathsOf(git: GitRunner, commit: string, base: string) {
   const [, ...parents] = (await git(["rev-list", "--parents", "-n", "1", commit])).trim().split(" ")
   if (parents.length === 0) {
     const out = await git(["diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", "--no-renames", commit])
-    return out.split("\0").filter((path) => path !== "")
+    return { paths: out.split("\0").filter((path) => path !== ""), against: undefined }
   }
   let against = parents[0] as string
   if (parents.length > 1) {
@@ -642,11 +642,11 @@ async function changedPathsOf(git: GitRunner, commit: string, base: string): Pro
     }
   }
   const out = await git(["diff", "--name-only", "-z", "--no-renames", against, commit])
-  return out.split("\0").filter((path) => path !== "")
+  return { paths: out.split("\0").filter((path) => path !== ""), against }
 }
 
 type Survival =
-  | Readonly<{ survived: true }>
+  | Readonly<{ survived: true; deliveredBy?: string }>
   | Readonly<{ survived: false; superseding: readonly string[]; why: "landing-empty" | "paths-taken-back" }>
 
 /**
@@ -657,23 +657,55 @@ type Survival =
  * the trailers were read from, root or component, so a landing that reverted its own work cannot close what it did not
  * deliver.
  */
-async function survivalOf(git: GitRunner, base: string, landing: string, commit: string): Promise<Survival> {
-  const paths = await changedPathsOf(git, commit, base)
+async function survivalOf(
+  git: GitRunner,
+  base: string,
+  landing: string,
+  commit: string,
+  submitted?: string,
+): Promise<Survival> {
+  const { paths, against } = await changedPathsOf(git, commit, base)
   // `--literal-pathspecs` (@cto ea5c5f52): a path with `*`, `[` or a leading `:` is otherwise read as a glob or as
   // pathspec magic, which can match some other file and decide a reverted change survived.
-  const net = await git([
-    "--literal-pathspecs",
-    "diff",
-    "--name-only",
-    "-z",
-    "--no-renames",
-    base,
-    landing,
-    ...(paths.length === 0 ? [] : ["--", ...paths]),
-  ])
-  if (net.split("\0").some((path) => path !== "")) return { survived: true }
+  const same = async (left: string, right: string, scope = paths) =>
+    left === right ||
+    (await git([
+      "--literal-pathspecs",
+      "diff",
+      "--ignore-submodules=none",
+      "--name-only",
+      "-z",
+      "--no-renames",
+      left,
+      right,
+      "--",
+      ...scope,
+    ])) === ""
+  if (!(await same(base, landing))) return { survived: true }
   // An empty commit names no paths of its own, so no commit took anything back: the landing itself delivered nothing.
   if (paths.length === 0) return { survived: false, superseding: [], why: "landing-empty" }
+  if (
+    submitted !== undefined &&
+    against !== undefined &&
+    (await same(commit, submitted)) &&
+    (await same(commit, base)) &&
+    (await same(base, landing, []))
+  ) {
+    const touch = await git([
+      "--literal-pathspecs",
+      "log",
+      "-1",
+      "--first-parent",
+      "--format=%H %P",
+      base,
+      "--",
+      ...paths,
+    ])
+    const [delivery, parent] = touch.trim().split(" ")
+    if (delivery && parent && !(await isAncestor(git, delivery, commit)) && (await same(against, parent))) {
+      return { survived: true, deliveredBy: delivery }
+    }
+  }
   // `--full-history`, because default simplification prunes a commit whose path the tip no longer has — exactly the
   // supersession this reads for.
   const later = await git([
@@ -979,7 +1011,7 @@ async function closeMergedIssues(
             const landing = observed ? segment.head : mergeSha
             const survival =
               reference.component === undefined
-                ? await survivalOf(input.git, base, landing, reference.commit)
+                ? await survivalOf(input.git, base, landing, reference.commit, observed ? undefined : segment.head)
                 : undefined
             const superseded =
               reference.superseded ??
@@ -1249,6 +1281,11 @@ async function closeMergedIssues(
                 closedKeys.set(providerId, true)
                 outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "fulfilled" })
               }
+            }
+            if (survival?.survived && survival.deliveredBy !== undefined && keysClosed) {
+              input.report(
+                `${branch}@${mergeSha}: ${reference.trailer}: ${reference.value} already on ${input.queue} since ${survival.deliveredBy}`,
+              )
             }
             if (reference.bodyLine === true && keysClosed) {
               input.report(
@@ -2480,8 +2517,9 @@ async function recoverPinnedIssueEvent(
     observedAt,
     (input, writer) => {
       reason = noteTargetRefusal(target)
-      if (reason !== undefined)
+      if (reason !== undefined) {
         return { launched: false, why: `the existing writer log proves ${target.issue} was permanently refused` }
+      }
       const result = launch(input, writer)
       if (!result.launched || result.exited === undefined) return result
       const exited = result.exited.then((exitCode) => {
