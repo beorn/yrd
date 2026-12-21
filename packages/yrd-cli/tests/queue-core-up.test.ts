@@ -9483,6 +9483,77 @@ esac
     }
   })
 
+  it("refreshes the status store and keeps yrd-refreshed-at after idle and merging up rounds (#42713)", async () => {
+    const w = await world()
+    const storePath = join(w.workdir, "repo")
+    const stampPath = join(storePath, queueCore.MIRROR_REFRESHED_AT)
+    const remote = (await w.git(["remote", "get-url", "origin"])).trim()
+    const runOneUpRound = async () => {
+      const stop = new AbortController()
+      const run = capture(w.work)
+      const code = await queueCommand(
+        w.work,
+        run.io,
+        {
+          command: "up",
+          intervalSeconds: 120,
+          stop: stop.signal,
+          afterRound: () => stop.abort(),
+        },
+        { workdir: w.workdir },
+      )
+      expect(code, run.stderr()).toBe(0)
+    }
+
+    await runOneUpRound()
+    expect(existsSync(stampPath)).toBe(true)
+    const idleInstant = queueCore.mirrorReadInstant(storePath)
+    expect(idleInstant).toBeInstanceOf(Date)
+    const idleStamp = JSON.parse(readFileSync(stampPath, "utf8")) as {
+      asOf?: string
+      remote?: string
+      refspecs?: string[]
+    }
+    expect(idleStamp.asOf).toBe(idleInstant?.toISOString())
+    expect(idleStamp.remote).toBe("origin")
+    expect(queueCore.queueStatusRefspecs("main").every((ref) => idleStamp.refspecs?.includes(ref))).toBe(true)
+    const idleList = capture(w.work)
+    expect(
+      await queueCommand(
+        w.work,
+        idleList.io,
+        { command: "list" },
+        { json: true, workdir: w.workdir, localStatusStore: { path: storePath, transport: remote } },
+      ),
+      idleList.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(idleList.stdout())).toMatchObject({
+      source: "local",
+      remote: "not refreshed",
+      asOf: idleInstant?.toISOString(),
+    })
+
+    const branch = "task/42713-idle-stamp"
+    await w.git(["checkout", "--quiet", "-b", branch, "origin/main"])
+    writeFileSync(join(w.work, "42713.txt"), "stamp\n")
+    await w.git(["add", "42713.txt"])
+    await w.git(["commit", "--quiet", "-m", "add 42713"])
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    await w.git(["push", "--quiet", "origin", branch])
+    await w.git(["checkout", "--quiet", "main"])
+    await submit(w.git, "origin", { branch, submitter: "@dev/19", target: { branch: "main", remote: "origin" } })
+    await runOneUpRound()
+    expect(existsSync(stampPath)).toBe(true)
+    const mergedInstant = queueCore.mirrorReadInstant(storePath)
+    expect(mergedInstant).toBeInstanceOf(Date)
+    expect(mergedInstant!.getTime()).toBeGreaterThanOrEqual(idleInstant!.getTime())
+    const localStore = createLocalEventStore(storePath, gitIn(w.work).selection)
+    expect((await readBranchHistory(localStore, "main", branch)).history?.state).toMatchObject({
+      status: "merged",
+      commit: head,
+    })
+  })
+
   /** @failure 25946: a second change-ref write between the rival status and its selected history read
    * escaped as an unexpected round error and ended the supervised service with exit 2.
    * The discard must carry the second tip, not the stale status read before that write.
@@ -10610,10 +10681,8 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     const branch = "task/43242-no-env"
     const head = await submitted(w, branch, "no-env.txt")
     await fillStatusStore(w.work)
-    const listStore = createLocalEventStore(
-      join(await workdirOf(w.git, { cwd: w.work }), "repo"),
-      gitIn(w.work).selection,
-    )
+    const listRepo = join(await workdirOf(w.git, { cwd: w.work }), "repo")
+    const listStore = createLocalEventStore(listRepo, gitIn(w.work).selection)
     const listed = async () => (await readBranchHistory(listStore, "main", branch)).history?.state.status
     expect(await listed()).toBe("queued")
 
@@ -10624,6 +10693,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
     const endings = merged.stderr.split("\n").filter((line) => line.includes(`${branch}@${head} merged`))
     expect.soft(endings, merged.report).toEqual([`yrd: ${branch}@${head} merged at ${landing.slice(0, 12)}`])
     expect(await listed(), merged.report).toBe("merged")
+    expect(queueCore.mirrorReadInstant(listRepo), merged.report).toBeInstanceOf(Date)
   })
 
   /** The same branch, submitted. */

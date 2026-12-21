@@ -1555,7 +1555,6 @@ export async function coreQueueCommand(
     (request.command === "drop-local" && (!request.releaseCheckout || request.apply)) ||
     request.command === "ignore" ||
     request.command === "unignore" ||
-    request.command === "merge" ||
     (request.command === "submit" && request.dryRun !== true) ||
     (request.command === "archive" && !request.dryRun) ||
     (request.command === "override" && request.action !== "list")
@@ -2862,6 +2861,10 @@ export async function coreQueueCommand(
         throw error
       }
     }
+    const invalidatesStatus =
+      request.command === "up" || request.command === "run" || request.command === "merge"
+    let needsInvalidation = false
+    let intakeError: unknown
     try {
       let declared: CapturedDeclaration | undefined
       try {
@@ -2880,6 +2883,7 @@ export async function coreQueueCommand(
       if (before !== undefined) return before
       // A drain a relaunch killed restarts here, not a whole round later (hh 42517).
       await sweepDueDrain()
+      needsInvalidation = true
       // A legacy withdraw request is READ by the intake, so it runs before the quarantine: set-aside is only for what
       // no consumer can act on, and a withdraw must win or refuse loudly (#43911 follow-up, @cto c349dd247b41).
       await consumeWithdrawIntents(declared)
@@ -2895,6 +2899,7 @@ export async function coreQueueCommand(
       if (round.only === undefined) await consumeSubmitIntents(declared)
       if (round.only === undefined) await consumeRetireIntents(declared)
       let outcome: Awaited<ReturnType<typeof oneRound>>
+      needsInvalidation = false
       try {
         outcome = await oneRound(
           declared,
@@ -2908,7 +2913,7 @@ export async function coreQueueCommand(
       } finally {
         // An otherwise empty round can still publish queue observations or
         // cleanup. Long foreground runs repeat rounds before command exit.
-        if (request.command === "up" || request.command === "run" || request.command === "merge") {
+        if (invalidatesStatus) {
           await invalidateStatusSnapshot()
         }
       }
@@ -2991,8 +2996,30 @@ export async function coreQueueCommand(
       }
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
       return outcome === undefined ? 2 : "kind" in outcome ? outcome : { declared, outcome }
+    } catch (error) {
+      if (needsInvalidation) {
+        intakeError = error
+        io.stderr(
+          `yrd: round intake failed before round execution: ${error instanceof Error ? error.message : String(error)}\n`,
+        )
+      }
+      throw error
     } finally {
-      lock?.release()
+      try {
+        if (needsInvalidation && invalidatesStatus) {
+          await invalidateStatusSnapshot()
+        }
+      } catch (finalizer) {
+        if (intakeError !== undefined) {
+          throw new AggregateError(
+            [intakeError, finalizer],
+            "round intake failed and status invalidation also failed",
+          )
+        }
+        throw finalizer
+      } finally {
+        lock?.release()
+      }
       // #41244: merged notices left the merge step, so the round returns without them; start the detached drain
       // now that the lock is free. Detached and unref'd: the round never waits for a delivery.
       await sweepDueDrain()
@@ -6285,7 +6312,8 @@ export async function coreQueueCommand(
           }
           legacyOverrideHeld = undefined
           readFailure = undefined
-          const { outcome } = ran
+          const { declared, outcome } = ran
+          if (!stopped()) await refreshStatusStore(declared.config.target)
 
           // The round derived whether the line is stopped and said so on its
           // outcome; the document states that and nothing more. A stuck stop is
