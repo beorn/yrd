@@ -59,7 +59,7 @@ const world = async (declaration: Record<string, unknown> = {}) => {
       close: [
         "sh",
         "-c",
-        'printf "%s\\t%s\\t%s\\n" "$1" "$3" "$GIT_AUTHOR_NAME" >> "$4"; printf \'{"applied":true}\\n\'',
+        'printf "%s\\t%s\\t%s\\t%s\\n" "$1" "$3" "$GIT_AUTHOR_NAME" "$BD_ACTOR" >> "$4"; printf \'{"applied":true}\\n\'',
         "close",
         "<key>",
         "<reason>",
@@ -332,7 +332,7 @@ it("closes a Closes: issue under the declared event actor", async () => {
   }
 
   const rows = readFileSync(closeCalls, "utf8").split("\n").filter((line) => line !== "")
-  expect(rows.map((line) => line.split("\t")[2]), diagnostics.join(" ")).toEqual(["yrd"])
+  expect(rows.map((line) => line.split("\t").slice(2).join(" ")), diagnostics.join(" ")).toEqual(["yrd yrd"])
 }, 180_000)
 
 /**

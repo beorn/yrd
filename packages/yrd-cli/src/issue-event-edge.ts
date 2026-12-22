@@ -577,6 +577,7 @@ function queueIdentityEnvironment(
       GIT_AUTHOR_EMAIL: email,
       GIT_COMMITTER_NAME: actor,
       GIT_COMMITTER_EMAIL: email,
+      BD_ACTOR: actor,
     },
   }
 }
