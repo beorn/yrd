@@ -28,6 +28,7 @@ const QUEUE_KEYS = {
   githubCredentialHelper: "supported",
   // @cto d22c6eab: the publication review passes it to the verdict reader.
   verdictSeat: "supported",
+  passRequired: "supported",
   blob: "supported",
   notify: "supported",
   queueRoot: "supported",

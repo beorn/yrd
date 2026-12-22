@@ -251,6 +251,8 @@ export type QueueConfig = Readonly<{
    * a NO-GO from either seat blocks. Absent, @cto alone.
    */
   verdictSeat?: string
+  /** `pass-required: true`: `yrd submit` refuses a head without `--pass`, a colleague PASS verdict naming that exact head. */
+  passRequired?: boolean
   checks: readonly CheckSpec[]
   /** One shell command run in every fresh worktree the queue makes, before any check runs in it. */
   setup?: string
@@ -388,6 +390,7 @@ export function parseConfig(
   const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
   const verdictSeat = readVerdictSeat(declared["verdict-seat"])
+  const passRequired = readPassRequired(declared["pass-required"])
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const derivable = readDerivable(declared.derivable)
@@ -420,6 +423,7 @@ export function parseConfig(
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
     ...(verdictSeat === undefined ? {} : { verdictSeat }),
+    ...(passRequired === undefined ? {} : { passRequired }),
     ...(retention === undefined ? {} : { retention }),
     ...(environments === undefined ? {} : { environments }),
     ...(derivable === undefined ? {} : { derivable }),
@@ -442,6 +446,12 @@ function readVerdictSeat(value: unknown): string | undefined {
       `.yrd.yml verdict-seat: expected one seat name such as "@cto/hightea", received ${JSON.stringify(value)}`,
     )
   }
+  return value
+}
+
+function readPassRequired(value: unknown): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== "boolean") throw new Error(`.yrd.yml pass-required: expected true or false, received ${JSON.stringify(value)}`)
   return value
 }
 
@@ -788,6 +798,7 @@ const TOP_KEYS = [
   "publication-review-paths",
   "verdict-paths",
   "verdict-seat",
+  "pass-required",
   "archive-after",
   "checks",
   "derive",

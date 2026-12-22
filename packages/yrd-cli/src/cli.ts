@@ -139,6 +139,7 @@ type SubmitOptions = Readonly<{
   notify?: string
   issue?: string
   ctoVerdict?: string
+  pass?: string
   dryRun?: boolean
   prepare?: boolean
   queue?: string
@@ -816,6 +817,9 @@ function buildProgram(
         throw new Error(`--cto-verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
       }
     }
+    if (options.pass !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.pass)) {
+      throw new Error(`--pass requires a full Tribe message ID, got ${JSON.stringify(options.pass)}`)
+    }
     const { submitter } = submitterOption(options, env, io)
     if (submitter === "unknown") {
       throw new Error(
@@ -893,6 +897,8 @@ function buildProgram(
       // its own default.
       if (options.ctoVerdict !== undefined) await judgeCitedVerdict(io, git, options.ctoVerdict, head, undefined)
       io.stderr(`${PRE_SUBMIT_SKIPPED}no local ${queue} to read the target checks from\n`)
+      if (options.pass !== undefined) await judgePass(io, git, options.pass, head)
+      else io.stderr(`yrd: no local ${queue}, so whether this queue requires --pass was not read\n`)
     } else {
       const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
@@ -934,6 +940,16 @@ function buildProgram(
               : `this change touches none of the review-gated paths the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares`
           }\n`,
         )
+      }
+      if (declared?.passRequired === true) {
+        if (options.pass === undefined) {
+          throw new Error(
+            `this queue requires --pass <message id>: a colleague’s PASS verdict naming head ${head} (its id: tribe fetch --from <reviewer>); nothing was submitted (pass-required in the queue’s .yrd.yml at ${declaredAt.slice(0, 12)})`,
+          )
+        }
+        await judgePass(io, git, options.pass, head)
+      } else if (options.pass !== undefined) {
+        await judgePass(io, git, options.pass, head)
       }
       if (declared?.preSubmit?.length) {
         const verdict = await runPreSubmit(
@@ -1116,6 +1132,7 @@ function buildProgram(
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
     .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
+    .option("--pass <message-id>", "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .addOption(
@@ -1958,6 +1975,7 @@ function buildProgram(
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
     .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
+    .option("--pass <message-id>", "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required")
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .addOption(
@@ -2817,6 +2835,21 @@ type QueueMarkOptions = Readonly<{
   clear?: boolean
   submitter?: string
 }>
+
+async function judgePass(
+  io: Pick<YrdCliIO, "readPassVerdict" | "stderr">,
+  git: Git,
+  receipt: string,
+  head: string,
+): Promise<void> {
+  if (io.readPassVerdict === undefined) {
+    throw new Error(`--pass ${receipt} cannot be read here: this host provides no PASS reader; nothing was submitted`)
+  }
+  const author = (await git(["log", "-1", "--format=%an", head])).trim()
+  const decision = await io.readPassVerdict(receipt, head, author)
+  if (decision.kind === "refuse") throw new Error(`${decision.reason}; nothing was submitted`)
+  io.stderr(`yrd: --pass ${receipt} is ${decision.sender}’s PASS for ${head.slice(0, 12)}, checked at submit\n`)
+}
 
 /**
  * hh 45064 (@chief request; @cto/hightea ruling 8ffdcef0): a cited verdict is read at submit even when the change

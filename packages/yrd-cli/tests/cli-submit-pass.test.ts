@@ -1,0 +1,101 @@
+/**
+ * @failure 2026-12-21 (hh 47345, @cto 8704c99f): hightea merged 90b0568e and 907975c24e with no colleague PASS. The
+ *          rule lived only in a .yrd.yml comment; nothing read it.
+ * @level   l2 (the public CLI submit against real local repositories and a real service root)
+ * @consumer every submit to a queue that declares pass-required
+ * @reach   fs-walk <fixture-only: submit runs against temporary local repositories and a service root>
+ * @testonly none
+ */
+
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterAll, expect, it, vi } from "vitest"
+import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
+import { runYrdProcess } from "../src/cli.ts"
+import { resolveQueueWorkdir } from "../src/queue-location.ts"
+import type { YrdCliIO } from "../src/types.ts"
+import { YRD_ENTRY, markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
+
+vi.mock("../src/queue-location.ts", async (original) => ({
+  ...(await original<typeof import("../src/queue-location.ts")>()),
+}))
+// oxlint-disable-next-line react-hooks/rules-of-hooks -- a vitest fixture, not a React hook
+useFixtureService({ served: true })
+
+const roots: string[] = []
+afterAll(() => {
+  for (const root of roots) rmSync(root, { force: true, recursive: true })
+})
+
+const PASS_ID = "0a0a0a0a-0000-4000-8000-000000000000"
+const AUTHOR_PASS_ID = "0d0d0d0d-0000-4000-8000-000000000000"
+
+async function fixture(yrdYml: string | undefined) {
+  const root = mkdtempSync(join(tmpdir(), "yrd-submit-pass-"))
+  roots.push(root)
+  const remote = join(root, "remote.git")
+  const work = join(root, "work")
+  await gitIn(root)(["init", "--quiet", "--bare", "--initial-branch=main", remote])
+  await gitIn(root)(["clone", "--quiet", remote, work])
+  const git = gitIn(work)
+  await git(["config", "user.email", "submit-pass@yrd.test"])
+  writeFileSync(join(work, "readme.txt"), "a repository\n")
+  if (yrdYml !== undefined) writeFileSync(join(work, ".yrd.yml"), yrdYml)
+  await git(["add", "."])
+  await git(["commit", "--quiet", "-m", "initial main"])
+  await git(["push", "--quiet", "origin", "main"])
+  await git(["remote", "set-head", "origin", "main"])
+  await git(["checkout", "--quiet", "-b", "task/change"])
+  writeFileSync(join(work, "change.txt"), "a change\n")
+  await git(["add", "."])
+  await git(["commit", "--quiet", "-m", "task/change"])
+  const head = (await git(["rev-parse", "HEAD"])).trim()
+  const author = (await git(["log", "-1", "--format=%an"])).trim()
+  markQueueServed((await resolveQueueWorkdir(work, "main", process.env)).workdir)
+  const asked: { receipt: string; head: string; author: string }[] = []
+  const run = async (...extra: string[]) => {
+    let stdout = ""
+    let stderr = ""
+    const io: YrdCliIO = {
+      localBranchProtections: null,
+      readPassVerdict: async (receipt, submitted, author) => {
+        asked.push({ receipt, head: submitted, author })
+        return receipt === PASS_ID
+          ? { kind: "pass", sender: "@dev/fixer" }
+          : { kind: "refuse", reason: `--pass ${receipt} is from ${author}, who wrote this head` }
+      },
+      color: false,
+      cwd: realpathSync(work),
+      stdout: (text) => void (stdout += text),
+      stderr: (text) => void (stderr += text),
+    }
+    const argv = [process.execPath, YRD_ENTRY, "submit", "task/change", "--submitter", "@dev/8", "--queue", "main"]
+    const exitCode = await runYrdProcess([...argv, ...extra], io)
+    return { exitCode, out: stdout + stderr, stdout }
+  }
+  return { run, head, author, asked }
+}
+
+it("a queue that declares pass-required refuses a head without --pass, and admits one with a colleague's PASS", async () => {
+  const { run, head, author, asked } = await fixture("pass-required: true\n")
+  const missing = await run()
+  expect(missing.exitCode, missing.out).not.toBe(0)
+  expect(missing.out).toContain(`this queue requires --pass <message id>: a colleague’s PASS verdict naming head ${head}`)
+  expect(missing.stdout).not.toContain("submit requested locally")
+  const own = await run("--pass", AUTHOR_PASS_ID)
+  expect(own.exitCode, own.out).not.toBe(0)
+  expect(own.out).toContain("who wrote this head; nothing was submitted")
+  const passed = await run("--pass", PASS_ID)
+  expect(passed.exitCode, passed.out).toBe(0)
+  expect(passed.out).toContain(`--pass ${PASS_ID} is @dev/fixer’s PASS for ${head.slice(0, 12)}`)
+  expect(asked.at(-1)).toEqual({ receipt: PASS_ID, head, author })
+}, 60_000)
+
+it("a queue without pass-required submits a head with no --pass as before", async () => {
+  const { run, asked } = await fixture(undefined)
+  const submitted = await run()
+  expect(submitted.exitCode, submitted.out).toBe(0)
+  expect(submitted.stdout).toContain("submit requested locally")
+  expect(asked).toHaveLength(0)
+}, 60_000)

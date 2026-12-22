@@ -90,6 +90,12 @@ export type YrdCliIO = {
   readPublicationVerdict?: import("@yrd/queue-core").QueueRunOptions["readPublicationVerdict"]
   /** hh #45105: the newest verified verdict per reviewer for a head, read on paths that carry no receipt. */
   readLatestVerdict?: import("@yrd/queue-core").QueueRunOptions["readLatestVerdict"]
+  /** A colleague's PASS for exactly this head, from a seat other than its author; asked when the queue declares pass-required. */
+  readPassVerdict?: (
+    receipt: string,
+    head: string,
+    author: string,
+  ) => Promise<{ kind: "pass"; sender: string } | { kind: "refuse"; reason: string }>
   /** The host's existing staged-removal executor, called after an admitted retention pass. */
   recoverStagedWorktrees?: (
     input: Readonly<{
