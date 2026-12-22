@@ -4061,14 +4061,16 @@ export async function coreQueueCommand(
             (await readBranchProtections(io, { repo, branch: request.branch, tip, issue })).protections,
           ...(request.reason === undefined ? {} : { reason: request.reason }),
           ...(request.recipient === undefined ? {} : { recipient: request.recipient }),
+          onCancelled: (branch, head) => {
+            try {
+              markWithdrawn(workdir, config.target.branch, branch, head, new Date().toISOString())
+            } catch (cause) {
+              io.stderr(`yrd: ${branch}: withdrawn, but a running check of it was not told to stop: ${String(cause)}\n`)
+            }
+          },
         })
         for (const one of taken.withdrawn) {
           if (one.retirementError !== undefined) io.stderr(`yrd: ${one.retirementError}\n`)
-          try {
-            markWithdrawn(workdir, config.target.branch, one.branch, one.head, new Date().toISOString())
-          } catch (cause) {
-            io.stderr(`yrd: ${one.branch}: withdrawn, but a running check of it was not told to stop: ${String(cause)}\n`)
-          }
         }
         emit(
           io,

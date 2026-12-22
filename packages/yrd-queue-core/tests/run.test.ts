@@ -1725,11 +1725,16 @@ it("keeps explicit cancellations terminal and silent when another branch lands t
     submitter: "@withdrawer",
     target: { branch: "main", remote: "origin" },
   })
+  const told: { branch: string; head: string; origin: string | undefined }[] = []
   await withdraw(w.git, "origin", {
     branch: withdrawn,
     by: "@withdrawer",
     target: { branch: "main", remote: "origin" },
+    onCancelled: async (branch, at) => {
+      told.push({ branch, head: at, origin: await refAt(gitIn(w.remote), `refs/heads/${withdrawn}`) })
+    },
   })
+  expect(told, "the stop is told before the origin branch is retired").toEqual([{ branch: withdrawn, head, origin: head }])
   const cancelled = ["task/dropped-event", peer, withdrawn]
   const endings = new Map(
     await Promise.all(

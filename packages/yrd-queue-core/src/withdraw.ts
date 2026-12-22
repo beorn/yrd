@@ -26,6 +26,8 @@ export type WithdrawRequest = Readonly<{
   protections?: (head: string, issue?: string) => Promise<readonly string[]>
   /** The caller's checkout, whose tracking ref goes with the origin retirement (31457). */
   trackingRepo?: string
+  /** Runs once the cancelled event is published, before the origin branch is retired, so a running check can stop. */
+  onCancelled?: (branch: string, head: string) => void | Promise<void>
 }>
 
 export type WithdrawnChange = Readonly<{
@@ -122,6 +124,7 @@ export async function withdraw(git: Git, remote: string, request: WithdrawReques
   })
   const record = result.events.findLast((event) => event.type === "cancelled")?.id
   if (record === undefined) throw new Error(`${ref} in ${root}: withdrawal published no cancelled event`)
+  await request.onCancelled?.(request.branch, head)
   let recovery: string | undefined
   let retirementError: string | undefined
   let remoteRemoved = false
