@@ -77,6 +77,7 @@ import {
   readQueueIntent,
   submitIntentById,
   settleQueueIntent,
+  settleWaitingSubmit,
   stageQueueIntent,
   unstageQueueIntent,
   importSubmitIntent,
@@ -4039,6 +4040,16 @@ export async function coreQueueCommand(
     }
     case "withdraw": {
       const trackingRepo = repositoryHere(io.cwd)
+      const waiting = settleWaitingSubmit(
+        workdir,
+        config.target.branch,
+        request.branch,
+        `withdrawn by ${request.by} before the queue read it`,
+        new Date().toISOString(),
+      )
+      if (waiting !== undefined) {
+        io.stderr(`yrd: settled waiting submit request ${waiting} for ${request.branch}: withdrawn before the queue read it\n`)
+      }
       try {
         const taken = await withdraw(git, config.target.remote, {
           branch: request.branch,
@@ -4135,12 +4146,26 @@ export async function coreQueueCommand(
         }
         return 0
       } catch (error) {
+        if (error instanceof NothingToWithdraw && waiting !== undefined) {
+          emit(
+            io,
+            options.json,
+            { branch: request.branch, queue: config.target.branch, withdrawn: [], settledRequests: [{ branch: request.branch, request: waiting }] },
+            `settled submit request ${waiting} for ${request.branch}; no queued change`,
+          )
+          return 0
+        }
         if (error instanceof NothingToWithdraw) {
           const remedy =
             error.ended === true
               ? `; retire it with: ${formatQueueCommand(io, formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))), ["drop", request.branch, "--retire", "--tip", "<observed-full-oid>", "--reason", "<why>"])}`
               : ""
-          io.stderr(`yrd: ${error.message}${remedy}\n`)
+          const importing = submitRequestFor(workdir, config.target.branch, request.branch)
+          const busy =
+            importing !== undefined && basename(dirname(importing.file)) === ".processing"
+              ? `; the queue is importing submit request ${importing.id}: withdraw again once it shows in the queue`
+              : ""
+          io.stderr(`yrd: ${error.message}${remedy}${busy}\n`)
           return 1
         }
         throw error

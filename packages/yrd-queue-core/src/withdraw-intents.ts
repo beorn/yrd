@@ -600,6 +600,27 @@ export function submitRequestFor(workdir: string, queue: string, branch: string)
   return undefined
 }
 
+export function settleWaitingSubmit(
+  workdir: string,
+  queue: string,
+  branch: string,
+  reason: string,
+  at: string,
+): string | undefined {
+  const file = submitIntentFile(workdir, queue, branch)
+  const intent = readQueueIntent(file)
+  if (intent?.intent !== "submit" || intent.queue !== queue || intent.branch !== branch) return undefined
+  let staged: string
+  try {
+    staged = stageQueueIntent(file)
+  } catch (cause) {
+    if (!existsSync(file)) return undefined
+    throw cause
+  }
+  settleQueueIntent(staged, { kind: "refused", reason, at })
+  return basename(file, ".json")
+}
+
 function submitRequestReading(file: string): SubmitRequestReading | undefined {
   const intent = readQueueIntent(file)
   if (intent?.intent !== "submit") return undefined

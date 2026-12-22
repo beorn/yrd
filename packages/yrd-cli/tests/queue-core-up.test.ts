@@ -11998,6 +11998,47 @@ describe("#41727 an idle round with nothing changed since the last empty round e
   }, 120_000)
 })
 
+it("settles the branch's waiting submit request when it is withdrawn, with or without a queued change", async () => {
+  const w = await world()
+  const queued = "task/queued-and-waiting"
+  const head = await submitTask(w, queued, "queued.txt")
+  const request = (branch: string) =>
+    writeQueueIntent(w.workdir, {
+      intent: "submit",
+      queue: "main",
+      branch,
+      head,
+      authorPath: w.work,
+      submitter: "@dev/2",
+      uid: process.getuid!(),
+      at: new Date().toISOString(),
+    }).file
+  for (const branch of [queued, "task/only-waiting"]) {
+    const file = request(branch)
+    const withdrawn = capture(w.work)
+    expect(
+      await queueCommand(w.work, withdrawn.io, { command: "withdraw", branch, by: "@dev/2" }, { json: true, workdir: w.workdir }),
+      withdrawn.stderr(),
+    ).toBe(0)
+    expect(existsSync(file), withdrawn.stderr()).toBe(false)
+    if (branch !== queued) {
+      expect(JSON.parse(withdrawn.stdout())).toMatchObject({ withdrawn: [], settledRequests: [{ branch, request: basename(file, ".json") }] })
+    }
+    expect(readQueueIntent(join(dirname(file), ".settled", basename(file)))).toMatchObject({
+      branch,
+      outcome: { kind: "refused", reason: "withdrawn by @dev/2 before the queue read it" },
+    })
+  }
+  const store = createEventStore(w.work, "origin", selectionFor(w.git))
+  expect((await readStatus(store, "main", queued))?.status).toBe("cancelled")
+  const importing = stageQueueIntent(request("task/being-imported"))
+  const busy = capture(w.work)
+  expect(
+    await queueCommand(w.work, busy.io, { command: "withdraw", branch: "task/being-imported", by: "@dev/2" }, { workdir: w.workdir }),
+  ).toBe(1)
+  expect(busy.stderr()).toContain(`the queue is importing submit request ${basename(importing, ".json")}: withdraw again once it shows in the queue`)
+}, 120_000)
+
 /** @failure #44393 (@cto post-merge review of 8e3b8aa): a withdraw request filed by an older yrd during a landing was
  * settled as a permanent refusal, so the pending withdraw was dropped and the change it meant to stop merged.
  * @level l2 @consumer queue-run legacy withdraw intake

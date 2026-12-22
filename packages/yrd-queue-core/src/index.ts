@@ -335,6 +335,7 @@ export {
   QueueIntentConflictError,
   readQueueIntent,
   settleQueueIntent,
+  settleWaitingSubmit,
   settledQueueIntentFile,
   submitIntentById,
   stageQueueIntent,
