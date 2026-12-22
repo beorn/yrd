@@ -600,6 +600,28 @@ export function submitRequestFor(workdir: string, queue: string, branch: string)
   return undefined
 }
 
+export function withdrawnMarkFile(workdir: string, queue: string, branch: string): string {
+  return join(dirname(requestIntentDirectory(workdir)), "withdrawn", basename(requestIntentFile(workdir, queue, branch)))
+}
+
+export function markWithdrawn(workdir: string, queue: string, branch: string, head: string, at: string): void {
+  const file = withdrawnMarkFile(workdir, queue, branch)
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 })
+  atomicWriteFileSync(file, `${JSON.stringify({ head, at })}\n`)
+}
+
+export function withdrawnSince(workdir: string, queue: string, branch: string, head: string, since: number): boolean {
+  let text: string
+  try {
+    text = readFileSync(withdrawnMarkFile(workdir, queue, branch), "utf8")
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw cause
+  }
+  const mark = JSON.parse(text) as { head?: unknown; at?: unknown }
+  return mark.head === head && typeof mark.at === "string" && Date.parse(mark.at) >= since
+}
+
 export function settleWaitingSubmit(
   workdir: string,
   queue: string,

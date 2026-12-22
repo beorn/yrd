@@ -2,6 +2,7 @@
 import { mkdirSync, readFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
+import { withdrawnSince } from "./withdraw-intents.ts"
 import {
   pidPresence,
   sweepOrphanedProcessGroups,
@@ -209,6 +210,7 @@ import { decideOverrideClock, isActive, type OverrideTable } from "./override.ts
 import { QueuePaused, stuckCures } from "./pause.ts"
 
 const DEFAULT_QUEUE_RUN_RETRY_BUDGET_MS = 5_000
+const WITHDRAWN_POLL_MS = 1_000
 // A merge republishes over queue-ref movers that are only `notified` rows at most this many times per publish.
 const NOTIFIED_PUBLISH_RETRIES = 3
 const COMPONENT_RECOMPOSE_LIMIT = 3
@@ -4074,18 +4076,33 @@ async function eventQueueRound(
                 const start = new Date().toISOString()
                 const about = { branch, head, name: check.name, phase: evidencePhase, start }
                 recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
-                checked = await runCheck({
-                  queueRun: true,
-                  cwd: worktree.path,
-                  tree: worktree.tree,
-                  logDir,
-                  tmpdir,
-                  spec: check,
-                  process: options.process,
-                  env: options.env,
-                  tier: options.tier,
-                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
-                })
+                const withdrawn = new AbortController()
+                const since = Date.now()
+                const watch = setInterval(() => {
+                  try {
+                    if (withdrawnSince(options.workdir, queue, branch, head, since)) withdrawn.abort()
+                  } catch (cause) {
+                    clearInterval(watch)
+                    log.write({ kind: "warning", subject: "withdrawn-mark-unreadable", branch, head, reason: String(cause) })
+                  }
+                }, WITHDRAWN_POLL_MS)
+                try {
+                  checked = await runCheck({
+                    queueRun: true,
+                    cwd: worktree.path,
+                    tree: worktree.tree,
+                    logDir,
+                    tmpdir,
+                    spec: check,
+                    process: options.process,
+                    env: options.env,
+                    tier: options.tier,
+                    groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
+                    signal: withdrawn.signal,
+                  })
+                } finally {
+                  clearInterval(watch)
+                }
                 recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
               }
               results.push({

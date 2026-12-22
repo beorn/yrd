@@ -336,6 +336,8 @@ export {
   readQueueIntent,
   settleQueueIntent,
   settleWaitingSubmit,
+  markWithdrawn,
+  withdrawnSince,
   settledQueueIntentFile,
   submitIntentById,
   stageQueueIntent,

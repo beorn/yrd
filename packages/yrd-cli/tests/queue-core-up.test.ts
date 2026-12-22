@@ -12039,6 +12039,42 @@ it("settles the branch's waiting submit request when it is withdrawn, with or wi
   expect(busy.stderr()).toContain(`the queue is importing submit request ${basename(importing, ".json")}: withdraw again once it shows in the queue`)
 }, 120_000)
 
+it("stops the running check of a change withdrawn mid-check and discards it, instead of judging it to the end", async () => {
+  const w = await world()
+  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: sleep 40\n")
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
+  const branch = "task/withdrawn-mid-check"
+  await submitTask(w, branch, "mid-check.txt")
+  const stop = new AbortController()
+  const run = capture(w.work)
+  const service = queueCommand(w.work, run.io, { command: "up", intervalSeconds: 0, stop: stop.signal }, { json: true, workdir: w.workdir })
+  try {
+    await vi.waitFor(async () => expect((await readRunnerFacts(w.workdir)).latest?.activeStep?.kind).toBe("check"), {
+      timeout: 15_000,
+      interval: 100,
+    })
+    const withdrawn = capture(w.work)
+    expect(
+      await queueCommand(w.work, withdrawn.io, { command: "withdraw", branch, by: "@dev/2" }, { workdir: w.workdir }),
+      withdrawn.stderr(),
+    ).toBe(0)
+    const asked = Date.now()
+    await vi.waitFor(
+      () => {
+        const journals = readdirSync(join(w.workdir, "logs")).filter((name) => name.endsWith(".jsonl"))
+        const lines = journals.flatMap((name) => readFileSync(join(w.workdir, "logs", name), "utf8").split("\n"))
+        expect(lines.some((line) => line.includes('"kind":"discarded"') && line.includes(branch))).toBe(true)
+      },
+      { timeout: 20_000, interval: 200 },
+    )
+    expect(Date.now() - asked, run.stderr()).toBeLessThan(20_000)
+  } finally {
+    stop.abort()
+    await service
+  }
+}, 60_000)
+
 /** @failure #44393 (@cto post-merge review of 8e3b8aa): a withdraw request filed by an older yrd during a landing was
  * settled as a permanent refusal, so the pending withdraw was dropped and the change it meant to stop merged.
  * @level l2 @consumer queue-run legacy withdraw intake

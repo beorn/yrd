@@ -279,6 +279,7 @@ export type RunCheck = Readonly<{
   groupRecord?: ProcessGroupRecordRequest
   /** Which check tier is running: normal (default) or long. */
   tier?: "normal" | "long"
+  signal?: AbortSignal
   /** Set only by the event queue runner; manual checks default to seat admission. */
   queueRun?: boolean
   /**
@@ -1001,6 +1002,7 @@ export async function runCheck(run: RunCheck): Promise<CheckResult> {
       ...(run.groupRecord === undefined
         ? {}
         : { groupRecord: { dir: run.groupRecord.dir, labels: { ...run.groupRecord.labels, check: run.spec.name } } }),
+      ...(run.signal === undefined ? {} : { signal: run.signal }),
     })
   } catch (error) {
     logFile.close()

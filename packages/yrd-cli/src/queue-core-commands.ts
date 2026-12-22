@@ -78,6 +78,7 @@ import {
   submitIntentById,
   settleQueueIntent,
   settleWaitingSubmit,
+  markWithdrawn,
   stageQueueIntent,
   unstageQueueIntent,
   importSubmitIntent,
@@ -4063,6 +4064,11 @@ export async function coreQueueCommand(
         })
         for (const one of taken.withdrawn) {
           if (one.retirementError !== undefined) io.stderr(`yrd: ${one.retirementError}\n`)
+          try {
+            markWithdrawn(workdir, config.target.branch, one.branch, one.head, new Date().toISOString())
+          } catch (cause) {
+            io.stderr(`yrd: ${one.branch}: withdrawn, but a running check of it was not told to stop: ${String(cause)}\n`)
+          }
         }
         emit(
           io,
