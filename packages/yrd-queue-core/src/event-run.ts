@@ -3961,7 +3961,19 @@ async function eventQueueRound(
       const setupIsTheOnlyWork = options.setup !== undefined && options.checks.length === 0
       const phases: readonly CheckPhase[] = scope.phase === undefined ? ["submit", "merge"] : [scope.phase]
       const attemptDir = (attempt: number): string => `${scope.logPrefix ?? ""}attempt-${String(attempt)}`
+      const roundStartedMs = Date.parse(runIdentity.startedAt)
+      let stoppedByWithdraw = false
       for (let attempt = 1; attempt <= 1 + TRANSPORT_RETRY_LIMIT; attempt++) {
+        let withdrawnBefore = false
+        try {
+          withdrawnBefore = withdrawnSince(options.workdir, queue, branch, head, roundStartedMs)
+        } catch (cause) {
+          log.write({ kind: "warning", subject: "withdrawn-mark-unreadable", branch, head, reason: String(cause) })
+        }
+        if (withdrawnBefore) {
+          stoppedByWithdraw = true
+          throw new Error(`${branch}@${head}: withdrawn after this round began, so attempt ${String(attempt)} did not start its checks`)
+        }
         const startOfAttempt = results.length
         skippedByOverride = new Set()
         for (const phase of phases) {
@@ -4077,10 +4089,12 @@ async function eventQueueRound(
                 const about = { branch, head, name: check.name, phase: evidencePhase, start }
                 recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
                 const withdrawn = new AbortController()
-                const since = Date.now()
                 const watch = setInterval(() => {
                   try {
-                    if (withdrawnSince(options.workdir, queue, branch, head, since)) withdrawn.abort()
+                    if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs)) return
+                    stoppedByWithdraw = true
+                    withdrawn.abort()
+                    log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
                   } catch (cause) {
                     clearInterval(watch)
                     log.write({ kind: "warning", subject: "withdrawn-mark-unreadable", branch, head, reason: String(cause) })
@@ -4133,7 +4147,7 @@ async function eventQueueRound(
         }
         decisionResults = results.slice(startOfAttempt)
         if (setupDecision !== undefined) {
-          if (attempt === 1 && setupDecision.kind === "stuck" && setupDecision.fault !== undefined) {
+          if (attempt === 1 && !stoppedByWithdraw && setupDecision.kind === "stuck" && setupDecision.fault !== undefined) {
             attemptedRetry = true
             log.write({
               kind: "warning",
@@ -4149,7 +4163,7 @@ async function eventQueueRound(
           break
         }
         const stoppedThisAttempt = decisionResults.find(({ run }) => run.result !== "pass")
-        if (attempt === 1 && stoppedThisAttempt?.run.result === "stuck") {
+        if (attempt === 1 && !stoppedByWithdraw && stoppedThisAttempt?.run.result === "stuck") {
           const check = stoppedThisAttempt.run
           let checkLog = ""
           try {

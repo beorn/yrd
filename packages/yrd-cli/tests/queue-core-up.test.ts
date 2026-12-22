@@ -12075,6 +12075,57 @@ it("stops the running check of a change withdrawn mid-check and discards it, ins
   }
 }, 60_000)
 
+it("does not retry a check its withdraw stopped, even when the stopped run's log names a transport fault", async () => {
+  const w = await world()
+  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: 'echo \"error: GET https://api.github.example/repos/x - 504\"; sleep 40'\n")
+  await w.git(["fetch", "--quiet", "origin", "main"])
+  await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
+  const branch = "task/withdrawn-no-retry"
+  await submitTask(w, branch, "no-retry.txt")
+  const stop = new AbortController()
+  const run = capture(w.work)
+  const service = queueCommand(w.work, run.io, { command: "up", intervalSeconds: 0, stop: stop.signal }, { json: true, workdir: w.workdir })
+  const journalLines = () =>
+    readdirSync(join(w.workdir, "logs"))
+      .filter((name) => name.endsWith(".jsonl"))
+      .flatMap((name) => readFileSync(join(w.workdir, "logs", name), "utf8").split("\n"))
+  try {
+    await vi.waitFor(async () => expect((await readRunnerFacts(w.workdir)).latest?.activeStep?.kind).toBe("check"), {
+      timeout: 15_000,
+      interval: 100,
+    })
+    const withdrawn = capture(w.work)
+    expect(
+      await queueCommand(w.work, withdrawn.io, { command: "withdraw", branch, by: "@dev/2" }, { workdir: w.workdir }),
+      withdrawn.stderr(),
+    ).toBe(0)
+    await vi.waitFor(
+      () => expect(journalLines().some((line) => line.includes('"kind":"discarded"') && line.includes(branch))).toBe(true),
+      { timeout: 20_000, interval: 200 },
+    )
+    expect(journalLines().filter((line) => line.includes('"reason":"retried"') && line.includes(branch))).toEqual([])
+  } finally {
+    stop.abort()
+    await service
+  }
+}, 60_000)
+
+it("says which submission a withdrawn-before-execution record means, since an earlier one may have run", async () => {
+  const w = await world()
+  const branch = "task/withdrawn-before-execution"
+  await submitTask(w, branch, "before.txt")
+  const withdrawn = capture(w.work)
+  expect(
+    await queueCommand(w.work, withdrawn.io, { command: "withdraw", branch, by: "@dev/2" }, { workdir: w.workdir }),
+    withdrawn.stderr(),
+  ).toBe(0)
+  const shown = capture(w.work)
+  expect(await queueCommand(w.work, shown.io, { command: "show", branch }, { json: true, workdir: w.workdir }), shown.stderr()).toBe(0)
+  expect(shown.stdout()).toMatch(
+    /withdrawn before execution: the submission opened 20\d\d-[^ ]+ has no execution event; an earlier submission of this branch may have run/,
+  )
+}, 60_000)
+
 /** @failure #44393 (@cto post-merge review of 8e3b8aa): a withdraw request filed by an older yrd during a landing was
  * settled as a permanent refusal, so the pending withdraw was dropped and the change it meant to stop merged.
  * @level l2 @consumer queue-run legacy withdraw intake

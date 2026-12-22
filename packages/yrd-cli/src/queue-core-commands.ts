@@ -10058,7 +10058,7 @@ export async function readEventListing(
             reason: pending
               ? "pending Run linkage: complete recorded segment has not entered execution"
               : ended
-                ? `${endings.includes("withdrawn") ? "withdrawn" : "dropped"} before execution: complete recorded segment has no execution event`
+                ? `${endings.includes("withdrawn") ? "withdrawn" : "dropped"} before execution: the submission opened ${trailer(opening!, EVENT_TRAILERS.time) ?? opening!.id.slice(0, 12)} has no execution event; an earlier submission of this branch may have run`
                 : row.state === "failed"
                   ? "run not recorded (pre-fix row)"
                   : "unresolved: recorded history does not establish an expected pre-execution absence of a Run trailer",
