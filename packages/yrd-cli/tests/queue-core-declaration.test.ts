@@ -73,6 +73,7 @@ import {
   openEventDetail,
   readEventListing,
 } from "../src/queue-core-commands.ts"
+import type { IssueEventLaunchInput, IssueEventLauncher } from "../src/issue-event-edge.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { issueComparer } from "../src/issue-sameness.ts"
 import { markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
@@ -206,7 +207,12 @@ function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout
 }
 
 /** A service round honors operator pauses, and so does a bare `queue run` (#43240); only a named `yrd merge` crosses them. */
-async function consumePausedSubmit(repo: string, io: YrdCliIO, queue = "main"): Promise<number> {
+async function consumePausedSubmit(
+  repo: string,
+  io: YrdCliIO,
+  queue = "main",
+  launchEvent?: IssueEventLauncher,
+): Promise<number> {
   const location = await resolveQueueLocation(repo, queue, process.env, "queue")
   const stop = new AbortController()
   return coreQueueCommand(
@@ -219,6 +225,7 @@ async function consumePausedSubmit(repo: string, io: YrdCliIO, queue = "main"): 
       selection: location.selection,
       populateReference: location.owned,
       json: true,
+      ...(launchEvent === undefined ? {} : { launchEvent }),
     },
   )
 }
@@ -6537,6 +6544,32 @@ describe("a queue is the selected origin branch carrying config", () => {
       kept: [],
       failed: [],
     })
+  })
+
+  it("writes the submitted event of a local submit the queue consumes under the declared event-actor", async () => {
+    const repo = await world('{"event-actor": "yrd"}\n')
+    const git = gitIn(repo)
+    await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date("2026-09-22T14:00:00.000Z"))
+    await git(["checkout", "--quiet", "-b", "task/actor-submit"])
+    writeFileSync(join(repo, "work.txt"), "actor submit\n")
+    await git(["add", "work.txt"])
+    await git(["commit", "--quiet", "-m", "actor submit\n\nRefs: @example/42048-actor"])
+    const submitted = capture(repo)
+    expect(
+      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+      submitted.stderr(),
+    ).toBe(0)
+    const launches: IssueEventLaunchInput[] = []
+    const consumed = capture(repo)
+    expect(
+      await consumePausedSubmit(repo, consumed.io, "main", (input) => {
+        launches.push(input)
+        return { launched: true, log: join(input.workdir, "logs", "issue-events", `${input.opId}.log`) }
+      }),
+      consumed.stderr(),
+    ).toBe(0)
+    const submittedEvents = launches.filter((launch) => launch.kind === "submitted")
+    expect(submittedEvents.map((launch) => launch.actor), consumed.stderr()).toEqual(["yrd"])
   })
 
   it("consumes a local submit once, then drops its open change and branch atomically", async () => {

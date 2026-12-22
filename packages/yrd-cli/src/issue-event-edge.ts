@@ -101,8 +101,8 @@ export type IssueEventLaunchInput = Readonly<{
   readonly env: NodeJS.ProcessEnv
   /**
    * The identity the queue's OWN work writes under (hh #39506). Absent, the child inherits the launcher's git
-   * author, so an ahpd process-compose child writes "who wrote this" as the supervising unit. Set by the queue's
-   * post-merge path from its declaration; submit-time events leave it out and keep the seat's own name.
+   * author, so an ahpd process-compose child writes "who wrote this" as the supervising unit. Set from the
+   * declaration wherever the queue process writes; a seat's own direct submit leaves it out and keeps the seat's name.
    */
   readonly actor?: string
   /** Written by the child when the primary write fails; omitted, a failure reaches only the log. */
@@ -455,8 +455,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput, priorWriter?: Flo
   const logDir = join(input.workdir, "logs", "issue-events")
   const log = issueEventEvidencePath(input, "log")
   const writerPath = issueEventEvidencePath(input, "lock")
-  const inherited = definedEnv(input.env)
-  const identity = input.actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, input.actor)
+  const identity = queueActorEnvironment(input.env, input.actor)
   if ("why" in identity) return { launched: false, why: identity.why }
 
   let writer: FlockHandle | null
@@ -535,6 +534,15 @@ export function launchIssueEvent(input: IssueEventLaunchInput, priorWriter?: Flo
   // The child holds its own copy of the descriptor; this process's copy closes now.
   closeSync(descriptor)
   return { launched: true, log, ...(exited === undefined ? {} : { exited }) }
+}
+
+/** The environment a queue-process write runs under: the declared actor's git identity, or the inherited one when none is declared. */
+export function queueActorEnvironment(
+  env: NodeJS.ProcessEnv,
+  actor: string | undefined,
+): { env: Record<string, string> } | { why: string } {
+  const inherited = definedEnv(env)
+  return actor === undefined ? { env: inherited } : queueIdentityEnvironment(inherited, actor)
 }
 
 function definedEnv(env: NodeJS.ProcessEnv): Record<string, string> {

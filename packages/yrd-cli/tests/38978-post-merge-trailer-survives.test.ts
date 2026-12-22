@@ -59,7 +59,7 @@ const world = async (declaration: Record<string, unknown> = {}) => {
       close: [
         "sh",
         "-c",
-        'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+        'printf "%s\\t%s\\t%s\\n" "$1" "$3" "$GIT_AUTHOR_NAME" >> "$4"; printf \'{"applied":true}\\n\'',
         "close",
         "<key>",
         "<reason>",
@@ -283,6 +283,56 @@ it("stamps the declared event actor on the merged event the round launches", asy
   const mergedEvent = launches.find((launch) => launch.kind === "merged" && launch.issue === "issue-actor")
   expect(mergedEvent, launches.map((launch) => `${launch.kind} ${launch.issue}`).join("; ")).toBeDefined()
   expect(mergedEvent?.actor).toBe("yrd")
+}, 180_000)
+
+it("closes a Closes: issue under the declared event actor", async () => {
+  const { repo, workdir, git, closeCalls, queue } = await world({ "event-actor": "yrd" })
+  const capture = (input: IssueEventLaunchInput): IssueEventLaunch => ({
+    launched: true,
+    log: `${input.workdir}/logs/issue-events/${input.opId}.log`,
+  })
+  await queue("task/actor-close")
+  writeFileSync(join(repo, "actor-close.txt"), "a change whose merge closes its issue as the queue\n")
+  await git(["add", "actor-close.txt"])
+  await git(["commit", "--quiet", "-m", "docs: finished work\n\nCloses: issue-actor-close"])
+  await submit(git, "origin", {
+    branch: "task/actor-close",
+    submitter: "fixture",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+
+  const stop = new AbortController()
+  const diagnostics: string[] = []
+  try {
+    expect(
+      await coreQueueCommand(
+        repo,
+        {
+          cwd: repo,
+          stdout: (line) => diagnostics.push(line),
+          stderr: (line) => diagnostics.push(line),
+          localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
+        },
+        {
+          command: "up",
+          intervalSeconds: 0,
+          stop: stop.signal,
+          afterRound: async () => {
+            await vi.waitFor(() => expect(closedKeys(closeCalls)).toContain("issue-actor-close"), { timeout: 20000 })
+            stop.abort()
+          },
+        },
+        { workdir, json: true, launchEvent: capture, projectRoot: repo },
+      ),
+      diagnostics.join(" "),
+    ).toBe(0)
+  } finally {
+    stop.abort()
+  }
+
+  const rows = readFileSync(closeCalls, "utf8").split("\n").filter((line) => line !== "")
+  expect(rows.map((line) => line.split("\t")[2]), diagnostics.join(" ")).toEqual(["yrd"])
 }, 180_000)
 
 /**

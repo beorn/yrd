@@ -60,6 +60,7 @@ import {
   type IssueEventRecoveryClock,
   issueEventReceiptAskKey,
   readIssueEventReceipt,
+  queueActorEnvironment,
   readIssueEventReceipts,
 } from "./issue-event-edge.ts"
 
@@ -1207,6 +1208,16 @@ async function closeMergedIssues(
                 keysClosed = false
                 continue
               }
+              const closeIdentity = input.eventActor === undefined
+                ? undefined
+                : queueActorEnvironment(input.env ?? process.env, input.eventActor)
+              if (closeIdentity !== undefined && "why" in closeIdentity) {
+                closedKeys.set(providerId, false)
+                keysClosed = false
+                outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "failed", diagnostic: closeIdentity.why })
+                input.report(`issuesProvider.close ${JSON.stringify(key)} not attempted for ${branch}@${mergeSha}: ${closeIdentity.why}`)
+                continue
+              }
               const closeCall = {
                 verb: "close",
                 args: [key, "completed"],
@@ -1217,7 +1228,7 @@ async function closeMergedIssues(
                 declarationCommit: mergeSha,
                 targetCommit: input.target,
                 cwd: input.cwd,
-                env: input.env,
+                env: closeIdentity?.env ?? input.env,
                 signal: input.stop,
                 timeoutMs: UPDATE_TIMEOUT_MS,
                 noProgressTimeoutMs: UPDATE_TIMEOUT_MS,

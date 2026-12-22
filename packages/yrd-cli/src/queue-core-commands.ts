@@ -425,6 +425,8 @@ async function launchSubmitEvent(input: {
     issue?: IssueResolution
     submitterProvenance?: IssueEventSubmitter
   }>
+  readonly actor?: string
+  readonly launch?: IssueEventLauncher
 }): Promise<void> {
   const { submitted } = input
   if (submitted.issue === undefined) {
@@ -459,9 +461,10 @@ async function launchSubmitEvent(input: {
     return
   }
   for (const issue of issues) {
-    const outcome = launchIssueEvent({
+    const outcome = (input.launch ?? launchIssueEvent)({
       ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
       ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
+      ...(input.actor === undefined ? {} : { actor: input.actor }),
       projectRoot: input.repo,
       declaration: { repository: input.repo, commit: declarationCommit, target: submitted.targetHead },
       cwd: input.repo,
@@ -2657,6 +2660,8 @@ export async function coreQueueCommand(
           targetRemote: declared.config.target.remote,
           targetBranch: queue,
           submitted,
+          ...(declared.config.eventActor === undefined ? {} : { actor: declared.config.eventActor }),
+          ...(options.launchEvent === undefined ? {} : { launch: options.launchEvent }),
         })
         await echoStop(submitted.stop)
         echoAdmission(submitted.admission)
