@@ -1620,7 +1620,7 @@ describe("yrd env open --issue adopts only the opening seat's own branch (hh #43
    * @consumer every seat reopening or adopting a bay
    * @testonly none
    */
-  it("names the branch author and the bay's previous registration on reuse (#43689)", async () => {
+  it("names who worked on the branch last, and when, on reuse (#43689)", async () => {
     const w = await world(":")
     const BAY = "shared-bay"
     const bay = join(w.work, ".bays", BAY)
@@ -1642,14 +1642,11 @@ describe("yrd env open --issue adopts only the opening seat's own branch (hh #43
       "owner work",
     ])
     const head = (await gitIn(bay)(["rev-parse", "HEAD"])).trim()
-    const gitDir = (await gitIn(bay)(["rev-parse", "--absolute-git-dir"])).trim()
-    const registered = readEnvOpenRecord(gitDir)
-    expect(registered.status).toBe("recorded")
-    const openedAt = registered.status === "recorded" ? registered.record.at : ""
+    const workedAt = (await gitIn(bay)(["log", "-1", "--format=%aI"])).trim()
     // A retained branch is what `env open` adopts: the worktree, and the yrd-open.json that died with it.
     await w.git(["worktree", "remove", "--force", bay])
 
-    // Another seat reopens the same bay: the line must say whose work it is and when the bay was registered.
+    // Another seat reopens the same bay: the line must say whose work it is and how recent.
     await withDeclaredIdentity("@dev/other-fixture", "dev-other-fixture@main.hh.invalid", async () => {
       const run = capture(w.work)
       expect(
@@ -1657,8 +1654,7 @@ describe("yrd env open --issue adopts only the opening seat's own branch (hh #43
         run.stderr(),
       ).toBe(0)
       expect.soft(run.stderr()).toContain("reused local branch task/shared-bay")
-      expect.soft(run.stderr()).toContain("@dev/owner-fixture")
-      expect.soft(run.stderr()).toContain(openedAt)
+      expect.soft(run.stderr()).toContain(`newest own commit by @dev/owner-fixture at ${workedAt}`)
       expect.soft(run.stderr()).toContain(head)
     })
 
@@ -1813,7 +1809,7 @@ describe("yrd env open pins the caller's declared seat identity (#27299)", () =>
    * @consumer callers composing changes in retained environments
    * @testonly none
    */
-  it("disables automatic maintenance in owned nested stores without changing shared config (#35119)", async () => {
+  it("disables automatic maintenance in owned nested stores, and only pruning in the stores they borrow from (#35119, #47649)", async () => {
     const w = await world(":")
     await addMaterializedDependency(w)
     const dependency = join(w.work, "vendor/dependency")
@@ -1853,7 +1849,13 @@ describe("yrd env open pins the caller's declared seat identity (#27299)", () =>
       }
       expect((await sub(["config", "--get", "--default=true", "core.commitGraph"])).trim()).toBe("true")
     }
-    for (const { path, content } of configs) expect(readFileSync(path, "utf8")).toBe(content)
+    const [superproject, ...lenders] = configs
+    expect(readFileSync(superproject!.path, "utf8")).toBe(superproject!.content)
+    // #47649: the environment reads commits from these two that no ref there names, so Git may not delete them. That
+    // one key, and nothing else, reaches a shared config.
+    for (const { path, content } of lenders) {
+      expect(readFileSync(path, "utf8")).toBe(`${content}[gc]\n\tpruneExpire = never\n`)
+    }
   })
 })
 
