@@ -32,7 +32,6 @@ import {
 export { queueRef } from "./refs.ts"
 export { changesRef } from "./refs.ts"
 import type { PauseRecord } from "./pause.ts"
-import { assertPlainEventQueueConfig } from "./event-config.ts"
 import { createLegacyBackend, gitIn, seamProcess, isAncestor, mergeChangesNothing } from "./git.ts"
 import { patchEquivalentOffTarget } from "./retirement-content-proof.ts"
 import type { Git, GitSelection } from "./git.ts"
@@ -348,7 +347,7 @@ type ChangeInputDetails = Readonly<{
   by?: string
   recipient?: string
   reason?: string
-  warningKind?: "policy-warning" | "reverted-paths"
+  warningKind?: "reverted-paths"
   title?: string
   content?: string
   checks?: readonly EventCheck[]
@@ -636,8 +635,7 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
       seen.add(issue)
     }
   }
-  const policyOutput = type === "admission-warning" && details.warningKind !== "reverted-paths"
-  if (details.reason !== undefined && (policyOutput ? details.reason.length === 0 : details.reason.trim() === "")) {
+  if (details.reason !== undefined && details.reason.trim() === "") {
     throw new TypeError("Reason: cannot be empty")
   }
   if (type === "admission-warning" && (details.commit === undefined || details.reason === undefined)) {
@@ -673,20 +671,7 @@ export function changeInput(type: ChangeEventType, details: ChangeInputDetails):
   for (const issue of details.issues ?? []) props.push([EVENT_TRAILERS.issues, issue])
   if (details.by !== undefined) props.push([EVENT_TRAILERS.by, details.by])
   if (details.recipient !== undefined) props.push([EVENT_TRAILERS.recipient, details.recipient])
-  if (details.reason !== undefined) {
-    if (policyOutput) {
-      props.push([
-        EVENT_TRAILERS.reason,
-        details.warningKind === "policy-warning"
-          ? "target admission policy output recorded in Admission-Output"
-          : "target admission could not judge; full reason recorded in Admission-Output",
-      ])
-      props.push([
-        EVENT_TRAILERS.admissionOutput,
-        JSON.stringify(details.reason).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029"),
-      ])
-    } else props.push([EVENT_TRAILERS.reason, singleLineTrailer(details.reason)])
-  }
+  if (details.reason !== undefined) props.push([EVENT_TRAILERS.reason, singleLineTrailer(details.reason)])
   if (details.warningKind !== undefined) props.push([EVENT_TRAILERS.warningKind, details.warningKind])
   if (details.run !== undefined) props.push([EVENT_TRAILERS.run, details.run])
   if (details.advanced !== undefined) {
@@ -798,7 +783,7 @@ function stackedIssuesOf(event: EventShape): readonly string[] | undefined {
   return stacked
 }
 
-/** The supplied policy text; old records retain their original Reason semantics. */
+/** A warning's reason. Records from when a target could declare an admission command keep that command's text apart. */
 export function admissionWarningReason(event: EventShape): string {
   const reason = requiredProp(event, EVENT_TRAILERS.reason)
   const encoded = prop(event, EVENT_TRAILERS.admissionOutput)
@@ -1632,7 +1617,6 @@ export async function createEventQueue(
       `cannot create event queue ${queue} at ${commit}: config blob ${config.blob} does not match ${commit}:.yrd.yml at ${blob}`,
     )
   }
-  assertPlainEventQueueConfig(config, "create")
   const indexTip = await writeRunIndexGenesis(store, at)
   const result = await (
     await openEvents({ ...store, ref, writer: "yrd" })
@@ -2782,8 +2766,8 @@ export type ChangeWrite = Readonly<{
   run?: string
   writer?: string
   landedGitlinks?: readonly CommitGitlink[]
-  /** #27363: the admitted `admission-warning` kinds; every other event refuses it. */
-  warningKind?: "policy-warning" | "reverted-paths"
+  /** #27363: the `admission-warning` kind that is still written; every other event refuses it. */
+  warningKind?: "reverted-paths"
   /** A target or branch ref moved in the same CAS publish as this event. */
   also?: readonly AlsoRef[]
   /** Stage dependent refs after the change event has its exact oid, before one atomic publish. */

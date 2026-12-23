@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Eleven settings that no queue used are gone (hh #47872): `admission`, `environments`, `teardown`, `ignore`,
+  `archive-after` and `revert-guard`; in a check `scripts`, `programRoot`, `long` and `omitCheckoutDirectories`; in a
+  notice `tree`. A round and `yrd check` refuse a declaration that still has one. Commands that only address a queue
+  (`submit`, `list`, `env open`, `env close`) name a leftover top-level key, `scripts` or `omitCheckoutDirectories` and go
+  on, so an older branch can still be submitted. What is different now:
+  - A check runs the change's own copy of its script. Only `.yrd.yml` itself comes from the queue branch
+    (@cto 2026-12-23, hh #23183). Nothing sets `YRD_PROGRAM_ROOT` or `YRD_ADMISSION_*` any more.
+  - `yrd env close` runs nothing of the project's before it removes an environment, and `yrd env open --full` is gone:
+    every environment is a full checkout.
+  - The search for reverted paths still runs and still warns. It can no longer refuse a change.
+  - In `--json`, `yrd submit` has no `admission`, `yrd check` no `materializations` and `yrd env close` no `teardown`; its
+    stage `teardown` is now `recheck`.
+  - `@yrd/queue-core` no longer exports `programRootCheck`, `holdQueueNotifyTree`, `assertPlainEventQueueConfig`,
+    `resolveRemote`, `AdmissionOutcome` and `AdmissionVerdict`.
+
 - When git-super can't make a worktree, `yrd check` and the queue show git-super's own reason and remedy (hh #47804).
   They used to show its last progress line, such as a wait for a lock, and to advise putting git-super on PATH, where Yrd
   never looks. Only when another operation held the writer lock for the whole wait do they say to run the same command

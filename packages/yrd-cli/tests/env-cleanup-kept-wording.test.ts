@@ -150,9 +150,6 @@ async function world(at: string): Promise<
 function configFor(head: string): QueueConfig {
   return {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },
@@ -669,7 +666,7 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
         : kind === "malformed"
           ? "not-json"
           : kind === "native-exit"
-            ? "teardown failed"
+            ? "removal failed"
             : JSON.stringify({ unexpected: true })
     vi.mocked(closeEnvironment).mockImplementationOnce(async (_path, _options, io) => {
       io.stdout(output)
@@ -708,7 +705,7 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
 
 // #42304 / #42288: a custody proof that could not be MADE (`status: "unknown"`) is neither a held component nor a
 // refusal round. Retiring the request at the bound without a suppression record makes the next census re-file the
-// same environment at attempt 0, so the walk, its teardown and its ~78 s refusal repeat every startup (live row:
+// same environment at attempt 0, so the walk and its ~78 s refusal repeat every startup (live row:
 // q-20261208T151200492Z, /hh/var/wt/41726). The request must stand with NO attempt spent, so the next round retries
 // as soon as the witness store can answer.
 it("keeps a custody-unknown close request standing past the bound, counting no attempt", async () => {

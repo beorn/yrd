@@ -338,19 +338,13 @@ it.each(["present", "missing", "reparked"] as const)(
       return
     }
     await importSubmitIntent(queue, queuePath, intent, w.base)
-    const admitted = await submit(queue, "origin", {
+    expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toContain(component.unheld)
+    await submit(queue, "origin", {
       branch: intent.branch,
       head,
       target: { remote: "origin", branch: "main" },
       submitter: intent.submitter,
-      admit: async () => {
-        expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toContain(
-          component.unheld,
-        )
-        return { kind: "admit" }
-      },
     })
-    expect(admitted.admission.kind).toBe("admitted")
     expect(
       (await readStatus(createEventStore(queuePath, "origin", queue.selection), "main", intent.branch)).status,
     ).toBe("queued")
