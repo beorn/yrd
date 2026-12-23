@@ -600,10 +600,6 @@ type PhasedCheck = Readonly<{
   /** The command, verbatim — the case owns it. */
   run: string
   timeoutMs?: number
-  /** Repository paths restored from the base before the check runs (ruling D5). */
-  scripts?: readonly string[]
-  /** Opt into a target-program root with a pristine current subject. */
-  programRoot?: true
 }>
 
 type BoundaryPlan = Readonly<{
@@ -650,8 +646,6 @@ function phasedChecks(checks: readonly PhasedCheck[]): string {
     const fields = [`run: ${JSON.stringify(check.run)}`]
     if (check.on !== undefined) fields.push(`on: ${check.on}`)
     if (check.timeoutMs !== undefined) fields.push(`timeoutMs: ${String(check.timeoutMs)}`)
-    if (check.scripts !== undefined) fields.push(`scripts: ${JSON.stringify(check.scripts)}`)
-    if (check.programRoot === true) fields.push("programRoot: true")
     return `{${check.name}: {${fields.join(", ")}}}`
   })
   return `checks: [${entries.join(", ")}]`

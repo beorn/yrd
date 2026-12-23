@@ -61,7 +61,6 @@ import {
 } from "./events.ts"
 import { eventRows } from "./event-table.ts"
 import { NothingToWithdraw, withdraw } from "./withdraw.ts"
-import { assertPlainEventQueueRun } from "./event-config.ts"
 import { eventDirectMergeCommits } from "./direct.ts"
 import { createEventStore, selectionFor, listRefs, seamProcess, type Event } from "./git.ts"
 import {
@@ -75,7 +74,6 @@ import {
   type CheckResult,
 } from "./check.ts"
 import { InvalidQueueConfig, UnknownConfigKey, queueName, readConfig } from "./config.ts"
-import { composeCheckout } from "./compose-checkout.ts"
 import {
   gitlinkRows,
   isAncestor,
@@ -96,17 +94,15 @@ import {
   type QueueRunLog,
 } from "./log.ts"
 import {
-  ProgramSubjectSetupFailed,
-  programRootCheck,
   recordProgramEnd,
   recordProgramResult,
   recordProgramStart,
   recordProgramVerdict,
   recordSynthesizedPassResults,
-} from "./program-root.ts"
+} from "./program-records.ts"
 import { archivedChangesPrefix, pauseRef, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
-import { revertedPathsFinding, revertedPathsReason, revertGuardAction } from "./revert-guard.ts"
+import { revertedPathsFinding } from "./revert-guard.ts"
 import { publishCheckedChildren, type ChildPublication } from "./publication.ts"
 import { remoteSeam, withRemoteSeam as labelRemoteSeam } from "./remote-calls.ts"
 import { heldRunIndexRead } from "./run-index.ts"
@@ -118,7 +114,6 @@ import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
   allDeclaredChecksOff,
   QueueAuthorityUnreadable,
-  restoreScripts,
   roundHousekeepingMayRun,
   short,
   timedStep,
@@ -395,9 +390,7 @@ type SettledNotice = Readonly<{ result: "delivered" | "refused" | "failed"; reas
 
 /**
  * One retry budget and one journal shape for branch and direct event notices, and #41244's one dispatch per ending:
- * every owed entry travels in a single dispatch, so the one environment (a checkout only when an entry declares
- * `tree: true`) is prepared and returned once, entries still run in declaration order, and a failed entry is retried
- * alone without re-preparing it. The timing fields name what the notify step cost, which the round journal never did.
+ * every owed entry travels in a single dispatch, in declaration order, and a failed entry is retried alone.
  */
 async function settleEventNotices(
   context: Readonly<{
@@ -424,12 +417,8 @@ async function settleEventNotices(
         repo: options.repo,
         targetSha: target,
         workdir: options.workdir,
-        tempRoot: options.tempRoot,
         notify: delivering,
-        setup: options.setup,
         env: options.env,
-        populateReference: options.populateReference,
-        reportGitAuthCure: options.reportGitAuthCure,
         process: options.process,
       },
       kind,
@@ -446,9 +435,7 @@ async function settleEventNotices(
         delivered: delivered.delivery === "sent",
         ...(delivered.failure === undefined ? {} : { error: delivered.failure }),
         ...(delivered.refused === undefined ? {} : { refused: delivered.refused }),
-        ...(delivered.prepareMs === undefined ? {} : { prepareMs: Math.round(delivered.prepareMs) }),
         ...(delivered.entryMs === undefined ? {} : { entryMs: Math.round(delivered.entryMs) }),
-        ...(delivered.returnMs === undefined ? {} : { returnMs: Math.round(delivered.returnMs) }),
       })
       if (delivered.delivery === "sent") {
         settled.set(delivered.name, { result: "delivered" })
@@ -688,7 +675,6 @@ async function eventQueueRound(
   prepared: PreparedEventRound,
   afterWork: AfterWork,
 ): Promise<QueueRunOutcome> {
-  assertPlainEventQueueRun(options, options)
   const queue = options.target.branch
   /** #43240: `yrd merge <branch>`, the one round a line stop does not hold (@cto 9043a868). */
   const namedRound = options.foreground === true && options.only !== undefined
@@ -1701,7 +1687,7 @@ async function eventQueueRound(
     // delivered and logged as unrecorded, and the new submission stays queued for its own round.
     let resubmitted: string | undefined
     // #41244: a merged notice leaves the merge loop. One journal row per (ending, entry) is written before the
-    // step returns and a detached drain delivers it under the pooled notify tree, so a merge no longer pays ~50 s
+    // step returns and a detached drain delivers it, so a merge no longer pays ~50 s
     // of delivery. The journal's `endingId:entry` key is read here, before writing, so a later round that re-reads
     // the same ending (no `notified` row exists for it) queues nothing twice. failed/stuck/submit-refused stay
     // inline: rare, small, and the submitter wants them at once.
@@ -2045,12 +2031,8 @@ async function eventQueueRound(
             repo: options.repo,
             targetSha: target,
             workdir: options.workdir,
-            tempRoot: options.tempRoot,
             notify: options.notify ?? [],
-            ...(options.setup === undefined ? {} : { setup: options.setup }),
             ...(options.env === undefined ? {} : { env: options.env }),
-            ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
-            reportGitAuthCure: options.reportGitAuthCure,
             ...(options.process === undefined ? {} : { process: options.process }),
           },
           notice,
@@ -3615,9 +3597,6 @@ async function eventQueueRound(
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
     try {
-      const checkout = await composeCheckout(git, options, base, head, (reason) =>
-        log.write({ kind: "observation", subject: "compose-checkout", branch, head, reason }),
-      )
       verified = await seamStep({ branch, head, name: "compose", phase: "submit" }, () =>
         verifyCandidate({
           git,
@@ -3653,10 +3632,8 @@ async function eventQueueRound(
           process: options.process,
           env: options.env,
           hooksPath,
-          ...(checkout === undefined ? {} : { afterMerge: checkout.afterMerge }),
           timed: (name, work) => timedStep(log, { branch, head, phase: "submit", name }, work),
           worktree: {
-            ...(checkout === undefined ? {} : { omitCheckoutDirectories: checkout.directories }),
             reportGitAuthCure: options.reportGitAuthCure,
             plumbing,
             env: options.env,
@@ -3732,9 +3709,8 @@ async function eventQueueRound(
       if (base !== target) {
         log.write({ kind: "observation", subject: "train-predecessor", branch, head, base, candidate })
       }
-      let candidateConfig: Awaited<ReturnType<typeof readConfig>>
       try {
-        candidateConfig = await readConfig(git, candidate, options.target)
+        await readConfig(git, candidate, options.target)
       } catch (error) {
         if (!(error instanceof InvalidQueueConfig)) throw error
         const reason =
@@ -3743,14 +3719,7 @@ async function eventQueueRound(
             : error.message
         return await endFailed({ site: "checksFailedWrite", branch, head, tip, reason })
       }
-      // #27363: the compose revert detector's durable finding, and — under an explicit
-      // `revert-guard: refuse` — the named stick BEFORE the merge CAS. The two decisions are
-      // independent (#28000): a `bounded`-only proof is silent by design, so an admission warning
-      // is written only when the report has something to say, while the refusal `refuse` promises
-      // must still stick on any gap — bounded included, because a bounded search can hide a revert.
-      const revertReport = verified.verifying.reverted
-      const revertFinding = revertedPathsFinding(revertReport)
-      const revertAction = revertGuardAction(revertReport, candidateConfig?.revertGuard ?? "observe")
+      const revertFinding = revertedPathsFinding(verified.verifying.reverted)
       if (revertFinding !== undefined) {
         tip = await appendOwnedChange("revertedPathsWrite", store, queue, branch, tip, {
           type: "admission-warning",
@@ -3761,27 +3730,6 @@ async function eventQueueRound(
           title: `admission reverted paths ${short(branch, head)}`,
         })
         log.write({ kind: "observation", subject: "revert-guard", reason: revertFinding.reason })
-      }
-      if (revertAction === "stick") {
-        // `stick` implies a report: the policy table only refuses on a named hit or gap. The named
-        // fragment comes from the report itself, so a bounded refusal names the bound it reached.
-        const named =
-          revertReport === undefined ? "the guard could not name its proof" : revertedPathsReason(revertReport)
-        const reason = `revert-guard stopped the compose: ${named}`
-        const ended = await appendOwnedChange("revertGuardWrite", store, queue, branch, tip, {
-          type: "stuck",
-          at: new Date(),
-          reason,
-        })
-        await writeJudgementStuckStop(branch, head, ended, reason)
-        await tell(branch, "stuck", ended)
-        writeStuck(branch, head, {
-          code: "yrd-revert-guard-refused",
-          subject: reason,
-          via: `revert-guard in the compose of ${short(branch, head)}`,
-          next: "read the revert-guard stop reason, repair the compose or lift the change, then resume the queue",
-        })
-        return result(2, observedMerged, failed, [branch])
       }
       const raises = (await readRootChanges(git, candidate))?.changes ?? []
       // The run that checks it, named on the checking event: a branch-scoped show reads only event-linked journals
@@ -3833,7 +3781,6 @@ async function eventQueueRound(
         phase: "submit" | "merge",
         attempt: number,
         tmpdir: string,
-        programCheck?: string,
       ): Promise<NonNullable<typeof setupDecision>> => {
         if (options.setup === undefined) {
           throw new Error(`event queue ${url}#${queue}: ${branch} setup failed without a setup declaration`, {
@@ -3911,14 +3858,6 @@ async function eventQueueRound(
           phase,
           ...(options.tier === "long" ? { tier: "long" as const } : {}),
         })
-        if (programCheck !== undefined) {
-          recordProgramVerdict(
-            { log },
-            { branch, head, name: `${SETUP}-program-subject-${programCheck}`, phase },
-            error.ran.result,
-            ground === "passed" ? "submitter" : "queue",
-          )
-        }
         let fault: ReturnType<typeof transportFaultIn>
         let logProblem: string | undefined
         if (ground === "failed") {
@@ -4043,78 +3982,46 @@ async function eventQueueRound(
             for (const check of checks) {
               const evidencePhase = phase
               let checked: CheckResult
-              if (check.programRoot === true) {
+              const start = new Date().toISOString()
+              const about = { branch, head, name: check.name, phase: evidencePhase, start }
+              recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
+              const withdrawn = new AbortController()
+              const watch = setInterval(() => {
                 try {
-                  checked = await programRootCheck({
-                    reportGitAuthCure: options.reportGitAuthCure,
-                    plumbing,
-                    queueRun: true,
-                    git,
-                    repo: options.repo,
-                    targetSha: checkBase,
-                    tree: worktree.tree,
-                    spec: check,
+                  if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs))
+                    return
+                  stoppedByWithdraw = true
+                  withdrawn.abort()
+                  log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
+                } catch (cause) {
+                  clearInterval(watch)
+                  log.write({
+                    kind: "warning",
+                    subject: "withdrawn-mark-unreadable",
                     branch,
                     head,
-                    phase: evidencePhase,
-                    root: join(options.workdir, "worktrees", log.id, "program", phase, String(attempt), check.name),
-                    logDir,
-                    tmpdir,
-                    log,
-                    setup: options.setup,
-                    env: options.env,
-                    process: options.process,
-                    selection: options.selection,
-                    gitOptions,
-                    populateReference: options.populateReference,
-                    tier: options.tier,
+                    reason: String(cause),
                   })
-                } catch (error) {
-                  if (!(error instanceof ProgramSubjectSetupFailed)) throw error
-                  if (scope.combined === true) return { combinedCheckFailure: error.message }
-                  setupDecision = await attributeCandidateSetup(error.setup, phase, attempt, tmpdir, check.name)
-                  break
                 }
-              } else {
-                await restoreScripts(
-                  { git, targetSha: checkBase, process: options.process, selection: options.selection, gitOptions },
-                  check,
-                  worktree.path,
-                )
-                const start = new Date().toISOString()
-                const about = { branch, head, name: check.name, phase: evidencePhase, start }
-                recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
-                const withdrawn = new AbortController()
-                const watch = setInterval(() => {
-                  try {
-                    if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs)) return
-                    stoppedByWithdraw = true
-                    withdrawn.abort()
-                    log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
-                  } catch (cause) {
-                    clearInterval(watch)
-                    log.write({ kind: "warning", subject: "withdrawn-mark-unreadable", branch, head, reason: String(cause) })
-                  }
-                }, WITHDRAWN_POLL_MS)
-                try {
-                  checked = await runCheck({
-                    queueRun: true,
-                    cwd: worktree.path,
-                    tree: worktree.tree,
-                    logDir,
-                    tmpdir,
-                    spec: check,
-                    process: options.process,
-                    env: options.env,
-                    tier: options.tier,
-                    groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
-                    signal: withdrawn.signal,
-                  })
-                } finally {
-                  clearInterval(watch)
-                }
-                recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
+              }, WITHDRAWN_POLL_MS)
+              try {
+                checked = await runCheck({
+                  queueRun: true,
+                  cwd: worktree.path,
+                  tree: worktree.tree,
+                  logDir,
+                  tmpdir,
+                  spec: check,
+                  process: options.process,
+                  env: options.env,
+                  tier: options.tier,
+                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
+                  signal: withdrawn.signal,
+                })
+              } finally {
+                clearInterval(watch)
               }
+              recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
               results.push({
                 run: checked,
                 attempt,
@@ -4339,67 +4246,25 @@ async function eventQueueRound(
               const checkEnv =
                 row.run.name === stoppedCheck.name ? extraEnv : { YRD_CHECK_SCOPE: "settled-base-attribution" }
               let checked: CheckResult
-              if (check.programRoot === true) {
-                checked = await programRootCheck({
-                  reportGitAuthCure: options.reportGitAuthCure,
-                  plumbing,
-                  queueRun: true,
-                  git,
-                  repo: options.repo,
-                  targetSha: base,
-                  tree: baseWorktree.tree,
-                  spec: check,
-                  branch,
-                  head,
-                  phase: "base",
-                  root: join(
-                    options.workdir,
-                    "worktrees",
-                    log.id,
-                    "program",
-                    "base",
-                    String(stopped.attempt),
-                    check.name,
-                  ),
-                  logDir: baseLogDir,
-                  tmpdir: baseTmpdir,
-                  log,
-                  setup: options.setup,
-                  env: options.env,
-                  extraEnv: checkEnv,
-                  scope,
-                  process: options.process,
-                  selection: options.selection,
-                  gitOptions,
-                  populateReference: options.populateReference,
-                  tier: options.tier,
-                })
-              } else {
-                await restoreScripts(
-                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
-                  check,
-                  baseWorktree.path,
-                )
-                const start = new Date().toISOString()
-                const about = { branch, head, name: check.name, phase: "base", scope, start }
-                recordProgramStart({ log }, { ...about, log: checkLogPath(baseLogDir, check.name) })
-                checked = await runCheck({
-                  queueRun: true,
-                  cwd: baseWorktree.path,
-                  tree: baseWorktree.tree,
-                  logDir: baseLogDir,
-                  tmpdir: baseTmpdir,
-                  spec: check,
-                  process: options.process,
-                  env: options.env,
-                  extraEnv: checkEnv,
-                  tier: options.tier,
-                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: "base" }),
-                })
-                const endedAbout = { ...about, end: new Date().toISOString() }
-                recordProgramEnd({ log }, endedAbout, checked)
-                recordProgramVerdict({ log }, endedAbout, checked, "queue")
-              }
+              const start = new Date().toISOString()
+              const about = { branch, head, name: check.name, phase: "base", scope, start }
+              recordProgramStart({ log }, { ...about, log: checkLogPath(baseLogDir, check.name) })
+              checked = await runCheck({
+                queueRun: true,
+                cwd: baseWorktree.path,
+                tree: baseWorktree.tree,
+                logDir: baseLogDir,
+                tmpdir: baseTmpdir,
+                spec: check,
+                process: options.process,
+                env: options.env,
+                extraEnv: checkEnv,
+                tier: options.tier,
+                groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: "base" }),
+              })
+              const endedAbout = { ...about, end: new Date().toISOString() }
+              recordProgramEnd({ log }, endedAbout, checked)
+              recordProgramVerdict({ log }, endedAbout, checked, "queue")
               if (checked.result !== "pass") {
                 baseFailure = checked
                 break

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Eleven settings that no queue used are gone (hh #47872): `admission`, `environments`, `teardown`, `ignore`,
+  `archive-after` and `revert-guard`; in a check `scripts`, `programRoot`, `long` and `omitCheckoutDirectories`; in a
+  notice `tree`. A round and `yrd check` refuse a declaration that still has one. Commands that only address a queue
+  (`submit`, `list`, `env open`, `env close`) name a leftover top-level key, `scripts` or `omitCheckoutDirectories` and go
+  on, so an older branch can still be submitted. What is different now:
+  - A check runs the change's own copy of its script. Only `.yrd.yml` itself comes from the queue branch
+    (@cto 2026-12-23, hh #23183). Nothing sets `YRD_PROGRAM_ROOT` or `YRD_ADMISSION_*` any more.
+  - `yrd env close` runs nothing of the project's before it removes an environment, and `yrd env open --full` is gone:
+    every environment is a full checkout.
+  - The search for reverted paths still runs and still warns. It can no longer refuse a change.
+  - In `--json`, `yrd submit` has no `admission`, `yrd check` no `materializations` and `yrd env close` no `teardown`; its
+    stage `teardown` is now `recheck`.
+  - `@yrd/queue-core` no longer exports `programRootCheck`, `holdQueueNotifyTree`, `assertPlainEventQueueConfig`,
+    `resolveRemote`, `AdmissionOutcome` and `AdmissionVerdict`.
+
 - `yrd submit` and its `--dry-run` refuse an issue line that the queue would refuse (hh #47868, @cto 2026-12-23): two
   issues in one commit, more than one id in a trailer, or an `--issue` that no commit names. They used to say
   "requested", and the queue refused seconds later, 46 times in 17 days; each cost a new head and with it a new review.

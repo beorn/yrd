@@ -145,7 +145,6 @@ export type {
 } from "./events.ts"
 export { eventListRows, eventRows } from "./event-table.ts"
 export { transientPush5xxOf } from "./transient-push.ts"
-export { assertPlainEventQueueConfig } from "./event-config.ts"
 export { DIRECT_MERGE, mergedBy, mergedByRun, trailer, trailers } from "./git.ts"
 export { EventRefsAcquireExhausted, EventRefsMoved } from "./event-read.ts"
 export { incidentIn, incidentLine, incidentLines, incidentTrailers } from "./incident.ts"
@@ -270,7 +269,6 @@ export { parseDuration } from "./duration.ts"
 export type { Ending, Notifier, QueueConfig, QueueHealthConfig, ReadConfigOptions, Target } from "./config.ts"
 export { clocks, endingInstants, subjects, watchRows } from "./table.ts"
 export type { Clocks, NextOwner, Row, WatchRow } from "./table.ts"
-export { resolveRemote } from "./remote.ts"
 export { DRAFT_EXCLUDED_PREFIXES, DRAFT_WINDOW_MS, readDrafts } from "./drafts.ts"
 export type { Draft, DraftReading } from "./drafts.ts"
 export { directMergeLine, eventDirectMergeCommits } from "./direct.ts"
@@ -300,9 +298,7 @@ export { PRE_SUBMIT_SKIPPED } from "./submit.ts"
 export { pinCarrierName, preparePinCarrier, PinCarrierConflict } from "./pin-carrier.ts"
 export type { PinCarrierPin, PreparedPinCarrier } from "./pin-carrier.ts"
 export type {
-  AdmissionOutcome,
   MovedGitlink,
-  AdmissionVerdict,
   PreSubmitVerdict,
   IssueCandidate,
   IssueResolution,
@@ -418,7 +414,6 @@ export type {
 export {
   dispatchNotifications,
   hears,
-  holdQueueNotifyTree,
   notifyEnvRetired,
   notifyOutbox,
   notifyOutsideRound,
@@ -506,8 +501,6 @@ export {
   YRD_RUNTIME_ENTRY,
   yrdEntryRevisionArgs,
 } from "./runtime-components.ts"
-
-export { programRootCheck } from "./program-root.ts"
 
 export {
   BEYOND_REFRESH_LIMIT,

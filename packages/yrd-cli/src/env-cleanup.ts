@@ -984,7 +984,7 @@ async function consumeCloseRequests(
         ? (custodyReason ?? keptReason)
         : `unproven close result ${output.trim()}`
     // #42304: a custody proof that could not be MADE is neither a held component nor a refusal round. Retiring it
-    // at a bound with no suppression record made the next census re-file it at attempt 0, so its walk and teardown
+    // at a bound with no suppression record made the next census re-file it at attempt 0, so its walk and refusal
     // repeated every startup. #43911: the request simply stands with no attempt spent and is retried next round.
     if (custody?.status === "unknown" && existsSync(request.path)) {
       input.custodyRefusals.delete(request.path)
@@ -1396,19 +1396,13 @@ async function proveEnvironmentRemovable(input: {
  * read never fails the close or the round: an error or a timeout reads "unknown", never 0 (@cto 1a7a3153
  * condition 6).
  */
-export async function environmentBytes(
-  path: string,
-  unavailable?: (reason: string) => void,
-): Promise<number | "unknown"> {
+async function environmentBytes(path: string): Promise<number | "unknown"> {
   const deadline = Date.now() + SIZE_READ_TIMEOUT_MS
   try {
     let bytes = 0
     const pending = [path]
     for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
-      if (Date.now() > deadline) {
-        unavailable?.(`allocation scan of ${path} exceeded ${SIZE_READ_TIMEOUT_MS} ms`)
-        return "unknown"
-      }
+      if (Date.now() > deadline) return "unknown"
       const stat = await lstat(next)
       // Allocated blocks, as du counts them; a symlink is its own small entry, never followed.
       bytes += stat.blocks * 512
@@ -1416,8 +1410,7 @@ export async function environmentBytes(
       for (const entry of await readdir(next)) pending.push(join(next, entry))
     }
     return bytes
-  } catch (error) {
-    unavailable?.(`allocation scan of ${path} failed: ${reasonText(error)}`)
+  } catch {
     // silent-fallback-allow: a size is a report, never a gate; "unknown" names that it was not read
     return "unknown"
   }

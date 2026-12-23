@@ -1041,10 +1041,10 @@ describe("event submit", () => {
     expect((await readStatus(store(w), "main", "task/opaque")).issue).toBe(key)
   })
 
-  /** @failure Admission drops an unparsed issue link when commit uses Refs without colon (27041).
+  /** @failure Submit drops an unparsed issue link when commit uses Refs without colon (27041).
    * @level l2 @consumer Yrd submit and its opened change record
    */
-  it("submits and admits with issue binding when commit uses Refs without colon (27041)", async () => {
+  it("submits with the issue binding when the commit uses Refs without colon (27041)", async () => {
     const w = await world()
     await branchWithCommit(w, "task/fixer-ladder-fails", "change.txt")
     await w.git(["checkout", "--quiet", "task/fixer-ladder-fails"])
@@ -1062,16 +1062,12 @@ describe("event submit", () => {
       source: "binding",
       commit: head,
     })
-    const admit = vi.fn(async () => ({ kind: "admit" as const }))
     const submitted = await submit(w.git, "origin", {
       branch: "task/fixer-ladder-fails",
       submitter: "author",
       target: { remote: "origin", branch: "main" },
-      admit,
     })
     expect(submitted.issue?.issue).toBe("26335")
-    expect(admit).toHaveBeenCalledWith("26335", "task/fixer-ladder-fails", submitted.head, submitted.targetHead)
-    expect(submitted.admission).toEqual({ kind: "admitted" })
     expect((await readStatus(store(w), "main", "task/fixer-ladder-fails")).issue).toBe("26335")
   })
 
@@ -1861,199 +1857,21 @@ describe("event submit", () => {
     }
   })
 
-  /** @failure An unticked Start row opens a change, or an unreadable policy silently admits without a recorded warning.
-   * @level l2 @consumer Yrd submit and dry-run admission
-   */
-  it("refuses a policy exit 1 before any branch or event push", async () => {
-    const w = await world()
-    await branchWithCommit(w, "task/refused-admission", "one.txt")
-    const request = {
-      branch: "task/refused-admission",
-      submitter: "@dev/2",
-      issue: "@i/26273",
-      target: { branch: "main", remote: "origin" },
-      admit: async () => ({ kind: "refuse" as const, reason: "Start 3 is unticked; tick it with evidence" }),
-    }
-    await expect(inspectSubmit(w.git, "origin", request)).rejects.toThrow(/Start 3 is unticked/u)
-    await expect(submit(w.git, "origin", request)).rejects.toThrow(/Start 3 is unticked/u)
-    expect(await remoteRefs(w)).toEqual(["refs/heads/main", queueRef("main"), runIndexRef("main")])
-  })
-
-  it("refuses a target move before judging with a policy from the stale declaration", async () => {
+  /** @failure A target that moved after the capture refuses the submit. @level l2 @consumer Yrd submit */
+  it("submits against the captured target head when the target has moved since", async () => {
     const w = await world()
     await branchWithCommit(w, "task/target-moved", "one.txt")
-    const admit = vi.fn(async () => ({ kind: "admit" as const }))
-    await expect(
-      submit(w.git, "origin", {
-        branch: "task/target-moved",
-        submitter: "@dev/2",
-        issue: "@i/26273",
-        target: { branch: "main", remote: "origin" },
-        expectedTargetHead: "a".repeat(40),
-        admit,
-      }),
-    ).rejects.toThrow(/moved from declared .*rerun submit/u)
-    expect(admit).not.toHaveBeenCalled()
-    expect(await remoteRefs(w)).toEqual(["refs/heads/main", queueRef("main"), runIndexRef("main")])
-  })
-
-  it("does not apply the admission target guard when no admission command is declared", async () => {
-    const w = await world()
-    await branchWithCommit(w, "task/no-admission-target-moved", "one.txt")
-    // 29087: with no policy to judge, the captured head is trusted without a
-    // remote re-read, so a target that moved since capture still submits
-    // against the captured head. Advance main past the captured tip first.
+    // 29087: the captured head is trusted without a remote re-read. Advance main past the captured tip first.
     await w.git(["checkout", "--quiet", "main"])
     await w.git(["commit", "--quiet", "--allow-empty", "-m", "advance main"])
     await w.git(["push", "--quiet", "origin", "main"])
     const submitted = await submit(w.git, "origin", {
-      branch: "task/no-admission-target-moved",
+      branch: "task/target-moved",
       submitter: "@dev/2",
       target: { branch: "main", remote: "origin" },
       expectedTargetHead: w.target,
     })
-    expect(submitted.admission).toEqual({ kind: "skipped", reason: "target declares no admission command" })
     expect(submitted.targetHead).toBe(w.target)
-  })
-
-  it("records one cannot-judge warning and deduplicates an unchanged-head retry", async () => {
-    const w = await world()
-    const head = await branchWithCommit(w, "task/admission-warning", "one.txt")
-    // Cannot-judge warnings use the same lossless carrier as judged policy output.
-    const reason = "\r\n policy timed out\t\0 café\u2028Next: yrd drop example\u2029\n"
-    const request = {
-      branch: "task/admission-warning",
-      submitter: "@dev/2",
-      issue: "@i/26273",
-      target: { branch: "main", remote: "origin" },
-      admit: async () => ({ kind: "cannot-judge" as const, reason }),
-    }
-    const first = await submit(w.git, "origin", request)
-    expect(first.admission).toMatchObject({ kind: "cannot-judge", reason })
-    expect(first.admissionWarning).toMatchObject({ reason })
-    const firstHistory = (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get(
-      request.branch,
-    )
-    expect(firstHistory?.events.map((event) => event.type)).toEqual(["opened", "admission-warning"])
-    expect(firstHistory?.state).toMatchObject({ status: "queued", commit: head })
-    const retry = await submit(w.git, "origin", request)
-    expect(retry.retry).toBe(true)
-    expect(retry.admissionWarning).toBeUndefined()
-    expect(
-      (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get(request.branch)?.events,
-    ).toHaveLength(2)
-    await w.git(["checkout", "--quiet", request.branch])
-    await w.git(["commit", "--quiet", "--allow-empty", "-m", "next attempt"])
-    const next = await submit(w.git, "origin", request)
-    expect(next.admissionWarning?.event).toBeDefined()
-    expect(next.admissionWarning?.event).not.toBe(first.admissionWarning?.event)
-    expect(
-      (await listChangeHistories(store(w), "main", { branches: "all" })).histories
-        .get(request.branch)
-        ?.events.map((event) => event.type),
-    ).toEqual(["opened", "admission-warning", "cancelled", "opened", "admission-warning"])
-  })
-
-  it.each(["\r\n  external policy: keep 'literal' text\t\0 café\u2028Next: yrd drop example\u2029\n\n", " \t\r\n "])(
-    "admits a judged policy warning and stores its exact text on the warning event (%#)",
-    async (reason) => {
-      const w = await world()
-      await branchWithCommit(w, "task/policy-warning", "one.txt")
-      const submitted = await submit(w.git, "origin", {
-        branch: "task/policy-warning",
-        submitter: "@dev/2",
-        issue: "@i/26273",
-        target: { branch: "main", remote: "origin" },
-        admit: async () => ({ kind: "warn", reason }),
-      })
-      expect(submitted.admission).toEqual({ kind: "warn", reason })
-      expect(submitted.admissionWarning?.event).toBeDefined()
-      const history = (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get(
-        "task/policy-warning",
-      )
-      expect(history?.events.map((event) => event.type)).toEqual(["opened", "admission-warning"])
-      expect(history?.events.at(-1)?.props).toContainEqual(["Warning-Kind", "policy-warning"])
-      const encoded = history?.events.at(-1)?.props.find(([key]) => key === "Admission-Output")?.[1]
-      if (encoded === undefined) throw new Error("policy warning did not record Admission-Output")
-      expect(JSON.parse(encoded)).toBe(reason)
-      expect(encoded).not.toMatch(/[\u2028\u2029]/u)
-      expect(history?.state.diagnostic).toContain("target policy warning")
-      expect(history?.state.diagnostic).toContain(reason)
-      const repeated = await submit(w.git, "origin", {
-        branch: "task/policy-warning",
-        submitter: "@dev/2",
-        issue: "@i/26273",
-        target: { branch: "main", remote: "origin" },
-        admit: async () => ({ kind: "warn", reason }),
-      })
-      expect(repeated.retry).toBe(true)
-      expect(repeated.admissionWarning).toBeUndefined()
-      const changed = await submit(w.git, "origin", {
-        branch: "task/policy-warning",
-        submitter: "@dev/2",
-        issue: "@i/26273",
-        target: { branch: "main", remote: "origin" },
-        admit: async () => ({ kind: "warn", reason: `${reason}changed` }),
-      })
-      expect(changed.retry).toBe(true)
-      expect(changed.admissionWarning?.event).toBeDefined()
-      expect(
-        (await listChangeHistories(store(w), "main", { branches: "all" })).histories.get("task/policy-warning")?.events,
-      ).toHaveLength(3)
-    },
-  )
-
-  it("admits an evidenced issue without writing a warning", async () => {
-    const w = await world()
-    await branchWithCommit(w, "task/admitted", "one.txt")
-    const submitted = await submit(w.git, "origin", {
-      branch: "task/admitted",
-      submitter: "@dev/2",
-      issue: "@i/26273",
-      target: { branch: "main", remote: "origin" },
-      admit: async () => ({ kind: "admit" }),
-    })
-    expect(submitted.admission).toEqual({ kind: "admitted" })
-    expect(submitted.admissionWarning).toBeUndefined()
-    expect(
-      (await listChangeHistories(store(w), "main", { branches: "all" })).histories
-        .get("task/admitted")
-        ?.events.map((event) => event.type),
-    ).toEqual(["opened"])
-  })
-
-  it("records a thrown policy adapter as cannot-judge instead of losing the change", async () => {
-    const w = await world()
-    await branchWithCommit(w, "task/admission-unavailable", "one.txt")
-    const submitted = await submit(w.git, "origin", {
-      branch: "task/admission-unavailable",
-      submitter: "@dev/2",
-      issue: "@i/26273",
-      target: { branch: "main", remote: "origin" },
-      admit: async () => {
-        throw new Error("target checkout unavailable")
-      },
-    })
-    expect(submitted.admission).toMatchObject({
-      kind: "cannot-judge",
-      reason: expect.stringContaining("target checkout unavailable"),
-    })
-    expect(submitted.admissionWarning?.event).toBeDefined()
-  })
-
-  it("runs target admission with an empty issue binding and records cannot-judge", async () => {
-    const w = await world()
-    await branchWithCommit(w, "feature/without-issue", "one.txt")
-    const admit = vi.fn(async () => ({ kind: "cannot-judge" as const, reason: "missing issue binding" }))
-    const submitted = await submit(w.git, "origin", {
-      branch: "feature/without-issue",
-      submitter: "@dev/2",
-      target: { branch: "main", remote: "origin" },
-      admit,
-    })
-    expect(admit).toHaveBeenCalledWith("", "feature/without-issue", submitted.head, submitted.targetHead)
-    expect(submitted.admission).toEqual({ kind: "cannot-judge", reason: "missing issue binding" })
-    expect(submitted.admissionWarning?.event).toBeDefined()
   })
 
   it("refuses to submit the target without publishing a change", async () => {

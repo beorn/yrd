@@ -336,34 +336,17 @@ process.exit(result.status ?? 1)
     expect(calls.unreadable).toBe(0)
   })
 
-  it.each(["admission", "publication"])(
-    "rereads and refuses a retired pause ref appearing before %s",
-    async (boundary) => {
-      const w = await world()
-      let mutated = false
-      const mutate = async () => {
-        await moveM2(w)
-        mutated = true
-      }
-      await expect(
-        submit(
-          boundary === "publication" ? beforePublication(w, mutate) : w.git,
-          "origin",
-          boundary === "admission"
-            ? {
-                ...request,
-                admit: async () => {
-                  await mutate()
-                  return { kind: "admit" as const }
-                },
-              }
-            : request,
-        ),
-      ).rejects.toThrow(/retired legacy pause ref/u)
-      expect(mutated).toBe(true)
-      await noPublication(w)
-    },
-  )
+  it("rereads and refuses a retired pause ref appearing before publication", async () => {
+    const w = await world()
+    let mutated = false
+    const mutate = async () => {
+      await moveM2(w)
+      mutated = true
+    }
+    await expect(submit(beforePublication(w, mutate), "origin", request)).rejects.toThrow(/retired legacy pause ref/u)
+    expect(mutated).toBe(true)
+    await noPublication(w)
+  })
 
   /** @failure A stale legacy ref blocks submit after M6 although only the runner judges it. */
   it("admits submit without an override-ref read when a stale ref appears before publication (26235)", async () => {
@@ -394,7 +377,7 @@ process.exit(result.status ?? 1)
     expect((await w.git(["ls-remote", "origin", changesRef("main", "task/probe")])).trim()).not.toBe("")
   })
 
-  it.each(["admission", "publication"])("rereads and refuses maintenance appearing before %s", async (boundary) => {
+  it("rereads and refuses maintenance appearing before publication", async () => {
     const w = await world()
     let mutated = false
     const mutate = async () => {
@@ -407,21 +390,9 @@ process.exit(result.status ?? 1)
       })
       mutated = true
     }
-    await expect(
-      submit(
-        boundary === "publication" ? beforePublication(w, mutate) : w.git,
-        "origin",
-        boundary === "admission"
-          ? {
-              ...request,
-              admit: async () => {
-                await mutate()
-                return { kind: "admit" as const }
-              },
-            }
-          : request,
-      ),
-    ).rejects.toThrow(/submission stopped for maintenance/u)
+    await expect(submit(beforePublication(w, mutate), "origin", request)).rejects.toThrow(
+      /submission stopped for maintenance/u,
+    )
     expect(mutated).toBe(true)
     await noPublication(w)
   })

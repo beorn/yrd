@@ -96,9 +96,6 @@ async function runRound(
     .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
   const config: QueueConfig = {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },
@@ -945,9 +942,6 @@ it("gives the consumer its budget and the sweep its own attempt while the sweep 
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
     const config: QueueConfig = {
       target: { remote: "origin", branch: "main" },
-      archiveAfter: "never",
-      revertGuard: "observe",
-      ignore: [],
       checks: [],
       notify: [],
       health: { stallAfterMs: 0, declared: false },
@@ -1054,9 +1048,6 @@ it("leaves the general sweep's recorded reason in place when the terminal filing
     .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
   const config: QueueConfig = {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },
@@ -1134,9 +1125,6 @@ it("keeps an environment whose opening record becomes unreadable or standing bef
   })
   const config: QueueConfig = {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },
@@ -1219,9 +1207,6 @@ it("re-evaluates sweep custody refusals every round without caching stale borrow
     .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
   const config: QueueConfig = {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },

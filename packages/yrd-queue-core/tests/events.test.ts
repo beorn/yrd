@@ -4260,6 +4260,22 @@ describe("the queue-format boundary", () => {
     const old = evolve(opened, oldRecord)
     expect(old.diagnostic).toBe(`admission could not judge ${A.slice(0, 12)}: ${legacyReason}`)
     expect(JSON.stringify(oldRecord)).toBe(before)
+    const kept = "\r\n policy said\t\0 café\u2028Next: yrd drop example\n"
+    const policy = evolve(
+      opened,
+      event(
+        "admission-warning",
+        B,
+        [
+          ["Commit", A],
+          ["Reason", "target policy output recorded separately"],
+          ["Warning-Kind", "policy-warning"],
+          ["Admission-Output", JSON.stringify(kept)],
+        ],
+        [A],
+      ),
+    )
+    expect(policy.diagnostic).toBe(`admission target policy warning (recorded guidance) ${A.slice(0, 12)}: ${kept}`)
     for (const encoded of ["{", "null", '""']) {
       expect(() =>
         evolve(
