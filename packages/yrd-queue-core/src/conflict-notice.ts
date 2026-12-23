@@ -2,8 +2,8 @@
  * The conflict notice (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2, f790215b and 50db367b): after a round moves
  * main, every change that round left waiting is merged against the new main with Git's standard merge, in memory, and
  * the submitter of each head that conflicts in a real file is told which files. A head that conflicts would fail its
- * own round later; told now, its author re-merges before that round, not after it. Nothing gates: the change keeps
- * its place in line either way.
+ * own round later; told now, its author can re-merge while the head is still in line, and a new head that merges main
+ * onto it keeps that place. Nothing gates: the notice moves no place in line; the round's own judgment does.
  *
  * A gitlink is not a real file here: the queue composes diverged component pins through git-super, so two heads that
  * moved one `vendor/*` pin apart still compose, and a plain merge-tree's "conflict" in that path would be a false page
