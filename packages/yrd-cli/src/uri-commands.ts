@@ -2,7 +2,7 @@
  * ADR-0036 `yrd://` URI resource verbs (`yrd uri resolve|read|list|watch|submit|view`).
  *
  * Parses every URI through `@yrd/queue-core`'s single `parseYrdUri` parser (no second
- * parser) and reuses Yrd's own queue/run readers, live watch pane, and `yrd submit` checks.
+ * parser) and reuses Yrd's own queue/run readers, `yrd watch`, and `yrd submit` checks.
  */
 
 import { createHash } from "node:crypto"
@@ -338,8 +338,8 @@ export function registerUriCommands(program: CliCommand, deps: YrdUriCommandDeps
 
   uri
     .command("view <yrd-uri>")
-    .description("open a live terminal view of a yrd:// queue, change, or run")
-    .option("--no-interactive", "render one snapshot and exit")
+    .description("print a yrd:// queue or change and refresh it; print a run once")
+    .option("--no-interactive", "print it once and exit")
     .option("--interval <seconds>", "refresh interval in seconds")
     .action(async (rawUri: string, options: { interactive?: boolean; interval?: string }) => {
       const parsed = parseYrdUri(rawUri)

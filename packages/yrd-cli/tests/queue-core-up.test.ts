@@ -95,7 +95,7 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { createLogger, type ConditionalLogger, type Event } from "loggily"
 import { runYrdProcess } from "../src/cli.ts"
 import { YRD_ENTRY, useFixtureService } from "./support/yrd-entry.ts"
-import { coreQueueCommand, endingCode } from "../src/queue-core-commands.ts"
+import { coreQueueCommand, endingCode, firstScreen } from "../src/queue-core-commands.ts"
 import { environmentInventory } from "../src/env-commands.ts"
 import {
   closeRequestFile,
@@ -106,13 +106,11 @@ import {
   writeReleaseRequest,
 } from "../src/env-close-requests.ts"
 import { workdirOf } from "../src/workdir.ts"
-import { changesSuffix } from "../src/watch-list.tsx"
 import { readQueueHealth, SERVICE } from "../src/queue-health.ts"
 import { readRunnerFacts } from "../src/watch-runner.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import { transientPushRetry } from "../../yrd-queue-core/src/transient-push.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
-import type { WatchSource } from "../src/watch-pane.tsx"
 import { installSelectedGit } from "./support/selected-git.ts"
 import { fillStatusStore } from "./support/status-store.ts"
 
@@ -232,6 +230,12 @@ describe("event watch selector endings", () => {
     expect(endingCode(["cancelled"])).toBe(1)
     expect(endingCode(["stuck"])).toBe(2)
     expect(endingCode(["merged", "checking"])).toBeUndefined()
+  })
+
+  it("draws no more lines than the terminal has and counts the rest", () => {
+    const page = ["now", "waiting", "today", "yesterday", "before"].join("\n")
+    expect(firstScreen(page, 5)).toBe("now\nwaiting\ntoday\n… 2 more lines; yrd list prints them all")
+    for (const height of [6, undefined]) expect(firstScreen(page, height)).toBe(page)
   })
 })
 // Resolve the queue's declared dependency; the CLI need not install a second copy.
@@ -4526,24 +4530,6 @@ describe("yrd queue up, the service", () => {
     const runnerBox = page.slice(runnerBoxStart, runnerBoxEnd === -1 ? undefined : runnerBoxEnd + 1).join("\n")
     expect(runnerBox, listed.stdout()).toContain("paused")
     const selectedQueue = `${(await w.git(["remote", "get-url", "origin"])).trim()}#main`
-    const liveSources: WatchSource[] = []
-    expect(
-      await queueCommand(
-        w.work,
-        listedIO,
-        { command: "list", watch: true },
-        {
-          workdir: w.workdir,
-          watchSource: (source) => liveSources.push(source),
-        },
-      ),
-    ).toBe(0)
-    // The production source must carry the viewer formatter into the live
-    // pane; component-only callback fixtures cannot prove this boundary.
-    expect(liveSources).toHaveLength(1)
-    expect(liveSources[0]?.formatCommand?.(["queue", "resume"])).toBe(
-      `viewer ${listCwd} yrd queue resume --queue ${selectedQueue}`,
-    )
     expect(displayedCommands).toContainEqual({
       argv: ["queue", "resume", "--queue", selectedQueue],
       cwd: listCwd,

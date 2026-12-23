@@ -71,7 +71,7 @@ A change normally goes `draft` → `queued` → `verifying` → `checking` → `
 | `failed`    | a check exited non-zero; ended                             | the author fixes it and resubmits   |
 | `cancelled` | withdrawn with `yrd queue withdraw`; ended                 | resubmitting re-opens it            |
 
-`yrd list --help` and the `?` key in `yrd watch` show the same table.
+`yrd list --help` shows the same table.
 
 `deferred` is a check outcome: checks exceeded the normal bound and wait for the long tier. The change stays `checking`; it is not another change state.
 
@@ -82,7 +82,7 @@ yrd submit [branch]             verify the branch against the queue branch, push
 yrd merge <branch>              check and merge one branch now, ahead of the line, even on a stopped line
 yrd queue withdraw <branch>     take a change out of the line; its ending event keeps the commit
 yrd queue list                  the line, printed once (also `yrd list`)
-yrd watch                       the line, live in the terminal; `?` shows the keys
+yrd watch                       the same list, printed again every 5 seconds
 yrd queue show <branch>         one branch's changes, newest first, each with its events and ending
 yrd queue stats                 merged, failed and retried counts, and time from submit to merge
 yrd queue run                   one round of the queue

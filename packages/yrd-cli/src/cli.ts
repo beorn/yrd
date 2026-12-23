@@ -70,7 +70,6 @@ import {
   settledQueueIntentFile,
   writeFixesMainMark,
   writeQueueIntent,
-  yrdQueueRunnerDeclarations,
   type Git,
   type QueueConfig,
 } from "@yrd/queue-core"
@@ -98,7 +97,6 @@ import {
   hostWorkdirHere,
   installedServiceRoot,
   originHead,
-  resolveDeclaredQueueLocations,
   resolveQueueLocation as resolveQueueLocationWithReport,
   resolveQueueWorkdir,
   retainedComponentStoreHere,
@@ -1474,13 +1472,6 @@ function buildProgram(
       )
       setExit(taken)
     })
-  /**
-   * A terminal with a keyboard on the other end. BOTH ends must be one: a
-   * watch whose output is a pipe has nobody to draw for, and one whose input
-   * is a file has nobody to take a key from — either way the rounds it prints
-   * are what the reader wanted.
-   */
-  const interactiveHere = (): boolean => process.stdin.isTTY === true && process.stdout.isTTY === true
   const localStatusStore = (location: QueueLocation): Readonly<{ path: string; transport: string }> => {
     if (location.address === undefined) throw new Error(`queue at ${location.repo} has no selected address`)
     return { path: join(location.workdir, "repo"), transport: location.address.transport }
@@ -1557,117 +1548,6 @@ function buildProgram(
       drafts?: boolean
       fresh?: boolean
     }
-    // A bare interactive watch follows the same declaration set as the runners.
-    // Selected watches retain their single-queue ending and exit-code contract.
-    if (
-      watch === true &&
-      queue === undefined &&
-      json !== true &&
-      interactiveHere() &&
-      (filters === undefined || filters.length === 0) &&
-      status === undefined
-    ) {
-      const declared = await resolveDeclaredQueueLocations(cwd(), yrdQueueRunnerDeclarations, env, io.reportGitAuthCure)
-      if (declared.length > 0) {
-        const sources: import("./watch-pane.tsx").WatchSource[] = []
-        for (const entry of declared) {
-          const id = `${entry.declaration.repository.name}#${entry.declaration.queue.base}`
-          let reader: import("./watch-pane.tsx").WatchSource | undefined
-          const initialize = async (initial?: typeof entry) => {
-            const resolved =
-              initial ?? (await resolveDeclaredQueueLocations(cwd(), [entry.declaration], env, io.reportGitAuthCure))[0]
-            if (resolved === undefined) throw new Error(`declared queue ${id} did not resolve`)
-            if (resolved.kind === "unreadable") throw resolved.error
-            const location = resolved.location
-            const diagnostics: string[] = []
-            const taken = await coreQueueCommand(
-              location.repo,
-              {
-                ...io,
-                stderr: (text) => {
-                  diagnostics.push(text)
-                  io.stderr(text)
-                },
-              },
-              listRequest([], { interval, latest, watch, requireMatch, all, drafts }),
-              {
-                selection: location.selection,
-                populateReference: location.owned,
-                queue: location.queue,
-                workdir: location.workdir,
-                env,
-                log: log(),
-                watchSource: (source) => {
-                  reader = source
-                },
-              },
-            )
-            if (reader?.snapshot === undefined) {
-              throw new Error(
-                `reading ${id} exited ${String(taken)}: ${diagnostics.join("").trim() || "no queue snapshot returned"}`,
-              )
-            }
-            return reader.snapshot
-          }
-          let snapshot: import("./watch-pane.tsx").WatchSnapshot | undefined
-          let error: string | undefined
-          try {
-            snapshot = await initialize(entry)
-          } catch (failure: unknown) {
-            error = failure instanceof Error ? failure.message : String(failure)
-          }
-          sources.push({
-            id,
-            label: id,
-            snapshot,
-            error,
-            get formatCommand() {
-              return reader?.formatCommand
-            },
-            load: async (request) => {
-              if (reader === undefined) return initialize()
-              if (reader.load === undefined) throw new Error(`${id} has no refresh reader`)
-              return reader.load(request)
-            },
-            open: async (row) => {
-              if (reader?.open === undefined) throw new Error(`${id} has no detail reader`)
-              return reader.open(row)
-            },
-            loadDiff: async (row) => {
-              if (reader?.loadDiff === undefined) throw new Error(`${id} has no diff reader`)
-              return reader.loadDiff(row)
-            },
-            loadCommandOutput: async (command) => {
-              if (reader?.loadCommandOutput === undefined) throw new Error(`${id} has no command-output reader`)
-              return reader.loadCommandOutput(command)
-            },
-          })
-        }
-        const { WatchPane } = await import("./watch-pane.tsx")
-        const { run } = await import("silvery/runtime")
-        const { createElement } = await import("react")
-        const { WATCH_RUN_OPTIONS } = await import("./watch-run-options.ts")
-        using _crash = await (await import("./watch-crash-record.ts")).installWatchCrashRecord()
-        const snapshot = sources.find((source) => source.snapshot !== undefined)?.snapshot ?? {
-          queue: "Declared queues",
-          queues: [],
-          rows: [],
-          unfiltered: [],
-          at: new Date(),
-        }
-        const app = await run(
-          createElement(WatchPane, {
-            sources,
-            snapshot,
-            intervalMs: Math.max(1, interval ?? 5) * 1000,
-          }),
-          WATCH_RUN_OPTIONS,
-        )
-        await app.waitUntilExit()
-        setExit(0)
-        return
-      }
-    }
     const location = await resolveQueueLocation(cwd(), queue, env, "reader")
     const taken = await coreQueueCommand(
       location.repo,
@@ -1680,7 +1560,6 @@ function buildProgram(
         workdir: location.workdir,
         json,
         env,
-        interactive: interactiveHere(),
         // hh #40878: a watch reads the queue-owned store like every other read; the service refreshes it each round,
         // so a 5 s watch no longer mints a write token per poll. `--fresh` stays the one remote read.
         ...(fresh === true ? {} : { localStatusStore: localStatusStore(location) }),
@@ -1862,11 +1741,8 @@ function buildProgram(
       .command("watch [filter...]")
       .description(
         "queue list with --watch implied: refresh until the selected change ends. " +
-          "On a terminal it draws the pane: the table, the RUNNER and STATS boxes, and one change opened " +
-          "(Enter) as its run: a one-line status, the Timeline tab and one tab per stage the round ran. Keys: j/k move, " +
-          "Enter opens, Escape closes, o r d f show one status, a shows everything, v folds the diff, ? help, q leaves. " +
           "The run journal is local to the machine the queue runs on, so off it the check running now, " +
-          "the run id, the RUNNER and STATS boxes and the check clocks are absent and the watch says where it looked.",
+          "the run id, the RUNNER box and the check clocks are absent and the watch says where it looked.",
       ),
   ).action(async (filters, options) => queueList(filters as string[] | undefined, { ...options, watch: true }))
   addQueueExamples(queue, name)
@@ -1918,7 +1794,6 @@ function buildProgram(
         workdir: location.workdir,
         json: true,
         env,
-        interactive: false,
         localStatusStore: localStatusStore(location),
         log: log(),
       })
@@ -3036,7 +2911,12 @@ export async function runYrdExecutable(
     stdout: (text) => void process.stdout.write(text),
     stderr: (text) => void process.stderr.write(text),
     color,
-    ...(process.stdout.isTTY && process.stdout.columns > 0 ? { columns: process.stdout.columns } : {}),
+    get columns() {
+      return process.stdout.isTTY ? process.stdout.columns || undefined : undefined
+    },
+    get rows() {
+      return process.stdout.isTTY ? process.stdout.rows || undefined : undefined
+    },
     cwd: process.cwd(),
   }
   const exitCode = await runYrdProcess(process.argv, io)

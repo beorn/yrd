@@ -23,7 +23,7 @@ yrd queue resume [--reason <text>] [--notify <name>]
 yrd queue withdraw <branch> [--reason <text>] [--notify <name>]
     end the open change, keep its commit in the ending event, then delete the unchanged remote branch
 yrd queue list [filter...] [--latest] [--watch]     the line, once; plain text when piped; also `yrd list`
-yrd watch [filter...]                               the live view: click selects, wheel scrolls, Enter opens detail, `w` shows every draft, `?` shows the keys
+yrd watch [filter...]                               the same list, printed again every 5 seconds; with a filter it ends with that change: exit 0 merged, 1 failed, 2 stuck
 yrd queue stats [--since 3h|<time>|<sha>] [--by submitter|branch]
     merged, failed, same-head retries, re-pushed branches, drafts, submit-to-merge latency
 yrd queue show <branch>                             that branch's changes, newest first, each with its events and ending

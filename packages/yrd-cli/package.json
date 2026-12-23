@@ -18,7 +18,6 @@
   "dependencies": {
     "@bearly/durable-file": "0.2.0",
     "@bearly/flock": "0.2.3",
-    "@silvery/ansi": "0.31.1",
     "@silvery/commander": "0.31.1",
     "@yrd/bay": "workspace:*",
     "@yrd/issues": "workspace:*",

@@ -34,7 +34,6 @@ import { dirname, join, resolve, sep } from "node:path"
 import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { journalKey, openLog, readJournalProjection, readJournals, readRetainedFile, readRunLog } from "@yrd/queue-core"
-import { readCommandOutput } from "../src/queue-core-commands.ts"
 import {
   JOURNAL_UNIT_SHARE,
   NEWEST_LANE_UNITS,
@@ -806,21 +805,21 @@ describe("the round sweep gzips finished round output past 24 hours (34923 rulin
     const young = output(join(logs, live.id, "git", "1.stdout.bin"), body("young"))
     const projection = log.path.replace(/\.jsonl$/u, ".projection.json")
 
-    const command = { args: ["log"], cwd: workdir, stdout, stderr }
     const before = {
-      command: readCommandOutput(command),
+      stdout: readRetainedFile(stdout).toString("utf8"),
+      stderr: readRetainedFile(stderr).toString("utf8"),
       check: readRetainedFile(checkLog).toString("utf8"),
       journal: readRunLog(logs, log.id),
     }
-    expect(before.command.text).toContain("out line 1999")
+    expect(before.stdout).toContain("out line 1999")
 
     const result = await sweepRoundOutputInRound({ workdir, now: NOW, report: () => {} })
     expect(result?.compression).toMatchObject({ compressed: 3, deferred: 0, failures: [] })
     for (const path of [stdout, stderr, checkLog]) gone(path)
     for (const path of [metadata, tiny, trace, unknown, young, log.path, projection]) plain(path)
 
-    // Same text through every reader: the command pane, the check pane's one read, the journal.
-    expect(readCommandOutput(command)).toEqual(before.command)
+    expect(readRetainedFile(stdout).toString("utf8")).toBe(before.stdout)
+    expect(readRetainedFile(stderr).toString("utf8")).toBe(before.stderr)
     expect(readRetainedFile(checkLog).toString("utf8")).toBe(before.check)
     expect(readRunLog(logs, log.id)).toEqual(before.journal)
     expect(readFileSync(`${stdout}.gz`).length).toBeLessThan(Buffer.byteLength(body("out")))
@@ -1603,26 +1602,5 @@ describe("holdsJudgeCommand: the declared argv, strictly read (34952)", () => {
       const judge = holdsJudgeCommand({ argv, cwd: workdir, roots: ["/q/logs"] })
       await expect(judge(candidates), name).rejects.toThrow(/retention\.holds|ENOENT|no such|not found/u)
     }
-  })
-})
-
-describe("a command whose output was not kept says so, never an empty pane (hh 38654)", () => {
-  it("names the plumbing invocation and its exit where a kept output would have been read", () => {
-    const answer = readCommandOutput({
-      args: ["ls-tree", "-r", "-z", "HEAD"],
-      cwd: "/hh/dev",
-      exit: 0,
-      ms: 41,
-      output: "not-kept",
-    })
-    expect(answer.text).toBeUndefined()
-    expect(answer.why).toBe("output not kept (succeeded, plumbing): ls-tree -r -z HEAD exited 0 in 41 ms")
-  })
-
-  it("still reports a failure's own reason, and a row with neither output nor policy", () => {
-    expect(readCommandOutput({ args: ["fetch"], cwd: "/hh/dev", failure: "remote refused" }).why).toBe("remote refused")
-    expect(readCommandOutput({ args: ["fetch"], cwd: "/hh/dev" }).why).toBe(
-      "the journal names no output file for this command",
-    )
   })
 })

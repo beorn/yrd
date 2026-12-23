@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { shellQuote } from "git-super/shell-command"
-import { dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import {
   configValue,
   gitIn,
@@ -17,7 +17,6 @@ import {
   type GitAuthCure,
   type GitSelection,
   type ReferenceStore,
-  type YrdQueueRunnerDeclaration,
 } from "@yrd/queue-core"
 import { hasHumanQueueBranch, parseQueueAddress, queueDirectory, queueRoot, type QueueAddress } from "./address.ts"
 import { repositoryHere, unaddressedRepository } from "./declaration.ts"
@@ -62,69 +61,6 @@ export type QueueLocation = Readonly<{
   remote?: string
   address?: QueueAddress
 }>
-
-type DeclaredQueue = Pick<YrdQueueRunnerDeclaration, "serviceName" | "repository" | "queue">
-
-export type DeclaredQueueLocation =
-  | Readonly<{ kind: "resolved"; declaration: DeclaredQueue; location: QueueLocation }>
-  | Readonly<{ kind: "unreadable"; declaration: DeclaredQueue; error: Error }>
-
-/** Resolve the same queue set the Yrd runner declaration serves, retaining each failed read by name. */
-export async function resolveDeclaredQueueLocations(
-  cwd: string,
-  declarations: readonly DeclaredQueue[],
-  env: NodeJS.ProcessEnv,
-  reportGitAuthCure?: (event: GitAuthCure) => void,
-): Promise<readonly DeclaredQueueLocation[]> {
-  // A declared queue names its own repository, so the caller's repository is only the
-  // anchor for a RELATIVE declaration path; every path is validated by name below. A
-  // watch whose declarations all carry absolute paths must therefore not refuse because
-  // cwd happens to sit inside a container repository (hab1's TMPDIR is under /hh, which
-  // made the two-queue watch row red on the host alone). A relative declaration keeps
-  // the container refusal, and never falls back to the container as a base: `path: "."`
-  // must not silently watch the container repo.
-  const anchored = declarations.some((declaration) => !isAbsolute(declaration.repository.path))
-  const base = anchored ? (unaddressedRepository(cwd) ?? resolve(cwd)) : resolve(cwd)
-  const locations: DeclaredQueueLocation[] = []
-  for (const declaration of declarations) {
-    try {
-      const path = resolve(base, declaration.repository.path)
-      const repository = repositoryHere(path)
-      if (repository !== path) {
-        throw new Error(
-          repository === undefined
-            ? `declared repository ${path} is not a Git repository`
-            : `declared repository ${path} is inside ${repository}; name its root`,
-        )
-      }
-      locations.push({
-        kind: "resolved",
-        declaration,
-        location: await resolveQueueLocation(
-          path,
-          (
-            await originQueueAddress(
-              gitIn(path, undefined, await resolveGitSelection(path, { env }), { env }),
-              declaration.queue.base,
-            )
-          ).canonical,
-          env,
-          "queue",
-          undefined,
-          undefined,
-          reportGitAuthCure,
-        ),
-      })
-    } catch (error: unknown) {
-      locations.push({
-        kind: "unreadable",
-        declaration,
-        error: error instanceof Error ? error : new Error(String(error)),
-      })
-    }
-  }
-  return locations
-}
 
 /**
  * The remote's default branch. A clone records it as refs/remotes/<remote>/HEAD (git clone, or
