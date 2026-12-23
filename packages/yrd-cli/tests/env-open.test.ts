@@ -1809,7 +1809,7 @@ describe("yrd env open pins the caller's declared seat identity (#27299)", () =>
    * @consumer callers composing changes in retained environments
    * @testonly none
    */
-  it("disables automatic maintenance in owned nested stores without changing shared config (#35119)", async () => {
+  it("disables automatic maintenance in owned nested stores, and only pruning in the stores they borrow from (#35119, #47649)", async () => {
     const w = await world(":")
     await addMaterializedDependency(w)
     const dependency = join(w.work, "vendor/dependency")
@@ -1849,7 +1849,13 @@ describe("yrd env open pins the caller's declared seat identity (#27299)", () =>
       }
       expect((await sub(["config", "--get", "--default=true", "core.commitGraph"])).trim()).toBe("true")
     }
-    for (const { path, content } of configs) expect(readFileSync(path, "utf8")).toBe(content)
+    const [superproject, ...lenders] = configs
+    expect(readFileSync(superproject!.path, "utf8")).toBe(superproject!.content)
+    // #47649: the environment reads commits from these two that no ref there names, so Git may not delete them. That
+    // one key, and nothing else, reaches a shared config.
+    for (const { path, content } of lenders) {
+      expect(readFileSync(path, "utf8")).toBe(`${content}[gc]\n\tpruneExpire = never\n`)
+    }
   })
 })
 

@@ -613,6 +613,18 @@ export function environmentProvisioningProcess(process: Pick<Process, "run">): P
   }
 }
 
+/** The repositories whose objects the store at `gitDir` borrows, as its alternates file names them. */
+function lendingStores(gitDir: string): string[] {
+  const objects = join(gitDir, "objects")
+  const alternates = join(objects, "info", "alternates")
+  if (!existsSync(alternates)) return []
+  return readFileSync(alternates, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => dirname(resolve(objects, line.trim())))
+    .filter((store) => existsSync(join(store, "config")))
+}
+
 /**
  * Configure automatic maintenance and the caller's declared identity in every materialized
  * submodule. Alternate-backed split graphs written by automatic maintenance can make root
@@ -626,6 +638,8 @@ export function environmentProvisioningProcess(process: Pick<Process, "run">): P
  * worktree's git dir, so it cannot reach another worktree. A submodule that is
  * itself a linked worktree would store the write in the config every worktree
  * of that submodule inherits, so it is refused loudly.
+ * One setting does reach the stores a submodule borrows from: no ref there says that an environment reads its commits,
+ * so Git may not delete unreferenced ones (#47649, @cto 2578c877).
  */
 async function pinSubmoduleConfiguration(
   root: string,
@@ -662,6 +676,15 @@ async function pinSubmoduleConfiguration(
           `yrd env open: setting ${key}=${value} in submodule ${rel} of ${root} did not take (reads '${actual}')`,
         )
       }
+    }
+    for (const lender of lendingStores(commonDir)) {
+      const config = join(lender, "config")
+      const was = (await sub(["config", "--file", config, "--get", "--default=", "gc.pruneExpire"])).trim()
+      if (was === "never") continue
+      await sub(["config", "--file", config, "gc.pruneExpire", "never"])
+      io.stderr(
+        `yrd env open: set gc.pruneExpire=never in ${lender} (it was ${was === "" ? "unset" : was}): ${root} reads commits there that no ref names\n`,
+      )
     }
     pinned.push(rel)
   }
@@ -3234,6 +3257,19 @@ export async function closeEnvironment(
     return 0
   }
   const { path, registered } = await resolveEnvironmentOperand(operand, io, git, root, roots, "close")
+  const admin = resolve(
+    path,
+    readFileSync(join(path, ".git"), "utf8")
+      .trim()
+      .replace(/^gitdir: /u, ""),
+  )
+  if (!existsSync(join(admin, "HEAD"))) {
+    throw new Error(
+      `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more. ` +
+        `Whether the folder still holds changes can't be read from here: compare it with its branch, move it out of the way, ` +
+        `then run git worktree prune in ${root}`,
+    )
+  }
   const treeGit = git.at(path)
   if (registered.locked !== undefined) {
     const lockPath = join((await treeGit(["rev-parse", "--absolute-git-dir"])).trim(), "locked")

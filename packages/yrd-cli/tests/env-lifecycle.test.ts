@@ -1855,6 +1855,24 @@ describe("yrd env open prepares the retained environment", () => {
 })
 
 describe("yrd env close preserves anything it cannot safely remove", () => {
+  /** @failure Git stopped partway through deleting an environment, and every later close said only "not a git repository" (#42467).
+   * @level l2 @consumer a caller closing an environment that an earlier close left half-removed
+   */
+  it("says what is left of a half-removed environment, and the way it names finishes it", async () => {
+    const w = await world(":")
+    const { path } = await openUnpublishedEnvironment(w.work, "half-removed")
+    const admin = (await gitIn(path)(["rev-parse", "--absolute-git-dir"])).trim()
+    rmSync(join(admin, "HEAD"))
+    await expect(closeEnvironment(path, { json: true }, capture(w.work).io)).rejects.toThrow(
+      `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more`,
+    )
+    expect(existsSync(join(path, "unpublished-work.txt"))).toBe(true)
+    renameSync(path, `${path}-moved-away`)
+    await w.git(["worktree", "prune"])
+    expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(path)
+    expect(existsSync(admin)).toBe(false)
+  })
+
   /** @failure A preview reaches teardown/removal or preservation, or promises removal without custody proof.
    * @level l2 @consumer WIP cleanup callers inspecting an environment before any delete
    */
