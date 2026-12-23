@@ -58,7 +58,7 @@ function listingPlan(snapshot: WatchSnapshot, options: ListingPrintOptions) {
   // (operator, 2026-12-22).
   const otherCells = terminal - (roomy.taskWidth ?? 0)
   const widths = rows.map((item) => changesWidth(item.row)).sort((left, right) => left - right)
-  const needed = widths[Math.floor(widths.length * 0.9)] ?? 0
+  const needed = widths[Math.ceil((widths.length * 9) / 10) - 1] ?? 0
   const columns = Math.min(terminal, Math.max(PAGE_MIN_WIDTH, otherCells + needed))
   const layout = { ...roomy, taskWidth: columns - otherCells }
   const plan = bandPlan(rows, columns - 2, "bare")

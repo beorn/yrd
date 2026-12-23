@@ -1179,14 +1179,16 @@ export async function coreQueueCommand(
     const ageMs = Date.now() - Date.parse(asOf)
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
-  /** The same instant as a page says it: the hour, with its day once that is not today. */
+  /** The same instant as a page says it: the hour, its day once that is not today, its age once over two minutes. */
   const pageAsOf = (): string => {
     if (statusSource === "local" && statusAsOf === undefined) {
       return "As of an unknown time (this machine's copy has no refresh time)"
     }
     const now = new Date()
     const at = statusAsOf === undefined ? now : new Date(statusAsOf)
-    return `As of ${at.toDateString() === now.toDateString() ? "" : `${at.toDateString().slice(4, 10)} `}${clock(at)}`
+    const day = at.toDateString() === now.toDateString() ? "" : `${at.toDateString().slice(4, 10)} `
+    const ageMs = now.getTime() - at.getTime()
+    return `As of ${day}${clock(at)}${ageMs < 120_000 ? "" : ` (${mediaDuration(ageMs)} old)`}`
   }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
     localStatus === undefined

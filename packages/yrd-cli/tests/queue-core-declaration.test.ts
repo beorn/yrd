@@ -516,6 +516,13 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
       shown.stderr(),
     ).toBe(0)
     expect(JSON.parse(shown.stdout())).toMatchObject({ source: "local", asOf: acquiredAt })
+    // 47653: the page says how old the copy is, because a clock time alone reads as now.
+    const page = capture(repo)
+    expect(
+      await coreQueueCommand(repo, page.io, { command: "list", all: true }, { ...options, json: false }),
+      page.stderr(),
+    ).toBe(0)
+    expect(page.stdout()).toMatch(/As of Sep 22 \d\d:\d\d \(\d+d(?:\d\dh)? old\)/u)
     expect(readRemoteCalls(warmTrace).verbs).toEqual({})
     expect(readRemoteCalls(warmTrace).unreadable).toBe(0)
   } finally {
@@ -587,7 +594,7 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
   // not current (the refusal moved to the refresh, @cto b9269c70).
   const checkedOut = capture(repo)
   expect(await coreQueueCommand(repo, checkedOut.io, { command: "list" }, options), checkedOut.stderr()).toBe(0)
-  expect(checkedOut.stdout()).toContain("As of an unknown time")
+  expect(checkedOut.stdout()).toContain("queue state as of unknown (local; remote not refreshed)")
   await expect(
     refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) }),
   ).rejects.toThrow("index with checked-out files")
