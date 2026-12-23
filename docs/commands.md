@@ -91,7 +91,8 @@ A failed check's log is on the machine running the queue.
 A change can name an issue, from `--issue` or from a trailer in the branch's commits.
 
 - Submit scans the branch's own history back to its merge base with the queue branch. The first `Closes:`, `Fixes:`, `Resolves:` or `Refs:` trailer wins.
-- The binding survives later commits and branch renames. Two different bindings refuse and name both. `--issue` must match an existing binding.
+- The binding survives later commits and branch renames. Two different bindings in one commit refuse and name both; each commit may name its own issue. `--issue` must match an existing binding.
+- Submit and its `--dry-run` ask this in your own checkout before a request is written, with the queue's own words: two issues in one commit, more than one id in a trailer, an `--issue` that no commit names. Without a local queue branch they say that they did not check, and the queue still does. Where the queue may know better, they print the refusal as a warning and go on: this host has no queue clone, one of the commits they judged has already landed, or the issue store gives no answer.
 - `yrd queue show <branch> --project-root <root>` shows up to four of the newest issues through the project's `issues.yml` `view` command, after the queue result. Each read has a 10-second limit, and a failed read names its issue without hiding the others. Issue keys are opaque, and these reads never decide anything. `show --all` makes no issue reads.
 
 ## Withdraw

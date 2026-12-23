@@ -12,7 +12,8 @@ export const LANDED_WALK_CAP = 64
 /** One target's review base at submit, and the line that says which it is and why. */
 type SubmitReviewBase = Readonly<{ bases: readonly string[]; line?: string; landed: boolean }>
 
-async function submitReviewBase(
+/** Where the work of a head begins: at its newest commit that has landed, else where it left the local target. */
+export async function submitReviewBase(
   git: Git,
   head: string,
   target: string,

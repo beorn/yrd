@@ -31,7 +31,7 @@ afterAll(() => {
 const PASS_ID = "0a0a0a0a-0000-4000-8000-000000000000"
 const AUTHOR_PASS_ID = "0d0d0d0d-0000-4000-8000-000000000000"
 
-async function fixture(yrdYml: string | undefined) {
+async function fixture(yrdYml: string | undefined, message = "task/change", issuesYml?: string) {
   const root = mkdtempSync(join(tmpdir(), "yrd-submit-pass-"))
   roots.push(root)
   const remote = join(root, "remote.git")
@@ -42,6 +42,7 @@ async function fixture(yrdYml: string | undefined) {
   await git(["config", "user.email", "submit-pass@yrd.test"])
   writeFileSync(join(work, "readme.txt"), "a repository\n")
   if (yrdYml !== undefined) writeFileSync(join(work, ".yrd.yml"), yrdYml)
+  if (issuesYml !== undefined) writeFileSync(join(work, "issues.yml"), issuesYml)
   await git(["add", "."])
   await git(["commit", "--quiet", "-m", "initial main"])
   await git(["push", "--quiet", "origin", "main"])
@@ -49,10 +50,12 @@ async function fixture(yrdYml: string | undefined) {
   await git(["checkout", "--quiet", "-b", "task/change"])
   writeFileSync(join(work, "change.txt"), "a change\n")
   await git(["add", "."])
-  await git(["commit", "--quiet", "-m", "task/change"])
+  await git(["commit", "--quiet", "-m", message])
   const head = (await git(["rev-parse", "HEAD"])).trim()
   const author = (await git(["log", "-1", "--format=%an"])).trim()
-  markQueueServed((await resolveQueueWorkdir(work, "main", process.env)).workdir)
+  const { workdir } = await resolveQueueWorkdir(work, "main", process.env)
+  markQueueServed(workdir)
+  await gitIn(root)(["clone", "--quiet", remote, join(workdir, "repo")])
   const asked: { receipt: string; head: string; author: string }[] = []
   const run = async (...extra: string[]) => {
     let stdout = ""
@@ -74,7 +77,7 @@ async function fixture(yrdYml: string | undefined) {
     const exitCode = await runYrdProcess([...argv, ...extra], io)
     return { exitCode, out: stdout + stderr, stdout }
   }
-  return { run, head, author, asked }
+  return { git, run, head, author, asked }
 }
 
 it("a queue that declares pass-required refuses a head without --pass, and admits one with a colleague's PASS", async () => {
@@ -85,7 +88,9 @@ it("a queue that declares pass-required refuses a head without --pass, and admit
   const missing = await run()
   expect(missing.exitCode, missing.out).not.toBe(0)
   expect(missing.out.match(/gone: retired-root-written/gu), missing.out).toHaveLength(1)
-  expect(missing.out).toContain(`this queue requires --pass <message id>: a colleague’s PASS verdict naming head ${head}`)
+  expect(missing.out).toContain(
+    `this queue requires --pass <message id>: a colleague’s PASS verdict naming head ${head}`,
+  )
   expect(missing.stdout).not.toContain("submit requested locally")
   const own = await run("--pass", AUTHOR_PASS_ID)
   expect(own.exitCode, own.out).not.toBe(0)
@@ -103,3 +108,45 @@ it("a queue without pass-required submits a head with no --pass as before", asyn
   expect(submitted.stdout).toContain("submit requested locally")
   expect(asked).toHaveLength(0)
 }, 60_000)
+
+/** @failure 47868: from Dec 6 to 23, submit and its dry run accepted 46 changes that the queue then refused over their issue line. */
+it.each([
+  ["two issues in one commit", "Refs: 47867\nRefs: 47868", [], "conflicting issue bindings for task/change"],
+  ["more than one word", "Refs: hh #47867", [], 'issue binding "hh #47867" at'],
+  ["another issue than the commit's", "Refs: 47867", ["--issue", "47868"], "declared issue 47868 conflicts with 47867"],
+])(
+  "an issue line with %s is refused before anything is requested, in a dry run too",
+  async (_, line, args, reason) => {
+    const { git, run } = await fixture(undefined, `task/change\n\n${line}`)
+    for (const dryRun of [["--dry-run"], []]) {
+      const refused = await run(...args, ...dryRun)
+      expect(refused.exitCode, refused.out).not.toBe(0)
+      expect(refused.out).toContain(reason)
+      expect(refused.stdout).toBe("")
+    }
+    await git(["update-ref", "-d", "refs/remotes/origin/main"])
+    await git(["update-ref", "-d", "refs/heads/main"])
+    const unread = await run(...args)
+    expect(unread.exitCode, unread.out).toBe(0)
+    expect(unread.out).toContain("so the issue line and review-gated paths were not checked at submit")
+  },
+  60_000,
+)
+
+it.each([
+  ["is away", ["/no/such/provider", "<raw>"], true],
+  ["gives up by itself", ["sh", "-c", "echo 'km: result budget exceeded' >&2; exit 3", "km", "<raw>"], true],
+  ["knows one of two issues", ["sh", "-c", `[ "$1" != 47866 ] && printf '{"keys":["%s"]}' "$1"`, "km", "<raw>"], true],
+  ["knows no such issue", ["sh", "-c", "echo 'no item matches' >&2; exit 1", "km", "<raw>"], false],
+] as const)(
+  "submit leaves the issue line to the queue unless the store answers; it %s",
+  async (_, resolve, goesOn) => {
+    const { git, run } = await fixture(undefined, "one\n\nRefs: 47867", JSON.stringify({ resolve }))
+    await git(["commit", "--quiet", "--allow-empty", "-m", "two\n\nRefs: 47866"])
+    const submitted = await run("--issue", "47868")
+    expect(submitted.exitCode === 0, submitted.out).toBe(goesOn)
+    expect(submitted.out).toContain("declared issue 47868 conflicts with 47867")
+    expect(submitted.out.includes("submit goes on, because the issue store gave no answer here")).toBe(goesOn)
+  },
+  60_000,
+)

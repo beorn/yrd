@@ -34,6 +34,7 @@ import { existsSync, realpathSync, statSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
+  admissibleIssueOf,
   conflictingFiles,
   createEventStore,
   createLegacyBackend,
@@ -53,6 +54,7 @@ import {
   runIndexPath,
   runIndexRef,
   RUN_INDEX_CODES,
+  submitReviewBase,
   submittedPublicationPath,
   isAncestor,
   type LandedProbe,
@@ -122,6 +124,7 @@ import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import { componentsHoldingBranch, componentDropHint } from "./branch-retirement.ts"
 import type { IssueEventSubmitter } from "./issue-event-edge.ts"
+import { issueComparer } from "./issue-sameness.ts"
 
 /** The seat a submit names. Never the git author: the fleet's git identity
  * names nobody (ruling @i/10-yrd/24028). */
@@ -845,7 +848,7 @@ function buildProgram(
     const [declaredAt] = targets
     if (declaredAt === undefined) {
       io.stderr(
-        `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so review-gated paths were not checked at submit; the merge gate still checks them\n`,
+        `yrd: ${authorPath} has no local ${queue} (origin/${queue} or ${queue}), so the issue line and review-gated paths were not checked at submit; the queue still checks both\n`,
       )
       // Without a local target the queue's `verdict-seat:` is unreadable here, so the reader judges alone: @cto,
       // its own default.
@@ -854,6 +857,41 @@ function buildProgram(
       if (options.pass !== undefined) await judgePass(io, git, options.pass, head)
       else io.stderr(`yrd: no local ${queue}, so whether this queue requires --pass was not read\n`)
     } else {
+      const lines: { line: string; landed: boolean }[] = []
+      const probe = landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
+        lines.push({ line, landed: false }),
+      )
+      const own = await submitReviewBase(git, head, declaredAt, probe.landed)
+      const [base] = own.bases
+      if (base === undefined) {
+        io.stderr(
+          `yrd: ${requestedBranch} shares no commit with the local ${queue} at ${declaredAt.slice(0, 12)}, so its issue line was not checked at submit; the queue still checks it\n`,
+        )
+      } else {
+        const targetHead = own.landed ? base : declaredAt
+        const sameIssue = issueComparer({
+          projectRoot: authorPath,
+          cwd: authorPath,
+          env,
+          stderr: (text) => io.stderr(text),
+        })
+        const admitted = admissibleIssueOf(git, {
+          branch: requestedBranch,
+          head,
+          targetHead,
+          base,
+          ...(options.issue === undefined ? {} : { issue: options.issue }),
+          sameIssue,
+        })
+        await admitted.catch(async (error: unknown) => {
+          const refusal = error instanceof Error ? error.message : String(error)
+          const doubt =
+            (await whyTheQueueMayDisagree(git, [`${base}..${head}`, `^${targetHead}`], probe.landed)) ??
+            ((await sameIssue.unanswered()) ? "the issue store gave no answer here" : undefined)
+          if (doubt === undefined) throw error
+          io.stderr(`yrd: the queue may refuse the issue line: ${refusal}; submit goes on, because ${doubt}\n`)
+        })
+      }
       const declared = await readConfig(
         git,
         declaredAt,
@@ -863,14 +901,11 @@ function buildProgram(
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
       // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
       // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
-      const lines: { line: string; landed: boolean }[] = []
       const gated =
         paths === undefined
           ? undefined
           : await submittedPublicationPath(git, paths, head, targets, {
-              ...landedProbe(join(location.workdir, "repo"), queue, location.selection, localEnv, (line) =>
-                lines.push({ line, landed: false }),
-              ),
+              ...probe,
               report: (line, landed) => lines.push({ line, landed }),
             })
       for (const row of lines) {
@@ -1064,7 +1099,10 @@ function buildProgram(
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
     .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
-    .option("--pass <message-id>", "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required")
+    .option(
+      "--pass <message-id>",
+      "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
+    )
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .addOption(
@@ -1755,7 +1793,10 @@ function buildProgram(
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
     .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
-    .option("--pass <message-id>", "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required")
+    .option(
+      "--pass <message-id>",
+      "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
+    )
     .option("--dry-run", DRY_RUN_HELP)
     .option("--queue <value>", QUEUE_HELP)
     .addOption(
@@ -2930,6 +2971,23 @@ export async function runYrdExecutable(
   const exitCode = await runYrdProcess(process.argv, io)
   await drainOutput()
   process.exit(exitCode)
+}
+
+async function whyTheQueueMayDisagree(
+  git: Git,
+  judged: readonly string[],
+  landed: LandedProbe | undefined,
+): Promise<string | undefined> {
+  if (landed === undefined) return "this host has no queue clone that knows what has landed"
+  try {
+    for (const commit of (await git(["rev-list", ...judged])).split("\n")) {
+      if (commit !== "" && (await landed(commit)))
+        return `commit ${commit.slice(0, 12)} has already landed, so the queue may not count it`
+    }
+  } catch (error) {
+    return `the queue clone could not say what has landed (${error instanceof Error ? error.message : String(error)})`
+  }
+  return undefined
 }
 
 /**

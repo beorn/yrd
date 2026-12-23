@@ -923,16 +923,7 @@ async function admitSubmitAtHead(
       `${request.branch} at ${head} has no common base with ${targetName(request.target)}; found no merge base, expected ${targetHead}. Start a change from that target; ${bound}`,
     )
   }
-  const issue = await issueOf(git, request.branch, head, targetHead, request.issue, request.sameIssue)
-  // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
-  // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
-  await refuseUntargetableClosingValues(git, [`${base}..${head}`], request.branch)
-  // hh 44544: whatever key remains is the target of the change's own events, so it must be one issue too.
-  refuseUntargetableBinding(issue, request.branch)
-  // hh 44543: a body closing line closes after the merge too, so its value must be an issue key now, the same way.
-  // Only the head commit (@cto pmr-1211-K LOW-2): an older commit of a branch already in flight may carry a prose line
-  // such as "Fixes: flake" that the closer skips harmlessly, and refusing it would force a history rewrite.
-  await refuseUntargetableBodyLineClosings(git, ["-1", head], request.branch)
+  const issue = await admissibleIssueOf(git, { ...request, head, targetHead, base })
   // 27147: after issue admission, before composition or any publication.
   await refuseMovedPrivateGitlinks(
     git,
@@ -1794,6 +1785,35 @@ export async function issuesOf(
 
 /** @deprecated #41245: `issuesOf` owns the name; this alias keeps an older caller compiling until it moves. */
 export const issueOf = issuesOf
+
+/**
+ * The issue a change names, or the queue's own refusal of how it names it. Submit asks the same before it requests
+ * anything (hh 47868): what the queue refuses here costs its author a new head, and that head a new review.
+ */
+export async function admissibleIssueOf(
+  git: Git,
+  change: Readonly<{
+    branch: string
+    head: string
+    targetHead: string
+    base: string
+    issue?: string
+    sameIssue?: SameIssue
+  }>,
+): Promise<IssueResolution | undefined> {
+  const { branch, head, base } = change
+  const issue = await issuesOf(git, branch, head, change.targetHead, change.issue, change.sameIssue)
+  // hh 43662: a closing trailer whose value is not one issue per entry would reach the provider as an unresolvable
+  // target and fail after the merge, holding its event; refuse it here, where the author can fix the message.
+  await refuseUntargetableClosingValues(git, [`${base}..${head}`], branch)
+  // hh 44544: whatever key remains is the target of the change's own events, so it must be one issue too.
+  refuseUntargetableBinding(issue, branch)
+  // hh 44543: a body closing line closes after the merge too, so its value must be an issue key now, the same way.
+  // Only the head commit (@cto pmr-1211-K LOW-2): an older commit of a branch already in flight may carry a prose line
+  // such as "Fixes: flake" that the closer skips harmlessly, and refusing it would force a history rewrite.
+  await refuseUntargetableBodyLineClosings(git, ["-1", head], branch)
+  return issue
+}
 
 /** Read all explicit bindings through the submit decoder, preserving Git's commit order. */
 export async function* issueBindingsOf(

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `yrd submit` and its `--dry-run` refuse an issue line that the queue would refuse (hh #47868, @cto 2026-12-23): two
+  issues in one commit, more than one id in a trailer, or an `--issue` that no commit names. They used to say
+  "requested", and the queue refused seconds later, 46 times in 17 days; each cost a new head and with it a new review.
+  The check is the queue's own function, so the words are the same. Without a local queue branch submit says that it did
+  not check. Where the queue may know better, submit prints the refusal as a warning and goes on: this host has no queue
+  clone, one of the commits it judged has already landed, or the issue store gives no answer.
+
 - A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
   component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
   or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close
