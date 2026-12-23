@@ -31,7 +31,6 @@ const QUEUE_KEYS = {
   passRequired: "supported",
   blob: "supported",
   notify: "supported",
-  queueRoot: "supported",
   revertGuard: "supported",
   setup: "supported",
   // queue-30s phase 0(c): already folded into the parsed setup and check lines, so no runner reads it again.
