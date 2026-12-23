@@ -3533,6 +3533,7 @@ const closeAcrossStarts = async (issue: string, declared: Record<string, unknown
       "sh",
       "-c",
       [
+        'if test "$1" = refused; then echo "no such issue" >&2; exit 1; fi',
         'touch "$6"',
         'case "$(cat "$5" 2>/dev/null)" in',
         '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
@@ -3724,30 +3725,57 @@ it("three closes the queue's stop aborted, then one that lands, never give the a
   expect(readFileSync(fixture.calls, "utf8")).toContain("issue-aborted-thrice")
 }, 180000)
 
+it("a pass whose close was refused stays failed when the queue's stop cuts off its next close", async () => {
+  const fixture = await closeAcrossStarts("issue-after-refused", {
+    resolve: ["sh", "-c", 'printf \'{"keys":["refused","issue-after-refused"]}\\n\'', "resolve", "<raw>"],
+  })
+  await fixture.start("hang")
+  const directory = join(fixture.workdir, "post-merge")
+  const last = readdirSync(directory)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .at(-1)!
+  expect(attemptAt(join(directory, last)).status).toBe("failed")
+}, 60000)
+
 /**
  * @failure A pass the queue's stop ends before its first close recorded succeeded with no close row, so the next
  *   startup had nothing to retry and three merged closing trailers closed nothing (hh 41228, @cto b606374b).
  * @level l2 @consumer Yrd post-merge recovery after a queue stop @testonly none
  */
-it.each(["stop", "kill"] as const)(
-  "plans one close row per merged branch before the loop and closes once on the next start (%s)",
-  async (ending) => {
+it.each([
+  ["stop", "resolve"],
+  ["kill", "close"],
+] as const)(
+  "plans one close row per merged branch before the loop and closes once on the next start (%s during the %s)",
+  async (ending, cutOff) => {
     const fixtureRoot = world()
     const live = join(fixtureRoot, "live-provider")
+    const started = join(fixtureRoot, "call-started")
+    const lastUntilTheStop = (call: "resolve" | "close") =>
+      call === cutOff ? 'if ! test -f "$1"; then touch "$2"; sleep 30; exit 1; fi; ' : ""
     const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
       ...eventDeclared(join(fixtureRoot, "event-calls")),
-      resolve: ["sh", "-c", 'printf \'{"keys":["issue-planned"]}\\n\'', "resolve", "<raw>"],
-      // Before the restart the close cannot finish, so a stop that reaches it still leaves the issue open.
+      resolve: [
+        "sh",
+        "-c",
+        lastUntilTheStop("resolve") + 'printf \'{"keys":["issue-planned"]}\\n\'',
+        "resolve",
+        live,
+        started,
+        "<raw>",
+      ],
       close: [
         "sh",
         "-c",
-        'if ! test -f "$5"; then sleep 30; exit 1; fi; printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
+        lastUntilTheStop("close") + 'printf "%s\\t%s\\n" "$3" "$5" >> "$6"; printf \'{"applied":true}\\n\'',
         "close",
+        live,
+        started,
         "<key>",
         "<reason>",
         "<id>",
         providerCalls,
-        live,
       ],
     }))
     const branch = "task/planned-close"
@@ -3782,6 +3810,7 @@ it.each(["stop", "kill"] as const)(
             intervalSeconds: 0,
             stop: firstStop.signal,
             afterRound: async () => {
+              await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 15000 })
               firstStop.abort()
             },
           },

@@ -3281,12 +3281,16 @@ export function createPostMerge<C extends Context>(
       // hh 41228 (@cto b606374b): a planned close the stop left unrun stays a row recovery carries, and the attempt is
       // never recorded succeeded while one is open. Settling before the write is what makes a graceful stop evidence.
       const attempted = issueActions.filter((row) => !planned.includes(row))
-      const settledPlanned = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
+      const stopped = options.stop?.aborted === true
+      const settledPlanned = settlePlanned(planned, closedOutcomes, stopped)
       issueActions = [...settledPlanned, ...attempted]
-      if (
-        settled.status === "succeeded" &&
-        settledPlanned.some(({ status }) => status === "pending" || status === "not-attempted")
-      ) {
+      const leftOpen = settledPlanned.some(({ status }) => status === "pending" || status === "not-attempted")
+      const failing = issueActions.filter(({ recovery, status }) => recovery !== true && failingStatus(status))
+      const onlyCutOff =
+        stopped &&
+        !failedWhole &&
+        failing.every(({ diagnostic }) => STOP_ABORTED_PROVIDER_DIAGNOSTIC.test(String(diagnostic)))
+      if ((settled.status === "succeeded" && leftOpen) || (settled.status === "failed" && onlyCutOff)) {
         settled = {
           status: "interrupted",
           reason: "the queue's stop ended the pass before every planned close ran",
