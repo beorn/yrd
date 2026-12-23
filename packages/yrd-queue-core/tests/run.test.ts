@@ -49,6 +49,7 @@ import {
   drop,
   mergedByRun,
   lookupRunIndex,
+  markWithdrawn,
   pauseRef,
   queueRef,
   queueRefPrefix,
@@ -5147,6 +5148,30 @@ it("does not land any batch member when a submitter withdraws another member bef
   expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
   const next = await queueRun({ ...(await w.options({})), train: 4 })
   expect(next).toMatchObject({ exitCode: 0, merged: [branches[0], branches[2]] })
+  expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
+}, 60_000)
+
+it("leaves out a member withdrawn while its train lands one by one, and lands the others", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const [first, withdrawn, last] = ["task/train-a", "task/train-b", "task/train-c"] as const
+  for (const [index, branch] of [first, withdrawn, last].entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const target = { branch: "main", remote: "origin" }
+  let acted = false
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    if (acted || !updates.some(({ ref }) => ref === "refs/heads/main")) return
+    acted = true
+    const onCancelled = (branch: string, head: string) =>
+      markWithdrawn(w.workdir, "main", branch, head, new Date().toISOString())
+    await withdraw(w.git, "origin", { branch: withdrawn, by: "@dev/2", target, onCancelled })
+  })
+  const run = "if test -f train-0.txt && test -f train-1.txt && test -f train-2.txt; then exit 1; fi"
+
+  const checks: QueueRunOptions["checks"] = [{ name: "scoped", on: ["merge"], run }]
+  const outcome = await queueRun({ ...(await w.options({})), train: 3, checks })
+
+  expect(outcome).toMatchObject({ exitCode: 0, merged: [first, last], failed: [], stuck: [] })
   expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
 }, 60_000)
 

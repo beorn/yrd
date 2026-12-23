@@ -3972,7 +3972,10 @@ async function eventQueueRound(
         }
         if (withdrawnBefore) {
           stoppedByWithdraw = true
-          throw new Error(`${branch}@${head}: withdrawn after this round began, so attempt ${String(attempt)} did not start its checks`)
+          throw new Conflict(
+            `${branch}@${head}: withdrawn after this round began, so attempt ${String(attempt)} did not start its checks`,
+            { refs: [changesRef(queue, branch)] },
+          )
         }
         const startOfAttempt = results.length
         skippedByOverride = new Set()
