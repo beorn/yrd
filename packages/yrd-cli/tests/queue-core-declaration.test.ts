@@ -7757,11 +7757,13 @@ describe("a queue is the selected origin branch carrying config", () => {
     const checked = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "check", "verify"], checked.io), checked.stderr()).toBe(0)
     expect(checked.stdout()).toContain("verify pass exit=0")
+    expect(checked.stderr()).toMatch(/read from the queue's copy \S+repo, as of \S+Z \(\d+s old\)/u)
     expect(await shared()).toEqual(before)
     rmSync(join(workdir, "repo", MIRROR_REFRESHED_AT))
     const asked = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "check", "verify"], asked.io)).not.toBe(0)
     expect(asked.stderr()).toContain("refused-here")
+    expect(asked.stderr()).not.toContain("the queue's copy")
   })
 
   it("refuses malformed config from the queue branch and names what it read", async () => {

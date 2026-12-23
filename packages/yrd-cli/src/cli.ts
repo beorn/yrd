@@ -1991,6 +1991,12 @@ function buildProgram(
       const copy = join(workdir, "repo")
       const read = existsSync(copy) ? mirrorReadInstant(copy) : undefined
       const recent = read !== undefined && Date.now() - read.getTime() < 24 * 3_600_000
+      if (recent) {
+        const age = Math.round((Date.now() - read.getTime()) / 1000)
+        io.stderr(
+          `yrd: settings and base read from the queue's copy ${copy}, as of ${read.toISOString()} (${age}s old)\n`,
+        )
+      }
       const taken = await coreQueueCommand(
         repo,
         io,
