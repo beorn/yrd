@@ -240,7 +240,7 @@ import {
   relaunchStalledHealthDocument,
   roundHealthDocument,
   withOpenCloses,
-  withMissingIssueVerbs,
+  withIssueNotes,
   withLineFlow,
   type FlowReading,
   type LineFlow,
@@ -279,8 +279,8 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
+  type IssueNotes,
   type OpenCloses,
-  type MissingIssueVerbs,
   type QueueHealthDocument,
   type ServiceExitFact,
   type ServiceIntentFact,
@@ -1963,8 +1963,7 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void housekeepingJournal
-  /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
-  let missingIssueVerbs: MissingIssueVerbs | undefined
+  let issueNotes: IssueNotes | undefined
   /** Closes the post-merge runner still carries after a failure; every line document states them (hh 41733). */
   let openCloses: OpenCloses | undefined
   /**
@@ -1975,10 +1974,6 @@ export async function coreQueueCommand(
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
-          missing: (missing) => {
-            missingIssueVerbs = missing
-            restateLineHealth?.()
-          },
           open: (open) => {
             openCloses = open
             restateLineHealth?.()
@@ -4991,9 +4986,9 @@ export async function coreQueueCommand(
        */
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
         const base = withOpenCloses(
-          withMissingIssueVerbs(
+          withIssueNotes(
             roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
-            missingIssueVerbs,
+            issueNotes,
           ),
           openCloses,
         )
@@ -5013,7 +5008,7 @@ export async function coreQueueCommand(
       // ("absent") is never overwritten by a line one.
       restateLineHealth = () => {
         if (stated === undefined || stated.state === "absent" || stopped()) return
-        writeHealth(withOpenCloses(withMissingIssueVerbs(stated, missingIssueVerbs), openCloses))
+        writeHealth(withOpenCloses(withIssueNotes(stated, issueNotes), openCloses))
       }
       /**
        * The last stop the loop knows: read at start, then derived by every round.
@@ -5846,10 +5841,13 @@ export async function coreQueueCommand(
                 // delete-fallback-allow: merged only loses unproved terminal candidates; worktrees is independently allocated and claimed in the exclusive check case, unreachable from this up loop.
                 recoveryWarning(undefined, cause)
               }
-              const unfollowed = await mergesWithoutFollowUp(git, declared.oid, workdir).catch((cause: unknown) => {
-                recoveryWarning(undefined, cause)
-                return []
-              })
+              const notes = { lost: [] as string[], refused: 0 }
+              const report = (message: string, refused = false): void => {
+                if (refused) notes.refused += 1
+                else notes.lost.push(message)
+                io.stderr(`yrd: ${message}\n`)
+              }
+              const unfollowed = await mergesWithoutFollowUp(git, declared.oid, workdir, report)
               postMerge?.nudge({
                 code: codeIdentity,
                 config: declared.config.blob,
@@ -5885,10 +5883,12 @@ export async function coreQueueCommand(
                   return { yielded }
                 },
               })
-              const report = (message: string): void => io.stderr(`yrd: ${message}\n`)
-              void resumeIssueEvents({ workdir, env: env ?? process.env, report, stop: postMergeSignal }).catch(
-                (cause: unknown) => report(`unfinished issue notes not started again: ${String(cause)}`),
-              )
+              void resumeIssueEvents({ workdir, env: env ?? process.env, report, stop: postMergeSignal })
+                .catch((cause: unknown) => report(`unfinished issue notes were not started again: ${String(cause)}`))
+                .then(() => {
+                  issueNotes = notes
+                  restateLineHealth?.()
+                })
               startupCatchup = false
             }
           }

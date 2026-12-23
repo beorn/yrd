@@ -25,6 +25,7 @@ import {
   createPostMerge,
   issueIdOfReference,
   mergedIssueEventId,
+  mergesWithoutFollowUp,
   readPostMergeIssueDiagnostics,
   settlePlanned,
 } from "../src/post-merge.ts"
@@ -2048,15 +2049,30 @@ it("writes at its next start the note of a merge whose follow-up never ran, and 
     expect(await coreQueueCommand(repo, io, merge, options(label === "followed"))).toBe(0)
   }
   const [, owed] = launched.splice(0)
+  const command = `# command ${JSON.stringify({ args: ["issues", "event", "issue-spent", "merged"], cwd: repo })}`
+  const start = "# yrd issues event merged issue-spent spent launched 2026-12-20T00:00:00.000Z"
+  writeFileSync(join(workdir, "logs", "issue-events", "spent.log"), [start, start, start, command, ""].join("\n"))
 
+  const health = () =>
+    JSON.parse(readFileSync(join(workdir, "service-health.json"), "utf8")) as { facts: { issueNotes?: unknown } }
   const afterRound = (): void => {
-    if (launched.length > 0) stop.abort()
+    if (launched.length > 0 && health().facts.issueNotes !== undefined) stop.abort()
   }
   const up = { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound } as const
   expect(await coreQueueCommand(repo, io, up, options(true))).toBe(0)
 
   expect(launched).toEqual([owed])
+  const spent = expect.stringMatching(/^the merged note for issue-spent failed 3 times and is given up on: /u)
+  expect(health().facts.issueNotes).toEqual({ lost: 1, refused: 0, first: [spent] })
 }, 60_000)
+
+/** @failure A target whose issues.yml writes no event loses every note in silence (hh 41193). @level l1 @consumer the queue's health page */
+it("says in one sentence that the target's issues.yml writes no notes (#47720)", async () => {
+  const { git, workdir } = await eventQueue(() => ({ list: ["true"] }))
+  const said: string[] = []
+  expect(await mergesWithoutFollowUp(git, "origin/main", workdir, (message) => said.push(message))).toEqual([])
+  expect(said).toEqual(["issues.yml at origin/main declares no event, so no note reaches an issue"])
+})
 
 /** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
 it.each(["pending", "applied", "orphaned", "neighbor"] as const)(

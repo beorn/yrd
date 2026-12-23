@@ -22,8 +22,6 @@ import {
   type AppliedIssueEffect,
   type EventQueue,
   type GitRunner,
-  ISSUES_DECLARATION_GAP_VERB,
-  type MissingIssueVerbs,
   type OpenClose,
   type OpenCloses,
   type QueueLocation,
@@ -1362,44 +1360,6 @@ export async function declaresEvent(git: GitRunner, commit: string): Promise<boo
   return parseIssuesDeclaration(text, `${commit}:${ISSUES_DECLARATION_PATH}`).event !== undefined
 }
 
-/** One line for the service log in place of a diagnostic per event: each missing verb, its repository, and its cure. */
-export function missingIssueVerbsLine(missing: MissingIssueVerbs): string {
-  const causes = missing.causes
-    .map(
-      (row) =>
-        `${row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository} because ${row.cause}`} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})`,
-    )
-    .join("; ")
-  return `issues declaration: ${String(missing.causes.length)} verb(s) Yrd calls are not declared: ${causes}`
-}
-
-/**
- * What a start finds wrong with the target's issues.yml, each a loss of merged and submitted events: `event` left out
- * (hh 41193, @cto 6f03b379), or a file nobody can read (@cto 50acc379). Never throws.
- */
-export async function declarationGap(
-  git: GitRunner,
-  target: string,
-  repository: string,
-  now: Date = new Date(),
-): Promise<MissingIssueVerbs | undefined> {
-  const gap = (verb: string, cause: string, cure: string): MissingIssueVerbs => ({
-    at: now.toISOString(),
-    causes: [{ verb, repository, cause, cure }],
-  })
-  try {
-    if ((await declaresEvent(git, target)) !== false) return undefined
-    return gap(
-      "event",
-      "the issues provider declares no event verb, so merged and submitted events are skipped",
-      "declare event with the km event add argv; hh-dev's issues.yml is the reference shape",
-    )
-  } catch (error) {
-    const cause = `${ISSUES_DECLARATION_PATH} at ${target} is unreadable: ${String(error)}`
-    return gap(ISSUES_DECLARATION_GAP_VERB, cause, "fix the declaration")
-  }
-}
-
 /**
  * The `source` a `merged` event carries: the repository as the queue's name spells it, at the merge's 40-hex sha, e.g.
  * `github.com/beorn/hh-dev@<sha>` (operator ruling absorbed in #31194). km reads it with `parseEventRef`, the one
@@ -1447,20 +1407,35 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 
 /**
  * The branches among the target's last 50 merges that name an issue and left no note log: the queue ended between the
- * merge and its follow-up, so the next start still owes them the note and the closes (#47720).
+ * merge and its follow-up, so the next start still owes them the note and the closes (#47720). A target whose
+ * issues.yml declares no `event`, or cannot be read, loses every note: `report` hears it. Never throws.
  */
-export async function mergesWithoutFollowUp(git: GitRunner, target: string, workdir: string): Promise<string[]> {
-  if (!(await declaresEvent(git, target))) return []
-  const directory = dirname(issueEventEvidencePath({ workdir, opId: "" }, "log"))
-  const logs = existsSync(directory) ? readdirSync(directory) : []
-  const format = "--format=%H%x09%(trailers:key=Change,valueonly,separator=%x2C)%x09%(trailers:key=Issue,valueonly)"
-  const merges = await git(["log", "--first-parent", "--merges", "--max-count=50", format, target])
-  return merges.split("\n").flatMap((line) => {
-    const [merge = "", change = "", issue = ""] = line.split("\t")
-    const branch = parseChangeName(change)?.branch
-    if (branch === undefined || issue === "") return []
-    return logs.some((name) => name.startsWith(`${mergedEventOperationId(merge)}-`)) ? [] : [branch]
-  })
+export async function mergesWithoutFollowUp(
+  git: GitRunner,
+  target: string,
+  workdir: string,
+  report: (message: string) => void,
+): Promise<string[]> {
+  try {
+    const declared = await declaresEvent(git, target)
+    if (declared === false) {
+      report(`${ISSUES_DECLARATION_PATH} at ${target} declares no event, so no note reaches an issue`)
+    }
+    if (!declared) return []
+    const directory = dirname(issueEventEvidencePath({ workdir, opId: "" }, "log"))
+    const logs = existsSync(directory) ? readdirSync(directory) : []
+    const format = "--format=%H%x09%(trailers:key=Change,valueonly,separator=%x2C)%x09%(trailers:key=Issue,valueonly)"
+    const merges = await git(["log", "--first-parent", "--merges", "--max-count=50", format, target])
+    return merges.split("\n").flatMap((line) => {
+      const [merge = "", change = "", issue = ""] = line.split("\t")
+      const branch = parseChangeName(change)?.branch
+      if (branch === undefined || issue === "") return []
+      return logs.some((name) => name.startsWith(`${mergedEventOperationId(merge)}-`)) ? [] : [branch]
+    })
+  } catch (error) {
+    report(`the merges at ${target} that miss their note cannot be read: ${String(error)}`)
+    return []
+  }
 }
 
 /**
@@ -1707,11 +1682,6 @@ export function createPostMerge<C extends Context>(
      * recorder so a unit test proves the launch without spawning one.
      */
     launchEvent?: IssueEventLauncher
-    /**
-     * Told what the start-time declaration read found missing, undefined when issues.yml declares every verb Yrd
-     * calls (hh 41193, @cto 6f03b379). Reported once at start, never per event.
-     */
-    missing?: (missing: MissingIssueVerbs | undefined) => void
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
     /** Told every close still carried after a failure, after recovery and after each settled attempt (hh 41733). */
@@ -2115,11 +2085,6 @@ export function createPostMerge<C extends Context>(
     /** Set when the failure names no branch: the attempt as a whole (37513). */
     let failedWhole = false
     try {
-      if (isCatchup(context) && options.git !== undefined) {
-        const missing = await declarationGap(options.git, context.target, context.projectRoot ?? options.cwd)
-        options.missing?.(missing)
-        if (missing !== undefined) options.report(missingIssueVerbsLine(missing))
-      }
       // Before the update and the close, so an issue reads merged, then closed. Never needs --project-root.
       const events = await mergedEvents(context, bases)
       issueActions = [...planned, ...events.actions]

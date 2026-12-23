@@ -131,12 +131,14 @@ function readNote(log: string) {
   const lines = readFileSync(log, "utf8").split("\n")
   const starts = lines.filter((line) => line.startsWith(NOTE_STARTED))
   const command = lines.findLast((line) => line.startsWith(NOTE_COMMAND))
+  const refused = lines.some((line) => NOTE_REFUSED_FOR_GOOD.test(line))
   return {
     log,
     starts: starts.length,
     since: starts[0]?.split(" ").at(-1) ?? "",
     landed: lines.some((line) => line.startsWith(NOTE_ANSWER)),
-    spent: starts.length >= NOTE_STARTS || lines.some((line) => NOTE_REFUSED_FOR_GOOD.test(line)),
+    refused,
+    spent: refused || starts.length >= NOTE_STARTS,
     givenUp: lines.includes(NOTE_GIVEN_UP),
     command: command === undefined ? undefined : (JSON.parse(command.slice(NOTE_COMMAND.length)) as NoteCommand),
   }
@@ -179,10 +181,10 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
 /**
  * Start again, one after another and the least tried first, the notes an earlier run of the queue left without an
  * answer. One that fails ends the pass, so an outage of the provider costs one start and not one per note. A note the
- * provider refused for good, or that was started three times, is said by name once and left.
+ * provider refused for good, or that was started three times, is said by name once and left; `report` hears which.
  */
 export async function resumeIssueEvents(
-  queue: NoteWriter & Readonly<{ report: (message: string) => void; stop?: AbortSignal }>,
+  queue: NoteWriter & Readonly<{ report: (message: string, refused?: boolean) => void; stop?: AbortSignal }>,
 ): Promise<void> {
   const directory = dirname(issueEventEvidencePath({ workdir: queue.workdir, opId: "" }, "log"))
   const open: Array<ReturnType<typeof readNote> & { command: NoteCommand }> = []
@@ -210,11 +212,12 @@ export async function resumeIssueEvents(
     const named = `the ${command.args[3]} note for ${command.args[2]}`
     if (now.spent) {
       appendFileSync(log, `${NOTE_GIVEN_UP}\n`)
-      queue.report(`${named} never landed and is given up on; see ${log}`)
+      const how = now.refused ? "was refused for good" : `failed ${NOTE_STARTS} times`
+      queue.report(`${named} ${how} and is given up on: ${log}`, now.refused)
       continue
     }
-    const why = started?.launched === false ? started.why : `see ${log}`
-    queue.report(`${named} failed again, so ${open.length - index} wait for the queue's next start; ${why}`)
+    const why = started?.launched === false ? started.why : log
+    queue.report(`${named} failed again, so ${open.length - index} wait for the queue's next start: ${why}`)
     return
   }
 }
@@ -239,7 +242,7 @@ function startNote(opId: string, command: NoteCommand, queue: NoteWriter): Issue
     mkdirSync(dirname(log), { recursive: true })
     const note = existsSync(log) ? readNote(log) : undefined
     if (note?.landed) return { launched: true, log }
-    if (note?.spent) return { launched: false, why: `it failed before and is given up on; see ${log}` }
+    if (note?.spent) return { launched: false, why: `it failed before and is given up on: ${log}` }
     descriptor = openSync(log, "a")
     // The header is the launch's own evidence: a file that ends here was started and never finished.
     writeSync(

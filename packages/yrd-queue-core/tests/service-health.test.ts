@@ -10,13 +10,13 @@ import {
   QUEUE_HEALTH_SCHEMA,
   queueHealthExitCode,
   DEFAULT_STALL_AFTER_MS,
-  MISSING_ISSUE_VERBS_CODE,
+  LOST_ISSUE_NOTES_CODE,
   lineStall,
   roundHealthDocument,
   STALLED_LINE_CODE,
   STUCK_RECORD_CODE,
   unreadableHealthDocument,
-  withMissingIssueVerbs,
+  withIssueNotes,
   withOpenCloses,
   OPEN_CLOSE_CODE,
   withLineFlow,
@@ -113,59 +113,36 @@ describe("the health document", () => {
     expect(queueHealthExitCode(doc.state)).toBe(2)
   })
 
-  // hh 41193 (@cto 6f03b379): a verb Yrd calls that issues.yml omits is one fact, one line, one cause.
-  test("a missing event degrades the line", () => {
-    const healthy = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined)
-    expect(healthy.state).toBe("healthy")
-    expect(healthy.facts?.missingIssueVerbs).toBeUndefined()
+  // hh 41164, hh 41193: a note lost or late degrades the line; one refused for naming no issue is only counted (44544).
+  test("lost notes on issues page with their first three reasons, and refused ones are only counted", () => {
+    const base = roundHealthDocument("yrd", undefined, INTERVAL, NOW)
+    expect(withIssueNotes(base, undefined)).toBe(base)
+    const refused = withIssueNotes(base, { lost: [], refused: 2 })
+    expect(refused.state).toBe("healthy")
+    expect(refused.facts?.issueNotes).toEqual({ lost: 0, refused: 2, first: [] })
 
-    const losing = {
-      at: NOW.toISOString(),
-      causes: [
-        {
-          verb: "event",
-          repository: "/hh/hightea",
-          cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
-          cure: "declare event with the km event add argv",
-        },
-      ],
-    }
-    const degraded = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), losing)
-    expect(degraded.state).toBe("unhealthy")
-    expect(degraded.error?.code).toBe(MISSING_ISSUE_VERBS_CODE)
-    expect(degraded.error?.cause).toContain("event in /hh/hightea")
-    expect(degraded.error?.resolution).toContain("declare event with the km event add argv")
-    expect(queueHealthExitCode(degraded.state)).toBe(2)
-    const stuck = withMissingIssueVerbs(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), losing)
-    expect(stuck.error?.code).toBe("queue-round-stuck")
-    expect(stuck.facts?.missingIssueVerbs).toEqual(losing)
+    const lost = withIssueNotes(base, { lost: ["one", "two", "three", "four"], refused: 0 })
+    expect(lost.error?.code).toBe(LOST_ISSUE_NOTES_CODE)
+    expect(lost.error?.cause).toContain("4 reason(s): one; two; three")
+    expect(lost.facts?.issueNotes).toEqual({ lost: 4, refused: 0, first: ["one", "two", "three"] })
+    expect(queueHealthExitCode(lost.state)).toBe(2)
   })
 
   /**
-   * @failure restateLineHealth restates the last document it wrote, which already carries these facts and their page.
-   *          A declaration read that finds the verb now declared reports undefined, and the decorator returned the
-   *          stale fact and page unchanged (hh 41900, child of 41733).
+   * @failure restateLineHealth restates the last document it wrote, which already carries this fact and its page. A
+   *          start that finds nothing lost returned the stale fact and page unchanged (hh 41900, child of 41733).
    * @level l1 @consumer restateLineHealth in yrd-cli's up loop, between round ends.
    */
-  test("restating a document that already carries missing verbs clears them once the verb is declared, page included", () => {
-    const losing = {
-      at: NOW.toISOString(),
-      causes: [
-        {
-          verb: "event",
-          repository: "/hh/hightea",
-          cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
-        },
-      ],
-    }
-    const stated = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), losing)
-    expect(stated.error?.code).toBe(MISSING_ISSUE_VERBS_CODE)
-    const cleared = withMissingIssueVerbs(stated, undefined)
-    expect(cleared.facts?.missingIssueVerbs).toBeUndefined()
+  test("restating a document that already carries lost notes clears them, and leaves a stuck line its own page", () => {
+    const some = { lost: ["one"], refused: 0 }
+    const none = { lost: [], refused: 0 }
+    const cleared = withIssueNotes(withIssueNotes(roundHealthDocument("yrd", undefined, INTERVAL, NOW), some), none)
     expect(cleared.error).toBeUndefined()
     expect(cleared.state).toBe("healthy")
-    const stuck = withMissingIssueVerbs(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), losing)
-    expect(withMissingIssueVerbs(stuck, undefined).error?.code).toBe("queue-round-stuck")
+    const stuck = withIssueNotes(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), some)
+    expect(stuck.error?.code).toBe("queue-round-stuck")
+    expect(stuck.facts?.issueNotes).toMatchObject({ lost: 1 })
+    expect(withIssueNotes(stuck, none).error?.code).toBe("queue-round-stuck")
   })
 
   test("a remote read failure remains visible beneath an existing stuck record", () => {

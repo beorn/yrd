@@ -45,7 +45,12 @@ function queue() {
       if (!launch.launched) throw new Error(launch.why)
       await launch.exited
     },
-    restart: (script: string) => resumeIssueEvents({ ...writer(script), report: (line) => reports.push(line) }),
+    restart: (script: string) => {
+      const report = (line: string, refused = false): void => {
+        reports.push(refused ? `REFUSED ${line}` : line)
+      }
+      return resumeIssueEvents({ ...writer(script), report })
+    },
   }
 }
 
@@ -68,7 +73,7 @@ it("gives up at once on a note the provider refused for good, and says so once",
   await notes.restart(LANDS)
   expect(notes.started()).toEqual(["refused"])
   expect(notes.reports).toEqual([
-    `the submitted note for issue-refused never landed and is given up on; see ${notes.file("refused", "log")}`,
+    `REFUSED the submitted note for issue-refused was refused for good and is given up on: ${notes.file("refused", "log")}`,
   ])
 })
 
@@ -78,11 +83,11 @@ it("ends a pass at the first note that fails, takes the least tried first, and g
   await notes.launch("newer", FAILS)
   for (let start = 0; start < 4; start += 1) await notes.restart(FAILS)
   expect(notes.started()).toEqual(["older", "newer", "older", "newer", "older", "newer"])
-  expect(notes.reports.map((line) => /failed again, so 2 wait|given up on/u.exec(line)?.[0])).toEqual([
+  expect(notes.reports.map((line) => /failed again, so 2 wait|failed 3 times/u.exec(line)?.[0])).toEqual([
     "failed again, so 2 wait",
     "failed again, so 2 wait",
-    "given up on",
-    "given up on",
+    "failed 3 times",
+    "failed 3 times",
   ])
 })
 
