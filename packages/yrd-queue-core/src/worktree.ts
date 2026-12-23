@@ -935,7 +935,8 @@ function formatGitSuperWorktreeRefusal(error: unknown, path: string, commit: str
   const detail = exit?.detail ?? (error instanceof Error ? error.message : String(error))
   const refusal = gitSuperRefusal(error)
   const { message, remedy } = refusal === undefined || "unread" in refusal ? {} : refusal
-  const lines = (message ?? detail)
+  const stopped = message === undefined || exit?.evidence?.failure !== undefined ? detail : ""
+  const lines = `${stopped}\n${message ?? ""}`
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0)

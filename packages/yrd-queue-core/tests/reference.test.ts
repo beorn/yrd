@@ -894,9 +894,15 @@ describe("freshWorktree", () => {
       message: `worktree add /t at c0 failed before the worktree existed.\n${BUSY_PREFIX}240000ms (live holder: pid 7)`,
       cure: "Another operation held this repository's writer lock for the whole wait. Run the same command again",
     },
+    {
+      cause: "a call Yrd stopped after git-super had finished",
+      failure: "Git process did not settle completely: escapedDescendant=true",
+      message: "worktree add /t at c0: 16 gitlinks considered, 16 borrowed",
+      cure: "Resolve the reported condition before retrying",
+    },
   ])(
-    "says git-super's own reason, never its progress or a PATH hint: $cause (#47804)",
-    async ({ message, cure }) => {
+    "says the real reason, never git-super's progress or a PATH hint: $cause (#47804)",
+    async ({ failure, message, cure }) => {
       const waiting = "git-super worktree: waiting for writer lock held by live holder: pid 7"
       const stdout = JSON.stringify({
         state: "failed",
@@ -911,12 +917,13 @@ describe("freshWorktree", () => {
           const args = call[0] as readonly string[]
           if (args[0] !== "super") return Reflect.apply(target, thisArg, call)
           const result = { exitCode: 2, stdout, stderr: waiting }
-          return Promise.reject(new GitExit(args, product, 2, waiting, { args, cwd: product, result } as never))
+          const evidence = { args, cwd: product, result, failure } as never
+          return Promise.reject(new GitExit(args, product, 2, failure ?? waiting, evidence))
         },
       })
       const composing = freshWorktree(refusing, product, commit, join(root, "candidate"))
       const refused = await composing.then(String, (error: unknown) => String(error))
-      expect(refused).toContain(message)
+      expect(refused).toContain(failure === undefined ? message : `${failure}\n${message}`)
       expect(refused).toContain(`remedy: Do this.\n${cure}; no plain-git fallback was attempted`)
       expect(refused).not.toMatch(/PATH|waiting for writer lock/u)
     },
