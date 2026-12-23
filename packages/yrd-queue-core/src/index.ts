@@ -160,6 +160,7 @@ export {
   runnerFor,
   selectionFor,
   gitIn,
+  gitSuperRefusal,
   listRefs,
   openEvents,
   readRemoteCommit,

@@ -41,6 +41,7 @@ import {
   registeredWorktrees,
   runCheck,
   gitIn,
+  gitSuperRefusal,
   createEventStore,
   createLocalEventStore,
   listRefs,
@@ -214,37 +215,17 @@ export function isWriterLockWaitFailure(error: unknown): boolean {
   }
   return false
 }
-/**
- * #40777: git-super --json reports a refusal as its result on stdout, while its stderr carries progress and the
- * retention proof. A GitExit's message keeps only stderr, so the close read the proof and never why. Read the
- * result's own detail back from the invocation evidence; a stdout that is not that result is shown, never dropped.
- */
+/** {@link gitSuperRefusal} as the tail of a sentence; empty where git-super said nothing on stdout. */
 export function gitSuperRefusalDetail(error: unknown): string {
-  const evidence =
-    typeof error === "object" && error !== null && "evidence" in error
-      ? (error as { evidence?: { result?: { stdout?: unknown } } }).evidence
-      : undefined
-  const stdout = evidence?.result?.stdout
-  if (typeof stdout !== "string" || stdout.trim() === "") return ""
-  const shown = stdout.trim().slice(0, 400)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(stdout)
-  } catch {
-    return `; git super printed no JSON result on stdout: ${shown}`
-  }
-  const detail =
-    typeof parsed === "object" && parsed !== null && "detail" in parsed
-      ? (parsed as { detail: unknown }).detail
-      : undefined
-  if (typeof detail !== "object" || detail === null) return `; git super's result names no detail: ${shown}`
-  const text = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined)
-  const { code, phase, message, remedy } = detail as Record<string, unknown>
+  const refusal = gitSuperRefusal(error)
+  if (refusal === undefined) return ""
+  if ("unread" in refusal) return `; ${refusal.unread}`
+  const { code = "refusal", phase, message = "(no message)", remedy } = refusal
   return (
-    `; git super ${text(code) ?? "refusal"}` +
-    (text(phase) === undefined ? "" : ` in phase ${text(phase)}`) +
-    `: ${text(message) ?? "(no message)"}` +
-    (text(remedy) === undefined ? "" : `; remedy: ${text(remedy)}`)
+    `; git super ${code}` +
+    (phase === undefined ? "" : ` in phase ${phase}`) +
+    `: ${message}` +
+    (remedy === undefined ? "" : `; remedy: ${remedy}`)
   )
 }
 export type EnvironmentRemovalTarget = Readonly<{ name: string; path: string; branch?: string; head?: string }>

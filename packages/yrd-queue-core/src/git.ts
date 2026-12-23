@@ -1193,6 +1193,38 @@ export class GitExit extends Error {
   }
 }
 
+export type GitSuperRefusal = Readonly<{ code?: string; phase?: string; message?: string; remedy?: string }>
+
+/**
+ * Why git-super refused, in its own words. With --json it prints its result on stdout, while stderr carries progress and
+ * proofs; a {@link GitExit}'s text keeps stdout only where stderr is empty, so one line about a wait hides the reason
+ * (#40777, #47804). `unread` says what stood on stdout instead of such a result; undefined where nothing did.
+ */
+export function gitSuperRefusal(error: unknown): GitSuperRefusal | Readonly<{ unread: string }> | undefined {
+  const evidence =
+    typeof error === "object" && error !== null && "evidence" in error
+      ? (error as { evidence?: { result?: { stdout?: unknown } } }).evidence
+      : undefined
+  const stdout = evidence?.result?.stdout
+  if (typeof stdout !== "string" || stdout.trim() === "") return undefined
+  const shown = stdout.trim().slice(0, 400)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    return { unread: `git super printed no JSON result on stdout: ${shown}` }
+  }
+  const detail =
+    typeof parsed === "object" && parsed !== null && "detail" in parsed
+      ? (parsed as { detail: unknown }).detail
+      : undefined
+  if (typeof detail !== "object" || detail === null) {
+    return { unread: `git super's result names no detail: ${shown}` }
+  }
+  const said = Object.entries(detail).filter(([, value]) => typeof value === "string" && value !== "")
+  return Object.fromEntries(said) as GitSuperRefusal
+}
+
 /**
  * Keep git-super's store on Yrd's selected Git process and its failure evidence.
  *

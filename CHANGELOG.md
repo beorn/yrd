@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- When git-super can't make a worktree, `yrd check` and the queue show git-super's own reason and remedy (hh #47804).
+  They used to show its last progress line, such as a wait for a lock, and to advise putting git-super on PATH, where Yrd
+  never looks. Only when another operation held the writer lock for the whole wait do they say to run the same command
+  again. `gitSuperRefusal` reads that reason for this message and for `yrd env close`.
+
 - `yrd submit` and its `--dry-run` refuse an issue line that the queue would refuse (hh #47868, @cto 2026-12-23): two
   issues in one commit, more than one id in a trailer, or an `--issue` that no commit names. They used to say
   "requested", and the queue refused seconds later, 46 times in 17 days; each cost a new head and with it a new review.

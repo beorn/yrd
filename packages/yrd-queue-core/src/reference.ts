@@ -152,8 +152,7 @@ export class GitlinkNotOnRemote extends Error {
  * it is the same condition with the same remedy, so it gets the same ending
  * rather than the generic crash one. Kept beside the class it classifies, and
  * matched against git-super's sentence in `src/submodules.ts` rather than
- * against an exit code, because the yrd Git wrapper throws the message and
- * never parses git-super's JSON on a failure. */
+ * against an exit code, which says only that it refused. */
 export const GIT_SUPER_ABSENT_STORE = "holds no object store for"
 
 const GITLINK_ROW = /^160000 commit ([0-9a-f]+)\t(.+)$/u
