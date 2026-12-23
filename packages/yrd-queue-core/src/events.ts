@@ -363,8 +363,8 @@ type ChangeInputDetails = Readonly<{
   componentAuthors?: readonly ComponentAuthor[]
   submitterProvenance?: SubmitterProvenance
   ctoVerdict?: string
-  /** On opened only: the full sha of the queued head it replaces, written once the submit checked with Git that the
-   * new head merges main onto it (41358). */
+  /** On opened only: the full sha of the queued head it replaces, written for a new head while that head is still in
+   * line (41358); a name for the record, never a place (43911). */
   replaces?: string
   advanced?: AdvancedDrop
 }>

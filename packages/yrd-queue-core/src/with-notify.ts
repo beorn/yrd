@@ -205,9 +205,9 @@ export type OutboxNotice = Readonly<{
 /**
  * The conflict occasion (hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b): a round moved main, and
  * Git's standard merge of a change still waiting in line into the new main conflicts. The notice moves no place in
- * line; its submitter is told once per main move, with the files, so a re-merge can land while that head is still
- * in line and keep its place (41358), not after a failed round. `endingId` is `conflict-<head>-<main>`: one notice
- * per head per main, which is what the entry's delivery identity keys on.
+ * line; its submitter is told once per main move, with the files, so the head can be fixed before its round fails it,
+ * and the resubmit then takes a new place (43911). `endingId` is `conflict-<head>-<main>`: one notice per head per
+ * main, which is what the entry's delivery identity keys on.
  */
 export type ConflictNotice = Readonly<{
   record: "conflict"

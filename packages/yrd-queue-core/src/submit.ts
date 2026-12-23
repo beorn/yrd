@@ -6,9 +6,7 @@
  * arrive at the remote or neither does, so a reader never sees a submitted
  * branch without its change or a change without its branch. A submit at an
  * unchanged open head is a retry, and the change keeps its place in line from
- * its first opened record; a new head starts at the end of the line unless it
- * merges main onto a still-open queued head and the fold accepts the replaces
- * claim (41358). A head already merging or merged is refused.
+ * its first opened record; a new head takes a new place, naming the head it replaces. Merging or merged is refused.
  * Verification composes the submitted head with the observed target without
  * rewriting that head. A lease keeps the branch push from clobbering a remote
  * head the submitter never saw.
@@ -1440,8 +1438,8 @@ async function submitEvent(
         )
       }
     }
-    // 41358 (@cto 9c98d98e): a resubmit whose head is a merge of main onto the still-open queued head keeps that place.
-    // Git answers the claim's half here, from the new head's parents; the fold answers the queue's half at append.
+    // 41358's place-keeping half was dropped by 4522f8c03d (#43911): a replaced head always takes a new place, and the
+    // fold reads nothing of the Replaces trailer for a place.
     const before = selected.history === undefined ? undefined : projectChain(selected.history.events)
     const replacing =
       before !== undefined && isOpen(before.status) && before.commit !== undefined && before.commit !== head
