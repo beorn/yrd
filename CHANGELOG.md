@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When a component's own queue merges while a round publishes, the change goes back and is judged again, also when the
+  component's commit has no retention ref on its remote yet (hh #48045). The line used to stop there until a person
+  resumed it, because git-super sends that ref in the branch's atomic push and Yrd took its refusal for a second fault.
+
 - Eleven settings that no queue used are gone (hh #47872): `admission`, `environments`, `teardown`, `ignore`,
   `archive-after` and `revert-guard`; in a check `scripts`, `programRoot`, `long` and `omitCheckoutDirectories`; in a
   notice `tree`. A round and `yrd check` refuse a declaration that still has one. Commands that only address a queue

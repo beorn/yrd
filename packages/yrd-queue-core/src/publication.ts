@@ -7,6 +7,7 @@ import { gitlinkRows, isAncestor, readRemoteCommit, runnerFor, type Git, type Gi
 import { requireFrozenGitSuper } from "./git-super-selection.ts"
 import { gitSuperExecution, readSuperMergeDetail, type SuperMergeDetail } from "./verifying.ts"
 import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
+import { retentionRef } from "./submit.ts"
 
 export type ChildPublication = Readonly<{
   state: "published" | "refused" | "recompose"
@@ -184,7 +185,8 @@ async function proveForwardChildMoves(
   refused: readonly RefusedChildRef[],
 ): Promise<readonly string[] | undefined> {
   const advances: string[] = []
-  for (const refusal of refused) {
+  // git-super sends a commit's retention ref in its branch's own atomic push, so it falls with the branch.
+  for (const refusal of refused.filter((row) => row.destination !== retentionRef(row.source))) {
     const matches = expected.filter(
       (child) => child.source === refusal.source && child.destination === refusal.destination,
     )
@@ -196,7 +198,7 @@ async function proveForwardChildMoves(
     if (after === undefined || after === before || !(await isAncestor(childGit, before, after))) return undefined
     advances.push(`${child.path} ${child.destination} advanced from ${before} to ${after}`)
   }
-  return advances
+  return advances.length === 0 ? undefined : advances
 }
 
 /**
