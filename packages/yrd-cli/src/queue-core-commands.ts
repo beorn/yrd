@@ -117,7 +117,6 @@ import {
   EventRefsAcquireExhausted,
   EventRefsMoved,
   isOpen,
-  type ChangeStatus,
   createEventStore,
   createLocalEventStore,
   runnerFor,
@@ -220,7 +219,6 @@ import {
   notifyOutbox,
   drainPendingNotifies,
   drainSweptAt,
-  requeueFailedNotifies,
   notifyDrainLogPath,
   notifyDrainDue,
   notifiesAwaitingDrain,
@@ -639,7 +637,7 @@ export type CoreQueueCommand =
     }>
   | Readonly<{ command: "pause"; by: string; reason: string; cause?: "operator" | "maintenance" }>
   /** #41244: deliver the merged notices a round queued instead of paying for them, in journal order. */
-  | Readonly<{ command: "drain-notify"; requeueFailed?: string }>
+  | Readonly<{ command: "drain-notify" }>
   | Readonly<{ command: "resume"; by: string; reason?: string }>
   | Readonly<{
       command: "override"
@@ -4415,16 +4413,6 @@ export async function coreQueueCommand(
       return 2
     }
     case "drain-notify": {
-      const requeue = request.requeueFailed === undefined ? undefined : requeueFailedNotifies(workdir)
-      if (requeue !== undefined) {
-        // Say both halves: what went back in line, and what was left alone (delivered, already queued, or refused by
-        // its entry), so a reader can see a second run before the drain spent nothing.
-        io.stderr(
-          `yrd: re-queued ${String(requeue.requeued)} failed notice row(s), one more delivery round each; ` +
-            `skipped ${String(requeue.delivered + requeue.queued + requeue.refused)} (${String(requeue.delivered)} already delivered, ` +
-            `${String(requeue.queued)} already queued, ${String(requeue.refused)} refused): ${request.requeueFailed}\n`,
-        )
-      }
       const summary = await drainPendingNotifies(
         {
           ...outsideRoundOf({
@@ -4455,7 +4443,7 @@ export async function coreQueueCommand(
         io.stderr(
           `WARN yrd notify drain: ${address}: ${String(summary.failed)} notice deliver${summary.failed === 1 ? "y" : "ies"} failed this drain; ` +
             `first: ${summary.firstFailure.entry} ${summary.firstFailure.ending} (${summary.firstFailure.branch}): ` +
-            `${summary.firstFailure.reason.replace(/\s+/gu, " ").trim()}. Retry terminal rows once with yrd queue drain-notify --queue ${shellQuote(address)} --requeue-failed '<reason>'\n`,
+            `${summary.firstFailure.reason.replace(/\s+/gu, " ").trim()}\n`,
         )
       }
       if (summary.unrecorded > 0) {

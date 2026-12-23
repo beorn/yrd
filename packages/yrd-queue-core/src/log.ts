@@ -228,19 +228,6 @@ export const LOG_KINDS = [
   // run-index read), `stageMs` (local staging up to the prepared callback), `pushMs` (the push after it), and
   // `prepares` (above 1 when a lease refusal retried the whole append).
   "remote-split",
-  // A workflow run (hh #42032, @cto 7e1b8acc), under <workdir>/logs/workflows: a merge queued for a workflow and the
-  // pending one it replaced, a run started (by merge or hand, with its wait on the repository lock), its exit with the
-  // outcome the exit chose, a hold set and cleared (with who and how long), and a page that could not be delivered.
-  "workflow-queued",
-  "workflow-superseded",
-  "workflow-started",
-  "workflow-exit",
-  "workflow-held",
-  "workflow-hold-cleared",
-  "workflow-page-failed",
-  // hh #43303 (@cto verdict on a4f71eb5): the merge's `yrd.queue.merged` event could not be appended to the
-  // habitat's inbox; the page that wakes the supervisor goes out once per cause, and the next pass re-emits.
-  "workflow-emit-refused",
 ] as const
 
 export type LogKind = (typeof LOG_KINDS)[number]

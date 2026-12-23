@@ -612,52 +612,6 @@ async function deliverRow(context: OutsideRound, row: PendingNotifyRow): Promise
   return { ...row, state: "failed", result: "failed", reason: why, failure: why }
 }
 
-/**
- * Put every settled-failed row back in the line.
- *
- * A failed row is terminal on purpose: a broken entry must not be retried forever. But a failure the system itself
- * caused - a child identity file that vanished under a rejoin, a transport that was down - leaves deliveries the
- * queue still owes, and nothing else would ever hand them over again. Each invocation grants every failed row one
- * more delivery round, which is an attempt and the one retry deliverWithRetry gives it; a failure after that round
- * is terminal again until someone requeues again. An entry's own refusal is its answer, not a failure the system
- * caused, so it is never handed back. The caller names the reason it requeues; this decides only which rows.
- */
-export function requeueFailedNotifies(
-  workdir: string,
-): Readonly<{ requeued: number; delivered: number; queued: number; refused: number }> {
-  let requeued = 0
-  let delivered = 0
-  let queued = 0
-  let refused = 0
-  for (const row of readPendingNotifies(workdir)) {
-    // Idempotent between a requeue and its drain: the newest row for a key decides, so a second run before the drain
-    // requeues nothing. After a drain that failed a row again, a later run grants it another round by design.
-    if (row.state === "delivered") {
-      delivered += 1
-      continue
-    }
-    // A refusal is the entry's deliberate answer (state failed, result refused), not a system-caused failure.
-    if (row.state === "failed" && row.result === "refused") {
-      refused += 1
-      continue
-    }
-    if (row.state !== "failed") {
-      queued += 1
-      continue
-    }
-    appendPendingNotify(workdir, {
-      ...row,
-      state: "queued",
-      attempts: 0,
-      failure: undefined,
-      reason: undefined,
-      result: undefined,
-    })
-    requeued += 1
-  }
-  return { requeued, delivered, queued, refused }
-}
-
 /** Whether a sweep has anything to do: a row to deliver, or a receipt a killed/again-due drain left pending. */
 export function notifyDrainDue(workdir: string): boolean {
   return notifiesAwaitingDrain(workdir).length > 0

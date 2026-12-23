@@ -96,4 +96,3 @@ Every ending runs the `notify` entries whose `on:` lists it. The command gets th
 - `cancelled` is sent when the queue itself cancels a change because its remote branch is gone. An explicit `yrd drop` or `yrd queue withdraw` sends nothing.
 - `admission-warning`: see [Admission](#admission).
 - `observed` (opt in with `on: [observed]`): a notice from the submodule tool about the child repositories, as `{ "record": "observed", "notice": { "id": "…", "text": "…" } }`. It can repeat on later rounds.
-

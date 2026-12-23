@@ -93,8 +93,6 @@ it("records a terminal notify warning in the detached sweep file after the round
   }
   expect(warning).toMatch(/^WARN yrd notify drain:/u)
   expect(warning).toContain(`${origin}#main`)
-  expect(warning).toContain("yrd queue drain-notify --queue")
-  expect(warning).toContain("--requeue-failed")
 }, 120_000)
 
 it("a round run as a yrd process delivers its merged notice through the detached drain it starts", async () => {

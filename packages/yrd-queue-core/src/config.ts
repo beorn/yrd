@@ -167,18 +167,6 @@ export type QueueConfig = Readonly<{
    * never a stuck change.
    */
   revertGuard: "observe" | "refuse"
-  /**
-   * The physical queue root the declaration requires (28481). `tilde` is the ONE
-   * accepted word: the queue's environments must sit under the post-27065 root whose
-   * address boundary is a literal `~`. The key is a capability gate for STRICT readers:
-   * one that does not know it predates the cutover and refuses the declaration instead
-   * of writing the legacy `%23` root its own `queueRoot()` still produces — which is
-   * the confirmed writer, `/hh/dev-wt10` (`c1c8b3cfbd`, strict). It does NOT catch a
-   * main-lineage reader newer than the 27187 tolerance commit `cd0bcbdacb` but still
-   * pre-cutover: that one tolerates the key out loud (warns, ignores) and keeps
-   * writing `%23`; `@in` refuses that stale pin. ABSENT asks for nothing.
-   */
-  queueRoot?: "tilde"
   /** Whole-branch Bun.Glob patterns that suppress unsubmitted drafts. */
   ignore: readonly string[]
   /**
@@ -365,7 +353,6 @@ export function parseConfig(
   const retention = readRetention(declared.retention)
   const environments = readEnvironments(declared.environments)
   const derivable = readDerivable(declared.derivable)
-  const queueRoot = readQueueRoot(declared["queue-root"])
   const eventActor = readEventActor(declared["event-actor"])
   // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
   const devEnv = readDevEnv(declared["dev-env"])
@@ -379,7 +366,6 @@ export function parseConfig(
   return {
     archiveAfter: readArchiveAfter(declared["archive-after"]),
     revertGuard: readRevertGuard(declared["revert-guard"]),
-    ...(queueRoot === undefined ? {} : { queueRoot }),
     ...(eventActor === undefined ? {} : { eventActor }),
     blob,
     // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
@@ -455,24 +441,6 @@ function readRevertGuard(value: unknown): "observe" | "refuse" {
   if (value === "refuse") return "refuse"
   throw new Error(
     `yrd-revert-guard-invalid: .yrd.yml revert-guard: the only accepted value is refuse; received ${JSON.stringify(value)}`,
-  )
-}
-
-/**
- * `queue-root` (28481): the declaration's demand for the post-27065 physical root.
- * `tilde` is the ONE accepted word — a marker with a single meaning, the same shape
- * as `archive-after: never` — so a typo refuses by name rather than reading as "no
- * requirement". Its consumer is the capability gate itself: a STRICT reader that does
- * not know the key predates the tilde cutover and refuses, rather than silently writing
- * the legacy `%23` root. A pre-cutover reader at or after `cd0bcbdacb` tolerates an
- * unknown top-level key out loud (27187) and is NOT stopped by this key alone — see
- * layers 2 and 3 on 28481.
- */
-function readQueueRoot(value: unknown): "tilde" | undefined {
-  if (value === undefined) return undefined
-  if (value === "tilde") return "tilde"
-  throw new Error(
-    `yrd-queue-root-invalid: .yrd.yml queue-root: the only accepted value is tilde; received ${JSON.stringify(value)}`,
   )
 }
 
@@ -735,7 +703,6 @@ const TOP_KEYS = [
   "setup",
   "teardown",
   "notify",
-  "queue-root",
   "retention",
   "revert-guard",
   "train",
@@ -932,6 +899,8 @@ const HISTORICAL: Readonly<Record<string, string>> = {
     "issuesProvider: retired in #29630 and ignored; delete this key. Yrd's post-merge closer closes issues from merge trailers through issues.yml at --project-root, and the issue display reads issues.yml's view",
   "fixes-main-markers":
     "fixes-main-markers: retired in #43911 (row 51) and ignored (transitional compat); delete this key. The fixes-main queue-order allowlist was removed",
+  "queue-root":
+    "queue-root: retired in #47803 and ignored; delete this key. Every Yrd in use names the queue's folder with ~",
 }
 
 /**

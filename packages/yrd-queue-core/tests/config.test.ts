@@ -155,26 +155,26 @@ describe("the queue declaration grammar", () => {
   // HISTORICAL (matching issuesProvider per @cto 5a66fb46 / 19089cc0) keeps submits and queue reads working while
   // keeping the retired allowlist removed and emitting the cure once per process.
   it.each([
-    ["strict", {}],
-    ["addressing", { newerKeys: () => {} }],
-  ])(
-    "reads a %s declaration still carrying the retired fixes-main-markers key with it ignored and named",
-    (_mode, options) => {
+    [
+      "fixes-main-markers",
+      'fixes-main-markers: ["@chief", "@dev/fixer"]\n',
+      "fixesMainMarkers",
+      /^fixes-main-markers: retired in #43911 \(row 51\) and ignored \(transitional compat\); delete this key\./u,
+    ],
+    [
+      "queue-root",
+      "queue-root: tilde\n",
+      "queueRoot",
+      /^queue-root: retired in #47803 and ignored; delete this key\./u,
+    ],
+  ])("reads a declaration still carrying the retired %s key with it ignored and named", (_key, text, name, cure) => {
+    for (const options of [{}, { newerKeys: () => {} }]) {
       const cures: string[] = []
-      const config = parseConfig('fixes-main-markers: ["@chief", "@dev/fixer"]\n', {
-        ...SOURCE,
-        ...options,
-        historicalKeys: (heard) => cures.push(...heard),
-      })
-      expect(config).not.toHaveProperty("fixesMainMarkers")
-      expect(cures).toEqual([
-        expect.stringMatching(
-          /^fixes-main-markers: retired in #43911 \(row 51\) and ignored \(transitional compat\); delete this key\./u,
-        ),
-      ])
-      expect(parseConfig('fixes-main-markers: ["@chief"]\n', SOURCE)).not.toHaveProperty("fixesMainMarkers")
-    },
-  )
+      const config = parseConfig(text, { ...SOURCE, ...options, historicalKeys: (heard) => cures.push(...heard) })
+      expect(config).not.toHaveProperty(name)
+      expect(cures).toEqual([expect.stringMatching(cure)])
+    }
+  })
 
   it("reads checkout directory omissions as literal paths on a named check", () => {
     const config = parseConfig(
@@ -420,19 +420,6 @@ describe("the queue declaration grammar", () => {
   it("reads the scalar revert-guard and defaults to observe when absent", () => {
     expect(parseConfig("revert-guard: refuse\n", SOURCE).revertGuard).toBe("refuse")
     expect(parseConfig("{}\n", SOURCE).revertGuard).toBe("observe")
-  })
-
-  // 28481: `queue-root: tilde` is the capability gate that makes a STRICT pre-cutover
-  // reader refuse a declaration it would otherwise honour by silently writing the
-  // legacy %23 root (a tolerant reader only warns — see the key's doc comment).
-  // `tilde` is the one accepted word; absent asks for nothing.
-  it("reads queue-root and refuses anything but the tilde word", () => {
-    expect(parseConfig("queue-root: tilde\n", SOURCE).queueRoot).toBe("tilde")
-    expect(parseConfig("{}\n", SOURCE).queueRoot).toBeUndefined()
-    expect("queueRoot" in parseConfig("{}\n", SOURCE)).toBe(false)
-    expect(() => parseConfig("queue-root: hash\n", SOURCE)).toThrow(
-      /yrd-queue-root-invalid: \.yrd\.yml queue-root: the only accepted value is tilde; received "hash"/u,
-    )
   })
 
   // 27187: a read that never RUNS the declaration (submit, list) hears the names of

@@ -772,4 +772,3 @@ export type ReceiptRefusedNotice = Readonly<{
   endingId: string
   endedAt: string
 }>
-
