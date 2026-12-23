@@ -374,11 +374,7 @@ const ISSUE_DISPLAY_READ_CAP = 4
 import { queueTempRoot, workdirOf } from "./workdir.ts"
 import { usableCloseRequests } from "./env-close-requests.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
-import {
-  formatDeclarationSkewCure,
-  formatUnknownNotifyEventWarning,
-  formatUnknownTopLevelKeyWarning,
-} from "./version.ts"
+import { formatDeclarationSkewCure, saysUnknownNames } from "./version.ts"
 import {
   launchIssueEvent,
   submittedIssueEvent,
@@ -1202,15 +1198,7 @@ export async function coreQueueCommand(
         target,
         RUNS_THE_DECLARATION.has(request.command)
           ? { historicalKeys }
-          : {
-              historicalKeys,
-              newerKeys: (keys) => {
-                io.stderr(formatUnknownTopLevelKeyWarning(targetLabel, NAMED[request.command], keys))
-              },
-              unknownNotifyEvents: (unknown) => {
-                io.stderr(formatUnknownNotifyEventWarning(targetLabel, NAMED[request.command], unknown))
-              },
-            },
+          : { historicalKeys, ...saysUnknownNames(targetLabel, NAMED[request.command], io) },
       )
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -9362,8 +9350,18 @@ async function declarationFor(
     return { checks: config.checks, note: "the record names no base, so these are the checks the target declares now" }
   }
   try {
-    const at = await readConfig(git, base, config.target)
-    if (at !== undefined) return { checks: at.checks }
+    const unknown: string[] = []
+    const at = await readConfig(git, base, config.target, {
+      newerKeys: (keys) => unknown.push(...keys.map((key) => `${key}:`)),
+      unknownNotifyEvents: (events) => unknown.push(...events.map(({ entry, event }) => `${entry}: ${event}`)),
+    })
+    if (at !== undefined) {
+      if (unknown.length === 0) return { checks: at.checks }
+      return {
+        checks: at.checks,
+        note: `${base.slice(0, 12)} also declares ${unknown.join(", ")}, which this Yrd does not know`,
+      }
+    }
     return {
       checks: config.checks,
       note: `${base.slice(0, 12)} carries no .yrd.yml, so these are the checks the target declares now`,

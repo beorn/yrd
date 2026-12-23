@@ -2480,11 +2480,10 @@ export async function prepareAuthorRelease(
       throw new Error(`${path}: no active primary worktree in captured common store ${metadata.commonDirectory}`)
     }
     const treeGit = gitIn(path, options.process, selection)
-    reads.push(`checkout HEAD and declaration: ${path}@${author.head}`)
+    reads.push(`checkout HEAD: ${path}@${author.head}`)
     if ((await refAt(treeGit, "HEAD")) !== author.head) {
       throw new Error(`${path}: native checkout HEAD changed during capture`)
     }
-    const config = await readConfig(treeGit, author.head, { branch: "HEAD", remote: "origin" })
     reads.push(`queue workdir and merged history: ${primary.path} branch ${author.branch}`)
     const workdir = options.workdir ?? (await workdirOf(git, { cwd: primary.path }))
     // hh#44466 part 4: the environment link a queued branch delete carries, read now because close removes it.
@@ -2506,7 +2505,6 @@ export async function prepareAuthorRelease(
       selection,
       branch: author.branch,
       tip: author.head,
-      config,
       workdir,
       io,
       checkout: path,
@@ -2560,7 +2558,6 @@ async function captureAuthorRelease(
     selection: GitSelection
     branch: string
     tip: string
-    config?: QueueConfig
     workdir: string
     io: YrdCliIO
     checkout: string
@@ -2570,10 +2567,8 @@ async function captureAuthorRelease(
   }>,
 ): Promise<AuthorReleaseResult> {
   const { branch, tip } = input
-  const remote = input.config?.target.remote ?? "origin"
-  const configuredQueue = input.config?.target.branch
-  const queue =
-    configuredQueue === undefined || configuredQueue === "HEAD" ? await originHead(input.git, remote) : configuredQueue
+  const remote = "origin"
+  const queue = await originHead(input.git, remote)
   const url = await remoteUrl(input.git, remote)
   // #42832: a read never fetches what the queue's own clone already holds (@cto b9269c70). Merged history and the
   // queue tip are the queue's records, so when its clone serves this remote they are read there; a seat whose git
@@ -2620,7 +2615,6 @@ async function captureAuthorRelease(
     log.write({
       kind: "run",
       command: "author release",
-      config: input.config?.blob,
       target: `${store.remote}#${queue}`,
     })
     log.write({ kind: "queue", queue: `${store.remote}#${queue}` })

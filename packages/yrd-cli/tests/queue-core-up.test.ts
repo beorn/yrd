@@ -4731,8 +4731,7 @@ describe("yrd queue up, the service", () => {
       ).resolves.toBe(0)
       expect(records(run)[0]).toMatchObject({ head })
       expect(run.stderr()).toContain("has a key this environment's Yrd does not know: later:")
-      expect(run.stderr()).toContain("The queue runs it; submit does not")
-      expect(run.stderr()).toContain("Run with a current build of Yrd to apply it")
+      expect(run.stderr()).toContain("submit goes on without it; the queue applies the names its own Yrd knows")
       expect(run.stderr()).toMatch(/yrd \S+\+\S+/)
       if (!eventQueue) {
         expect(creationWarning).toHaveBeenCalledWith(expect.stringContaining("newer declaration keys later:"))
@@ -4775,7 +4774,7 @@ describe("yrd queue up, the service", () => {
       expect(records(run)[0]).toMatchObject({ head })
       expect(run.stderr()).toContain("submitter: future-ending")
       expect(run.stderr()).toMatch(/this environment's Yrd does not know/iu)
-      expect(run.stderr()).toContain("Run with a current build of Yrd to apply it")
+      expect(run.stderr()).toContain("submit goes on without it")
       expect(run.stderr()).toMatch(/yrd \S+\+\S+/)
       if (!eventQueue) {
         expect(creationWarning).toHaveBeenCalledWith(expect.stringContaining("notify events this"))
