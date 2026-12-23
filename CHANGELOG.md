@@ -9,6 +9,12 @@
   `composed-not-retained`: the queue makes its own when it lands the change. Old refs stay where they are, harmless, until
   someone deletes them.
 
+- `yrd watch` no longer opens a full-screen view (hh #47823). In a terminal it redraws the list every 5 seconds, and with
+  a filter it still ends with that change's result: 0 merged, 1 failed, 2 stuck. Gone with the view: its keys, the
+  opened change with its tabs, diff and command output, the STATS box, several queues on one screen, and the options
+  `interactive` and `watchSource` of `coreQueueCommand`. One change's events and checks are in
+  `yrd queue show <branch>` (`--json` adds every step a run took), the numbers in `yrd queue stats`.
+
 - An environment keeps no refs of its own any more (hh #47649, @cto 2026-12-22). `yrd env open` used to write one ref per
   commit it stands on into every component store (`refs/yrd/env/*`), and a close moved them to
   `refs/yrd/retained-custody/*`; every open and close walked all of them. They guarded only against Git pruning, so

@@ -5,17 +5,16 @@
  * submit-to-merge latency, for the whole queue and per submitter or branch.
  *
  * Pure. One row is what one queue run said about one change (the default,
- * per-run lens of `queue list`); a decision is classified by the STATS pane's
- * own reader, {@link decisionsOfRows} in watch-stats.ts — one source and one
- * classification — so the two surfaces can never disagree about what a merge
- * or a failure is. Nothing here opens a file or talks to git: the caller reads
- * the rows and the drafts (`readDrafts`) and hands both in, with the moment `now`.
+ * per-run lens of `queue list`); a decision is classified by
+ * {@link decisionsOfRows} in watch-stats.ts. Nothing here opens a file or talks
+ * to git: the caller reads the rows and the drafts (`readDrafts`) and hands
+ * both in, with the moment `now`.
  *
  * Definitions, because a number nobody can derive is a number nobody trusts:
  * - a row is what ONE run said about one change; its verdict is read by the
- *   pane's own `rowDecision` (or the journal run's decision when the row was
- *   split by one). `decisions` counts those verdicts per run — the STATS
- *   pane's numbers; a withdrawn head (replaced, deleted, or an operator's
+ *   `rowDecision` (or the journal run's decision when the row was split by
+ *   one). `decisions` counts those verdicts per run; a withdrawn head
+ *   (replaced, deleted, or an operator's
  *   withdraw) is no verdict and is not counted among them.
  * - merged / byAncestry / failed / stuck / inLine count CHANGES (distinct
  *   `branch@head`) by the queue's own current state, the one `queue list`
@@ -77,7 +76,7 @@ export type LatencyStats = Readonly<{
   p90Ms?: number
 }>
 
-/** Verdicts counted per run — what the STATS pane counts, over the same rows; `unclassified` is what neither could name. */
+/** Verdicts counted per run; `unclassified` is what the reader could not name. */
 export type DecisionCounts = Readonly<{
   merged: number
   duplicates: number
@@ -113,7 +112,7 @@ export type StatsGroup = Readonly<{
   stuck: number
   /** Changes still in line: queued or checked. */
   inLine: number
-  /** The same rows' verdicts counted per run: the STATS pane's numbers. */
+  /** The same rows' verdicts counted per run. */
   decisions: DecisionCounts
   sameHeadRetries: number
   branches: number
@@ -126,8 +125,7 @@ export type StatsGroup = Readonly<{
    * opened → the run started (`queuedMs`), run is the run started → ended
    * (`runMs`). `count` says how many decisions carried the span; the median
    * fields are absent, never a zero, when none did. Existing journal rows
-   * stay readable: the spans derive from the same row instants the STATS
-   * pane already reads, no new field is written.
+   * stay readable: the spans derive from instants the row already carries.
    */
   wait: LatencyStats
   run: LatencyStats
@@ -412,7 +410,7 @@ export function formatQueueStats(stats: QueueStats, queue: string): string {
   const d = stats.total.decisions
   const definitions =
     "ROWS = one per run per change · CHANGES = distinct branch@head · MERGED/FAILED/STUCK/IN LINE = changes by the queue's current state; ANCESTRY = of the merged, those no run merged (replaced, or already on the target) · " +
-    `verdicts per run: ${String(d.merged)} merged, ${String(d.duplicates)} dup, ${String(d.failed)} failed, ${String(d.stuck)} stuck, ${String(d.checked)} checked (the STATS pane's numbers)` +
+    `verdicts per run: ${String(d.merged)} merged, ${String(d.duplicates)} dup, ${String(d.failed)} failed, ${String(d.stuck)} stuck, ${String(d.checked)} checked` +
     `${d.unclassified === 0 ? "" : `, ${String(d.unclassified)} UNCLASSIFIED (a result vocabulary this reader does not know; never counted as stuck)`} · ` +
     "RETRIES = rows beyond the first for one branch@head · RE-PUSHED = branches with more than one head · " +
     "MEDIAN/P90 = opened → merged, per merged change · " +

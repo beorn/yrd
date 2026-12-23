@@ -1,26 +1,13 @@
 /**
- * The watch's pure formatters — no React, no silvery — shared by the pane, the
- * plain `queue list` print and every box. The one-shot commands import THIS
- * file and never the chrome beside it, so `yrd queue list` keeps loading no
+ * The list page's pure formatters: no React, no silvery. The one-shot commands
+ * import this file and never the page's parts, so `queue list --json` loads no
  * reconciler.
- *
- * Two tables of the same glyphs had grown in `watch-rows.ts` and
- * `watch-notice.ts`; this is the one that remains.
  */
 
-import { homedir } from "node:os"
-import { clocks, runStartedAt, type CheckView, type JournalSummary, type Row } from "@yrd/queue-core"
+import { clocks, runStartedAt, type JournalSummary, type Row } from "@yrd/queue-core"
 import { STATE_WORDS, type DisplayState } from "./watch-words.ts"
 
-export {
-  LEGEND_STATES,
-  RUNNER_STATES,
-  STATE_WORDS,
-  legendLines,
-  type DisplayState,
-  type RunnerState,
-  type WordEntry,
-} from "./watch-words.ts"
+export { STATE_WORDS }
 
 /**
  * The word a row's state reads as (watch-words.ts): a check running on it now
@@ -106,7 +93,7 @@ export function hasWarning(row: Pick<Row, "diagnostic" | "diagnostics" | "revert
   return row.diagnostic !== undefined || row.revertWarning !== undefined || (row.diagnostics?.length ?? 0) > 0
 }
 
-/** Full recorded warnings, shared by plain output and the selected change detail. */
+/** A row's recorded warnings, in full. */
 export function diagnosticLines(
   row: Pick<Row, "branch" | "head" | "diagnostics" | "diagnostic" | "revertWarning">,
   journal?: JournalSummary,
@@ -190,34 +177,6 @@ export function stateGlyph(row: DisplayRow): string {
   return glyph
 }
 
-/** The one glyph per check state, so the tab strip, the step lines and the one-shot print cannot disagree about a check. */
-export const CHECK_GLYPH: Readonly<Record<CheckView["state"], string>> = {
-  deferred: "☾",
-  failed: "×",
-  "not-run": "−",
-  // Switched off by a `run: "true"` declaration (25422): it ran and tested nothing.
-  off: "○",
-  passed: "✓",
-  running: "◉",
-  // Held off at merge by an override (25296): it did not run, on purpose.
-  skipped: "⊘",
-  stuck: "◌",
-  unmeasured: "?",
-}
-
-/** The one color per check state. */
-export const CHECK_COLOR: Readonly<Record<CheckView["state"], string>> = {
-  deferred: "$fg-accent",
-  failed: "$fg-error",
-  "not-run": "$fg-muted",
-  off: "$fg-muted",
-  passed: "$fg-success",
-  running: "$fg-info",
-  skipped: "$fg-warning",
-  stuck: "$fg-warning",
-  unmeasured: "$fg-warning",
-}
-
 /**
  * The colour for a row, read from the SAME entry its word came from
  * (watch-words.ts): the retired presentation's ladder, kept — open is accent,
@@ -228,56 +187,6 @@ export const CHECK_COLOR: Readonly<Record<CheckView["state"], string>> = {
  */
 export function stateColor(row: DisplayRow): string {
   return STATE_WORDS[displayState(row)].color
-}
-
-/**
- * Bounded hanging wrap for one marker-led line (item 29, which settled the
- * item-13 deviation): wrapped text hangs off the marker and the line's HEIGHT
- * is capped, eliding with `…`, so a long command can never push the run list
- * off a narrow pane. Pure and width-driven so a guard test can pin exact rows.
- */
-export function boundedHangingLines(text: string, width: number, maxRows = 3): readonly string[] {
-  const safeWidth = Math.max(1, Math.floor(width))
-  const words = text.split(/\s+/u).filter((word) => word !== "")
-  const rows: string[] = []
-  let current = ""
-  const push = (row: string): void => {
-    if (row !== "") rows.push(row)
-  }
-  for (const word of words) {
-    const candidate = current === "" ? word : `${current} ${word}`
-    if (candidate.length <= safeWidth) {
-      current = candidate
-      continue
-    }
-    push(current)
-    // A single word longer than the row hard-breaks; anything else wraps whole.
-    let rest = word
-    while (rest.length > safeWidth) {
-      rows.push(rest.slice(0, safeWidth))
-      rest = rest.slice(safeWidth)
-    }
-    current = rest
-  }
-  push(current)
-  if (rows.length <= maxRows) return rows
-  const kept = rows.slice(0, maxRows)
-  const last = kept[maxRows - 1] ?? ""
-  kept[maxRows - 1] = last.length >= safeWidth ? `${last.slice(0, Math.max(0, safeWidth - 1))}…` : `${last}…`
-  return kept
-}
-
-/**
- * The ONE user-friendly path formatter (items 30a and 33): home-relative with
- * `~` the way a shell prompt prints it. `/hh` stays `/hh`; a repository under
- * `$HOME` reads `~/repo`, never the expanded absolute. Every surface that
- * prints a repository path goes through here.
- */
-export function friendlyPath(path: string, home: string = homedir()): string {
-  const root = home.endsWith("/") ? home.slice(0, -1) : home
-  if (root === "" || root === "/") return path
-  if (path === root) return "~"
-  return path.startsWith(`${root}/`) ? `~${path.slice(root.length)}` : path
 }
 
 /**
@@ -296,11 +205,6 @@ export function shortRunId(id: string): string {
     return rest.length > 8 ? rest.slice(0, 8) : rest
   }
   return id.length > 8 ? id.slice(0, 8) : id
-}
-
-/** A durable queue number after publication, or the full opaque id before one exists. */
-export function runShortName(label: string, id: string, number?: number): string {
-  return number === undefined ? `${label} [${id}]` : `${label}#${number}`
 }
 
 /**
@@ -388,13 +292,8 @@ export function ageRunText(row: Row, now: Date): string {
       ? undefined
       : Math.max(0, measured.clockAt.getTime() - began.getTime())
   const runtime = measured.runtimeMs ?? measured.checkingMs ?? ran
-  const run = runtime === undefined ? "—" : runTime(runtime)
+  const run = runtime === undefined ? "—" : mediaDuration(runtime)
   return `${age} / ${run}`
-}
-
-/** A run time as the table and the detail both say it: uses the unified duration form (26243). */
-export function runTime(milliseconds: number): string {
-  return mediaDuration(milliseconds)
 }
 
 /** Bare numeric attempt / timestamp identifier without label prefix: `#seq`, `0badf00d` or `—`. */
@@ -404,14 +303,8 @@ export function runIdentifier(id: string | undefined, number?: number): string {
   return shortRunId(id)
 }
 
-/** Queue digit beside the run: `1 · main#2342`, or `1 · —` with no attempt. */
-export function queueRunText(digit: number, label: string, runId: string | undefined, number?: number): string {
-  if (runId === undefined) return `${String(digit)} · —`
-  return `${String(digit)} · ${runShortName(label, runId, number)}`
-}
-
 /**
- * The timing line the detail and a one-row page print for a change
+ * The timing line a one-row page prints for a change
  * (@i/10-yrd/24196): its one duration, word and basis exactly as its table
  * cell says it, then the attempt's runtime under its own name, which counts
  * on only while a check holds the row. A clock nothing measured is left out,
@@ -419,35 +312,9 @@ export function queueRunText(digit: number, label: string, runId: string | undef
  */
 export function timingLine(row: Row, now: Date): string {
   const { runtimeMs } = clocks(row, now)
-  return [durationText(row, now), runtimeMs === undefined ? "" : `runtime ${runTime(runtimeMs)}`]
+  return [durationText(row, now), runtimeMs === undefined ? "" : `runtime ${mediaDuration(runtimeMs)}`]
     .filter((part) => part !== "")
     .join(" · ")
-}
-
-/** A local wall-clock time, `HH:MM` or `HH:MM:SS`, for the absolute half of every time on screen. */
-/** git's default comment character, the one its conflicts block is written with. */
-const GIT_COMMENT_CHAR = "#"
-
-/**
- * A commit body without the conflicts block git appends to a conflicted
- * merge's message (sequencer `append_conflicts_hint`): the `# Conflicts:`
- * line, each `#<TAB><path>` line after it, and the blank line before it.
- * `git commit --no-edit` keeps the block (cleanup=whitespace), so a
- * hand-resolved merge's note read as the queue's verdict (25423). Only this
- * block is git's; every other line, `#123 keep me` included, is the author's.
- */
-export function withoutGitConflictsBlock(body: string): string {
-  const lines = body.split("\n")
-  const kept: string[] = []
-  for (let at = 0; at < lines.length; at++) {
-    if (lines[at] !== `${GIT_COMMENT_CHAR} Conflicts:`) {
-      kept.push(lines[at] ?? "")
-      continue
-    }
-    if (kept.at(-1) === "") kept.pop()
-    while (lines[at + 1]?.startsWith(`${GIT_COMMENT_CHAR}\t`) === true) at++
-  }
-  return kept.join("\n")
 }
 
 /** The first line of what went wrong, for a sentence on screen: an error's message, else the value as text. */
@@ -456,8 +323,7 @@ export function firstLine(error: unknown): string {
   return text.split("\n")[0] ?? text
 }
 
-export function clock(at: Date, options: Readonly<{ seconds?: boolean }> = {}): string {
+export function clock(at: Date): string {
   const two = (value: number): string => String(value).padStart(2, "0")
-  const base = `${two(at.getHours())}:${two(at.getMinutes())}`
-  return options.seconds === true ? `${base}:${two(at.getSeconds())}` : base
+  return `${two(at.getHours())}:${two(at.getMinutes())}`
 }

@@ -24,7 +24,6 @@ import { fileURLToPath } from "node:url"
 import * as fs from "node:fs"
 import * as removely from "removely"
 import { basename, dirname, join, resolve } from "node:path"
-import { gzipSync } from "node:zlib"
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 import {
   CHANGE_STATUSES,
@@ -59,7 +58,6 @@ import {
   QUEUE_HEALTH_SCHEMA,
   QUEUE_WAKE_FILENAME,
   READ_HORIZON_MS,
-  watchRows,
   writeQueueEvent,
   pauseRef,
 } from "@yrd/queue-core"
@@ -67,16 +65,11 @@ import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { GitExit } from "../../yrd-queue-core/src/git.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { openEvents } from "gitomic/events"
-import {
-  assertEventListingFence,
-  coreQueueCommand,
-  openEventDetail,
-  readEventListing,
-} from "../src/queue-core-commands.ts"
+import { assertEventListingFence, coreQueueCommand, readEventListing } from "../src/queue-core-commands.ts"
 import type { IssueEventLaunchInput, IssueEventLauncher } from "../src/issue-event-edge.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { issueComparer } from "../src/issue-sameness.ts"
-import { markQueueServed, useFixtureService } from "./support/yrd-entry.ts"
+import { useFixtureService } from "./support/yrd-entry.ts"
 import { installDeclaredYrdEntry } from "./support/declared-yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { advancedDrop, releaseRetainedCheckouts } from "../src/branch-retirement.ts"
@@ -86,9 +79,7 @@ import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { SERVICE } from "../src/queue-health.ts"
 import { outermostRepository, resolveQueueLocation, resolveQueueWorkdir } from "../src/queue-location.ts"
 import { parseQueueAddress, queueDirectory } from "../src/address.ts"
-import { eventHistoryEntries } from "../src/watch-change.ts"
 import type { LocalBranchProtectionResult, YrdCliIO } from "../src/types.ts"
-import type { WatchSource } from "../src/watch-pane.tsx"
 import { workdirOf } from "../src/workdir.ts"
 import { fillStatusStore } from "./support/status-store.ts"
 import type { CheckView, QueueConfig, SubmitIntent } from "@yrd/queue-core"
@@ -1003,8 +994,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const store = createEventStore(repo, "origin", gitIn(repo).selection)
     const targetOid = (await git(["rev-parse", "HEAD"])).trim()
     const created = await createQueue(repo, "main", targetOid, new Date("2026-09-22T14:00:00.000Z"))
-    const declaration = await readConfig(git, targetOid, { remote: "origin", branch: "main" })
-    if (declaration === undefined) throw new Error("fixture target lost .yrd.yml")
     await git(["checkout", "--quiet", "-b", "task/event"])
     writeFileSync(join(repo, "work.txt"), "event work\n")
     await git(["add", "work.txt"])
@@ -1044,20 +1033,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await coreQueueCommand(repo, human.io, { command: "show", branch: "task/event" }, { queue: "main" })).toBe(0)
     expect(human.stdout()).toContain("task/event")
     expect(human.stdout()).toContain("opened by yrd")
-    const selected = (await listChanges(store, "main")).get("task/event")
-    if (selected === undefined) throw new Error("fixture event change is missing")
-    const row = watchRows(eventRows(new Map([["task/event", selected]])))[0]
-    if (row === undefined) throw new Error("fixture event row is missing")
-    const detail = await openEventDetail(git, declaration, row, "main", repo, selected)
-    expect(detail.events?.map((event) => event.type)).toEqual(["opened"])
-    expect(eventHistoryEntries(detail.events ?? []).map((entry) => entry.text)).toEqual(["opened by yrd"])
-    await chain.append(
-      [changeInput("verifying", { queueTip: created, at: new Date("2026-09-22T14:02:00.000Z"), commit })],
-      { expect: selected.tip as string },
-    )
-    await expect(openEventDetail(git, declaration, row, "main", repo, selected)).rejects.toThrow(
-      /moved after the selected reading/,
-    )
   }, 15_000)
 
   // 25607: the branch's event chain can hold several heads. List answers
@@ -1359,90 +1334,60 @@ describe("a queue is the selected origin branch carrying config", () => {
     const queue = `${remote}#${queueBranch}`
     const remoteGit = gitIn(remote)
     const refs = await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])
-    for (const command of ["list", "detail"] as const) {
-      const inspections: { argv: readonly string[]; cwd: string; recipe: string }[] = []
-      const human = capture(repo)
-      human.io.formatYrdCommand = (argv, cwd) => {
-        const recipe = `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dirname, "../../../bin/yrd.ts"))} ${argv.map(shellQuote).join(" ")}`
-        inspections.push({ argv, cwd, recipe })
-        return recipe
-      }
-      let text: string
-      if (command === "list") {
-        expect(
-          await coreQueueCommand(
-            repo,
-            human.io,
-            { command: "list", all: true, terms: [selected.branch] },
-            { queue: queueBranch, workdir },
-          ),
-          human.stderr(),
-        ).toBe(0)
-        text = human.stdout()
-      } else {
-        const sources: WatchSource[] = []
-        expect(
-          await coreQueueCommand(
-            repo,
-            human.io,
-            { command: "list", all: true, watch: true },
-            {
-              queue: queueBranch,
-              workdir,
-              watchSource: (source) => sources.push(source),
-            },
-          ),
-          human.stderr(),
-        ).toBe(0)
-        expect(sources).toHaveLength(1)
-        const source = sources[0]!
-        const item = source.snapshot?.rows.find((item) => item.row.branch === selected.branch)
-        expect(item).toBeDefined()
-        expect(source.open).toBeDefined()
-        const detail = await source.open!(item!)
-        expect(detail.row.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining(guidance)]))
-        text = detail.note ?? ""
-      }
-      expect(inspections.length, command).toBeGreaterThan(0)
-      for (const inspection of inspections) {
-        expect(inspection).toMatchObject({
-          argv: ["queue", "list", "--all", "--json", selected.branch, "--queue", queue],
-          cwd: repo,
-        })
-        expect(text).toContain(inspection.recipe)
-      }
-      if (command === "list") {
-        expect(text).toContain("recorded guidance:")
-        for (const value of Object.values(guidance)) expect(text).toContain(value)
-        expect(text).toContain("The record has no explanation or inspection command")
-      }
-      // The recipe is a READ: fill the store the way the queue's tick does, then it must answer locally.
-      await fillStatusStore(repo, queueBranch, "origin", queue)
-      const inspected = spawnSync("/bin/sh", ["-c", inspections[0]!.recipe], { cwd: dirname(repo), encoding: "utf8" })
-      expect(inspected.status, inspected.stderr).toBe(0)
-      const inspectedData = JSON.parse(inspected.stdout) as {
-        published: { changes: { branch: string }[] }
-        execution: ExecutionDocument<{
-          dir: string
-          runs: readonly { branch: string; diagnostics?: readonly object[] }[]
-        }>
-      }
-      const execution = localExecution(inspectedData.execution)
-      expect(execution.dir).toBe(logs)
-      const changes = inspectedData.published.changes
-      expect(changes).toHaveLength(1)
-      expect(changes[0]!.branch).toBe(selected.branch)
-      // Recorded guidance is a journal fact: it rides on the run, never on the published change.
-      const runs = execution.runs.filter((run) => run.branch === selected.branch)
-      expect(runs).toHaveLength(1)
-      expect(runs[0]!.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining(guidance)]))
-      expect(runs[0]!.diagnostics).toHaveLength(2)
-      expect(await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(refs)
-      expect(readFileSync(selected.journal.path, "utf8")).toBe(rawJournal)
+    const inspections: { argv: readonly string[]; cwd: string; recipe: string }[] = []
+    const human = capture(repo)
+    human.io.formatYrdCommand = (argv, cwd) => {
+      const recipe = `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(join(import.meta.dirname, "../../../bin/yrd.ts"))} ${argv.map(shellQuote).join(" ")}`
+      inspections.push({ argv, cwd, recipe })
+      return recipe
     }
+    expect(
+      await coreQueueCommand(
+        repo,
+        human.io,
+        { command: "list", all: true, terms: [selected.branch] },
+        { queue: queueBranch, workdir },
+      ),
+      human.stderr(),
+    ).toBe(0)
+    const text = human.stdout()
+    expect(inspections.length).toBeGreaterThan(0)
+    for (const inspection of inspections) {
+      expect(inspection).toMatchObject({
+        argv: ["queue", "list", "--all", "--json", selected.branch, "--queue", queue],
+        cwd: repo,
+      })
+      expect(text).toContain(inspection.recipe)
+    }
+    expect(text).toContain("recorded guidance:")
+    for (const value of Object.values(guidance)) expect(text).toContain(value)
+    expect(text).toContain("The record has no explanation or inspection command")
+    // The recipe is a READ: fill the store the way the queue's tick does, then it must answer locally.
+    await fillStatusStore(repo, queueBranch, "origin", queue)
+    const inspected = spawnSync("/bin/sh", ["-c", inspections[0]!.recipe], { cwd: dirname(repo), encoding: "utf8" })
+    expect(inspected.status, inspected.stderr).toBe(0)
+    const inspectedData = JSON.parse(inspected.stdout) as {
+      published: { changes: { branch: string }[] }
+      execution: ExecutionDocument<{
+        dir: string
+        runs: readonly { branch: string; diagnostics?: readonly object[] }[]
+      }>
+    }
+    const execution = localExecution(inspectedData.execution)
+    expect(execution.dir).toBe(logs)
+    const changes = inspectedData.published.changes
+    expect(changes).toHaveLength(1)
+    expect(changes[0]!.branch).toBe(selected.branch)
+    // Recorded guidance is a journal fact: it rides on the run, never on the published change.
+    const runs = execution.runs.filter((run) => run.branch === selected.branch)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]!.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining(guidance)]))
+    expect(runs[0]!.diagnostics).toHaveLength(2)
+    expect(await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(refs)
+    expect(readFileSync(selected.journal.path, "utf8")).toBe(rawJournal)
   }, 15_000)
 
-  it("keeps an equal-head duplicate inspectable in list, show and watch after contradictory endings", async () => {
+  it("keeps an equal-head duplicate inspectable in list and show after contradictory endings", async () => {
     const repo = await world("{}\n")
     const git = gitIn(repo)
     const queueBranch = "release"
@@ -1596,51 +1541,23 @@ describe("a queue is the selected origin branch carrying config", () => {
     }
     const remoteGit = gitIn(remote)
     const beforeInspection = await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])
-    for (const command of ["list", "show", "detail"] as const) {
+    for (const command of ["list", "show"] as const) {
       inspections.length = 0
       const human = capture(repo)
       human.io.formatYrdCommand = formatCommand
-      let text: string
-      if (command === "detail") {
-        const sources: WatchSource[] = []
-        expect(
-          await coreQueueCommand(
-            repo,
-            human.io,
-            { command: "list", all: true, watch: true },
-            {
-              queue: queueBranch,
-              workdir,
-              env,
-              watchSource: (source) => sources.push(source),
-            },
-          ),
-          human.stderr(),
-        ).toBe(0)
-        expect(sources).toHaveLength(1)
-        const source = sources[0]!
-        const item = source.snapshot?.rows.find(
-          (item) => item.row.branch === branch && item.row.diagnostic !== undefined,
-        )
-        expect(item).toBeDefined()
-        expect(source.open).toBeDefined()
-        const detail = await source.open!(item!)
-        text = detail.note ?? ""
-      } else {
-        expect(
-          await coreQueueCommand(
-            repo,
-            human.io,
-            command === "list" ? { command, all: true, terms: [branch] } : { command, branch },
-            { queue: queueBranch, workdir, env },
-          ),
-          `${human.stderr()}\n${human.stdout()}`,
-        ).toBe(0)
-        text = human.stdout()
-        expect(text).toContain("contradictory endings")
-        expect(text).toContain(merge)
-        expect(text).toContain(laterMerge)
-      }
+      expect(
+        await coreQueueCommand(
+          repo,
+          human.io,
+          command === "list" ? { command, all: true, terms: [branch] } : { command, branch },
+          { queue: queueBranch, workdir, env },
+        ),
+        `${human.stderr()}\n${human.stdout()}`,
+      ).toBe(0)
+      const text = human.stdout()
+      expect(text).toContain("contradictory endings")
+      expect(text).toContain(merge)
+      expect(text).toContain(laterMerge)
       expect(inspections.length, command).toBeGreaterThan(0)
       for (const inspection of inspections) {
         expect(inspection).toMatchObject({ argv: ["queue", "show", branch, "--json", "--queue", queue], cwd: repo })
@@ -1673,7 +1590,7 @@ describe("a queue is the selected origin branch carrying config", () => {
   // that evidence to the existing check tabs instead of discarding it.
   // Custody bases on opened/observed-merged events do not say which checks were measured.
   it.each([true, false])(
-    "projects stored event Check results into watch detail (judgment base=%s)",
+    "projects stored event Check results into queue show (judgment base=%s)",
     async (measured) => {
       const repo = await world(
         'checks:\n  - unit: {run: "bun run unit"}\n' +
@@ -1771,26 +1688,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       )
       const selected = (await listChanges(store, "main")).get(branch)
       if (selected === undefined) throw new Error("fixture event change is missing")
-      const item = watchRows(eventRows(new Map([[branch, selected]])))[0]
-      if (item === undefined) throw new Error("fixture event row is missing")
-      const detail = await openEventDetail(git, config, item, "main", repo, selected)
       if (measured) {
-        expect(detail.checks).toEqual([
-          expect.objectContaining({ name: "unit", state: "passed", log, output: "unit passed\n" }),
-          expect.objectContaining({ name: "integration", state: "not-run" }),
-        ])
-        expect(detail.note).toBeUndefined()
-
-        // 34923: a gzip-retained check log reads as its plain file did, the tail cut included.
-        fs.writeFileSync(log, Array.from({ length: 20_000 }, (_, index) => `unit line ${String(index)}`).join("\n"))
-        const plainChecks = (await openEventDetail(git, config, item, "main", repo, selected)).checks
-        expect(plainChecks[0]?.output?.length).toBeLessThanOrEqual(64 * 1024)
-        fs.writeFileSync(`${log}.gz`, gzipSync(fs.readFileSync(log)))
-        fs.rmSync(log)
-        expect((await openEventDetail(git, config, item, "main", repo, selected)).checks).toEqual(plainChecks)
-        fs.rmSync(`${log}.gz`)
-        fs.writeFileSync(log, "unit passed\n")
-
         // Queue history has its own declaration projection. Distinct opening,
         // judgment and current target declarations must not change measured checks.
         await git(["push", "--quiet", "origin", "main"])
@@ -1841,8 +1739,14 @@ describe("a queue is the selected origin branch carrying config", () => {
             .map((change) => change.checks?.find((check) => check.name === "integration")?.state),
         ).toEqual(["not-run", "not-run"])
       } else {
-        expect(detail.checks.map((check) => check.name)).toEqual(["unit"])
-        expect(detail.note).toContain("record names no base")
+        const shown = capture(repo)
+        expect(
+          await coreQueueCommand(repo, shown.io, { command: "show", branch }, { json: true, queue: "main", workdir }),
+          shown.stderr(),
+        ).toBe(0)
+        const [latest] = (JSON.parse(shown.stdout()) as ShownCheckHistory).published.changes
+        expect(latest?.checks?.map((check) => check.name)).toEqual(["unit"])
+        expect(latest?.checksNote).toContain("record names no base")
       }
     },
     15_000,
@@ -1854,8 +1758,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const store = createEventStore(repo, "origin", git.selection)
     const head = (await git(["rev-parse", "HEAD"])).trim()
     const queueTip = await createQueue(repo, "main", head, new Date("2026-09-22T14:00:00.000Z"))
-    const config = await readConfig(git, head, { branch: "main", remote: "origin" })
-    if (config === undefined) throw new Error("fixture target lost its declaration")
     const branch = "task/migrated-without-checks"
     const source = `refs/yrd/main/${branch}@${head}@${head}`
     const opened = changeInput("opened", {
@@ -1873,23 +1775,17 @@ describe("a queue is the selected origin branch carrying config", () => {
       ],
       { expect: null },
     )
-    const selected = (await listChanges(store, "main")).get(branch)
-    if (selected === undefined) throw new Error("fixture event change is missing")
-    const item = watchRows(eventRows(new Map([[branch, selected]])))[0]
-    if (item === undefined) throw new Error("fixture event row is missing")
-    const detail = await openEventDetail(git, config, item, "main", repo, selected)
-    expect(detail.checks).toEqual([])
-    expect(detail.note).toContain(source)
-    // The old logs sit under the queue's workdir, whose resolution workdir.test.ts owns (25716 row 9).
-    expect(detail.note).toContain(join(await workdirOf(git), "checks", `${branch}@${head}`))
     const shown = capture(repo)
     expect(
       await coreQueueCommand(repo, shown.io, { command: "show", branch }, { json: true, queue: "main" }),
       shown.stderr(),
     ).toBe(0)
-    const shownHistory = JSON.parse(shown.stdout()) as ShownCheckHistory
-    expect(shownHistory.published.changes).toEqual([expect.objectContaining({ checksNote: detail.note })])
-    expect(shownHistory.published.changes[0]).not.toHaveProperty("checks")
+    const [change, ...others] = (JSON.parse(shown.stdout()) as ShownCheckHistory).published.changes
+    expect(others).toEqual([])
+    expect(change).not.toHaveProperty("checks")
+    expect(change?.checksNote).toContain(source)
+    // The old logs sit under the queue's workdir, whose resolution workdir.test.ts owns (25716 row 9).
+    expect(change?.checksNote).toContain(join(await workdirOf(git), "checks", `${branch}@${head}`))
   }, 15_000)
 
   // @failure Historical Check evidence is mislabeled with today's declaration or its absence is hidden.
@@ -2219,30 +2115,21 @@ describe("a queue is the selected origin branch carrying config", () => {
       commands.push({ argv, cwd, recipe })
       return recipe
     }
-    const sources: WatchSource[] = []
     expect(
       await coreQueueCommand(
         repo,
         watched.io,
-        { command: "list", all: true, watch: true },
-        {
-          queue: queueBranch,
-          watchSource: (source) => sources.push(source),
-        },
+        { command: "list", all: true, terms: [brokenBranch] },
+        { queue: queueBranch },
       ),
       watched.stderr(),
     ).toBe(0)
-    expect(sources).toHaveLength(1)
-    const source = sources[0]!
-    const broken = source.snapshot?.rows.find((item) => item.row.branch === brokenBranch)
-    expect(broken).toBeDefined()
-    expect(source.open).toBeDefined()
-    const detail = await source.open!(broken!)
-    expect(commands).toEqual([
+    const inspections = commands.filter(({ argv }) => argv.includes("show"))
+    expect(inspections).toEqual([
       { argv: ["queue", "show", brokenBranch, "--json", "--queue", queue], cwd: repo, recipe: expect.any(String) },
     ])
-    const recipe = commands[0]!.recipe
-    expect(detail.note).toBe(`Raw events: ${recipe}`)
+    const recipe = inspections[0]!.recipe
+    expect(watched.stdout()).toContain(`Raw events: ${recipe}`)
     const remoteGit = gitIn(remote)
     const beforeInspection = await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])
     // The recipe is a READ: fill the store the way the queue's tick does before executing it.
@@ -6725,11 +6612,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const store = createEventStore(repo, "origin", git.selection)
     const change = (await listChanges(store, "main")).get("task/warn-only")
     expect(change).toMatchObject({ status: "queued", diagnostic: expect.stringContaining("target policy warning") })
-    // The fold can recover the policy text while the history reader still prints the carrier label.
-    const history = await (await openEvents({ ...store, ref: changesRef("main", "task/warn-only") })).events()
-    expect(eventHistoryEntries(history).find((entry) => entry.text.startsWith("admission-warning"))).toMatchObject({
-      detail: expect.stringContaining(`recorded target-policy guidance: ${reason}`),
-    })
   })
 
   /** @failure 25708: a same-head submit reopened a merged chain while the service published against its old tip. */
@@ -6899,68 +6781,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(shown).not.toContain("task/hidden")
     expect(shown).not.toContain("scratch/nested")
     expect(shown).toContain("task/hidden-submitted")
-    // The formatter's author clone differs from the queue reader: fetched commit
-    // metadata proves neither a local branch nor a runnable submit instruction.
-    const author = join(dirname(repo), "draft-author")
-    await git(["clone", "--quiet", (await git(["remote", "get-url", "origin"])).trim(), author])
-    const authorGit = gitIn(author)
-    await authorGit(["branch", "task/kept", "origin/task/kept"])
-    const service = join(dirname(repo), "installed-service")
-    await gitIn(dirname(repo))(["init", "--quiet", "--initial-branch=main", service])
-    await gitIn(service)(["config", "yrd.workdir", process.env.YRD_WORKDIR!])
-    const entry = await installDeclaredYrdEntry(service)
-    const watched = capture(author)
-    const sources: WatchSource[] = []
-    expect(
-      await coreQueueCommand(
-        repo,
-        {
-          ...watched.io,
-          formatYrdCommand: (argv, cwd) =>
-            `cd ${shellQuote(cwd)} && ${shellQuote(process.execPath)} ${shellQuote(entry)} ${argv.map(shellQuote).join(" ")}`,
-        },
-        { command: "list", drafts: true, watch: true },
-        {
-          queue: "main",
-          watchSource: (source) => sources.push(source),
-        },
-      ),
-      watched.stderr(),
-    ).toBe(0)
-    const source = sources[0]
-    if (source?.snapshot === undefined || source.formatCommand === undefined) throw new Error("watch source missing")
-    const ready = source.snapshot.rows.find((item) => item.row.branch === "task/kept")
-    const remoteOnly = source.snapshot.rows.find((item) => item.row.branch === "other/task/hidden")
-    if (ready === undefined || remoteOnly === undefined) throw new Error("draft rows missing from watch source")
-    expect(ready.localHead).toBe(ready.row.head)
-    expect(remoteOnly.row.at).toBeInstanceOf(Date)
-    expect(remoteOnly).not.toHaveProperty("localHead")
-    const beforeRefs = await git(["ls-remote", "origin", "refs/heads/*"])
-    // The command runs as its own process, outside the fixture service: its queue is one a round has run in (41167).
-    markQueueServed((await resolveQueueWorkdir(author, "main", process.env, service)).workdir)
-    const submitted = spawnSync("/bin/sh", ["-c", source.formatCommand(["submit", "task/kept", "--json"])], {
-      cwd: dirname(repo),
-      encoding: "utf8",
-      timeout: 30000,
-    })
-    expect(submitted.status, submitted.stderr).toBe(0)
-    const receipt = JSON.parse(submitted.stdout) as SubmitReceipt
-    expect(receipt).toMatchObject({ requested: true, branch: "task/kept", head: ready.row.head, authorPath: author })
-    expect(await git(["ls-remote", "--refs", "origin", changesRef("main", "task/kept")])).toBe("")
-    const paused = capture(author)
-    expect(
-      await runYrdProcess(
-        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect draft admission"],
-        paused.io,
-      ),
-      paused.stderr(),
-    ).toBe(0)
-    const consumed = capture(author)
-    expect(await consumePausedSubmit(author, consumed.io), consumed.stderr()).toBe(0)
-    expect((await readStatus(createEventStore(repo, "origin", git.selection), "main", "task/kept")).commit).toBe(
-      ready.row.head,
-    )
-    expect(await git(["ls-remote", "origin", "refs/heads/*"])).toBe(beforeRefs)
   }, 30_000)
 
   it("requires reason and actor for ignore, then returns byte-clean JSON for both verbs", async () => {

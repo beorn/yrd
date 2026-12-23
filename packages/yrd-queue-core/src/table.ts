@@ -144,21 +144,13 @@ export type WatchRowOptions<Run extends JournalSummary = JournalRun> = Readonly<
   /** Select one current row even when a caller requests the per-run lens. */
   latest?: boolean
   /**
-   * One row per RUN of each change instead of one per change. STATS counts
-   * decisions, and a change checked twice made two of them, so the box and
-   * `yrd queue stats` ask for this lens by name; the TABLE never does.
+   * One row per RUN of each change instead of one per change: a change
+   * checked twice made two decisions, and `yrd queue stats` counts both.
    */
   perRun?: boolean
   /** What the run journals on this machine say; absent leaves one row per change. */
   journals?: Journals<Run>
 }>
-
-/** The same identity for selection and detail: branch, head, retained ending and journal run. */
-export function watchRowKey(row: WatchRow<JournalSummary>): string {
-  const change = journalKey(row.row.branch, row.row.head)
-  const ending = row.row.ending === undefined ? change : `${change}:ending:${row.row.ending}`
-  return row.run === undefined ? ending : `${ending}@${row.run.id}`
-}
 
 /**
  * The rows a watch shows, in the order `list()` already put them: in line

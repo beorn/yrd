@@ -6,14 +6,13 @@
  * @testonly none
  */
 import { expect, it } from "vitest"
-import { queueLine } from "../src/watch-frame.tsx"
-import type { WatchSnapshot } from "../src/watch-pane.tsx"
+import { queueLine, type WatchSnapshot } from "../src/watch-frame.tsx"
 
 const at = new Date("2026-12-22T16:00:00Z")
 const snapshot = (requested: number): WatchSnapshot => ({
   at,
   queue: "github.com/hallohuman/hightea#main",
-  queues: [],
+  branch: "main",
   rows: [],
   unfiltered: [],
   requested,
