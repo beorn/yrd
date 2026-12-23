@@ -4,6 +4,8 @@ import { ISSUES_CODES } from "./issues/declaration.ts"
 import { runIssuesVerb } from "./issues/run.ts"
 import { outermostRepository } from "./queue-location.ts"
 
+export const ISSUE_BATCH_TIMEOUT_MS = 180_000
+
 type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
 
 const ISSUE_NOT_FOUND = "issue not found in saved state"
@@ -21,6 +23,7 @@ export type IssueComparerInput = Readonly<{
   /** Where the provider's stderr passes through. */
   stderr?: (text: string) => void
   timeoutMs?: number
+  batchTimeoutMs?: number
 }>
 
 /**
@@ -104,7 +107,7 @@ export function issueComparer(
       projectRoot: input.projectRoot,
       cwd: input.cwd,
       ...(input.env === undefined ? {} : { env: input.env }),
-      timeoutMs: input.timeoutMs ?? ISSUE_DISPLAY_TIMEOUT_MS,
+      timeoutMs: input.batchTimeoutMs ?? ISSUE_BATCH_TIMEOUT_MS,
       stderr: (text) => input.stderr?.(text),
     })
     if (!outcome.ok) {

@@ -53,11 +53,13 @@ if (verb === "resolve") {
   if ("error" in one) { process.stderr.write(one.error + "\\n"); process.exit(1) }
   process.stdout.write(JSON.stringify({ keys: one.keys }) + "\\n")
 } else {
+  const delay = Number(process.env.EACH_DELAY_MS)
+  if (delay > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay)
   process.stdout.write(JSON.stringify({ entries: operand.split("\\n").filter((l) => l.trim() !== "").map(answer) }) + "\\n")
 }
 `
 
-function project(declareEach: boolean): string {
+function project(declareEach: boolean, eachDelayMs = 0): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-42729-")))
   roots.push(root)
   git(root, "init", "--quiet", "-b", "main")
@@ -67,7 +69,17 @@ function project(declareEach: boolean): string {
   const verbs: Record<string, string[]> = {
     resolve: ["env", `CALLS=${join(root, ".calls")}`, node, provider, "resolve", "<raw>"],
     ...(declareEach
-      ? { "resolve-each": ["env", `CALLS=${join(root, ".calls")}`, node, provider, "each", "<raws>"] }
+      ? {
+          "resolve-each": [
+            "env",
+            `CALLS=${join(root, ".calls")}`,
+            `EACH_DELAY_MS=${eachDelayMs}`,
+            node,
+            provider,
+            "each",
+            "<raws>",
+          ],
+        }
       : {}),
   }
   writeFileSync(join(root, "issues.yml"), JSON.stringify(verbs))
@@ -118,6 +130,22 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
     const gone = answers.get("@hh/old/gone-path")
     expect(gone?.same).toBe(false)
     expect(gone !== undefined && namesNoBead(gone, "@hh/old/gone-path")).toBe(true)
+  })
+
+  it("#47765: a batch slower than the single-read limit is still read once, within its own budget", async () => {
+    const root = project(true, 600)
+    const said: string[] = []
+    const comparer = issueComparer({
+      projectRoot: root,
+      cwd: root,
+      timeoutMs: 200,
+      batchTimeoutMs: 10_000,
+      stderr: (text) => said.push(text),
+    })
+    await comparer.prime?.(["26585", ...SAMPLE])
+    expect(said.join("")).not.toContain("comparing them one by one")
+    expect(await comparer.forBranchOpen("26585", "@hh/tooling/26585-proof")).toEqual({ same: true })
+    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toEqual([])
   })
 
   it("a project that declares only resolve keeps the per-key reads", async () => {
