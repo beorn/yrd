@@ -79,10 +79,6 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // `override` is a merge-check override's own event (25296, @cto ccd8dfa8): the
 // verb's set, clear and replace, and a round's expiry and half-window reminder.
 // Not a default: only an entry that names it hears it.
-// `retired-root-written` is the sweep's own occasion (28481 layer 3, @cto
-// 6eb10b57): the service found a write under a retired `%23` queue root. It is
-// an OCCASION, not a change ending — the record has no `change` — and, like
-// `override`, only an entry that names it hears it.
 // `env-retired` (29720) is likewise a housekeeping occasion about a merged
 // change: post-merge cleanup sealed and removed the author's environment.
 // The record names the change so its submitter hears where the folder went.
@@ -108,7 +104,6 @@ export const ENDINGS = [
   "observed",
   "deferred",
   "override",
-  "retired-root-written",
   "env-retired",
   "post-merge-abandoned",
   "cancelled",
@@ -202,8 +197,7 @@ export type QueueConfig = Readonly<{
    * the confirmed writer, `/hh/dev-wt10` (`c1c8b3cfbd`, strict). It does NOT catch a
    * main-lineage reader newer than the 27187 tolerance commit `cd0bcbdacb` but still
    * pre-cutover: that one tolerates the key out loud (warns, ignores) and keeps
-   * writing `%23`; layers 2 (`@in` refuses a stale pin) and 3 (the service pages on a
-   * retired-root write) carry that population. ABSENT asks for nothing.
+   * writing `%23`; `@in` refuses that stale pin. ABSENT asks for nothing.
    */
   queueRoot?: "tilde"
   /** Whole-branch Bun.Glob patterns that suppress unsubmitted drafts. */

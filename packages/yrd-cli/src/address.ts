@@ -9,8 +9,6 @@ export {
   formatYrdCopyLink,
   formatYrdUri,
   hasHumanQueueBranch,
-  legacyQueueDirectory,
-  legacyQueueRoot,
   parseQueueAddress,
   parseRunAddress,
   parseYrdUri,

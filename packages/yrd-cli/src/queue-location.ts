@@ -19,15 +19,7 @@ import {
   type ReferenceStore,
   type YrdQueueRunnerDeclaration,
 } from "@yrd/queue-core"
-import {
-  hasHumanQueueBranch,
-  legacyQueueDirectory,
-  legacyQueueRoot,
-  parseQueueAddress,
-  queueDirectory,
-  queueRoot,
-  type QueueAddress,
-} from "./address.ts"
+import { hasHumanQueueBranch, parseQueueAddress, queueDirectory, queueRoot, type QueueAddress } from "./address.ts"
 import { repositoryHere, unaddressedRepository } from "./declaration.ts"
 import { findGitProjectRoot } from "removely"
 import { mainCheckoutOf } from "./main-checkout.ts"
@@ -330,8 +322,7 @@ export async function hostWorkdir(
  *
  * `hostWorkdir` reads `yrd.workdir` only from a supplied Git, so a caller that omits one silently takes the
  * `$XDG_STATE_HOME/yrd` fallback — which, on a host that declares its own workdir, is not where its queues
- * live. `yrd queue retire-root` did exactly that and refused its own live root by name on this host (28601):
- * the verb was unusable, and no cwd or environment reached the declared root.
+ * live (28601).
  *
  * ONE resolution, inside a repository or outside it: git reads a LOCAL config only inside one, but a GLOBAL
  * or SYSTEM `yrd.workdir` outside it — exactly as `resolveQueueLocation` resolves its own Git (queue-location
@@ -371,16 +362,6 @@ async function ensureOwnedClone(
   const repo = queueDirectory(root, address)
   const transport = queueTransportUrl(address.transport, env)
   if (!existsSync(repo)) {
-    // 27065: a legacy percent-escaped root beside an absent tilde root is a stopped-line cutover, never a
-    // silent second tree. Creating the new root here would leave two live queues for one address.
-    const legacy = legacyQueueDirectory(root, address)
-    if (existsSync(legacy)) {
-      throw new Error(
-        `queue root ${repo} is absent but the legacy ${legacy} exists; refusing to create a second queue root. ` +
-          `Move ${legacyQueueRoot(root, address)} to ${queueRoot(root, address)} in one stopped-line cutover (27065), ` +
-          `then retry ${address.canonical}`,
-      )
-    }
     mkdirSync(dirname(repo), { recursive: true })
     await gitIn(dirname(repo), undefined, selection, { env })([
       "clone",

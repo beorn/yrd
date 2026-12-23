@@ -60,8 +60,6 @@ export {
   formatYrdCopyLink,
   formatYrdUri,
   hasHumanQueueBranch,
-  legacyQueueDirectory,
-  legacyQueueRoot,
   parseQueueAddress,
   parseRunAddress,
   parseYrdUri,
@@ -87,7 +85,7 @@ export {
   previewSubjectPrefix,
   retirePreviewSubject,
 } from "./preview-custody.ts"
-export { activateRunIndex, lookupRunIndex, runIndexPath, RUN_INDEX_CODES } from "./run-index.ts"
+export { lookupRunIndex, runIndexPath, RUN_INDEX_CODES } from "./run-index.ts"
 export type { RunIndexLookup, RunIndexRecord } from "./run-index.ts"
 export {
   CHANGE_EVENT_TYPES,
@@ -439,7 +437,6 @@ export {
   notifyConflict,
   notifyPostMergeAbandoned,
   notifyWorkflowPage,
-  notifyRetiredRoot,
   overrideNotice,
 } from "./with-notify.ts"
 export type {
@@ -453,7 +450,6 @@ export type {
   OverrideNotice,
   PostMergeAbandonedNotice,
   WorkflowPageNotice,
-  RetiredRootNotice,
 } from "./with-notify.ts"
 
 export { conflictingFiles, conflictPassLine, findConflicts, noticeConflicts, readTold } from "./conflict-notice.ts"
@@ -563,23 +559,6 @@ export type {
   RefreshDeclaredOptions,
   RefreshMirrorOptions,
 } from "./mirror.ts"
-
-export {
-  CANDIDATE_REF_NAMESPACE,
-  SOURCE_CANDIDATE_REF_NAMESPACE,
-  candidateRefFor,
-  candidateRefsFor,
-  deleteCandidateRefsForShas,
-  isCandidateRef,
-  sourceCandidateRefFor,
-  sweepCandidateRefs,
-} from "./candidate-refs.ts"
-export type {
-  CandidateRefDiscovered,
-  CandidateRefSweepResult,
-  DeleteCandidateRefResult,
-  SweepCandidateRefsOptions,
-} from "./candidate-refs.ts"
 
 export {
   CHECK_REF_NAMESPACE,

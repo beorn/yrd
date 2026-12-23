@@ -112,7 +112,7 @@ function runIndexBesideQueue(
             const tip = tips.get(indexRef)
             if (tip === undefined && required) {
               throw new Error(
-                `${RUN_INDEX_CODES.missing}: ${indexRef} at ${remote} is absent for existing ${eventsRef}; activate the queue run index from its recovery bundle before allocating or looking up a number`,
+                `${RUN_INDEX_CODES.missing}: ${indexRef} at ${remote} is absent for existing ${eventsRef}; put that ref back at its last commit before allocating or looking up a number`,
               )
             }
             captured = tip
@@ -156,7 +156,7 @@ export async function stageRunIndexEntry(
   return { number, next }
 }
 
-/** Prepare an unpublished index tip; the caller publishes it atomically with queue creation or activation. */
+/** Prepare an unpublished index tip; the caller publishes it atomically with queue creation. */
 export async function writeRunIndexGenesis(store: QueueLocation, at: Date): Promise<Oid> {
   if (Number.isNaN(at.getTime())) throw new TypeError("run index genesis needs a valid instant")
   const root = await store.backend.writeGenesis?.(store.repo)
@@ -170,36 +170,6 @@ export async function writeRunIndexGenesis(store: QueueLocation, at: Date): Prom
     instance: randomUUID(),
     seq: 0,
   })
-}
-
-/** Explicit one-time activation for a queue created before run indices existed. */
-export async function activateRunIndex(store: QueueLocation, queue: string, at: Date): Promise<Oid> {
-  const eventsRef = queueRef(queue)
-  const indexRef = runIndexRef(queue)
-  const fetchRefs = store.backend.fetchRefs
-  const publish = store.backend.publish
-  if (fetchRefs === undefined || publish === undefined) {
-    throw new TypeError(`${indexRef}: Gitomic backend needs fetchRefs and atomic publish for activation`)
-  }
-  const tips = await fetchRefs(store.repo, [eventsRef, indexRef], store.remote, { absent: "omit" })
-  const queueTip = tips.get(eventsRef)
-  if (queueTip === undefined) {
-    throw new Error(`${eventsRef} at ${store.remote} is absent; create the queue before activating its run index`)
-  }
-  const occupied = tips.get(indexRef)
-  if (occupied !== undefined) {
-    throw new Error(`${indexRef} at ${store.remote} already exists at ${occupied}; activation never replaces an index`)
-  }
-  const genesis = await writeRunIndexGenesis(store, at)
-  await publish(
-    store.repo,
-    [
-      { ref: eventsRef, expect: queueTip, oid: queueTip },
-      { ref: indexRef, expect: "0".repeat(genesis.length), oid: genesis },
-    ],
-    store.remote,
-  )
-  return genesis
 }
 
 function corrupt(ref: string, path: string, reason: string): Error {
@@ -285,7 +255,7 @@ export async function lookupRunIndex(store: QueueLocation, queue: string, number
   const tip = tips.get(indexRef)
   if (tip === undefined) {
     throw new Error(
-      `${RUN_INDEX_CODES.missing}: ${indexRef} at ${store.remote} is absent for existing ${eventsRef}; activate the queue run index from its recovery bundle before allocating or looking up a number`,
+      `${RUN_INDEX_CODES.missing}: ${indexRef} at ${store.remote} is absent for existing ${eventsRef}; put that ref back at its last commit before allocating or looking up a number`,
     )
   }
   const nextRaw = await readBlob(store.backend, store.repo, tip, indexRef, "next")
