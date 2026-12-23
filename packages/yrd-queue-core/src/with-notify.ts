@@ -84,7 +84,6 @@ export type NotifyRecord =
   | PostMergeAbandonedNotice
   | OutboxNotice
   | ConflictNotice
-  | WorkflowPageNotice
   | ReceiptRefusedNotice
   | Readonly<{
       record: Exclude<
@@ -95,7 +94,6 @@ export type NotifyRecord =
         | "post-merge-abandoned"
         | "outbox"
         | "conflict"
-        | "workflow-page"
         | "receipt-refused"
       >
       change: string
@@ -756,26 +754,6 @@ async function deliverWith(
 }
 
 /**
- * The workflow-page occasion (hh #42032, @cto 7e1b8acc): a workflow run asked for a page (exit 4) or set a hold (exit 5,
- * any other exit, a timeout, or a run the service ended). A hold pages once, when it is set. `endingId` is
- * `workflow-page:<workflow>:<mergeSha>:<outcome>`, so a redelivery of one page is one notice.
- */
-export type WorkflowPageNotice = Readonly<{
-  record: "workflow-page"
-  workflow: string
-  repo: string
-  mergeSha: string
-  mergedAt: string
-  /** `page` carries on; `hold` stops every later run of this workflow until `yrd workflow clear-hold`. */
-  outcome: "page" | "hold"
-  reason: string
-  exit?: number
-  timedOut?: boolean
-  endingId: string
-  endedAt: string
-}>
-
-/**
  * The receipt-refused occasion (hh #43252, @cto a6352573): the notify drain's receipt publication was refused (a push
  * GitHub answered 403 or denied), not lost to a CAS race. Queue-level, not a change ending: only an entry that names
  * it hears it. One page per cause (queue-pages.ts) until a receipt records again. `endingId` is the page key plus the
@@ -795,10 +773,3 @@ export type ReceiptRefusedNotice = Readonly<{
   endedAt: string
 }>
 
-/** Hand a workflow page to every `notify:` entry that names `workflow-page`, outside any round. */
-export async function notifyWorkflowPage(
-  context: OutsideRound,
-  notices: readonly WorkflowPageNotice[],
-): Promise<readonly NotifyDelivery[]> {
-  return dispatchNotifications(context, "workflow-page", notices)
-}

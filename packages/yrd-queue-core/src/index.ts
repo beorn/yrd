@@ -277,8 +277,7 @@ export {
   targetName,
 } from "./config.ts"
 export { parseDuration } from "./duration.ts"
-export type { Ending, Notifier, QueueConfig, QueueHealthConfig, ReadConfigOptions, Target, Workflow } from "./config.ts"
-export { assertWorkflowName, WORKFLOW_NAME } from "./config.ts"
+export type { Ending, Notifier, QueueConfig, QueueHealthConfig, ReadConfigOptions, Target } from "./config.ts"
 export { clocks, endingInstants, subjects, watchRows, watchRowKey } from "./table.ts"
 export type { Clocks, NextOwner, Row, WatchRow, WatchRowOptions } from "./table.ts"
 export { resolveRemote } from "./remote.ts"
@@ -436,7 +435,6 @@ export {
   OUTBOX_EVERY_MS,
   notifyConflict,
   notifyPostMergeAbandoned,
-  notifyWorkflowPage,
   overrideNotice,
 } from "./with-notify.ts"
 export type {
@@ -449,7 +447,6 @@ export type {
   OutsideRound,
   OverrideNotice,
   PostMergeAbandonedNotice,
-  WorkflowPageNotice,
 } from "./with-notify.ts"
 
 export { conflictingFiles, conflictPassLine, findConflicts, noticeConflicts, readTold } from "./conflict-notice.ts"
@@ -602,29 +599,3 @@ export {
   readPendingNotifies,
 } from "./notify-pending.ts"
 export type { PendingNotifyReceipt, PendingNotifyRow, PendingNotifyState } from "./notify-pending.ts"
-export {
-  clearWorkflowHold,
-  createWorkflows,
-  queueWorkflowMerge,
-  readWorkflowState,
-  runWorkflowByHand,
-  runWorkflowPending,
-  runWorkflowsPending,
-  WORKFLOW_EXIT,
-  workflowLockPath,
-  workflowStateNames,
-  workflowsDirectory,
-} from "./workflows.ts"
-export type {
-  EmitOutcome,
-  WorkflowHold,
-  WorkflowEmitRefusal,
-  WorkflowJournalRow,
-  WorkflowMerge,
-  WorkflowOutcome,
-  WorkflowPage,
-  WorkflowPendingOutcome,
-  WorkflowStarter,
-  WorkflowState,
-  WorkflowsOptions,
-} from "./workflows.ts"
