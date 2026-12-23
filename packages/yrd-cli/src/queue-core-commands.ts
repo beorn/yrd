@@ -738,11 +738,6 @@ export type CoreQueueCommand =
        */
       relaunchDrainWaitCapMs?: number
       /**
-       * How long a runtime pin move defers its relaunch while changes wait. Defaults to {@link RELAUNCH_DEFER_CAP_MS};
-       * a test names it for the reason it names `relaunchWaitCapMs`.
-       */
-      relaunchDeferCapMs?: number
-      /**
        * How long the loop waits on another round's lock before it logs the wait
        * as long. Defaults to `ROUND_BUDGET_MS`. A test names it for the reason
        * it names `relaunchWaitCapMs`: the behaviour past the budget is the same
@@ -5028,14 +5023,8 @@ export async function coreQueueCommand(
       // restart budget one round at a time. One wait, one cap, keyed to each
       // moved path; a declared path the target no longer records is the
       // absent-gitlink terminal, named for that path.
-      /**
-       * hh #43233 (@cto bf5a0524, a19c8fd2): a runtime pin move no longer stops the rounds behind it. Rounds go on on
-       * the loaded code, and the runner relaunches between rounds once the relaunch source holds the target: at the
-       * first round that leaves the line empty, or once the move has waited `relaunchDeferCapMs`. A change that touches
-       * a moved pin is held by the round (`hold`), and a round that held one relaunches first, waiting as before.
-       */
       type Deferral = Readonly<{ lineEmpty: boolean; held: boolean; wakeSeen?: ReturnType<typeof readWakeMark> }>
-      let deferredMove: { key: string; seenAt: number } | undefined
+      let behindSince: number | undefined
       let deferralSaid: string | undefined
       /** Set when a reload let rounds go on: the next round's opening reload does not wait again. */
       let roundAllowed = false
@@ -5176,7 +5165,7 @@ export async function coreQueueCommand(
         const entry = await classify(initialTarget)
         if (entry !== undefined) return entry
         if (moved.length === 0) {
-          deferredMove = undefined
+          behindSince = undefined
           relaunchHold = undefined
           return undefined
         }
@@ -5191,12 +5180,11 @@ export async function coreQueueCommand(
         const primaryComponent = (): RuntimeComponentPin =>
           moved.find((component) => component.path === ownPath) ?? (moved[0] as RuntimeComponentPin)
         const deferKey = moved.map((component) => `${component.path}@${pinValue(component.path)}`).join(" ")
-        if (deferredMove?.key !== deferKey) deferredMove = { key: deferKey, seenAt: Date.now() }
+        behindSince ??= Date.now()
         relaunchHold = {
           paths: moved.map((component) => component.path),
           reason: `held this round: runner relaunch pending (target ${pinValue(primaryComponent().path).slice(0, 12)})`,
         }
-        const deferCapMs = request.relaunchDeferCapMs ?? RELAUNCH_DEFER_CAP_MS
         const sayDeferral = (why: string): void => {
           if (deferralSaid === `${deferKey}:${why}`) return
           deferralSaid = `${deferKey}:${why}`
@@ -5205,10 +5193,15 @@ export async function coreQueueCommand(
           )
         }
         // Changes still wait and none touches a moved pin: they merge on the loaded code, until the cap.
-        if (defer !== undefined && !defer.held && !defer.lineEmpty && Date.now() - deferredMove.seenAt < deferCapMs) {
+        if (
+          defer !== undefined &&
+          !defer.held &&
+          !defer.lineEmpty &&
+          Date.now() - behindSince < RELAUNCH_DEFER_CAP_MS
+        ) {
           roundAllowed = true
           sayDeferral(
-            `the relaunch waits for an empty line, or ${String(Math.round(deferCapMs / 60_000))} min after the move was seen`,
+            `the relaunch waits for an empty line, or ${String(RELAUNCH_DEFER_CAP_MS / 60_000)} min after the first move was seen`,
           )
           return undefined
         }
