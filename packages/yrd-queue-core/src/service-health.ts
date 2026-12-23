@@ -478,29 +478,6 @@ export function withLineFlow(
   )
 }
 
-/**
- * Issue events that startup recovery could neither confirm nor replay, grouped by why (hh 41164). Each cause names
- * the cure in flight for it; a cause with none is an unowned gap.
- */
-export type HeldIssueEvents = Readonly<{
-  count: number
-  /** When the startup recovery that counted them ended. */
-  at: string
-  causes: readonly Readonly<{ cause: string; count: number; cure?: string }>[]
-}>
-
-/**
- * What a line health document states about held issue events, in every state (hh 42551): `pending` from the serving
- * start until startup recovery reports, then that report, count 0 included. An absent fact read as zero held while
- * two queues' recoveries held 490 and 858.
- */
-export type HeldIssueEventsFact = HeldIssueEvents | Readonly<{ state: "pending"; since: string }>
-
-export const HELD_ISSUE_EVENTS_CODE = "queue-issue-events-held"
-
-/** How long a serving start may say its startup recovery has not reported before that pages (@cto a7539bb6). */
-export const HELD_ISSUE_EVENTS_PENDING_MAX_MS = 10 * 60_000
-
 /** A merged change's close that failed and is still carried: neither settled nor given up on (hh 41733). */
 export type OpenClose = Readonly<{
   branch: string
@@ -557,119 +534,34 @@ export function withOpenCloses(
   }
 }
 
-/**
- * A verb Yrd calls that a repository's `issues.yml` does not declare (hh 41193, @cto 6f03b379). Missing `event` loses
- * merged and submitted events; a verb that only holds events (`receipt`) is named once without degrading the line.
- */
-export type MissingIssueVerb = Readonly<{
-  verb: string
-  /** The repository whose declaration was read, as the queue names it. */
-  repository: string
-  /** What the absence causes, in one sentence. */
-  cause: string
-  /** The cure in flight, or undefined when nobody owns it. */
-  cure?: string
-  /** True when the absence loses provider writes; false when it only holds recovery. */
-  losesEvents: boolean
-}>
+/** What a start found among the notes on issues: each `lost` one's reason, and how many named no issue (`refused`). */
+export type IssueNotes = Readonly<{ lost: readonly string[]; refused: number }>
 
-/** Every verb a start-time declaration read found missing, named once each (hh 41193). */
-export type MissingIssueVerbs = Readonly<{
-  /** When the start-time read that found them ran. */
-  at: string
-  causes: readonly MissingIssueVerb[]
-}>
-
-export const MISSING_ISSUE_VERBS_CODE = "queue-issue-verbs-missing"
+export const LOST_ISSUE_NOTES_CODE = "queue-issue-notes-lost"
 
 /**
- * The one gap that is not a verb: a declaration that exists and cannot be read. It loses events because nobody can
- * tell which verbs it declares (hh 41193, @cto 50acc379), and it names itself by its own sentence.
+ * The notes on issues as a fact every reader of the health document sees, 0 included, from the moment the start's pass
+ * over them has ended (hh 42551). A lost one pages: `issues.yml` declares no `event` (hh 41193), the provider fails
+ * (hh 41164), a note was given up on. A refused one never does, because nobody can cure it (hh 44544). The document
+ * names the first three reasons and the service log every one.
  */
-export const ISSUES_DECLARATION_GAP_VERB = "issues.yml"
-
-/** A gap's own name: a missing verb with its repository, or an unreadable declaration's own sentence. */
-const declarationGapName = (row: MissingIssueVerb): string =>
-  row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository}`
-
-/**
- * The missing verbs as a fact every reader of the health document sees. A missing verb that loses events marks the
- * line unhealthy; one that only holds events (receipt) stays healthy, the way 41164's cured holds do. A line fault
- * already on the document keeps its own page.
- */
-export function withMissingIssueVerbs(
-  given: QueueHealthDocument,
-  missing: MissingIssueVerbs | undefined,
-): QueueHealthDocument {
-  const document = withoutFact(given, "missingIssueVerbs", (code) => code === MISSING_ISSUE_VERBS_CODE)
-  if (missing === undefined || missing.causes.length === 0) return document
-  const facts = { ...document.facts, missingIssueVerbs: missing }
-  const losing = missing.causes.filter((row) => row.losesEvents)
-  if (losing.length === 0 || document.error !== undefined) return { ...document, facts }
-  const named = losing.map(declarationGapName).join("; ")
-  const cures = losing.flatMap((row) => (row.cure === undefined ? [] : [row.cure]))
+export function withIssueNotes(given: QueueHealthDocument, notes: IssueNotes | undefined): QueueHealthDocument {
+  const document = withoutFact(given, "issueNotes", (code) => code === LOST_ISSUE_NOTES_CODE)
+  if (notes === undefined) return document
+  const first = notes.lost.slice(0, 3)
+  const facts = { ...document.facts, issueNotes: { lost: notes.lost.length, refused: notes.refused, first } }
+  if (first.length === 0 || document.error !== undefined) return { ...document, facts }
   return {
     ...document,
     state: "unhealthy",
     facts,
     error: {
-      code: MISSING_ISSUE_VERBS_CODE,
-      cause: `a verb Yrd calls is missing from an issues declaration, or that declaration cannot be read, so its provider writes may be lost: ${named}`,
+      code: LOST_ISSUE_NOTES_CODE,
+      cause: `notes on issues are lost or late, ${String(notes.lost.length)} reason(s): ${first.join("; ")}`,
       resolution: [
-        "Declare the verb with the argv Yrd calls; hh-dev's issues.yml is the reference shape.",
-        ...cures,
-        "The line keeps landing; this page clears at the next start that finds no event-losing verb missing.",
-      ],
-    },
-  }
-}
-
-/**
- * The held events as a fact every reader of the health document sees, in every state (hh 42551): pending until
- * startup recovery reports, then its count, 0 included. The line stays healthy while every cause names its cure; a
- * cause with no cure pages, unless a line fault already does. Pending past HELD_ISSUE_EVENTS_PENDING_MAX_MS pages too
- * (@cto a7539bb6): a start that skipped its recovery, or a recovery that hung, would otherwise read pending forever.
- */
-export function withHeldIssueEvents(
-  given: QueueHealthDocument,
-  held: HeldIssueEventsFact,
-  now: Date = new Date(),
-): QueueHealthDocument {
-  const document = withoutFact(given, "heldIssueEvents", (code) => code === HELD_ISSUE_EVENTS_CODE)
-  const facts = { ...document.facts, heldIssueEvents: held }
-  if ("state" in held) {
-    const waited = now.getTime() - Date.parse(held.since)
-    if (!(waited > HELD_ISSUE_EVENTS_PENDING_MAX_MS) || document.error !== undefined) return { ...document, facts }
-    return {
-      ...document,
-      state: "unhealthy",
-      facts,
-      error: {
-        code: HELD_ISSUE_EVENTS_CODE,
-        cause: `startup recovery has not reported held issue events since ${held.since}`,
-        resolution: [
-          "Read this queue's service log since that time for the startup recovery's start and any error before it.",
-          "A start that skipped recovery, or a recovery that hung, never reports: restart the queue service.",
-          "This page clears when recovery reports, with its count of held events, 0 included.",
-        ],
-      },
-    }
-  }
-  if (held.count === 0) return { ...document, facts }
-  const unowned = held.causes.filter((row) => row.cure === undefined)
-  if (unowned.length === 0 || document.error !== undefined) return { ...document, facts }
-  const named = unowned.map((row) => `${String(row.count)} held because ${row.cause}`).join("; ")
-  return {
-    ...document,
-    state: "unhealthy",
-    facts,
-    error: {
-      code: HELD_ISSUE_EVENTS_CODE,
-      cause: `startup recovery holds issue events for a cause with no named cure: ${named}`,
-      resolution: [
-        "Read facts.heldIssueEvents and the newest post-merge record for the held events and their diagnostics.",
-        "Cure the cause, or file its cure and name it in Yrd's table of held causes.",
-        "The line keeps landing; this page clears at the next startup that holds none for an unowned cause.",
+        "Read the log each reason names and cure the provider or issues.yml; the service log names every reason.",
+        "Write a note that was given up on by hand.",
+        "The line keeps landing; this page clears at the next start that finds none lost.",
       ],
     },
   }
@@ -683,7 +575,7 @@ export function withHeldIssueEvents(
  */
 function withoutFact(
   document: QueueHealthDocument,
-  fact: "heldIssueEvents" | "missingIssueVerbs" | "openCloses",
+  fact: "issueNotes" | "openCloses",
   ownsPage: (code: string) => boolean,
 ): QueueHealthDocument {
   if (document.facts?.[fact] === undefined) return document

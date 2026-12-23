@@ -23,22 +23,12 @@ describe("@yrd/issues contract", () => {
     expect(ISSUES_VERB_NAMES).not.toContain("watch")
     // #42729 (@cto e72713ca): the optional batch form of resolve.
     expect(ISSUES_VERB_NAMES).toContain("resolve-each")
-    // #42764 (57a98635) retired "activity" after #42729 counted 16, leaving 15; #42881 adds receipt-each: 16.
     expect(ISSUES_VERB_NAMES).not.toContain("activity")
-    expect(ISSUES_VERB_NAMES).toContain("receipt-each")
-    expect(ISSUES_VERB_NAMES).toHaveLength(16)
+    expect(ISSUES_VERB_NAMES).not.toContain("receipt")
+    expect(ISSUES_VERB_NAMES).toHaveLength(14)
     expect(isIssuesVerb("state")).toBe(true)
     expect(isIssuesVerb("watch")).toBe(false)
     expect(isIssuesVerb("states")).toBe(false)
-  })
-
-  it("requires exactly one original key for a read-only receipt, and offers it the window (hh 41167)", () => {
-    expect(ISSUES_WRITE_VERBS.has("receipt")).toBe(false)
-    expect(allowedPlaceholders("receipt")).toEqual(["key", "since", "through"])
-    expect(checkIssuesArgv("receipt", ["provider", "<key>"])).toBeNull()
-    expect(checkIssuesArgv("receipt", ["provider", "<key>", "--since", "<since>", "--through", "<through>"])).toBeNull()
-    expect(checkIssuesArgv("receipt", ["provider"])?.message).toContain("requires one <key>")
-    expect(checkIssuesArgv("receipt", ["provider", "<key>", "<key>"])?.message).toContain("requires one <key>")
   })
 
   it("makes state a write verb that carries its replay key", () => {

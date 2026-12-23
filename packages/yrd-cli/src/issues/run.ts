@@ -466,7 +466,7 @@ function checkRequest(
   return { ok: true, values }
 }
 
-export function readIssueEventSubmitter(
+function readIssueEventSubmitter(
   json: string,
 ): Readonly<
   { ok: true; value: import("../issue-event-edge.ts").IssueEventSubmitter } | { ok: false; problem: string }
@@ -976,7 +976,7 @@ function readPageStream(stdout: string, verb: IssuesVerb, command: string): Page
 }
 
 /** One read of a project's issues declaration, at the commit its caller pins. */
-export type IssuesDeclarationRead = Readonly<{
+type IssuesDeclarationRead = Readonly<{
   ok: true
   declaration: IssuesDeclaration
   /** `<repository>@<commit>:issues.yml`, the name every refusal and bound source uses. */
@@ -988,10 +988,9 @@ export type IssuesDeclarationRead = Readonly<{
 }>
 
 /**
- * Read and validate the issues declaration a verb would run under. hh #37333 (@cto 49d75c53): the runner and Yrd's
- * event recovery read the one declared event bound through this, so the kill and the receipt window never disagree.
+ * Read and validate the issues declaration a verb would run under.
  */
-export async function readIssuesDeclaration(
+async function readIssuesDeclaration(
   options: Pick<
     RunIssuesVerbOptions,
     "cwd" | "projectRoot" | "declarationRepository" | "declarationCommit" | "targetCommit" | "env"
@@ -1446,35 +1445,6 @@ export async function runIssuesVerb(
         ISSUES_CODES.providerInvalidResult,
         `${verb} ${command}`,
         "exit 0 but expected {entries: [...]} with one {raw, keys} or {raw, error} per line of <raws>, in order",
-      )
-    }
-  }
-  if (verb === "receipt-each") {
-    // hh #42881: one receipt per line of <asks>, in order, each naming the key its line asked about.
-    const keys = (options.args[0] ?? "")
-      .split(/\r?\n/u)
-      .filter((line) => line.trim() !== "")
-      .map((line) => line.trim().split(/\s+/u)[0])
-    const entries =
-      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-        ? (parsed as { entries?: unknown }).entries
-        : undefined
-    if (
-      !Array.isArray(entries) ||
-      entries.length !== keys.length ||
-      !entries.every(
-        (entry, i) =>
-          typeof entry === "object" &&
-          entry !== null &&
-          !Array.isArray(entry) &&
-          (entry as { key?: unknown }).key === keys[i],
-      )
-    ) {
-      return fail(
-        1,
-        ISSUES_CODES.providerInvalidResult,
-        `${verb} ${command}`,
-        "exit 0 but expected {entries: [...]} with one receipt object per line of <asks>, in order, each naming its key",
       )
     }
   }

@@ -31,18 +31,6 @@ export const ISSUES_VERBS = {
   // One item event on the issue a change names (@cto 721b42d7, #31194): <raw> is the change's issue value exactly as
   // Yrd holds it, resolved by the provider; <source> is `<repository>@<sha>`; <text> is the same on every replay.
   event: ["raw", "kind", "source", "text"],
-  // Optional startup recovery read for the same event key. It is never a provider write. hh 41167 (@cto 3f599708):
-  // <since> is the retained event's own time and <through> the end of its write's attempt budget, both ISO 8601. The
-  // provider answers {key, status: "applied", at}, {key, status: "absent", asOf: <through>, since, through} once it
-  // has proven no write under this key in that window, {key, status: "refused", reason} naming each bound it could
-  // not prove yet (transient: asked again), or {key, status: "ended", outcome, reason} for a write that ended without
-  // landing (terminal: never replayed, never asked again; @cto a375be70).
-  receipt: ["key", "since", "through"],
-  // hh #42881 (@cto 071ffd35): optional batch form of `receipt`. <asks> is one `<key> <since> <through>` per line; the
-  // provider answers {entries: [...]}, one receipt (the `receipt` envelope above) per line in order, and a key it
-  // cannot answer is a refused receipt by name, never a missing entry. Recovery reads a pass's held events through one
-  // child instead of one child per event. A project that declares only `receipt` keeps the per-event reads.
-  "receipt-each": ["asks"],
   "list-page": ["page"],
   // 38182 (@cto 17:49Z): the long-lived form of `list-page`. It takes no operand — the frames carry their own
   // page requests — and a project opts in by declaring its argv. Yrd runs it once and hands its stdio unchanged.
