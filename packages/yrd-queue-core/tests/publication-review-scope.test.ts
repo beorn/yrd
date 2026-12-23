@@ -425,6 +425,14 @@ describe("submit's review base when the local target is stale", () => {
     ])
   })
 
+  it("asks for a GO when the change takes back a protected file that has just landed", async () => {
+    const r = await staleTarget()
+    await r.git(["revert", "--no-edit", r.landedParent])
+    const head = (await r.git(["rev-parse", "HEAD"])).trim()
+    const landed = async (commit: string) => commit === r.landedParent
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], head, [r.stale], { landed })).toBe("gated.ts")
+  })
+
   it("keeps the local base, naming why, when nothing landed or the clone cannot answer", async () => {
     const r = await staleTarget()
     const lines: string[] = []

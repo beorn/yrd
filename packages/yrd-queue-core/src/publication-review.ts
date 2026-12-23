@@ -30,7 +30,7 @@ async function submitReviewBase(
     for (const commit of own.slice(0, LANDED_WALK_CAP)) {
       if (await landed(commit)) {
         return {
-          bases: [...local, commit],
+          bases: (await git(["merge-base", "--independent", ...local, commit])).trim().split("\n"),
           landed: true,
           line: `publication paths from ${short(commit)} (already landed per the queue clone), not the local target ${short(target)}`,
         }
