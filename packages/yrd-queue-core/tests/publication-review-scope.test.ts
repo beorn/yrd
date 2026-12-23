@@ -133,7 +133,7 @@ describe("a merged-main head publishes only its own diff's protected paths", () 
     // The branch's first commit later lands on main, so the two sides end up sharing two
     // merge bases (the branch commit and the older main commit): the #43739 criss-cross.
     const shared = await commit("shared.ts")
-    const own = await commit("own.ts")
+    await commit("own.ts")
     await git(["checkout", "--quiet", "main"])
     const landed = await commit("gated.ts")
     await git(["merge", "--quiet", "--no-ff", "--no-edit", shared])
@@ -143,8 +143,9 @@ describe("a merged-main head publishes only its own diff's protected paths", () 
     // every merge base (the branch commit) sees main's gated.ts as if the change published it.
     await git(["merge", "--quiet", "--no-ff", "--no-edit", landed])
     const merged = (await git(["rev-parse", "HEAD"])).trim()
+    const later = await commit("later.ts")
     const touch = await commit("gated.ts", "feature's own change\n")
-    return { git, own, landed, advanced, merged, touch }
+    return { git, shared, landed, advanced, merged, later, touch }
   }
 
   it("asks for no GO when main brought the protected path and the change does not touch it", async () => {
@@ -157,6 +158,13 @@ describe("a merged-main head publishes only its own diff's protected paths", () 
     expect(review).toBeUndefined()
     // Submit's earlier read says the same: no verdict is asked for a path main brought in.
     expect(await submittedPublicationPath(r.git, ["gated.ts"], r.merged, [r.advanced])).toBeUndefined()
+  })
+
+  it("asks for no GO either once the branch has commits after that merge", async () => {
+    const r = await mergedMain()
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], r.later, [r.advanced])).toBeUndefined()
+    const landed = async (commit: string) => commit === r.shared
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], r.later, [r.landed], { landed })).toBeUndefined()
   })
 
   it("still refuses when the change's own diff touches the protected path", async () => {
@@ -415,6 +423,14 @@ describe("submit's review base when the local target is stale", () => {
     expect(lines).toEqual([
       `publication paths from ${r.landedParent.slice(0, 12)} (already landed per the queue clone), not the local target ${r.stale.slice(0, 12)}`,
     ])
+  })
+
+  it("asks for a GO when the change takes back a protected file that has just landed", async () => {
+    const r = await staleTarget()
+    await r.git(["revert", "--no-edit", r.landedParent])
+    const head = (await r.git(["rev-parse", "HEAD"])).trim()
+    const landed = async (commit: string) => commit === r.landedParent
+    expect(await submittedPublicationPath(r.git, ["gated.ts"], head, [r.stale], { landed })).toBe("gated.ts")
   })
 
   it("keeps the local base, naming why, when nothing landed or the clone cannot answer", async () => {

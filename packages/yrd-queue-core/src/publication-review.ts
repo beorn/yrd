@@ -1,4 +1,4 @@
-import { isAncestor, mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
+import { mergeBases, readCompleteGitSuperDiff, type Git } from "./git.ts"
 
 /**
  * Whether a commit of the head's own history is already on the queue's branch, answered from a store that saw the
@@ -12,13 +12,6 @@ export const LANDED_WALK_CAP = 64
 /** One target's review base at submit, and the line that says which it is and why. */
 type SubmitReviewBase = Readonly<{ bases: readonly string[]; line?: string; landed: boolean }>
 
-/**
- * hh 42525: a stale local target (an author's origin/<queue> that predates a merge minutes old) puts the base before a
- * parent that already landed, so the pre-check charged the head with that parent's protected files (a303b907 asked
- * for a GO on git-state-mutation-sink.ts, which only its merged parent c3d0a6b8 changed). Walk target..head newest
- * first and take the first commit the probe says has landed as the base; past the cap, or with no probe, the merge
- * base as before. Each line names the base, so a surprising GO ask is explained by the line that made it.
- */
 async function submitReviewBase(
   git: Git,
   head: string,
@@ -26,18 +19,6 @@ async function submitReviewBase(
   landed: LandedProbe | undefined,
 ): Promise<SubmitReviewBase> {
   const local = await mergeBases(git, head, target)
-  // A head that merged the target carries that target commit as a second parent (#43888 ruling (a)): the
-  // round's final diff starts there, so submit reviews it there too. A criss-cross leaves an older commit
-  // among the merge bases whose diff names the target's own protected work, which the change never wrote.
-  const parents = (await git(["show", "-s", "--format=%P", head])).trim().split(/\s+/u).filter(Boolean)
-  for (const parent of parents.slice(1)) {
-    if (!(await isAncestor(git, parent, target))) continue
-    return {
-      bases: [parent],
-      landed: false,
-      line: `publication paths from ${parent.slice(0, 12)} (the target commit this head merged), not the local target ${target.slice(0, 12)}`,
-    }
-  }
   if (landed === undefined) return { bases: local, landed: false }
   const own = (
     await git(["rev-list", "--topo-order", `--max-count=${String(LANDED_WALK_CAP + 1)}`, `${target}..${head}`])
@@ -49,7 +30,7 @@ async function submitReviewBase(
     for (const commit of own.slice(0, LANDED_WALK_CAP)) {
       if (await landed(commit)) {
         return {
-          bases: [commit],
+          bases: (await git(["merge-base", "--independent", ...local, commit])).trim().split("\n"),
           landed: true,
           line: `publication paths from ${short(commit)} (already landed per the queue clone), not the local target ${short(target)}`,
         }
@@ -585,7 +566,7 @@ export const missingVerdictReason = (path: string): string =>
 /**
  * The first protected path a head's OWN change touches, read at submit before any candidate exists (hh 41086).
  * Same globs and same complete diff as the gate. Each target is one local name for the queue's branch; a stale
- * one puts the target's own later changes in the diff, so a path counts only when every readable target shows it.
+ * one puts the target's own later changes in the diff, so a path counts only when it differs from every merge base.
  * Returns undefined when no path is protected, and throws when no target shares history with the head.
  */
 export async function submittedPublicationPath(
@@ -596,21 +577,18 @@ export async function submittedPublicationPath(
   options: { readonly landed?: LandedProbe; readonly report?: (line: string, landed: boolean) => void } = {},
 ): Promise<string | undefined> {
   const globs = paths.map((pattern) => new Bun.Glob(pattern))
-  let common: string[] | undefined
+  let own: string[] | undefined
   for (const target of targets) {
-    const base = await submitReviewBase(git, head, target, options.landed)
-    const bases = base.bases
-    if (base.line !== undefined) options.report?.(base.line, base.landed)
-    if (bases.length === 0) continue
-    const matched = new Set(
-      (await Promise.all(bases.map((base) => readCompleteGitSuperDiff(git, base, head)))).flatMap((diff) =>
-        matchedPaths(diff, globs),
-      ),
-    )
-    common = common === undefined ? [...matched] : common.filter((path) => matched.has(path))
+    const { bases, line, landed } = await submitReviewBase(git, head, target, options.landed)
+    if (line !== undefined) options.report?.(line, landed)
+    for (const base of bases) {
+      const differs = matchedPaths(await readCompleteGitSuperDiff(git, base, head), globs)
+      own = own === undefined ? differs : own.filter((path) => differs.includes(path))
+      if (own.length === 0) return undefined
+    }
   }
-  if (common === undefined) throw new Error("the submitted head has no readable merge base for review scope")
-  return common[0]
+  if (own === undefined) throw new Error("the submitted head has no readable merge base for review scope")
+  return own[0]
 }
 
 /**
