@@ -756,8 +756,4 @@ describe("a refused receipt push pages once per cause (hh #43252)", () => {
     expect(deferralRows(f.workdir)).toHaveLength(0)
   })
 
-  it("a workflow page and a receipt refusal with the same error text never share a key", async () => {
-    const { pageKey } = await import("../src/queue-pages.ts")
-    expect(pageKey("workflow-page", refused403)).not.toBe(pageKey("receipt-refused", refused403))
-  })
 })

@@ -215,9 +215,6 @@ import {
   notifyOutsideRound,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
-  notifyWorkflowPage,
-  type WorkflowPage,
-  type WorkflowPageNotice,
   notifyOutbox,
   drainPendingNotifies,
   drainSweptAt,
@@ -281,12 +278,6 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
-  type EmitOutcome,
-  type WorkflowEmitRefusal,
-  type WorkflowJournalRow,
-  type WorkflowMerge,
-  createWorkflows,
-  queueWorkflowMerge,
   type HeldIssueEventsFact,
   type OpenCloses,
   type MissingIssueVerbs,
@@ -2054,114 +2045,6 @@ export async function coreQueueCommand(
         })
       : undefined
   /**
-   * hh #42032 (@cto 76b51267, 7e1b8acc): `workflows:` runs are the long-lived service's own children, never a one-shot
-   * command's. A round that merged hands its merge to the runner (`up`) or only queues it (`run`, `merge`), and the
-   * service's next pass starts it. The declaration a round read is the one each later run uses.
-   */
-  let workflowConfig: QueueConfig = config
-  let workflowRepo: string | undefined
-  const workflowRepoOf = async (): Promise<string> =>
-    (workflowRepo ??= normalizedRemote(await remoteUrl(git, config.target.remote)))
-  let workflowLog: ReturnType<typeof openLog> | undefined
-  const workflowJournal = (row: WorkflowJournalRow): void => {
-    workflowLog ??= openLog(join(workdir, "logs", "workflows"))
-    workflowLog.write(row)
-  }
-  /**
-   * hh #43303 (@cto 61e5ad8d): the merge's `yrd.queue.merged` event, appended to the habitat's inbox. Its id is the
-   * merge sha — the 40-hex the inbox accepts — so a repeat hands over a duplicate, never a second fire.
-   *
-   * @cto verdict on a4f71eb5: a refused append returns `ok: false` with a normalized cause, so the runner journals
-   * it and wakes the supervisor rather than only printing stderr. The cause names why, never prose a page would have
-   * to parse.
-   */
-  const emitWorkflowMerge = (merge: WorkflowMerge, eventId?: string): EmitOutcome => {
-    const root = (env ?? process.env)["HAB_SESSION_HABITAT_ROOT"]
-    if (root === undefined || root === "") {
-      return {
-        ok: false,
-        cause: "habitat-root-unset",
-        reason: "HAB_SESSION_HABITAT_ROOT is unset, so the event has nowhere to go",
-      }
-    }
-    const event = {
-      specversion: "1.0",
-      // #43303 (@cto 740d14ea): a resume after a cleared hold carries that clear's id, so a second
-      // hold-and-clear of the same merge is a new event; a merge's own emit keeps the merge sha.
-      id: eventId ?? merge.mergeSha,
-      source: "yrd",
-      type: "yrd.queue.merged",
-      subject: merge.repo,
-      time: merge.mergedAt,
-      data: merge,
-    }
-    const appended = Bun.spawnSync(["hab", "--hab-dir", root, "inbox", "append", "--source", "yrd"], {
-      stdin: new TextEncoder().encode(JSON.stringify(event)),
-      stdout: "pipe",
-      stderr: "pipe",
-    })
-    if (appended.exitCode !== 0) {
-      const said = appended.stderr.toString().trim()
-      return {
-        ok: false,
-        cause: `hab-inbox-append:${String(appended.exitCode)}`,
-        reason: said === "" ? `hab inbox append exited ${String(appended.exitCode)}` : said,
-      }
-    }
-    return { ok: true }
-  }
-  /**
-   * @cto verdict on a4f71eb5 (the receipt-refused shape from #43304): one refused emit pages the queue's supervisor
-   * once per cause, naming the workflows and merge sha. It rides the `receipt-refused` ending, which #43304's
-   * supervisor entry names, so no new .yrd.yml ending is needed here. True when an entry took the page.
-   */
-  const wakeWorkflowEmitRefused = async (refusal: WorkflowEmitRefusal): Promise<boolean> => {
-    const handed = await dispatchNotifications(
-      outsideRoundOf({ config: workflowConfig, git, repo, targetSha: refusal.mergeSha, workdir, tempRoot, env }),
-      "receipt-refused",
-      [
-        {
-          record: "receipt-refused",
-          cause: refusal.cause,
-          reason: `workflow ${refusal.workflows.join(", ")} on merge ${refusal.mergeSha}: ${refusal.reason}`,
-          log: join(workdir, "logs", "workflows"),
-          rows: 1,
-          endingId: `receipt-refused:${refusal.cause}:${refusal.mergeSha}`,
-          endedAt: new Date().toISOString(),
-        },
-      ],
-    )
-    return handed.some((each) => each.delivery === "sent")
-  }
-  await using workflows =
-    request.command === "up"
-      ? createWorkflows({
-          workdir,
-          cwd: repo,
-          workflows: () => workflowConfig.workflows ?? [],
-          ...(env === undefined ? {} : { env }),
-          emit: emitWorkflowMerge,
-          wake: wakeWorkflowEmitRefused,
-          stop: postMergeSignal,
-          journal: workflowJournal,
-          page: (page) =>
-            tellWorkflowPage(
-              { config: workflowConfig, git, repo, targetSha: page.mergeSha, workdir, tempRoot, env },
-              page,
-              io,
-            ),
-          report: (message) => io.stderr("yrd: " + message + "\n"),
-        })
-      : undefined
-  const handMergeToWorkflows = async (declared: QueueConfig, mergeSha: string): Promise<void> => {
-    workflowConfig = declared
-    const declaredWorkflows = declared.workflows ?? []
-    if (declaredWorkflows.length === 0) return
-    const merge = { repo: await workflowRepoOf(), mergeSha, mergedAt: new Date().toISOString() }
-    if (workflows !== undefined) await workflows.nudge(merge)
-    else queueWorkflowMerge(workdir, declaredWorkflows, merge, workflowJournal)
-  }
-  /**
    * hh #41283 queue-30s phase 0(k) (@cto f790215b, b0d50293): the conflict checks a round that moved main started
    * after it released the round lock, one at a time (@dev/5 9efad136). The next round never waits for one; the command
    * waits for them only as it ends.
@@ -2956,17 +2839,6 @@ export async function coreQueueCommand(
             remote: config.target.remote,
             cleanup,
           })
-        }
-        // hh #42032: a round that moved main hands its new main to every `workflows:` entry on merged. The run is
-        // never awaited here; a refusal to queue it is said and leaves the merge standing.
-        if ((outcome.roundMerged?.length ?? 0) > 0 && outcome.target !== outcome.base) {
-          try {
-            await handMergeToWorkflows(declared.config, outcome.target)
-          } catch (error) {
-            io.stderr(
-              `yrd: could not hand ${outcome.target.slice(0, 12)} to its workflows: ${error instanceof Error ? error.message : String(error)}\n`,
-            )
-          }
         }
       }
       if (outcome !== undefined && !("kind" in outcome)) startupCatchup = false
@@ -6246,16 +6118,6 @@ export async function coreQueueCommand(
           }
           await tellOutboxes(outboxContext, outboxTold, io)
           if (stopped()) return 0
-          // hh #42032: every pass, a run the service ended during holds (fail closed), and every unheld pending merge
-          // starts; this is how a merge a one-shot round queued, or one behind a cleared hold, runs.
-          workflowConfig = roundConfig ?? config
-          try {
-            await workflows?.recover()
-          } catch (error) {
-            io.stderr(`yrd: workflows: ${error instanceof Error ? error.message : String(error)}\n`)
-          }
-          if (stopped()) return 0
-
           await request.afterRound?.(outcome)
           // The gitlink, at the target as this round left it: the round that merged
           // the change moving this yrd's own gitlink is the last one this code runs.
@@ -8089,38 +7951,6 @@ async function tellPostMergeAbandoned(
     },
     io,
   )
-}
-
-/**
- * hh #42032 (@cto 7e1b8acc): a workflow run's page (exit 4) or its hold (exit 5, any other exit, a timeout, a run cut
- * off) reaches the `notify:` entries that name `workflow-page`. Never gates: the merge stands. A page nobody hears is
- * said on stderr, and a delivery that fails throws, so the runner journals workflow-page-failed.
- */
-export async function tellWorkflowPage(
-  context: OutsideRoundTellContext,
-  page: WorkflowPage,
-  io: YrdCliIO,
-): Promise<void> {
-  const notice: WorkflowPageNotice = {
-    record: "workflow-page",
-    ...page,
-    endingId: `workflow-page:${page.workflow}:${page.mergeSha}:${page.outcome}`,
-    endedAt: new Date().toISOString(),
-  }
-  const what = `workflow ${page.workflow} ${page.outcome === "hold" ? "is held" : "paged"} on ${page.mergeSha.slice(0, 12)} (${page.reason})`
-  const handed = await handToEntries(
-    context,
-    (outside) => notifyWorkflowPage(outside, [notice]),
-    {
-      none: () => `yrd: no notify entry in .yrd.yml wants workflow-page, so nobody was told: ${what}\n`,
-      failed: (each) => `yrd: could not tell ${each.name} that ${what}: ${each.failure ?? "no reason given"}\n`,
-    },
-    io,
-  )
-  const failed = handed.filter((each) => each.delivery === "failed")
-  if (failed.length > 0) {
-    throw new Error(`${what}: ${failed.map((each) => `${each.name}: ${each.failure ?? "failed"}`).join("; ")}`)
-  }
 }
 
 /** The one line a retirement nobody wants env-retired for gets, whoever notices first. */

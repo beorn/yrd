@@ -20,7 +20,7 @@ import { STATE_WORDS, clock, runShortName, skewMarker, timingLine } from "./watc
 import { watchNotice } from "./watch-notice.ts"
 
 /** The kinds a run can be. `queue` is the only one built; the union exists so the next one is a data change. */
-export type WatchRunKind = "queue" | "deployment" | "workflow"
+export type WatchRunKind = "queue" | "deployment"
 
 /** One step of a run, whatever the run's kind: the shape `RunStepLines` and the RUN column read, and nothing more. */
 export type WatchStep = Readonly<{
