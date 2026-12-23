@@ -54,12 +54,10 @@ function listingPlan(snapshot: WatchSnapshot, options: ListingPrintOptions) {
   const rows = bandedRows(snapshot.rows, false)
   const queue = { digit: 1, label: shownQueueAddress(snapshot.queue) }
   const roomy = listLayout(rows, terminal, snapshot.at, undefined, queue, { separateColumns: true })
-  // CHANGES is as wide as nine rows in ten need: one long title must not leave an empty middle in all the others
-  // (operator, 2026-12-22).
   const otherCells = terminal - (roomy.taskWidth ?? 0)
   const widths = rows.map((item) => changesWidth(item.row)).sort((left, right) => left - right)
-  const needed = widths[Math.ceil((widths.length * 9) / 10) - 1] ?? 0
-  const columns = Math.min(terminal, Math.max(PAGE_MIN_WIDTH, otherCells + needed))
+  const nineInTenNeed = widths[Math.ceil((widths.length * 9) / 10) - 1] ?? 0
+  const columns = Math.min(terminal, Math.max(PAGE_MIN_WIDTH, otherCells + nineInTenNeed))
   const layout = { ...roomy, taskWidth: columns - otherCells }
   const plan = bandPlan(rows, columns - 2, "bare")
   return { rows, columns, queue, layout, plan }

@@ -374,15 +374,14 @@ export function durationText(row: Row, now: Date): string {
 
 /**
  * AGE / RUN for the table (item 5, 24196): every row has an AGE from its commit
- * or submission instant; rows in the runner or after it have a RUN time.
+ * or submission instant; rows in the runner or after it have a RUN time, which an
+ * ended row counts from the start its run's id names.
  */
 export function ageRunText(row: Row, now: Date): string {
   const measured = clocks(row, now)
   const isEnded =
     row.state === "merged" || row.state === "failed" || row.state === "cancelled" || row.state === "direct"
   const age = measured.ageMs === undefined ? "—" : mediaDuration(measured.ageMs)
-  // A change records no start of its run, but the run's id does. Never the age again: a change that waited an hour for
-  // a two-minute run said "1h02m / 1h02m" (#47653).
   const began = isEnded && row.run !== undefined ? runStartedAt(row.run) : undefined
   const ran =
     began === undefined || measured.clockAt === undefined

@@ -6668,8 +6668,6 @@ export async function coreQueueCommand(
         const scope = [filteredScope, statusLine(), baseScope, ignoreScope]
           .filter((part) => part !== undefined)
           .join(" ")
-        // The page says it in one line, the filter's result first; `--json` keeps the full account (operator,
-        // 2026-12-22).
         const pageScope = [
           filteredScope,
           pageAsOf(),
