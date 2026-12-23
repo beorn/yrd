@@ -518,20 +518,13 @@ function readChecks(value: unknown, newerKeys: ReadConfigOptions["newerKeys"]): 
     value,
     "checks",
     ["submit", "merge"],
-    ["timeoutMs", "environmentPassthrough", "scripts", "programRoot", ...former],
+    ["timeoutMs", "environmentPassthrough", ...former],
   )
   const carried = former.filter((key) => entries.some(({ body }) => key in body))
   if (carried.length > 0) newerKeys?.(carried)
   return entries.map((entry, index) => {
     const { body, name } = entry
     const where = `.yrd.yml checks[${index}] ${name}`
-    const scripts = body.scripts
-    if (
-      scripts !== undefined &&
-      (!Array.isArray(scripts) || !scripts.every((path) => typeof path === "string" && path !== ""))
-    ) {
-      throw new Error(`${where}: scripts: must be a list of repository paths`)
-    }
     const timeoutMs = body.timeoutMs
     if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || timeoutMs <= 0)) {
       throw new Error(`${where}: timeoutMs: must be a positive number`)
@@ -543,17 +536,11 @@ function readChecks(value: unknown, newerKeys: ReadConfigOptions["newerKeys"]): 
     ) {
       throw new Error(`${where}: environmentPassthrough: must be a list of names`)
     }
-    const programRoot = body.programRoot
-    if (programRoot !== undefined && programRoot !== true) {
-      throw new Error(`${where}: programRoot: must be true when present`)
-    }
     return {
       environmentPassthrough: passthrough as readonly string[] | undefined,
       name,
       on: entry.on as readonly ("submit" | "merge")[] | undefined,
-      ...(programRoot === true ? { programRoot: true as const } : {}),
       run: entry.run,
-      scripts: scripts as readonly string[] | undefined,
       timeoutMs,
     }
   })
@@ -569,7 +556,7 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
 }
 
 /** Check fields that older declarations still carry and nothing reads. */
-const FORMER_CHECK_KEYS = ["omitCheckoutDirectories"]
+const FORMER_CHECK_KEYS = ["scripts", "omitCheckoutDirectories"]
 
 // Ruling A6's set, plus environment setup: every key here has a
 // consumer, and one nobody reads is still refused. A fresh worktree has

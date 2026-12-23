@@ -3939,43 +3939,6 @@ describe("yrd queue up, the service", () => {
     expect(existsSync(logDir) ? readdirSync(logDir) : []).toEqual([])
   })
 
-  /** @failure Program-root setup starts were rejected as undeclared checks, killing the resident service. @level l2 */
-  it("accepts the declared setup of a program-root check in a live round", async () => {
-    const w = await world()
-    await redeclare(
-      w,
-      'setup: "true"\nchecks:\n  - verify:\n      programRoot: true\n      run: test -d "$YRD_PROGRAM_ROOT"\n  - setup-program-target-foo:\n      run: test -d "$YRD_REPO"\n',
-    )
-    await w.git(["fetch", "--quiet", "origin", "main"])
-    await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
-    await w.git(["checkout", "--quiet", "-b", "task/program-setup", "main"])
-    writeFileSync(join(w.work, "program-setup.txt"), "change\n")
-    await w.git(["add", "program-setup.txt"])
-    await w.git(["commit", "--quiet", "-m", "a program-root candidate"])
-    await w.git(["checkout", "--quiet", "main"])
-    await submit(w.git, "origin", {
-      branch: "task/program-setup",
-      submitter: "@dev/5",
-      target: { branch: "main", remote: "origin" },
-    })
-    const stop = new AbortController()
-    const run = capture(w.work)
-    expect(
-      await queueCommand(
-        w.work,
-        run.io,
-        {
-          command: "up",
-          intervalSeconds: 0,
-          stop: stop.signal,
-          afterRound: () => stop.abort(),
-        },
-        { json: true, workdir: w.workdir },
-      ),
-      run.stderr(),
-    ).toBe(0)
-  })
-
   /** @failure Stopping inside a planned round left Deadline and Due on a stopped claim, so publication refused it. @level l2 */
   it("relinquishes an active round with a valid stopped claim", async () => {
     const w = await world()

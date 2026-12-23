@@ -792,8 +792,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     ["setup:", 'setup: "true"\n'],
     ["notify:", 'notify:\n  - recorder: {on: [merged], run: "true"}\n'],
     ["submit-phase", 'checks:\n  - verify: {run: "true", on: submit}\n'],
-    ["programRoot", 'checks:\n  - verify: {run: "true", programRoot: true}\n'],
-    ["scripts", 'checks:\n  - verify: {run: "true", scripts: [tools/check.ts]}\n'],
   ])(
     "creates an event queue whose declaration uses %s, which the event runner executes",
     async (_feature, declaration) => {

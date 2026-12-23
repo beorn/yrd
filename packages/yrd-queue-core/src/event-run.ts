@@ -94,14 +94,12 @@ import {
   type QueueRunLog,
 } from "./log.ts"
 import {
-  ProgramSubjectSetupFailed,
-  programRootCheck,
   recordProgramEnd,
   recordProgramResult,
   recordProgramStart,
   recordProgramVerdict,
   recordSynthesizedPassResults,
-} from "./program-root.ts"
+} from "./program-records.ts"
 import { archivedChangesPrefix, pauseRef, queueRefPrefix, runIndexRef, runnerRef } from "./refs.ts"
 import { verifyCandidate } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
@@ -116,7 +114,6 @@ import { DERIVE, DeriveFailed } from "./derive.ts"
 import {
   allDeclaredChecksOff,
   QueueAuthorityUnreadable,
-  restoreScripts,
   roundHousekeepingMayRun,
   short,
   timedStep,
@@ -3784,7 +3781,6 @@ async function eventQueueRound(
         phase: "submit" | "merge",
         attempt: number,
         tmpdir: string,
-        programCheck?: string,
       ): Promise<NonNullable<typeof setupDecision>> => {
         if (options.setup === undefined) {
           throw new Error(`event queue ${url}#${queue}: ${branch} setup failed without a setup declaration`, {
@@ -3862,14 +3858,6 @@ async function eventQueueRound(
           phase,
           ...(options.tier === "long" ? { tier: "long" as const } : {}),
         })
-        if (programCheck !== undefined) {
-          recordProgramVerdict(
-            { log },
-            { branch, head, name: `${SETUP}-program-subject-${programCheck}`, phase },
-            error.ran.result,
-            ground === "passed" ? "submitter" : "queue",
-          )
-        }
         let fault: ReturnType<typeof transportFaultIn>
         let logProblem: string | undefined
         if (ground === "failed") {
@@ -3994,78 +3982,46 @@ async function eventQueueRound(
             for (const check of checks) {
               const evidencePhase = phase
               let checked: CheckResult
-              if (check.programRoot === true) {
+              const start = new Date().toISOString()
+              const about = { branch, head, name: check.name, phase: evidencePhase, start }
+              recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
+              const withdrawn = new AbortController()
+              const watch = setInterval(() => {
                 try {
-                  checked = await programRootCheck({
-                    reportGitAuthCure: options.reportGitAuthCure,
-                    plumbing,
-                    queueRun: true,
-                    git,
-                    repo: options.repo,
-                    targetSha: checkBase,
-                    tree: worktree.tree,
-                    spec: check,
+                  if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs))
+                    return
+                  stoppedByWithdraw = true
+                  withdrawn.abort()
+                  log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
+                } catch (cause) {
+                  clearInterval(watch)
+                  log.write({
+                    kind: "warning",
+                    subject: "withdrawn-mark-unreadable",
                     branch,
                     head,
-                    phase: evidencePhase,
-                    root: join(options.workdir, "worktrees", log.id, "program", phase, String(attempt), check.name),
-                    logDir,
-                    tmpdir,
-                    log,
-                    setup: options.setup,
-                    env: options.env,
-                    process: options.process,
-                    selection: options.selection,
-                    gitOptions,
-                    populateReference: options.populateReference,
-                    tier: options.tier,
+                    reason: String(cause),
                   })
-                } catch (error) {
-                  if (!(error instanceof ProgramSubjectSetupFailed)) throw error
-                  if (scope.combined === true) return { combinedCheckFailure: error.message }
-                  setupDecision = await attributeCandidateSetup(error.setup, phase, attempt, tmpdir, check.name)
-                  break
                 }
-              } else {
-                await restoreScripts(
-                  { git, targetSha: checkBase, process: options.process, selection: options.selection, gitOptions },
-                  check,
-                  worktree.path,
-                )
-                const start = new Date().toISOString()
-                const about = { branch, head, name: check.name, phase: evidencePhase, start }
-                recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
-                const withdrawn = new AbortController()
-                const watch = setInterval(() => {
-                  try {
-                    if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs)) return
-                    stoppedByWithdraw = true
-                    withdrawn.abort()
-                    log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
-                  } catch (cause) {
-                    clearInterval(watch)
-                    log.write({ kind: "warning", subject: "withdrawn-mark-unreadable", branch, head, reason: String(cause) })
-                  }
-                }, WITHDRAWN_POLL_MS)
-                try {
-                  checked = await runCheck({
-                    queueRun: true,
-                    cwd: worktree.path,
-                    tree: worktree.tree,
-                    logDir,
-                    tmpdir,
-                    spec: check,
-                    process: options.process,
-                    env: options.env,
-                    tier: options.tier,
-                    groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
-                    signal: withdrawn.signal,
-                  })
-                } finally {
-                  clearInterval(watch)
-                }
-                recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
+              }, WITHDRAWN_POLL_MS)
+              try {
+                checked = await runCheck({
+                  queueRun: true,
+                  cwd: worktree.path,
+                  tree: worktree.tree,
+                  logDir,
+                  tmpdir,
+                  spec: check,
+                  process: options.process,
+                  env: options.env,
+                  tier: options.tier,
+                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
+                  signal: withdrawn.signal,
+                })
+              } finally {
+                clearInterval(watch)
               }
+              recordProgramResult({ log }, { ...about, end: new Date().toISOString() }, checked)
               results.push({
                 run: checked,
                 attempt,
@@ -4290,67 +4246,25 @@ async function eventQueueRound(
               const checkEnv =
                 row.run.name === stoppedCheck.name ? extraEnv : { YRD_CHECK_SCOPE: "settled-base-attribution" }
               let checked: CheckResult
-              if (check.programRoot === true) {
-                checked = await programRootCheck({
-                  reportGitAuthCure: options.reportGitAuthCure,
-                  plumbing,
-                  queueRun: true,
-                  git,
-                  repo: options.repo,
-                  targetSha: base,
-                  tree: baseWorktree.tree,
-                  spec: check,
-                  branch,
-                  head,
-                  phase: "base",
-                  root: join(
-                    options.workdir,
-                    "worktrees",
-                    log.id,
-                    "program",
-                    "base",
-                    String(stopped.attempt),
-                    check.name,
-                  ),
-                  logDir: baseLogDir,
-                  tmpdir: baseTmpdir,
-                  log,
-                  setup: options.setup,
-                  env: options.env,
-                  extraEnv: checkEnv,
-                  scope,
-                  process: options.process,
-                  selection: options.selection,
-                  gitOptions,
-                  populateReference: options.populateReference,
-                  tier: options.tier,
-                })
-              } else {
-                await restoreScripts(
-                  { git, targetSha: base, process: options.process, selection: options.selection, gitOptions },
-                  check,
-                  baseWorktree.path,
-                )
-                const start = new Date().toISOString()
-                const about = { branch, head, name: check.name, phase: "base", scope, start }
-                recordProgramStart({ log }, { ...about, log: checkLogPath(baseLogDir, check.name) })
-                checked = await runCheck({
-                  queueRun: true,
-                  cwd: baseWorktree.path,
-                  tree: baseWorktree.tree,
-                  logDir: baseLogDir,
-                  tmpdir: baseTmpdir,
-                  spec: check,
-                  process: options.process,
-                  env: options.env,
-                  extraEnv: checkEnv,
-                  tier: options.tier,
-                  groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: "base" }),
-                })
-                const endedAbout = { ...about, end: new Date().toISOString() }
-                recordProgramEnd({ log }, endedAbout, checked)
-                recordProgramVerdict({ log }, endedAbout, checked, "queue")
-              }
+              const start = new Date().toISOString()
+              const about = { branch, head, name: check.name, phase: "base", scope, start }
+              recordProgramStart({ log }, { ...about, log: checkLogPath(baseLogDir, check.name) })
+              checked = await runCheck({
+                queueRun: true,
+                cwd: baseWorktree.path,
+                tree: baseWorktree.tree,
+                logDir: baseLogDir,
+                tmpdir: baseTmpdir,
+                spec: check,
+                process: options.process,
+                env: options.env,
+                extraEnv: checkEnv,
+                tier: options.tier,
+                groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: "base" }),
+              })
+              const endedAbout = { ...about, end: new Date().toISOString() }
+              recordProgramEnd({ log }, endedAbout, checked)
+              recordProgramVerdict({ log }, endedAbout, checked, "queue")
               if (checked.result !== "pass") {
                 baseFailure = checked
                 break

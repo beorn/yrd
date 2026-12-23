@@ -53,8 +53,8 @@ import type { RunnerClaimState } from "./runner-claim.ts"
 
 /**
  * A check as the target declares it — the whole declaration, in one type.
- * `runCheck` here reads what it runs; the queue run reads `on` and `scripts`
- * to decide when it runs and against which check. Two names for one
+ * `runCheck` here reads what it runs; the queue run reads `on` to decide when it
+ * runs. Two names for one
  * declaration, with config.ts importing the wider one back from run.ts, was a
  * module cycle and a standing invitation to add a key to only one of them.
  */
@@ -68,10 +68,6 @@ export type CheckSpec = Readonly<{
   environmentPassthrough?: readonly string[]
   /** The phases the check runs in; absent means merge (ruling A1). */
   on?: readonly ("submit" | "merge")[]
-  /** Repository paths the check owns: legacy mode restores them from base; program-root mode validates them in the target program root without overlaying the candidate checkout. */
-  scripts?: readonly string[]
-  /** Opt in to the queue-provided, immutable program root for this check. */
-  programRoot?: true
 }>
 
 export const DEFAULT_CHECK_BOUND_MS = 30 * 60 * 1000
@@ -133,24 +129,18 @@ export function roundBoundMs(checks: readonly CheckSpec[], setup: string | undef
     .filter(([name]) => name !== "line-read")
     .reduce((sum, [, bound]) => sum + bound, 0)
   const activeChecks = checks.filter((check) => check.run !== "true")
-  const programRootOccurrences = activeChecks
-    .filter((check) => check.programRoot === true)
-    .reduce((sum, check) => sum + (check.on ?? ["merge"]).length, 0)
-  // Each attempt may run both phases. A program-root check prepares and
-  // removes two more worktrees per phase, before and after its declared check.
+  // Each attempt may run both phases, each in a worktree of its own.
   const phaseWorktrees = STEP_BOUNDS_MS.prepare + STEP_BOUNDS_MS.remove
-  const perCandidateSteps = baseCandidateSteps + phaseWorktrees * (1 + 2 * programRootOccurrences)
+  const perCandidateSteps = baseCandidateSteps + phaseWorktrees
   const declaredChecks = activeChecks.reduce(
     (sum, check) => sum + (check.on ?? ["merge"]).length * effectiveCheckTimeoutMs(check),
     0,
   )
   const setupBounds =
-    setup === undefined || (checks.length > 0 && activeChecks.length === 0)
-      ? 0
-      : (2 + 2 * programRootOccurrences) * DEFAULT_CHECK_BOUND_MS
+    setup === undefined || (checks.length > 0 && activeChecks.length === 0) ? 0 : 2 * DEFAULT_CHECK_BOUND_MS
   const perCandidate = perCandidateSteps + declaredChecks + setupBounds
   // After a failed check, settled-base attribution can run its declared phase
-  // once more, including its own worktree, setup, and protected P/C worktrees.
+  // once more, including its own worktree and setup.
   // A failure is final, so attribution can run at most once per candidate.
   // Its phase is unknown when the line is read, so budget all checks.
   const attribution =
@@ -158,8 +148,8 @@ export function roundBoundMs(checks: readonly CheckSpec[], setup: string | undef
       ? 0
       : STEP_BOUNDS_MS.compose +
         STEP_BOUNDS_MS.worktree +
-        phaseWorktrees * (1 + 2 * programRootOccurrences) +
-        (setupBounds === 0 ? 0 : (1 + 2 * programRootOccurrences) * DEFAULT_CHECK_BOUND_MS) +
+        phaseWorktrees +
+        (setupBounds === 0 ? 0 : DEFAULT_CHECK_BOUND_MS) +
         declaredChecks
   const total = STEP_BOUNDS_MS["line-read"] + candidates * (perCandidate * (1 + TRANSPORT_RETRY_LIMIT) + attribution)
   if (!Number.isSafeInteger(total)) {
@@ -272,12 +262,6 @@ export type RunCheck = Readonly<{
    * authoritative.
    */
   extraEnv?: Readonly<Record<string, string>>
-  /**
-   * The absolute root carrying queue-owned program code, supplied only to a
-   * check that declared {@link CheckSpec.programRoot}. The runner rejects a
-   * missing, relative, or legacy use before it starts the child.
-   */
-  programRoot?: string
 }>
 
 /**
@@ -288,33 +272,6 @@ export type RunCheck = Readonly<{
  */
 export function checkLogPath(logDir: string, name: string): string {
   return join(logDir, `${name}.log`)
-}
-
-/**
- * The program root is a queue statement, just as the checked-tree trio is.
- * Keep the declaration and the call boundary together: a legacy command
- * cannot acquire a new authority merely because its caller happened to carry
- * one, and an opted-in command cannot silently fall back to its worktree.
- */
-function checkedProgramRoot(run: RunCheck): string | undefined {
-  if (run.spec.programRoot !== undefined && run.spec.programRoot !== true) {
-    throw new Error(`check ${run.spec.name}: programRoot must be true when present`)
-  }
-  if (run.spec.programRoot !== true) {
-    if (run.programRoot !== undefined) {
-      throw new Error(
-        `check ${run.spec.name} does not declare programRoot: true, so its caller must not supply programRoot`,
-      )
-    }
-    return undefined
-  }
-  if (run.programRoot === undefined) {
-    throw new Error(`check ${run.spec.name}: programRoot: true requires an absolute programRoot`)
-  }
-  if (typeof run.programRoot !== "string" || !isAbsolute(run.programRoot)) {
-    throw new Error(`check ${run.spec.name}: programRoot must be an absolute path`)
-  }
-  return run.programRoot
 }
 
 /**
@@ -904,7 +861,6 @@ function openCheckLog(path: string): CheckLog {
 }
 
 export async function runCheck(run: RunCheck): Promise<CheckResult> {
-  const programRoot = checkedProgramRoot(run)
   mkdirSync(run.logDir, { recursive: true })
   mkdirSync(run.tmpdir, { recursive: true })
   const log = checkLogPath(run.logDir, run.spec.name)
@@ -950,11 +906,6 @@ export async function runCheck(run: RunCheck): Promise<CheckResult> {
   env.YRD_REPO = run.cwd
   env.YRD_CANDIDATE_SHA = run.tree.candidate
   env.YRD_BASE_SHA = run.tree.base
-  // A check may pass through or request every other declared value, but this
-  // name belongs to the queue. Remove either caller source in both modes, and
-  // set it only after its declaration and absolute queue argument agreed.
-  delete env.YRD_PROGRAM_ROOT
-  if (programRoot !== undefined) env.YRD_PROGRAM_ROOT = programRoot
   const timeoutMs = effectiveCheckTimeoutMs(run.spec)
   delete env.YRD_CHECK_TIMEOUT_MS
   env.YRD_CHECK_TIMEOUT_MS = String(timeoutMs)

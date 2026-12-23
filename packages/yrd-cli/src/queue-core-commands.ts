@@ -134,8 +134,6 @@ import {
   writeQueueEvent,
   writeQueueOverride,
   prepareWorktree,
-  checkedTree,
-  programRootCheck,
   openLog,
   gitIn,
   incidentIn,
@@ -4689,21 +4687,8 @@ export async function coreQueueCommand(
             throw new Error("check start lacks a name or start instant for its runner deadline")
           }
           const boundMs = (() => {
-            const programSetup =
-              record.purpose === "program-root-setup"
-                ? /^(?:setup-program-target-|setup-program-subject-)(.+)$/u.exec(record.name)?.[1]
-                : undefined
-            if (record.name === "setup" || record.purpose === "program-root-setup") {
+            if (record.name === "setup") {
               if (activeSetup === undefined) throw new Error("runner setup has no declaration for its bound")
-              if (record.purpose === "program-root-setup" && programSetup === undefined) {
-                throw new Error(`runner program-root setup ${record.name} has no declared check name`)
-              }
-              if (
-                programSetup !== undefined &&
-                !activeChecks.some((check) => check.name === programSetup && check.programRoot === true)
-              ) {
-                throw new Error(`runner program-root setup ${record.name} has no declared check`)
-              }
               return DEFAULT_CHECK_BOUND_MS
             }
             const spec = activeChecks.find((check) => check.name === record.name)
@@ -4711,7 +4696,7 @@ export async function coreQueueCommand(
             return effectiveCheckTimeoutMs(spec)
           })()
           setRunnerState(
-            record.name === "setup" || record.purpose === "program-root-setup" ? "provisioning" : "checking",
+            record.name === "setup" ? "provisioning" : "checking",
             selected,
             record.name,
             record.start,
@@ -6469,8 +6454,6 @@ export async function coreQueueCommand(
       }
       const checkGit = gitIn(repo, undefined, selection, gitOptions)
       try {
-        const tree = await checkedTree(repo, captured.oid, undefined, selection, gitOptions)
-        if (tree.candidate !== head) throw new Error(`check subject moved: expected ${head}, read ${tree.candidate}`)
         const branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim()
         const logDir = join(workdir, "checks", changeName({ branch, head }), run, "check")
         // The worktrees root of this run, claimed before anything is made in it:
@@ -6484,54 +6467,25 @@ export async function coreQueueCommand(
         let prepared: Awaited<ReturnType<typeof prepareWorktree>> | undefined
         const results: CheckResult[] = []
         try {
+          prepared = await prepareWorktree(checkGit, repo, head, join(worktrees, "check", head.slice(0, 12)), {
+            env: options.env,
+            populateReference: options.populateReference,
+            reportGitAuthCure: io.reportGitAuthCure,
+            selection,
+            gitOptions,
+            plumbing: options.log?.child("worktree"),
+            targetSha: captured.oid,
+            ...(config.setup === undefined ? {} : { setup: { logDir, run: config.setup, tmpdir: tempRoot } }),
+          })
           for (const spec of specs) {
-            let result: CheckResult
-            if (spec.programRoot === true) {
-              result = await programRootCheck({
-                git: checkGit,
-                repo,
-                targetSha: captured.oid,
-                tree,
-                spec,
-                branch,
-                head,
-                phase: "check",
-                root: join(worktrees, "program", "check", head.slice(0, 12), spec.name),
-                logDir,
-                tmpdir: tempRoot,
-                log: journal,
-                env: options.env,
-                selection,
-                gitOptions,
-                populateReference: options.populateReference,
-                reportGitAuthCure: io.reportGitAuthCure,
-                plumbing: options.log?.child("worktree"),
-                setup: config.setup,
-              })
-            } else {
-              // Legacy checks keep their existing shared HEAD tree and shell semantics.
-              // An opted-in-only invocation must not prepare an unused third root.
-              if (prepared === undefined) {
-                prepared = await prepareWorktree(checkGit, repo, head, join(worktrees, "check", head.slice(0, 12)), {
-                  env: options.env,
-                  populateReference: options.populateReference,
-                  reportGitAuthCure: io.reportGitAuthCure,
-                  selection,
-                  gitOptions,
-                  plumbing: options.log?.child("worktree"),
-                  targetSha: captured.oid,
-                  ...(config.setup === undefined ? {} : { setup: { logDir, run: config.setup, tmpdir: tempRoot } }),
-                })
-              }
-              result = await runCheck({
-                cwd: prepared.path,
-                env: options.env,
-                logDir,
-                spec,
-                tmpdir: tempRoot,
-                tree: prepared.tree,
-              })
-            }
+            const result = await runCheck({
+              cwd: prepared.path,
+              env: options.env,
+              logDir,
+              spec,
+              tmpdir: tempRoot,
+              tree: prepared.tree,
+            })
             results.push(result)
             if (result.result !== "pass") break
           }

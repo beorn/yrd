@@ -500,8 +500,6 @@ export {
   yrdEntryRevisionArgs,
 } from "./runtime-components.ts"
 
-export { programRootCheck } from "./program-root.ts"
-
 export {
   BEYOND_REFRESH_LIMIT,
   REMOTE_CAPTURE_VARIABLE,

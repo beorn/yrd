@@ -175,9 +175,7 @@ describe("the queue declaration grammar", () => {
         "      run: bun run verify",
         "      on: [submit, merge]",
         "      timeoutMs: 1234",
-        "      scripts: [tools/verify.ts, config/schema.json]",
         "      environmentPassthrough: [CI, VERIFY_TOKEN]",
-        "      programRoot: true",
         "  - merge-only:",
         "      run: bun run integration",
         "notify:",
@@ -206,9 +204,7 @@ describe("the queue declaration grammar", () => {
           environmentPassthrough: ["CI", "VERIFY_TOKEN"],
           name: "verify",
           on: ["submit", "merge"],
-          programRoot: true,
           run: "bun run verify",
-          scripts: ["tools/verify.ts", "config/schema.json"],
           timeoutMs: 1234,
         },
         {
@@ -216,7 +212,6 @@ describe("the queue declaration grammar", () => {
           name: "merge-only",
           on: undefined,
           run: "bun run integration",
-          scripts: undefined,
           timeoutMs: undefined,
         },
       ],
@@ -290,13 +285,13 @@ describe("the queue declaration grammar", () => {
       parseConfig("setup: bun install\n", { ...SOURCE, newerKeys: (keys) => heard.push([...keys]) })
       expect(heard).toEqual([])
     })
-    it("names the former check field and skips it, where a strict read refuses", () => {
-      const former = "checks:\n  - verify:\n      run: bun run verify\n      omitCheckoutDirectories: [old]\n"
-      expect(() => parseConfig(former, SOURCE)).toThrow(/checks\[0\] verify: unknown key omitCheckoutDirectories/u)
+    it("names the former check fields and skips them, where a strict read refuses", () => {
+      const former = "checks:\n  - verify:\n      run: bun run verify\n      scripts: [verify.ts]\n"
+      expect(() => parseConfig(former, SOURCE)).toThrow(/checks\[0\] verify: unknown key scripts/u)
       const heard: string[][] = []
       const config = parseConfig(former, { ...SOURCE, newerKeys: (keys) => heard.push([...keys]) })
-      expect(heard).toEqual([["omitCheckoutDirectories"]])
-      expect(config.checks[0]).not.toHaveProperty("omitCheckoutDirectories")
+      expect(heard).toEqual([["scripts"]])
+      expect(config.checks[0]).not.toHaveProperty("scripts")
     })
     it.each([
       ["a retired key", "workdir: /var/tmp/yrd\n", /unknown key workdir .*git config yrd\.workdir/u],
@@ -395,31 +390,6 @@ describe("the queue declaration grammar", () => {
       /unknown key target.*target: is not read; submit resolves the queue from --queue or the origin head/u,
     ],
     ["retired remote", "remote: origin#develop\n", /unknown key remote .*--queue <branch>/u],
-    [
-      "false program-root opt-in",
-      "checks:\n  - verify:\n      run: bun run verify\n      programRoot: false\n",
-      /programRoot: must be true when present/u,
-    ],
-    [
-      "null program-root opt-in",
-      "checks:\n  - verify:\n      run: bun run verify\n      programRoot: null\n",
-      /programRoot: must be true when present/u,
-    ],
-    [
-      "string program-root opt-in",
-      "checks:\n  - verify:\n      run: bun run verify\n      programRoot: 'true'\n",
-      /programRoot: must be true when present/u,
-    ],
-    [
-      "numeric program-root opt-in",
-      "checks:\n  - verify:\n      run: bun run verify\n      programRoot: 1\n",
-      /programRoot: must be true when present/u,
-    ],
-    [
-      "list program-root opt-in",
-      "checks:\n  - verify:\n      run: bun run verify\n      programRoot: []\n",
-      /programRoot: must be true when present/u,
-    ],
     ["scalar notify", "notify: bun tools/notify.ts\n", /notify: must be a list of/u],
     [
       "unknown ending",

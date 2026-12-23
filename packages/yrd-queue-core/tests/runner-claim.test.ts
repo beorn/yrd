@@ -144,19 +144,16 @@ describe("runner claim", () => {
     expect(() => parseRunnerClaim(message.replace("Candidates: 3", "Candidates: 3e0"))).toThrow(/Candidates/)
   })
 
-  /** @failure A protected check's P and C setup runs were omitted from the whole-round Due. @level l1 */
-  it("includes both program-root worktrees and setup runs in each declared phase", () => {
+  /** @failure A phase's worktree or setup run was omitted from the whole-round Due. @level l1 */
+  it("includes the worktree and the setup run of each declared phase", () => {
     const bound = roundBoundMs(
-      [{ name: "protected", run: "test", on: ["submit", "merge"], timeoutMs: 5 * 60_000, programRoot: true }],
+      [{ name: "verify", run: "test", on: ["submit", "merge"], timeoutMs: 5 * 60_000 }],
       "true",
       1,
     )
-    // 30m line read; two attempts of: 9 other steps (compose, worktree, beforeMerge, derive, derive-again,
-    // revert-guard, publish, merge, notify — every bounded step but line-read, prepare and remove; 27176 added
-    // the compose's three sub-steps; 27363 added the 5m revert-guard step), 2 phase worktrees, 4 protected
-    // worktrees, 2 checks, 6 setups; one settled-base allowance.
-    const attempt = 8 * 30 + 5 + 2 * 2 * 30 + 4 * 2 * 30 + 2 * 5 + 6 * 30
-    const attribution = 2 * 30 + 5 * 2 * 30 + 5 * 30 + 2 * 5
+    // One line read; two attempts of nine steps, two worktrees, two checks and two setups; one settled-base allowance.
+    const attempt = 8 * 30 + 5 + 2 * 2 * 30 + 2 * 5 + 2 * 30
+    const attribution = 2 * 30 + 2 * 30 + 30 + 2 * 5
     expect(bound).toBe((30 + 2 * attempt + attribution) * 60_000)
   })
 

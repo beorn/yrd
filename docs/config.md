@@ -1,6 +1,6 @@
 # The config, `.yrd.yml`, in detail
 
-The config is a file on the queue branch. Each round captures one commit of the queue branch and uses it for both the config and the base, so a later change to the file takes effect on the next round. The config never comes from the change, so a branch cannot change the checks that judge it.
+The config is a file on the queue branch. Each round captures one commit of the queue branch and uses it for both the config and the base, so a later change to the file takes effect on the next round. The config never comes from the change, so a branch cannot choose which checks judge it. The script a check runs does come from the change: a branch that edits one is judged by its own edit, so review it.
 
 ## Every key
 
@@ -9,12 +9,10 @@ train: 4 # maximum changes an automatic round can judge; the default when the ke
 setup: bun install --frozen-lockfile # runs once in every fresh checkout the queue makes, before any check
 checks:
   - typecheck: # each check is one mapping of its name to its settings
-      run: bun "$YRD_PROGRAM_ROOT/tools/typecheck.ts"
+      run: bun tools/typecheck.ts
       on: [submit, merge] # submit: the change alone; merge: its merge with the queue branch; default: merge
       timeoutMs: 1800000 # default: 30 minutes
-      scripts: [tools/typecheck.ts] # must exist in the queue branch's copy; the change's copy is left alone
       environmentPassthrough: [GITHUB_TOKEN]
-      programRoot: true # also give the check the queue branch's program at $YRD_PROGRAM_ROOT
 notify: # the same shape as checks: a name, when it runs, what runs
   - submitter:
       on: [merged, failed, cancelled] # default: merged, failed, stuck, merged-direct, cancelled
@@ -29,7 +27,7 @@ event-actor: yrd # the name the queue's own km events (merged, and a superseded 
 
 Rules about the file itself:
 
-- Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse, except `omitCheckoutDirectories` in a check: Yrd no longer reads it, and such a tool names and skips it.
+- Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse, except `scripts` and `omitCheckoutDirectories` in a check: Yrd no longer reads them, and such a tool names and skips them.
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
 - `github-credential-helper` is an optional non-empty argv list of single-line strings, beginning with an absolute executable path. It is retained as `QueueConfig.githubCredentialHelper` for a host launcher to consume from its installed landing's committed declaration. The hh launcher checks executable/file operands and rejects mismatched environment overrides before loading the CLI; the generic queue parser does not execute the helper or change authentication by itself.
@@ -49,8 +47,6 @@ A check's environment is built, not inherited. It gets:
 - `YRD_REPO`: the path of the fresh checkout.
 - `PATH`, `HOME`, `SHELL`, `LANG`, `USER`, `LOGNAME`, `LC_*`, and a `TMPDIR` under the queue's work directory.
 - The variables named in `environmentPassthrough`.
-
-`programRoot: true` gives a check the queue branch's own program as well as the fresh checkout. The check names `$YRD_PROGRAM_ROOT` in its command, and the queue sets it last, so no passed-through value can replace it. Without `programRoot`, a check gets no `YRD_PROGRAM_ROOT`; the name is reserved either way. This limits what the queue supplies, not what an arbitrary shell command can read.
 
 ## Notifications
 

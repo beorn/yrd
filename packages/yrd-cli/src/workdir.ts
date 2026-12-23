@@ -9,8 +9,8 @@ export { hostWorkdir }
  * The one generic temp root a queue child is narrowed to (27721).
  *
  * The queue resolves it ONCE, at the entry that already owns the workdir, and carries it down to every
- * selection that used to spell `<workdir>/tmp` for itself: compose derive, program-root setup, baseline
- * attribution and the manual check. Generic Yrd learns no Hab marker,
+ * selection that used to spell `<workdir>/tmp` for itself: compose derive, baseline attribution and the
+ * manual check. Generic Yrd learns no Hab marker,
  * no KM variable and no hh layout here — it accepts one ordinary, supplied `TMPDIR` and nothing else.
  *
  * An ABSENT or empty name keeps today's `<workdir>/tmp`. A name that is present but not a normalized

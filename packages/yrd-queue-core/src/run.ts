@@ -2,7 +2,6 @@
 import { mkdirSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import type { Process } from "@yrd/process"
-import { validateScripts } from "./program-root.ts"
 import type { CheckSpec } from "./check.ts"
 import type { Notifier, QueueConfig, Target } from "./config.ts"
 import {
@@ -510,36 +509,4 @@ export function queueHooksPath(workdir: string): string {
 /** A change as a person reads it: the branch and twelve characters of the head, the trailer's spelling shortened. */
 export function short(branch: string, head: string): string {
   return `${branch}@${head.slice(0, 12)}`
-}
-
-/**
- * A check's scripts come from the target, never from the branch (§ The queue
- * run: check authority lives on the protected side). The check declares them as
- * `scripts:`, files or directories of the repository; each is restored from
- * the base commit into the worktree before the check runs, so a change that
- * rewrites the check it is judged by is judged by the target's version all the
- * same. The merge commit, already made, keeps the branch's edit: it merges, and
- * judges the next change. A declared path the base does not carry is loud,
- * because a check that silently ran the branch's copy would be the hole itself.
- */
-export async function restoreScripts(
-  run: Readonly<{
-    git: Git
-    targetSha: string
-    process?: Process
-    selection?: GitSelection
-    gitOptions?: GitInvocationOptions
-  }>,
-  spec: CheckSpec,
-  cwd: string,
-): Promise<void> {
-  await validateScripts(run, spec)
-  const scripts = spec.scripts ?? []
-  if (scripts.length === 0) return
-  const selection =
-    run.selection ?? (await resolveGitSelection(cwd, { process: run.process, env: run.gitOptions?.env }))
-  const wt = gitIn(cwd, run.process, selection, run.gitOptions)
-  for (const path of scripts) {
-    await wt(["checkout", "--quiet", run.targetSha, "--", path])
-  }
 }
