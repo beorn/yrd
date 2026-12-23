@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- When git-super can't make a worktree, `yrd check` and the queue show git-super's own reason and remedy (hh #47804).
+  They used to show its last progress line, such as a wait for a lock, and to advise putting git-super on PATH, where Yrd
+  never looks. Only when another operation held the writer lock for the whole wait do they say to run the same command
+  again. `gitSuperRefusal` reads that reason for this message and for `yrd env close`.
+
 - A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
   component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
   or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close

@@ -24,6 +24,7 @@
 import { existsSync, lstatSync, readdirSync, readlinkSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
+import { BUSY_PREFIX } from "git-super/exclusive"
 import { createGitWorktreeStore } from "git-super/worktree"
 import { preflightQueueGitConfig, type GitAuthCure } from "./remote.ts"
 import { checkLogPath, DEFAULT_CHECK_BOUND_MS, runCheck, type CheckedTree, type CheckResult } from "./check.ts"
@@ -38,6 +39,7 @@ import {
 import {
   GitExit,
   gitIn,
+  gitSuperRefusal,
   mergeBase,
   refAt,
   runnerFor,
@@ -221,7 +223,7 @@ export async function freshWorktree(
         ...omissions.flatMap((directory) => ["--omit-checkout-directory", directory]),
       ])
     } catch (error) {
-      const said = error instanceof Error ? error.message : String(error)
+      const refusal = formatGitSuperWorktreeRefusal(error, path, commit)
       // The reference has no store for a gitlink of this commit — because it
       // was never populated (a seat's own checkout), or because it lost one
       // between the population and now. Same condition and same remedy either
@@ -229,14 +231,14 @@ export async function freshWorktree(
       // the change and not the ground it could not be judged on. git-super's
       // full refusal is carried through, so the command that populates it
       // reaches whoever reads this.
-      if (said.includes(GIT_SUPER_ABSENT_STORE)) {
+      if (refusal.includes(GIT_SUPER_ABSENT_STORE)) {
         throw new ReferenceUnpopulated(
           repo,
           undefined,
-          `git super worktree add refused for ${commit} after the reference was populated:\n${said}`,
+          `git super worktree add refused for ${commit} after the reference was populated:\n${refusal}`,
         )
       }
-      throw new Error(formatGitSuperWorktreeRefusal(error, path, commit, repo), { cause: error })
+      throw new Error(refusal, { cause: error })
     }
     let result: unknown
     try {
@@ -927,93 +929,27 @@ export async function worktreeWithoutSubmodules(
   return mutate(["worktree", ...argv])
 }
 
-function formatGitSuperWorktreeRefusal(error: unknown, path: string, commit: string, _repo: string): string {
-  let command: string | undefined
-  let exitCode: string
-  let stderrDetail: string
-
-  if (error instanceof GitExit && error.evidence?.result === undefined && error.evidence?.failure !== undefined) {
-    command = undefined
-    exitCode = "none (the runner returned no exit result)"
-    stderrDetail = error.detail
-  } else if (error instanceof GitExit) {
-    command = `git ${error.args.join(" ")} in ${error.cwd}`
-    exitCode = String(error.exitCode)
-    stderrDetail = error.detail
-  } else {
-    const said = error instanceof Error ? error.message : String(error)
-    const match = said.match(/^git (.*) in (.*) exited (\d+): (.*)$/s)
-    if (
-      match !== null &&
-      match[1] !== undefined &&
-      match[2] !== undefined &&
-      match[3] !== undefined &&
-      match[4] !== undefined
-    ) {
-      command = `git ${match[1]} in ${match[2]}`
-      exitCode = match[3]
-      stderrDetail = match[4]
-    } else {
-      command = undefined
-      exitCode = "none (the command did not run)"
-      stderrDetail = said
-    }
-  }
-
-  let text = stderrDetail
-  try {
-    const parsed: unknown = JSON.parse(stderrDetail)
-    const detailObj =
-      typeof parsed === "object" && parsed !== null && "detail" in parsed
-        ? (parsed as Record<string, unknown>).detail
-        : undefined
-    const detailMsg =
-      typeof detailObj === "object" && detailObj !== null && "message" in detailObj
-        ? (detailObj as Record<string, unknown>).message
-        : undefined
-    const detailRemedy =
-      typeof detailObj === "object" && detailObj !== null && "remedy" in detailObj
-        ? (detailObj as Record<string, unknown>).remedy
-        : undefined
-    const topMsg =
-      typeof parsed === "object" && parsed !== null && "message" in parsed
-        ? (parsed as Record<string, unknown>).message
-        : undefined
-
-    if (typeof detailMsg === "string") {
-      text = detailMsg
-      if (typeof detailRemedy === "string" && !detailMsg.includes(detailRemedy)) {
-        text = `${text}\nremedy: ${detailRemedy}`
-      }
-    } else if (typeof topMsg === "string") {
-      text = topMsg
-    }
-  } catch {
-    // silent-fallback-allow: git-super output is plain text rather than JSON when it crashes before emitting structured output
-  }
-
-  const rawLines = text
+function formatGitSuperWorktreeRefusal(error: unknown, path: string, commit: string): string {
+  const exit = error instanceof GitExit ? error : undefined
+  const settled = exit?.evidence?.result === undefined && exit?.evidence?.failure !== undefined ? undefined : exit
+  const detail = exit?.detail ?? (error instanceof Error ? error.message : String(error))
+  const refusal = gitSuperRefusal(error)
+  const { message, remedy } = refusal === undefined || "unread" in refusal ? {} : refusal
+  const lines = (message ?? detail)
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
-
-  const fatalLines: string[] = []
-  const otherLines: string[] = []
-  for (const line of rawLines) {
-    if (/^fatal:/i.test(line)) {
-      fatalLines.push(line)
-    } else {
-      otherLines.push(line)
-    }
-  }
-  const orderedStderrLines = [...fatalLines, ...otherLines]
-
-  const lines = [
+  const fatal = (line: string) => /^fatal:/iu.test(line)
+  const cure = message?.includes(BUSY_PREFIX)
+    ? "Another operation held this repository's writer lock for the whole wait. Run the same command again"
+    : "Resolve the reported condition before retrying"
+  return [
     `worktree ${path} at ${commit} requires git-super because that commit records .gitmodules; git super worktree add failed:`,
-    ...(command !== undefined ? [`command: ${command}`] : []),
-    `exit code: ${exitCode}`,
-    ...orderedStderrLines,
-    "Ensure git-super is available on PATH and resolve the reported condition before retrying; no plain-git fallback was attempted",
-  ]
-  return lines.join("\n")
+    ...(settled === undefined ? [] : [`command: git ${settled.args.join(" ")} in ${settled.cwd}`]),
+    `exit code: ${settled?.exitCode ?? (exit === undefined ? "none (the command did not run)" : "none (the runner returned no exit result)")}`,
+    ...(message === undefined ? [...lines.filter(fatal), ...lines.filter((line) => !fatal(line))] : lines),
+    ...(refusal !== undefined && "unread" in refusal ? [refusal.unread] : []),
+    ...(remedy === undefined ? [] : [`remedy: ${remedy}`]),
+    `${cure}; no plain-git fallback was attempted`,
+  ].join("\n")
 }

@@ -9,10 +9,10 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { acquireExclusive } from "git-super/exclusive"
+import { acquireExclusive, BUSY_PREFIX } from "git-super/exclusive"
 import { safeRemoveSync } from "removely"
 import { afterAll, describe, expect, it, vi } from "vitest"
-import { type Git } from "../src/git.ts"
+import { GitExit, type Git } from "../src/git.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import type { LogWrite } from "../src/log.ts"
 import {
@@ -880,6 +880,48 @@ describe("freshWorktree", () => {
     expect(existsSync(join(repo, "vendor/dep"))).toBe(false)
     expect(journal).toEqual([])
   }, 60_000)
+
+  it.each([
+    {
+      cause: "a store it may not write",
+      message:
+        "worktree add /t at c0 failed; the worktree was removed.\ngit-super: cannot import a80a24b into primary '/hh/dev/ag'\n" +
+        "error: insufficient permission for adding an object to repository database /hh/dev/.git/modules/ag/objects",
+      cure: "Resolve the reported condition before retrying",
+    },
+    {
+      cause: "a lock held for the whole wait",
+      message: `worktree add /t at c0 failed before the worktree existed.\n${BUSY_PREFIX}240000ms (live holder: pid 7)`,
+      cure: "Another operation held this repository's writer lock for the whole wait. Run the same command again",
+    },
+  ])(
+    "says git-super's own reason, never its progress or a PATH hint: $cause (#47804)",
+    async ({ message, cure }) => {
+      const waiting = "git-super worktree: waiting for writer lock held by live holder: pid 7"
+      const stdout = JSON.stringify({
+        state: "failed",
+        detail: { code: "x", phase: "add", message, remedy: "Do this." },
+      })
+      const root = mkdtempSync(join(tmpdir(), "yrd-reference-refused-"))
+      roots.push(root)
+      const { product } = await superproject(root)
+      const commit = (await gitIn(product)(["rev-parse", "HEAD"])).trim()
+      const refusing = new Proxy(gitIn(product), {
+        apply(target, thisArg, call) {
+          const args = call[0] as readonly string[]
+          if (args[0] !== "super") return Reflect.apply(target, thisArg, call)
+          const result = { exitCode: 2, stdout, stderr: waiting }
+          return Promise.reject(new GitExit(args, product, 2, waiting, { args, cwd: product, result } as never))
+        },
+      })
+      const composing = freshWorktree(refusing, product, commit, join(root, "candidate"))
+      const refused = await composing.then(String, (error: unknown) => String(error))
+      expect(refused).toContain(message)
+      expect(refused).toContain(`remedy: Do this.\n${cure}; no plain-git fallback was attempted`)
+      expect(refused).not.toMatch(/PATH|waiting for writer lock/u)
+    },
+    60_000,
+  )
 
   /**
    * The reference is REAL and already self-contained here, so the populate step
