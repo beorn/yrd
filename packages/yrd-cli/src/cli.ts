@@ -1234,18 +1234,14 @@ function buildProgram(
     .option("--json", "emit the drain summary as JSON")
     .option("--queue <value>", QUEUE_HELP)
     .option("--project-root <path>", "the project root the round used, handed to any notice that reads it")
-    .option("--requeue-failed <reason>", "put every failed notice row back in the line once, naming the system cause")
     .action(async (options) => {
-      const declared = options as { json?: boolean; queue?: string; projectRoot?: string; requeueFailed?: string }
+      const declared = options as { json?: boolean; queue?: string; projectRoot?: string }
       const location = await resolveQueueLocation(cwd(), declared.queue, env)
       setExit(
         await coreQueueCommand(
           location.repo,
           io,
-          {
-            command: "drain-notify",
-            ...(declared.requeueFailed === undefined ? {} : { requeueFailed: declared.requeueFailed }),
-          },
+          { command: "drain-notify" },
           {
             json: declared.json === true,
             env,

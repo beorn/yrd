@@ -2,13 +2,12 @@
  * hh #43252 (@cto a6352573): the one store of queue-level page keys. A page is keyed by its kind plus its cause, goes
  * out once, and may go out again only after its cause clears (the clearing edge the caller observes). The store is
  * append-only JSONL beside the queue's other state; its last row per key wins, so a crash between writes leaves a
- * readable state. Only `receipt-refused` writes it today; the `workflow-*` kinds stay so rows written before hh #42032
- * still read.
+ * readable state. Only `receipt-refused` writes it today.
  */
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 
-export type PageKind = "receipt-refused" | "workflow-page" | "workflow-emit-refused"
+export type PageKind = "receipt-refused"
 
 type PageRow = Readonly<{ key: string; state: "paged" | "cleared"; at: string }>
 

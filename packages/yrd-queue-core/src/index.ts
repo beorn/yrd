@@ -577,7 +577,6 @@ export {
   notifyDrainRunning,
   drainPendingNotifies,
   drainSweptAt,
-  requeueFailedNotifies,
   recordNotifyReceipt,
   sweepNotifyDrain,
 } from "./notify-drain.ts"
