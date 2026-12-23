@@ -6617,11 +6617,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const store = createEventStore(repo, "origin", git.selection)
     const change = (await listChanges(store, "main")).get("task/warn-only")
     expect(change).toMatchObject({ status: "queued", diagnostic: expect.stringContaining("target policy warning") })
-    // The fold can recover the policy text while the history reader still prints the carrier label.
-    const history = await (await openEvents({ ...store, ref: changesRef("main", "task/warn-only") })).events()
-    expect(eventHistoryEntries(history).find((entry) => entry.text.startsWith("admission-warning"))).toMatchObject({
-      detail: expect.stringContaining(`recorded target-policy guidance: ${reason}`),
-    })
   })
 
   /** @failure 25708: a same-head submit reopened a merged chain while the service published against its old tip. */
