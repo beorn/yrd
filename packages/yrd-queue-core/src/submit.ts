@@ -690,8 +690,7 @@ export async function publishMovedGitlinks(
  * clone, which lacks the author's fresh local component commits.
  *
  * This models the publish by fetching moved gitlinks directly from the author's local
- * component checkouts into the candidate worktree's submodule checkouts, by sha and with no ref: preview custody
- * anchors what the compose keeps (27510).
+ * component checkouts into the candidate worktree's submodule checkouts, by sha and with no ref.
  */
 export async function modelMovedGitlinks(
   git: Git,
@@ -760,7 +759,6 @@ export async function modelMovedGitlinks(
             "--no-recurse-submodules",
             "--no-write-fetch-head",
             sourceCheckout,
-            // No ref (27510): the compose reads the object in this process, and preview custody anchors what it keeps.
             row.sha,
           ])
         } catch (cause) {
@@ -872,8 +870,7 @@ export async function inspectSubmitAtHead(
   head: string,
 ): Promise<SubmitInspection> {
   const admitted = await admitSubmitAtHead(git, remote, request, head)
-  const { ended } = await withRemoteSeam("previewRetirement", () => endedSubjects(git, admitted.root, remote, request))
-  const composed = await composeSubmit(git, request, admitted, ended)
+  const composed = await composeSubmit(git, request, admitted)
   const { root, bases: _bases, operational: _operational, ...inspection } = admitted
   return { ...inspection, verifying: await submissionReceipt(git, root, composed) }
 }
@@ -1086,56 +1083,9 @@ async function admitSubmitAtHead(
   }
 }
 
-/**
- * The submitting branch, when its own change has ended for good (27510 retirement, 28442 one-branch read): landed,
- * or cancelled as dropped, withdrawn or deleted. A failed or resubmitted change is still live. Other ended subjects
- * keep the seven-day preview-custody backstop: listing every change chain here shares the 300000 ms git bound. A
- * branch whose history is invalid is never evidence of retirement: it is named and left out.
- */
 type BranchHistoryRead = Awaited<ReturnType<typeof readBranchHistory>>
 
-async function endedSubjects(
-  git: Git,
-  root: string,
-  remote: string,
-  request: SubmitRequest,
-): Promise<Readonly<{ ended: ReadonlySet<string>; selected: BranchHistoryRead | undefined }>> {
-  const store = createEventStore(root, remote, selectionFor(git), runnerFor(git).backend)
-  const format = await queueFormat(store, request.target.branch)
-  // An empty queue has ended no change. One in another format cannot say which have: its retirement is the backstop.
-  if (format === "empty") return { ended: new Set(), selected: undefined }
-  if (format !== "event") {
-    console.warn(
-      `yrd: preview custody cannot read which changes ended from ${request.target.branch}'s ${format} queue; their anchors retire at the seven-day backstop`,
-    )
-    return { ended: new Set(), selected: undefined }
-  }
-  try {
-    // 29087: this chain read is the same one submitEvent needs; return it so
-    // the submit fetches the branch's chain once, not twice.
-    const selected = await readBranchHistory(store, request.target.branch, request.branch, { branchTip: true })
-    const { history } = selected
-    if (history === undefined) return { ended: new Set(), selected }
-    const { reason, status } = history.state
-    if (status === "merged" || (status === "cancelled" && ["dropped", "withdrawn", "deleted"].includes(reason ?? ""))) {
-      return { ended: new Set([request.branch]), selected }
-    }
-    return { ended: new Set(), selected }
-  } catch (error) {
-    if (error instanceof Conflict) throw error
-    console.warn(
-      `yrd: preview custody keeps ${request.branch}'s anchors: its change history is unreadable: ${error instanceof Error ? error.message : String(error)}`,
-    )
-    return { ended: new Set(), selected: undefined }
-  }
-}
-
-async function composeSubmit(
-  git: Git,
-  request: SubmitRequest,
-  admitted: SubmitAdmission,
-  ended: ReadonlySet<string>,
-): Promise<ComposedSubmit> {
+async function composeSubmit(git: Git, request: SubmitRequest, admitted: SubmitAdmission): Promise<ComposedSubmit> {
   // Asked before the scratch exists, so a query that throws leaves nothing behind (@cto 7015ba5e).
   const unmoved = await unmovedGitlinks(git, admitted.root, admitted.targetHead, admitted.head, admitted.bases)
   for (const row of unmoved.kept) {
@@ -1169,12 +1119,7 @@ async function composeSubmit(
       beforeMerge: async (candidate) => {
         await modelMovedGitlinks(git, admitted.root, admitted.bases, admitted.head, candidate)
       },
-      previewCustody: {
-        subject: request.branch,
-        leftover: (why) =>
-          console.warn(`yrd: preview custody left an orphan anchor; the next submit sweeps it: ${why}`),
-        retired: ended,
-      },
+      trial: true,
     })
     verifying = composed.verifying
     if (composed.state === "failed") {
@@ -1342,6 +1287,11 @@ export async function importSubmitIntent(
   return withComponentAuthors(published, observed)
 }
 
+/**
+ * Submit one change: admit it, compose a trial merge, then publish its branch and its event in one push. The branch's
+ * history is read before the compose and used by the first publish attempt: the push leases the branch at that read's
+ * tip, so another writer who moves it meanwhile is refused.
+ */
 export async function submit(
   git: Git,
   remote: string,
@@ -1349,14 +1299,19 @@ export async function submit(
   imported?: readonly PublishedGitlink[],
 ): Promise<Submitted> {
   const { branch: _branch, published, ...admitted } = await prepareSubmit(git, remote, request, imported)
-  const { ended, selected } = await withRemoteSeam("previewRetirement", () =>
-    endedSubjects(git, admitted.root, remote, request),
-  )
-  const composed = await withRemoteSeam("composeSubmit", () => composeSubmit(git, request, admitted, ended))
-  const receipt = await submissionReceipt(git, admitted.root, composed)
   const { root, bases: _bases, operational, ...inspection } = admitted
+  const history = await withRemoteSeam("branchHistory", () =>
+    readBranchHistory(
+      createEventStore(root, remote, selectionFor(git), runnerFor(git).backend),
+      request.target.branch,
+      request.branch,
+      { branchTip: true },
+    ),
+  )
+  const composed = await withRemoteSeam("composeSubmit", () => composeSubmit(git, request, admitted))
+  const receipt = await submissionReceipt(git, root, composed)
   return withRemoteSeam("submitEvent", () =>
-    submitEvent(git, remote, request, root, { ...inspection, verifying: receipt }, operational, published, selected),
+    submitEvent(git, remote, request, root, { ...inspection, verifying: receipt }, operational, published, history),
   )
 }
 
@@ -1368,7 +1323,7 @@ async function submitEvent(
   inspected: SubmitInspection,
   admittedOps: SubmitOps,
   published: readonly PublishedGitlink[],
-  preRead: BranchHistoryRead | undefined,
+  preRead: BranchHistoryRead,
 ): Promise<Submitted> {
   const head = inspected.head
   const store = createEventStore(root, remote, selectionFor(git), runnerFor(git).backend)
@@ -1404,21 +1359,19 @@ async function submitEvent(
             )
     const { ops } = operational
     refuseMaintenance(ops.stop, remote, request.target.branch, published)
-    // 29087: attempt 0 reuses previewRetirement's chain read of this same
-    // submit — but only a PRESENT history, whose movement the transact CAS
+    // 29087: attempt 0 reuses only a PRESENT history, whose movement the transact CAS
     // fences (decideSubmit refuses an emptied hot chain, and a rejected CAS
     // re-reads on attempt 1, as the ops are). An absent history fences
     // nothing: a chain created and archived during composition would be
     // invisible to the stale absence and a fresh hot chain could land
     // beside the cold one, so absence is re-read here.
     const selected =
-      attempt === 0 && preRead !== undefined && preRead.history !== undefined
+      attempt === 0 && preRead.history !== undefined
         ? preRead
         : await readBranchHistory(store, request.target.branch, request.branch, { branchTip: true })
     const archived = selected.ref === coldRef ? selected.history?.events : undefined
-    // 28867 B3 (@cto 0d28de34, 6a3eebb4): the branch lease's expectation rides the history read just made:
-    // previewRetirement's on attempt 0, a fresh one on attempt 1. A branch that moved meanwhile (another publisher of
-    // this same branch) refuses the atomic push, and that conflict throws: it is never retried over the other writer.
+    // 28867 B3 (@cto 0d28de34, 6a3eebb4): the branch lease's expectation rides that read. A branch that moved meanwhile
+    // refuses the atomic push, and that conflict throws: it is never retried over the other writer.
     if (selected.branchTip === undefined) {
       throw new Error(`${request.branch}: its history read carried no remote tip for ${branchRef}`)
     }

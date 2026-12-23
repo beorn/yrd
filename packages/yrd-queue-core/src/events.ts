@@ -1861,7 +1861,7 @@ async function eventLineStop(
   if (pause?.kind !== "paused") return undefined
   if (pause.cause === "operator" || pause.cause === "maintenance" || pause.change === undefined) return pause
   const ref = changesRef(queue, pause.change.branch)
-  // 28867 C1 (@cto 0d28de34): the history reader previewRetirement uses, one exact fetch of the hot and cold refs.
+  // 28867 C1 (@cto 0d28de34): the history reader a submit uses, one exact fetch of the hot and cold refs.
   // A stuck pause names a live chain: an archived or absent one is the same defect it was.
   const selected = await readBranchHistory(store, queue, pause.change.branch)
   if (selected.history === undefined || selected.ref !== ref) {

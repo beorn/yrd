@@ -2252,8 +2252,7 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(inspected.stdout).toContain(brokenBranch)
     expect(inspected.stdout).toContain("needs an open change")
     expect(await remoteGit(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(beforeInspection)
-    // Queue consumption names the unreadable chain and keeps its anchors (27510).
-    using custodyWarning = vi.spyOn(console, "warn").mockImplementation(() => {})
+    // Queue consumption names the unreadable chain.
     await git(["checkout", "--quiet", "-b", brokenBranch])
     writeFileSync(join(repo, "broken.txt"), "cannot submit over unreadable chain\n")
     await git(["add", "broken.txt"])
@@ -2262,7 +2261,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", queueBranch, "--json"], submitted.io)).toBe(0)
     const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
     expect(receipt).toMatchObject({ requested: true, branch: brokenBranch })
-    expect(custodyWarning).not.toHaveBeenCalled()
     const run = capture(repo)
     expect(
       await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", queueBranch, "--json"], run.io),
@@ -2273,9 +2271,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
       outcome: { kind: "refused", reason: expect.stringContaining("needs an open change") },
     })
-    expect(custodyWarning).toHaveBeenCalledWith(
-      expect.stringContaining(`preview custody keeps ${brokenBranch}'s anchors: its change history is unreadable`),
-    )
     const journal = (JSON.parse(run.stdout()) as { log: string }).log
     const records = readFileSync(journal, "utf8")
       .trim()

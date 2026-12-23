@@ -597,10 +597,10 @@ describe("queue-owned carrier preparation", () => {
     expect(await remoteHead(join(w.root, "one.git"), "main")).toBe(one.unheld)
   }, 90_000)
 
-  /** @failure Queue admission reports a composed child after discarding its only readable copy (27510, 27747).
+  /** @failure Queue admission names a composed child as kept after discarding its only copy (27747), or keeps it by a ref.
    * @level l2 @consumer queue-owned submit inspection; local CLI dry-run deliberately does not compose
    */
-  it("keeps a composed child readable through the queue inspection anchor", async () => {
+  it("says that no store keeps a composed child, and leaves no ref for it", async () => {
     const w = await world()
     const one = w.components[0]!
     const root = gitIn(w.work)
@@ -636,21 +636,15 @@ describe("queue-owned carrier preparation", () => {
     const row = inspected.verifying.gitlinks?.find((row) => row.path === one.path)
     expect(row).toMatchObject({ path: one.path, state: "merged", authorHead: altHead })
     expect(row?.landingPin).not.toBe(altHead)
-    expect(row).not.toHaveProperty("custody")
     const storePath = row?.store
     if (storePath === undefined || row?.landingPin === undefined) {
       throw new Error("queue inspection omitted the child's store or landing pin")
     }
-    const store = gitIn(storePath)
-    const anchor = (await store(["for-each-ref", "--format=%(refname) %(objectname)", "refs/yrd/preview/"]))
-      .trim()
-      .split("\n")
-      .find((line) => line.endsWith(` ${row.landingPin}`))
-      ?.split(" ")[0]
-    expect(anchor).toBeDefined()
-    expect(await store(["show", `${anchor}:alt.txt`])).toBe("alt-content\n")
-    expect(await store(["show", `${anchor}:one.txt`])).toBe("held\n")
-    expect((await owned.git(["rev-parse", `${anchor}:${one.path}`])).trim()).toBe(row.landingPin)
+    expect(row).toMatchObject({ custody: { state: "composed-not-retained", pin: row.landingPin, store: storePath } })
+    expect(await owned.git(["for-each-ref", "--contains", inspected.verifying.candidate])).toBe("")
+    expect(await gitIn(storePath)(["for-each-ref", "--contains", row.landingPin]).catch(String)).toContain(
+      "no such commit",
+    )
     expect(await Promise.all([w.remote, join(w.root, "one.git")].map((repo) => refs(repo, [])))).toEqual(before)
   }, 90_000)
 })

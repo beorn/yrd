@@ -77,14 +77,6 @@ export type {
   YrdRunUri,
   YrdUri,
 } from "./address.ts"
-export {
-  anchorPreviewCustody,
-  PREVIEW_MAX_AGE_MS,
-  PREVIEW_REF_ROOT,
-  previewCloneKey,
-  previewSubjectPrefix,
-  retirePreviewSubject,
-} from "./preview-custody.ts"
 export { lookupRunIndex, runIndexPath, RUN_INDEX_CODES } from "./run-index.ts"
 export type { RunIndexLookup, RunIndexRecord } from "./run-index.ts"
 export {

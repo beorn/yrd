@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
+  component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
+  or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close
+  has nothing to sweep. In `yrd submit --json` a component merge that only the trial made says
+  `composed-not-retained`: the queue makes its own when it lands the change. Old refs stay where they are, harmless, until
+  someone deletes them.
+
 - An environment keeps no refs of its own any more (hh #47649, @cto 2026-12-22). `yrd env open` used to write one ref per
   commit it stands on into every component store (`refs/yrd/env/*`), and a close moved them to
   `refs/yrd/retained-custody/*`; every open and close walked all of them. They guarded only against Git pruning, so

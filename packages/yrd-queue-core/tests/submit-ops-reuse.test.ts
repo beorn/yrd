@@ -183,19 +183,19 @@ describe("submit reuses a fenced admission observation", () => {
       vi.unstubAllEnvs()
     }
     expect(calls.seams.inspectSubmit?.ssh_children, JSON.stringify(calls.seams)).toBe(2)
-    // 28867 B3: the branch lease rides previewRetirement's exact fetch, so the event lists the queue and the chain tip only.
+    // 28867 B3: the branch lease rides the branch history's exact fetch, so the event lists the queue and the chain tip only.
     expect(calls.seams.submitEvent).toMatchObject({ "ls-remote": 2, push: 1 })
     // 27957: the one fetch is submit's exact hot+cold custody read. A branch with no hot history may have an
     // archived one under refs/yrd-archive/main/, which submit must reopen, and the hot-only listing cannot show it.
-    // 29087: this fixture's branch has no history at previewRetirement, and an absent read fences nothing, so
+    // 29087: this fixture's branch has no history at that read, and an absent read fences nothing, so
     // submitEvent still pays its own custody read; only a present history is threaded between the seams.
     expect(calls.seams.submitEvent?.fetch ?? 0).toBe(1)
     expect(calls.seams.unattributed).toBeUndefined()
     expect(calls.unreadable).toBe(0)
   })
 
-  /** @failure previewRetirement listChangeHistories fetches every changes/* chain, including unrelated branches (28442). */
-  it("fetches only the submitting branch's change refs during preview retirement", async () => {
+  /** @failure A submit's history read fetches every changes/* chain, including unrelated branches (28442). */
+  it("fetches only the submitting branch's change refs", async () => {
     const w = await world()
     const store = createEventStore(w.work, "origin", selectionFor(w.git))
     const tip = (await readEventQueue(store, "main")).tip
@@ -387,7 +387,7 @@ process.exit(result.status ?? 1)
     } finally {
       calls = trace.end()
     }
-    // 28867 B3: the branch lease rides previewRetirement's exact fetch, so the event lists the queue and the chain tip only.
+    // 28867 B3: the branch lease rides the branch history's exact fetch, so the event lists the queue and the chain tip only.
     expect(calls.seams.submitEvent).toMatchObject({ "ls-remote": 2, push: 1 })
     expect(calls.unreadable).toBe(0)
     expect((await w.git(["ls-remote", "origin", legacyRef])).trim()).toBe(`${w.target}\t${legacyRef}`)
@@ -461,20 +461,20 @@ process.exit(result.status ?? 1)
       calls = trace.end()
     }
     expect(calls.seams.submitEvent?.fetch ?? 0).toBeGreaterThan(0)
-    // 28867 C1: admission reads the stuck change's history through the preview's reader, one exact fetch, no listing.
+    // 28867 C1: admission reads the stuck change's history through the submit's reader, one exact fetch, no listing.
     expect(calls.seams.inspectSubmit?.["ls-remote"] ?? 0, JSON.stringify(calls.seams.inspectSubmit)).toBe(0)
   })
 
   /**
-   * @failure 28867 B3: for a branch with history the branch lease's expectation now comes from the preview read. A
+   * @failure 28867 B3: for a branch with history the branch lease's expectation comes from the read before the compose. A
    * branch another writer publishes after that read (most likely a second submit of it) must refuse the atomic push,
    * never be overwritten. A first submit (no history) re-reads its branch with the absent history before the push.
    */
-  it("refuses, publishing nothing, when another writer moves the branch after the preview read (28867)", async () => {
+  it("refuses, publishing nothing, when another writer moves the branch after the history read (28867)", async () => {
     const w = await world()
     const store = createEventStore(w.work, "origin", selectionFor(w.git))
     const tip = (await readEventQueue(store, "main")).tip
-    // An earlier change of this branch, withdrawn: the resubmit reuses previewRetirement's read of its history.
+    // An earlier change of this branch, withdrawn: the resubmit reuses the first read of its history.
     const earlier = await (
       await openEvents({ ...store, ref: changesRef("main", "task/probe"), writer: "@dev/11" })
     ).append([changeInput("opened", { queueTip: tip, at: new Date(), commit: w.target, by: "@dev/11" })], {
@@ -487,7 +487,7 @@ process.exit(result.status ?? 1)
       reason: "withdrawn",
     })
     let mutated = false
-    // Compose runs after previewRetirement read the branch and before the submit event pushes.
+    // Compose runs after the history read and before the submit event pushes.
     const refused = await submit(
       atSeam(w, "composeSubmit", async () => {
         await w.git(["push", "--quiet", "origin", `${w.target}:refs/heads/task/probe`])

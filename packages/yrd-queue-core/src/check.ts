@@ -106,9 +106,6 @@ export const STEP_BOUNDS_MS = {
   "derive-again": 30 * 60 * 1000,
   // #27363: the compose revert guard's bounded walk; limits live in revert-guard.ts.
   "revert-guard": 5 * 60 * 1000,
-  // #27510: a submit preview's custody swap: the clone's mutation-lock wait, then create-only anchors in existing
-  // stores. The queue's own run never times it.
-  "preview-custody": 30 * 60 * 1000,
   prepare: 30 * 60 * 1000,
   remove: 30 * 60 * 1000,
   publish: 30 * 60 * 1000,
@@ -125,7 +122,6 @@ export const STEP_STATES = {
   derive: "provisioning",
   "derive-again": "provisioning",
   "revert-guard": "provisioning",
-  "preview-custody": "provisioning",
   prepare: "provisioning",
   remove: "deprovisioning",
   publish: "merging",
@@ -143,10 +139,9 @@ export function roundBoundMs(
   if (!Number.isSafeInteger(candidates) || candidates < 1) {
     throw new TypeError(`round Candidates must be a positive safe integer: ${String(candidates)}`)
   }
-  // A round's own steps only: the line read is once per round, and preview custody is timed by submit's preview alone
-  // (27510), never by a queue round, so neither may loosen a round's Due.
+  // A round's own steps only: the line read is once per round, so it may not loosen a round's Due.
   const baseCandidateSteps = Object.entries(STEP_BOUNDS_MS)
-    .filter(([name]) => name !== "line-read" && name !== "preview-custody")
+    .filter(([name]) => name !== "line-read")
     .reduce((sum, [, bound]) => sum + bound, 0)
   const activeChecks = checks.filter((check) => check.run !== "true")
   const programRootOccurrences = activeChecks

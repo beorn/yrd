@@ -56,7 +56,6 @@ import {
   reconstructibleFromMain,
   refAt,
   resolveGitSelection,
-  retirePreviewSubject,
   runId,
   runStartedAt,
   runSetup,
@@ -3703,17 +3702,6 @@ export async function closeEnvironment(
     io.stderr(`yrd: ${retirement.reason}; read ${retirement.reads.join("; ")}; close continues\n`)
   }
   using retirementHandle = retirement?.kind === "eligible" ? retirement.handle : undefined
-  // 27510: closing an environment retires its own branch's preview custody, root first, before removal; a removal that
-  // fails afterwards leaves the retirement standing. A detached environment never submitted, so has none.
-  const subject = registered.branch?.replace(/^refs\/heads\//u, "")
-  if (subject !== undefined && subject !== "") {
-    await retirePreviewSubject({
-      git,
-      gitIn: (cwd) => git.at(cwd),
-      leftover: (why) => io.stderr(`yrd: env close left a preview anchor; the next submit sweeps it: ${why}\n`),
-      subject,
-    })
-  }
   let modules: string
   try {
     modules = await treeGit(["ls-tree", commit, "--", ".gitmodules"])

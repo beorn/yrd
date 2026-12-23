@@ -429,7 +429,7 @@ describe("event submit", () => {
     expect(history?.state).toMatchObject({ status: "queued", commit: second })
   })
 
-  /** @failure 29087: a history absent at previewRetirement but created and archived during composition must
+  /** @failure 29087: a history absent before the compose but created and archived during it must
    * still be seen cold at publication; a stale absence must never authorize a fresh hot chain beside it.
    * @level l2 @consumer yrd queue submit
    */
@@ -1589,13 +1589,8 @@ describe("event submit", () => {
     expect(inspected.head).toBe(head)
     expect(inspected.targetHead).toBe(targetHead)
     expect(inspected.verifying).toMatchObject({ state: "verified", head, targetHead })
-    // The head is not rewritten; the preview's only ref is its custody anchor at the candidate (27510).
-    const candidate = inspected.verifying.state === "verified" ? inspected.verifying.candidate : "not verified"
-    const after = withoutGitomicRefs(await w.git(["for-each-ref", "--format=%(refname) %(objectname)"])).split("\n")
-    expect(after.filter((line) => !line.startsWith("refs/yrd/preview/")).join("\n")).toBe(before)
-    expect(after.filter((line) => line.startsWith("refs/yrd/preview/"))).toEqual([
-      expect.stringMatching(new RegExp(`/task%2Fstale-clean/${candidate} ${candidate}$`, "u")),
-    ])
+    // The head is not rewritten, and the trial merge leaves no ref.
+    expect(withoutGitomicRefs(await w.git(["for-each-ref", "--format=%(refname) %(objectname)"]))).toBe(before)
 
     const opened = await submit(w.git, "origin", {
       branch: "task/stale-clean",
