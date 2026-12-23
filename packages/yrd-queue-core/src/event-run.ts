@@ -4785,6 +4785,10 @@ async function eventQueueRound(
       const checked = await judgeWithEarlierBatch(prepared.length > 0, () =>
         judgePreparedChange(current, { phase: "submit", logPrefix }),
       )
+      if (checked === undefined && !deferredChanges.includes(branch)) {
+        log.write({ kind: "observation", subject: "train-member-dropped", branch, head, base })
+        continue
+      }
       if (checked === undefined || "exitCode" in checked) {
         deferSuffix(branch, joining.slice(index + 1), "submit judgement ended the batch")
         return finishBeforeBatchStop(prepared, submissions, checked)

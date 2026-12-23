@@ -58,7 +58,7 @@ Status: target, phase 2, not yet built. Two parts of it already hold (below).
 
 - Today a change that touches a publication-review path, or carries a CTO verdict, takes a round to itself, and the changes behind it wait for the next round. The target is that it still lands alone but no longer stops the changes behind it from being checked.
 - Every other deferral is to be either a red or a case a measurement shows is still needed. A reason that never fires is deleted.
-- Already built (queue phase 0): a head that cannot be prepared leaves the round and the changes behind it go on; a batch whose last member fails to compose checks the members already built as one tip, never one by one.
+- Already built (queue phase 0): a change that cannot be prepared, or that fails a check of its own, leaves the round; the changes before and behind it go on as one batch, never one by one.
 
 ## A stopped line
 

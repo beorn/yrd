@@ -4540,6 +4540,30 @@ it.each([[[0]], [[2]], [[3]], [[1, 2]]])(
   60_000,
 )
 
+it.each([0, 1, 2])(
+  "lands the others with one shared check when change %i fails a check of its own",
+  async (bad) => {
+    const w = await world()
+    await createWorldEventQueue(w)
+    const branches = [0, 1, 2].map((index) => `task/train-${index}`)
+    for (const [index, branch] of branches.entries()) {
+      await submitCommit(w, branch, `${index === bad ? "bad" : "good"}-${index}.txt`)
+    }
+    const shared = join(w.workdir, "shared-checks")
+    const checks: QueueRunOptions["checks"] = [
+      { name: "own", on: ["submit"], run: "! ls bad-*.txt" },
+      { name: "shared", on: ["merge"], run: `echo "$YRD_CANDIDATE_SHA $YRD_BASE_SHA" >> ${JSON.stringify(shared)}` },
+    ]
+
+    const outcome = await queueRun({ ...(await w.options({})), checks, train: 3 })
+
+    const [failed] = branches.splice(bad, 1)
+    expect(outcome).toMatchObject({ exitCode: 1, merged: branches, failed: [failed], stuck: [], deferred: [] })
+    expect(readFileSync(shared, "utf8")).toBe(`${outcome.target} ${w.target}\n`)
+  },
+  60_000,
+)
+
 it("judges the change that breaks the shared check even when everyone behind it is withdrawn meanwhile", async () => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
