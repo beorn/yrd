@@ -13,10 +13,6 @@ const { YRD_RUNTIME_COMPONENTS: YRD_COMPONENTS, YRD_RUNTIME_ENTRY } = runtime
 
 export { yrdQueueRunnerDeclarations }
 export type { YrdQueueRunnerDeclaration } from "./packages/yrd-queue-core/src/runner-declarations.ts"
-// 27904: re-exported so the ROOT composes the shared-main landing trigger set from the same measured vector,
-// never a hand-typed copy. The hh declaration fragment cannot import vendor (hab-config purity composes
-// cross-module coupling at the root), and the yrd fragment's own module already imports this by file.
-export { YRD_COMPONENTS as YRD_RUNTIME_COMPONENTS, YRD_RUNTIME_ENTRY }
 
 export default Object.fromEntries(
   yrdQueueRunnerDeclarations.map(({ serviceName, owner }) => [
