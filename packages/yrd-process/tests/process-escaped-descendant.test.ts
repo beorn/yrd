@@ -4,7 +4,7 @@
  * @consumer @yrd/process createProcess
  */
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createProcess, type Spawn } from "../src/index.ts"
@@ -212,6 +212,30 @@ describe("createProcess — escaped-descendant post-exit drain grace (queue-wedg
     expect(race.sweepFailure).toMatch(/did not exit/i)
     expect(runner.kills).toContain("SIGKILL")
   })
+
+  test.runIf(process.platform === "linux")(
+    "REAL process: every holder is named, in the group or not, without its arguments",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "yrd-escaped-"))
+      temporary.push(dir)
+      writeFileSync(join(dir, "hold.pl"), "use POSIX; POSIX::setsid(); sleep 120;\n")
+      await using proc = createProcess({ cwd: dir })
+      const result = await proc.run({
+        argv: ["sh", "-c", "sleep 120 & perl hold.pl a-secret & echo $!"],
+        postExitDrainGraceMs: 500,
+      })
+      const pid = Number(result.stdout)
+      try {
+        expect(result.exitCode).toBe(0)
+        expect(result.outputHeldBy).toEqual([
+          expect.stringMatching(/^pid \d+ sleep$/u),
+          `pid ${String(pid)} perl hold.pl`,
+        ])
+      } finally {
+        if (pid > 1) process.kill(pid, "SIGKILL")
+      }
+    },
+  )
 
   test("REAL process: sh exits while a backgrounded sleep inherits stdout — run() returns at the grace", async () => {
     // End-to-end reproduction with the default (group-leader) spawn. The sh

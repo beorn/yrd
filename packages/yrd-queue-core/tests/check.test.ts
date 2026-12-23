@@ -582,6 +582,25 @@ describe("a check log and the text the queue read", () => {
     expect(result.why).not.toContain("raw-byte proof")
   })
 
+  /** @failure A leftover process stops the queue and nothing names it. @level l1 @consumer the queue's stop message */
+  it.each([
+    [["pid 12 node server.js"], ": pid 12 node server.js"],
+    [["pid 1 a", "pid 2 b", "pid 3 c", "pid 4 d"], ": pid 1 a, pid 2 b, pid 3 c and 1 more"],
+    [[], "; no process that can be read still holds it"],
+  ])("a check that exits 0 and leaves %j holding its output never passes, and says so", async (outputHeldBy, named) => {
+    const result = await runCheck({
+      ...place("leftover"),
+      spec: { name: "leftover", run: "unused" },
+      process: scriptedRun([], undefined, {
+        ...exitedResult({ durationMs: 1 }),
+        escapedDescendant: true,
+        outputHeldBy,
+      }),
+    })
+    expect(result).toMatchObject({ result: "stuck", exit: "unsettled" })
+    expect(result.why).toContain(`so the log is partial${named}`)
+  })
+
   /**
    * @failure 2026-11-26: terminfo-merge was killed twice at its 420 s bound at 10.7 GB, and the queue said only
    *          "could not judge (ran past its bound…)". A bound kill names itself, the stage the check last reported, and

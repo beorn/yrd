@@ -1,5 +1,6 @@
 import { createScope, type Scope } from "@silvery/scope"
 import { createFailure } from "./failure.ts"
+import { outputHolders, outputsOf } from "./output-holders.ts"
 import { readRssAtKill, type RssAtKill } from "./rss-at-kill.ts"
 import { createLogger, type ConditionalLogger } from "loggily"
 import { accessSync, closeSync, constants, statSync, write, writeSync } from "node:fs"
@@ -158,6 +159,8 @@ type ProcessResultBase = Readonly<{
    * `<step>-stalled-escaped-descendant` blocker) from a plain output stall.
    */
   escapedDescendant?: boolean
+  /** Who still held that output, one line per process. Absent where /proc could not tell. */
+  outputHeldBy?: readonly string[]
 }>
 
 export type ProcessResult = ProcessResultBase &
@@ -553,6 +556,7 @@ export function createProcess(
         // `finally`: between those two points an exit of THIS process would
         // otherwise strand the group.
         if (groupSettlement) untrackGroup = trackProcessGroup(child.pid)
+        const outputs = groupSettlement ? outputsOf(child.pid) : []
         // #24052: the exit sweep above never runs on SIGKILL, so a run that asks records its group on disk for the
         // next process's sweep. A record that cannot be written is loud: that group could never be stopped later.
         if (groupSettlement && request.groupRecord !== undefined) {
@@ -729,6 +733,7 @@ export function createProcess(
         // surviving descendant, so wait a bounded grace for a clean EOF, then
         // abandon the read LOUDLY rather than hang.
         let escapedDescendant = false
+        let outputHeldBy: readonly string[] | undefined
         if (childSettled) {
           const drainedCleanly = await new Promise<boolean>((resolve) => {
             cancelDrainGrace = runScope.timeout(() => resolve(false), postExitDrainGraceMs)
@@ -741,12 +746,14 @@ export function createProcess(
           if (!drainedCleanly) {
             escapedDescendant = true
             stalled = true
+            if (outputs.length > 0) outputHeldBy = outputHolders(outputs)
             log.warn?.(
               `${commandText(argv)} exited, but a child process kept its output open; stopped waiting for more output.`,
               {
                 argv,
                 pid: child.pid,
                 postExitDrainGraceMs,
+                outputHeldBy,
               },
             )
             // The child is already dead; SIGKILL any remaining in-group holder,
@@ -796,6 +803,7 @@ export function createProcess(
           lastProgressBytes,
           ...(sweepFailure === undefined ? {} : { sweepFailure }),
           ...(escapedDescendant ? { escapedDescendant: true } : {}),
+          ...(outputHeldBy === undefined ? {} : { outputHeldBy }),
           ...(outputTruncation.length === 0 ? {} : { outputTruncation: Object.freeze(outputTruncation) }),
         } as ProcessResult
         // The check's own commands stay at DEBUG: they are the work, not the

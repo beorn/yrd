@@ -1117,10 +1117,17 @@ export async function runCheck(run: RunCheck): Promise<CheckResult> {
 function unsettled(result: ProcessResult): string | undefined {
   const found: string[] = []
   if (result.escapedDescendant === true) {
-    found.push("a descendant outlived it and held its output open, so the log is partial")
+    found.push(`a descendant outlived it and held its output open, so the log is partial${heldBy(result.outputHeldBy)}`)
   } else if (result.stalled === true) {
     found.push("it stalled: no output progress within the bound")
   }
   if (result.sweepFailure !== undefined) found.push(result.sweepFailure)
   return found.length === 0 ? undefined : found.join("; ")
+}
+
+function heldBy(holders: readonly string[] | undefined): string {
+  if (holders === undefined) return ""
+  if (holders.length === 0) return "; no process that can be read still holds it"
+  const more = holders.length > 3 ? ` and ${String(holders.length - 3)} more` : ""
+  return `: ${holders.slice(0, 3).join(", ")}${more}`
 }
