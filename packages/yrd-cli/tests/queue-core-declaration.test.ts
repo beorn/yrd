@@ -1894,7 +1894,7 @@ describe("a queue is the selected origin branch carrying config", () => {
 
   // @failure Historical Check evidence is mislabeled with today's declaration or its absence is hidden.
   // @level l2 @consumer queue show JSON, through the existing real event-chain command seam.
-  it.each(["absent", "unreadable", "missing-config"] as const)(
+  it.each(["absent", "unreadable", "missing-config", "older"] as const)(
     "keeps measured checks and explains a %s judgment declaration",
     async (mode) => {
       const repo = await world('checks:\n  - current: {run: "bun run current"}\n')
@@ -1905,8 +1905,9 @@ describe("a queue is the selected origin branch carrying config", () => {
       if (config === undefined) throw new Error("fixture target lost its declaration")
       let base: string | undefined
       if (mode !== "absent") {
+        const older = "checks:\n  - historical: {run: a}\nnotify:\n  - gone: {on: [retired-root-written], run: b}\n"
         if (mode === "missing-config") unlinkSync(join(repo, ".yrd.yml"))
-        else writeFileSync(join(repo, ".yrd.yml"), "checks: [\n")
+        else writeFileSync(join(repo, ".yrd.yml"), mode === "older" ? older : "checks: [\n")
         await git(["add", ".yrd.yml"])
         await git(["commit", "--quiet", "-m", "historical unavailable declaration"])
         base = (await git(["rev-parse", "HEAD"])).trim()
@@ -1957,10 +1958,12 @@ describe("a queue is the selected origin branch carrying config", () => {
           ? "record names no base"
           : mode === "unreadable"
             ? "could not be read"
-            : "carries no .yrd.yml",
+            : mode === "older"
+              ? "also declares gone: retired-root-written, which this Yrd does not know"
+              : "carries no .yrd.yml",
       )
       expect(change?.checks).toEqual([
-        expect.objectContaining({ name: "current", state: "not-run" }),
+        ...(mode === "older" ? [] : [expect.objectContaining({ name: "current", state: "not-run" })]),
         ...(mode === "absent" ? [] : [expect.objectContaining({ name: "historical", state: "passed", log })]),
       ])
     },

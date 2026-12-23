@@ -101,7 +101,6 @@ Every ending runs the `notify` entries whose `on:` lists it. The command gets th
 - `cancelled` is sent when the queue itself cancels a change because its remote branch is gone. An explicit `yrd drop` or `yrd queue withdraw` sends nothing.
 - `admission-warning`: see [Admission](#admission).
 - `observed` (opt in with `on: [observed]`): a notice from the submodule tool about the child repositories, as `{ "record": "observed", "notice": { "id": "…", "text": "…" } }`. It can repeat on later rounds.
-- `retired-root-written`: the service found a new file under an old, retired queue directory spelling (`<root>/<host>/<path>%23<queue>`). It carries `root`, `address`, `path`, `writtenAt`, `cutover` (when the old spelling was retired), `branches` and `active`; `active: false` clears it once the newest write is a day old. The service only reads that directory, never deletes it.
 - `workflow-page`: a `workflows:` run paged or set a hold (see [Workflows](#workflows)). It names no change: it carries `workflow`, `repo`, `mergeSha`, `mergedAt`, `outcome` (`page` or `hold`), `reason`, `endingId` and `endedAt`, and `exit` or `timedOut` when they apply. With no submitter, the entry that hears it must name its own recipient.
 
 ## Workflows

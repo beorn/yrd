@@ -48,7 +48,6 @@ import {
   type OverrideTable,
   type OverrideWrite,
 } from "./override.ts"
-import { deleteCandidateRefsForShas } from "./candidate-refs.ts"
 import { queueReadWithRunIndex, stageRunIndexEntry, writeRunIndexGenesis, type RunIndexIdentity } from "./run-index.ts"
 
 export const CHANGE_STATUSES = [
@@ -3698,9 +3697,6 @@ async function judgeDropBranch(
           protections: protections === undefined ? undefined : () => protections(keptHead, state.issue),
           ...(request.trackingRepo === undefined ? {} : { trackingRepo: request.trackingRepo }),
         })
-        await deleteCandidateRefsForShas(gitIn(store.repo, undefined, store.selection), store.repo, store.remote, [
-          keptHead,
-        ])
         return mainCustody === undefined ? {} : { main: mainCustody }
       }
       if (request.retire !== undefined && !retiringDraft) {
@@ -3804,9 +3800,6 @@ async function judgeDropBranch(
       if (head !== undefined) {
         // The append above leased and deleted origin's branch at head; its tracking ref goes too (31457).
         await dropTrackingRefs(store, request.trackingRepo, branch, head)
-        await deleteCandidateRefsForShas(gitIn(store.repo, undefined, store.selection), store.repo, store.remote, [
-          head,
-        ])
       }
       return { queue, branch, ref, event: written, head: keptHead, ...(main === undefined ? {} : { main }) }
     },

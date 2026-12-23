@@ -21,7 +21,7 @@ import { transientPush5xxOf, transientPushRetry } from "../src/transient-push.ts
 import { EventRefsAcquireExhausted, readEventChain, readEventChains } from "../src/event-read.ts"
 import { eventListRows, eventRows } from "../src/event-table.ts"
 import { archivedChangesPrefix, classifyQueueRef, pauseRef, runIndexRef } from "../src/refs.ts"
-import { activateRunIndex, lookupRunIndex, queueReadWithRunIndex } from "../src/run-index.ts"
+import { lookupRunIndex, queueReadWithRunIndex, writeRunIndexGenesis } from "../src/run-index.ts"
 import { encodeOps, type OpsState } from "../src/ops-state.ts"
 import { queueResumedAfter } from "../src/index.ts"
 import {
@@ -56,6 +56,7 @@ import {
   readEventQueueWithChain,
   readEventQueueWithChanges,
   readStatus,
+  type QueueLocation,
   type RoundChains,
   setBranchIgnored,
   writeQueueEvent,
@@ -206,6 +207,13 @@ async function seedEventQueue(
   return created
 }
 
+/** Give a seeded queue the empty run index createEventQueue would have created with it. */
+async function seedRunIndex(location: QueueLocation, queue: string, at: Date): Promise<void> {
+  if (location.backend.publish === undefined) throw new Error("fixture lacks Gitomic publish")
+  const oid = await writeRunIndexGenesis(location, at)
+  await location.backend.publish(location.repo, [{ ref: runIndexRef(queue), expect: "0".repeat(40), oid }], "origin")
+}
+
 async function seedOpsCutover(
   location: Readonly<{ repo: string; remote: string; backend?: GitomicBackend }>,
   queue: string,
@@ -319,50 +327,12 @@ describe("ADR-0028 run-index lookup", () => {
     return { genesis, commit }
   }
 
-  it("refuses an existing queue whose index has not been explicitly activated (26193)", async () => {
+  it("refuses an existing queue whose run index is gone (26193)", async () => {
     // A missing index on an existing queue must not silently reseed at one.
     const { location } = remoteMemStore("run-index-missing")
     const { commit } = await fixtureCommit(location)
     await seedEventQueue(location, "main", commit, new Date("2026-09-27T12:00:00Z"))
     await expect(lookupRunIndex(location, "main", 1)).rejects.toThrow(/E_RUN_INDEX_MISSING.*refs\/yrd\/main\/runs/u)
-  })
-
-  it("activates only an existing queue and refuses a second creation lease (26193)", async () => {
-    const { location } = remoteMemStore("run-index-activation")
-    await expect(activateRunIndex(location, "main", new Date("2026-09-27T12:00:00Z"))).rejects.toThrow(
-      /refs\/yrd\/main\/queue.*absent/u,
-    )
-    const { commit } = await fixtureCommit(location)
-    await seedEventQueue(location, "main", commit, new Date("2026-09-27T12:00:00Z"))
-    const tip = await activateRunIndex(location, "main", new Date("2026-09-27T12:01:00Z"))
-    expect(tip).toMatch(/^[0-9a-f]{40}$/u)
-    expect(await lookupRunIndex(location, "main", 1)).toEqual({ kind: "unknown", number: 1, knownThrough: 0 })
-    await expect(activateRunIndex(location, "main", new Date("2026-09-27T12:02:00Z"))).rejects.toThrow(
-      /refs\/yrd\/main\/runs.*already exists/u,
-    )
-  })
-
-  it("publishes one index when two activators race, naming the winning tip in the refusal (26193)", async () => {
-    // The sequential duplicate test cannot prove the absent-ref lease survives two simultaneous reads.
-    const { location, beforeNextPublish } = remoteMemStore("run-index-activation-race")
-    const { commit } = await fixtureCommit(location)
-    await seedEventQueue(location, "main", commit, new Date("2026-09-27T12:00:00Z"))
-    let winner: string | undefined
-    beforeNextPublish(async () => {
-      winner = await activateRunIndex(location, "main", new Date("2026-09-27T12:01:01Z"))
-    })
-
-    let refusal: unknown
-    try {
-      await activateRunIndex(location, "main", new Date("2026-09-27T12:01:00Z"))
-    } catch (error) {
-      refusal = error
-    }
-    if (winner === undefined) throw new Error("racing activator did not publish")
-    expect(String(refusal)).toContain(`${runIndexRef("main")} is at ${winner}, not absent`)
-    const refs = await location.backend.listRefs?.(location.repo, runIndexRef("main"))
-    expect(refs?.size).toBe(1)
-    expect(refs?.get(runIndexRef("main"))).toBe(winner)
   })
 
   it("distinguishes an unknown number from a stored run record without scanning history (26193)", async () => {
@@ -3709,7 +3679,7 @@ describe("the queue-format boundary", () => {
     const fresh = await heldRound("yrd-numbered-fresh")
     const round = await heldRound("yrd-numbered-held")
     try {
-      for (const one of [fresh, round]) await activateRunIndex(one.location, "lab", new Date("2026-09-22T14:01:30Z"))
+      for (const one of [fresh, round]) await seedRunIndex(one.location, "lab", new Date("2026-09-22T14:01:30Z"))
       const verify = (one: typeof round, held?: RoundChains) =>
         appendNumberedChangeEvent(
           one.location,
@@ -3756,7 +3726,7 @@ describe("the queue-format boundary", () => {
     const round = await heldRound("yrd-numbered-foreign")
     const { location, held, chain, ref } = round
     try {
-      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seedRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
       await seed(round, round.opened)
       const foreign = await appendChangeEvent(location, "lab", "task/42", round.opened, {
         type: "verifying",
@@ -3811,7 +3781,7 @@ describe("the queue-format boundary", () => {
     const round = await heldRound("yrd-numbered-stale-seed")
     const { location, held, chain, ref } = round
     try {
-      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seedRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
       await seed(round, round.opened)
       const outside = await appendChangeEvent(location, "lab", "task/42", round.opened, {
         type: "verifying",
@@ -3851,7 +3821,7 @@ describe("the queue-format boundary", () => {
     const round = await heldRound("yrd-numbered-rival")
     const { location, held } = round
     try {
-      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seedRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
       const local = { repo: location.repo, backend: location.backend }
       const rival = await open({ ...local, ref: "refs/heads/task/43" })
       const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
@@ -3911,7 +3881,7 @@ describe("the queue-format boundary", () => {
     const round = await heldRound("yrd-numbered-rival-pair")
     const { location, held, chain } = round
     try {
-      await activateRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
+      await seedRunIndex(location, "lab", new Date("2026-09-22T14:01:30Z"))
       const local = { repo: location.repo, backend: location.backend }
       const rival = await open({ ...local, ref: "refs/heads/task/43" })
       const rivalHead = (await rival.transact(async (map) => map.set("rival.txt", "one"), "rival")).oid
@@ -5101,7 +5071,7 @@ describe("the queue-format boundary", () => {
     const target = await open({ ...store, ref: "refs/heads/lab" })
     const commit = (await target.transact(async (map) => map.set("work", "one"), "work")).oid
     const tip = await seedEventQueue(location, "lab", commit, new Date())
-    await activateRunIndex(location, "lab", new Date())
+    await seedRunIndex(location, "lab", new Date())
     const acquired = queueReadWithRunIndex(location, "lab").store
     expect(await readEventQueue(acquired, "lab")).toMatchObject({ tip, issueEffects: {} })
   })
@@ -5125,7 +5095,7 @@ describe("the queue-format boundary", () => {
     const commit = (await target.transact(async (map) => map.set(".yrd.yml", "target: lab"), "declare")).oid
     const at = new Date("2026-09-22T14:00:00.000Z")
     const queueTip = await seedEventQueue(remoteLocation, "lab", commit, at)
-    await activateRunIndex(remoteLocation, "lab", at)
+    await seedRunIndex(remoteLocation, "lab", at)
     const location = queueReadWithRunIndex(remoteLocation, "lab").store
     const branch = await openEvents({ ...store, ref: changesRef("lab", "task/retained"), writer: QUEUE_RUN_WRITER })
     const opened = await branch.append([changeInput("opened", { queueTip, at, commit, by: "author" })], {
@@ -5295,7 +5265,7 @@ describe("the queue-format boundary", () => {
     const commit = (await target.transact(async (map) => map.set(".yrd.yml", "target: lab"), "declare")).oid
     const at = new Date("2026-09-22T14:00:00.000Z")
     let queueTip = await seedEventQueue(remoteLocation, "lab", commit, at)
-    await activateRunIndex(remoteLocation, "lab", at)
+    await seedRunIndex(remoteLocation, "lab", at)
     const location = queueReadWithRunIndex(remoteLocation, "lab").store
     const queue = await openEvents({ ...store, ref: queueRef("lab"), writer: QUEUE_RUN_WRITER })
     const effects: { id: string; providerId: string; effect: unknown }[] = []
