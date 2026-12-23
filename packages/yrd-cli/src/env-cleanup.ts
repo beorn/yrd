@@ -4,9 +4,11 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import { adaptProcessGit, createProcess, gitTransportEnvironment } from "@yrd/process"
 import {
+  configMatches,
   createEventStore,
   gitIn,
   isAncestor,
+  normalizedRemote,
   preflightQueueGitConfig,
   preflightGitProcess,
   readBranchHistory,
@@ -1536,6 +1538,12 @@ async function cleanupEnvironments(
     )
     return proofs
   }
+  // One repository is git@github.com:… in its checkout and https://… in the queue's clone, so queue names are compared.
+  const queueAt = registry === repo ? undefined : normalizedRemote(await remoteUrl(git, config.target.remote))
+  const remotes = queueAt === undefined ? undefined : await configMatches(registryGit, "^remote\\..*\\.url$")
+  const own =
+    queueAt === undefined ||
+    (remotes ?? "").split("\0").some((entry) => normalizedRemote(entry.slice(entry.indexOf("\n") + 1)) === queueAt)
   let closed = 0
   let kept = 0
   const record = (
@@ -1835,7 +1843,7 @@ async function cleanupEnvironments(
   await fileTerminalCloseRequests({
     workdir,
     io,
-    rows: inventory.rows,
+    rows: own ? inventory.rows : [],
     terminal: [...outcome.merged, ...(input.withdrawn ?? [])],
     // The third inventory root holds detached exact-commit environments.
     branchRoots: inventory.roots.slice(0, 2),
@@ -1985,7 +1993,7 @@ async function cleanupEnvironments(
   // Resume where the last round ran out of budget, so a row that keeps failing
   // a cheap check cannot starve the tail of the registry.
   const offset = inventory.rows.length === 0 ? 0 : progress.cursor % inventory.rows.length
-  const ordered = [...inventory.rows.slice(offset), ...inventory.rows.slice(0, offset)]
+  const ordered = own ? [...inventory.rows.slice(offset), ...inventory.rows.slice(0, offset)] : []
   let charged = 0
   let sweepAttempted = 0
   let stoppedAt = -1
@@ -2219,8 +2227,9 @@ async function cleanupEnvironments(
       consumer: { attempted: requests.attempted, closed: requests.closed },
       sweep: { attempted: sweepAttempted, closed: closed - requests.closed },
       charged,
-      deferred: inventory.rows.length - charged,
+      deferred: ordered.length - charged,
       remaining: inventory.rows.length - closed,
+      ...(own ? {} : { why: `${registry} is not ${queueAt}: this queue walks only its own repository's environments` }),
       ms: Date.now() - startedAt,
       lookups,
       ...(censusReceipt === undefined ? {} : { census: { ...censusReceipt, decision_ages_ms: decisionAges } }),

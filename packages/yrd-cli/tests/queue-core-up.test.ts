@@ -11173,8 +11173,15 @@ describe("yrd queue run --tier long", () => {
    *           shared main while the service stands in its own landing
    * @testonly none
    */
-  it("closes an environment registered in the repository the command stands in, not the round's own clone", async () => {
+  it.each([
+    { stands: "the queue's own", own: true },
+    { stands: "another queue's", own: false },
+  ])("walks the repository the command stands in, not the round's own clone: $stands", async ({ own }) => {
     const w = await world()
+    const remote = join(dirname(w.work), "remote.git")
+    const org = basename(dirname(w.work))
+    await w.git(["config", `url.${remote}.insteadOf`, `https://yrd-own.test/${org}/queue.git`])
+    await w.git(["remote", "set-url", "origin", `https://yrd-own.test/${org}/queue.git`])
     await w.git(["config", "yrd.workdir", w.workdir])
     await redeclare(w, "setup: ':'\n")
     await w.git(["fetch", "--quiet", "origin", "main"])
@@ -11183,8 +11190,10 @@ describe("yrd queue run --tier long", () => {
     // A second working repository of the SAME remote: the fleet's registry, as
     // the service's landing is a worktree of the shared main's repository.
     const sibling = join(dirname(w.work), "sibling")
-    await gitIn(w.work)(["clone", "--quiet", join(dirname(w.work), "remote.git"), sibling])
+    await gitIn(w.work)(["clone", "--quiet", remote, sibling])
     const siblingGit = gitIn(sibling)
+    await siblingGit(["config", `url.${remote}.insteadOf`, `git@yrd-own.test:${org}/queue.git`])
+    await siblingGit(["remote", "set-url", "origin", `git@yrd-own.test:${org}/queue.git`])
     await siblingGit(["config", "user.email", "queue@yrd.test"])
     await siblingGit(["config", "user.name", "yrd"])
     await siblingGit(["config", "yrd.workdir", w.workdir])
@@ -11202,6 +11211,7 @@ describe("yrd queue run --tier long", () => {
     // Only the repository the command stands in holds this environment.
     expect(await w.git(["worktree", "list", "--porcelain", "-z"])).not.toContain(environment)
     expect(await siblingGit(["worktree", "list", "--porcelain", "-z"])).toContain(environment)
+    if (!own) await siblingGit(["remote", "set-url", "origin", `git@yrd-own.test:${org}/other.git`])
     const census = vi
       .spyOn(removely, "inspectProcessCwds")
       .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
@@ -11225,9 +11235,16 @@ describe("yrd queue run --tier long", () => {
         ),
         run.stderr(),
       ).toBe(0)
-      expect(existsSync(environment), run.stderr()).toBe(false)
-      expect(await siblingGit(["worktree", "list", "--porcelain", "-z"]), run.stderr()).not.toContain(environment)
-      expect(allCleanupRows(workdir).find((row) => row.registry !== undefined)?.registry, run.stderr()).toBe(sibling)
+      expect(existsSync(environment), run.stderr()).toBe(!own)
+      const listed = await siblingGit(["worktree", "list", "--porcelain", "-z"])
+      expect(listed.includes(environment), run.stderr()).toBe(!own)
+      const footer = allCleanupRows(workdir).find((row) => row.charged !== undefined)
+      expect(footer, run.stderr()).toMatchObject({ registry: sibling, charged: own ? 1 : 0, kept: 0, deferred: 0 })
+      expect(footer?.why).toBe(
+        own
+          ? undefined
+          : `${sibling} is not yrd-own.test/${org}/queue: this queue walks only its own repository's environments`,
+      )
     } finally {
       stop.abort()
       census.mockRestore()

@@ -159,6 +159,7 @@ export { EventRefsAcquireExhausted, EventRefsMoved } from "./event-read.ts"
 export { incidentIn, incidentLine, incidentLines, incidentTrailers } from "./incident.ts"
 export type { Incident } from "./incident.ts"
 export {
+  configMatches,
   configValue,
   createEventStore,
   createLegacyBackend,
