@@ -52,7 +52,7 @@ export type {
 } from "./runner-claim.ts"
 export type { Change } from "./refs.ts"
 export type { QueueRefKind } from "./refs.ts"
-export { formatQueueKey, parseQueueKey } from "./queue-key.ts"
+export { formatQueueKey } from "./queue-key.ts"
 export {
   SCP_LIKE,
   formatQueueAddress,
@@ -221,12 +221,10 @@ export {
 } from "./log.ts"
 export type {
   JournalCheck,
-  JournalCommand,
   JournalProjectionFallback,
   JournalProjectionFallbackSummary,
   JournalRun,
   JournalSummary,
-  JournalStep,
   Journals,
   LogRecord,
 } from "./log.ts"
@@ -278,8 +276,8 @@ export {
 } from "./config.ts"
 export { parseDuration } from "./duration.ts"
 export type { Ending, Notifier, QueueConfig, QueueHealthConfig, ReadConfigOptions, Target } from "./config.ts"
-export { clocks, endingInstants, subjects, watchRows, watchRowKey } from "./table.ts"
-export type { Clocks, NextOwner, Row, WatchRow, WatchRowOptions } from "./table.ts"
+export { clocks, endingInstants, subjects, watchRows } from "./table.ts"
+export type { Clocks, NextOwner, Row, WatchRow } from "./table.ts"
 export { resolveRemote } from "./remote.ts"
 export { DRAFT_EXCLUDED_PREFIXES, DRAFT_WINDOW_MS, readDrafts } from "./drafts.ts"
 export type { Draft, DraftReading } from "./drafts.ts"

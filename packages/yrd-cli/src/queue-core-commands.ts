@@ -119,8 +119,6 @@ import {
   isOpen,
   createEventStore,
   createLocalEventStore,
-  runnerFor,
-  selectionFor,
   listRefs,
   queueFormat,
   pauseRef,
@@ -128,7 +126,6 @@ import {
   queueRefPrefix,
   parseChangeRef,
   changesRef,
-  readChangeEvents,
   readBranchHistory,
   listChangeHistories,
   readEventQueue,
@@ -157,7 +154,6 @@ import {
   QueueRunEventRetryExhausted,
   onceEachHistoricalKey,
   readConfig,
-  readJournals,
   readRunLog,
   runStartedAt,
   readRetainedFile,
@@ -293,17 +289,12 @@ import {
   type Event,
   type EventQueue,
   type DraftReading,
-  type JournalCommand,
   type Row,
   type StopFact,
   remoteCallsLine,
   roundRemoteCallsRow,
   traceRemoteCalls,
   withRemoteSeam,
-  lookupRunIndex,
-  runIndexRef,
-  runIndexPath,
-  RUN_INDEX_CODES,
   openEvents,
   discardWorktree,
   holdQueueNotifyTree,
@@ -313,22 +304,11 @@ import {
   wakeQueue,
   registeredWorktrees,
 } from "@yrd/queue-core"
-import {
-  formatQueueAddress,
-  formatStoredQueueAddress,
-  parseQueueAddress,
-  parseRunAddress,
-  shownQueueAddress,
-} from "./address.ts"
+import { formatStoredQueueAddress, shownQueueAddress } from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
 import { noticeLine } from "./watch-notice.ts"
 import { FILTER_FIELDS, eventNoticeLines, filterRows, rowLine, watchRows, type WatchRow } from "./watch-rows.ts"
-import type { ChangeDetail, CheckPanel, DiffText } from "./watch-detail.tsx"
-
-import type { DraftWindow, WatchQueue } from "./watch-list.tsx"
-import type { WatchSnapshot, WatchSource } from "./watch-pane.tsx"
-import { runOf } from "./watch-run.ts"
-import { stripAnsi } from "@silvery/ansi"
+import type { WatchSnapshot } from "./watch-frame.tsx"
 import {
   STATE_WORDS,
   clock,
@@ -353,7 +333,6 @@ import {
   RunnerPublisher,
   type RunnerLiveness,
 } from "./runner-publication.ts"
-import { decisionsOfRows, type RunDecision } from "./watch-stats.ts"
 import { formatQueueStats, parseSince, queueStats, type SinceOrigin, type StatsBy } from "./queue-stats.ts"
 import { formatQueueLs, groupOfRow, queueLs, filterLsRows, LS_FILTER_FIELDS } from "./queue-ls.ts"
 import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
@@ -904,10 +883,6 @@ export async function coreQueueCommand(
     log?: ConditionalLogger
     /** Fixed from the command's first queue read through every service round. */
     selection?: GitSelection
-    /** A terminal with a keyboard on the other end: the watch draws its pane instead of printing rounds. */
-    interactive?: boolean
-    /** Hand the existing interactive reader to a pane composing several queues. */
-    watchSource?: (source: WatchSource) => void
     /** One-shot list/show opt-in: an existing queue-owned clone, never a writer's authority. */
     localStatusStore?: Readonly<{ path: string; transport: string }>
     /**
@@ -6135,11 +6110,6 @@ export async function coreQueueCommand(
       }
     }
     case "list": {
-      /**
-       * Journal defects already narrated by this invocation. One-shot, plain
-       * watch and interactive pane all refresh through `round` below, so this
-       * is the one place a defect is stated, and stated once.
-       */
       const said = new Set<string>()
       /**
        * One reading of the queue, rendered. Everything the list and the watch
@@ -6151,7 +6121,7 @@ export async function coreQueueCommand(
        * the reading share one tip and no second reading can disagree with it.
        */
       const listingRequest = request
-      type ListingRound<Run extends JournalSummary = JournalRun> = Readonly<{
+      type ListingRound = Readonly<{
         rows: readonly WatchRow[]
         /** Every row of the reading in the same lens, whatever the selector narrowed `rows` to. */
         unfiltered: readonly WatchRow[]
@@ -6160,45 +6130,24 @@ export async function coreQueueCommand(
         observation: GitObservation
         data: unknown
         queue: string
-        queues: readonly WatchQueue[]
+        branch: string
         pause?: string
         journalAbsent?: string
         /** What was queried and what was left out, when a filter narrowed the rows. */
         scope?: string
         /** The newest run journal and its process, for the RUNNER box. */
         runner: RunnerFacts
-        /** Every decision the rows carry, one per run per change and unfiltered, for the STATS box. */
-        decisions: readonly RunDecision[]
-        /** The rows hold no ending before this instant; absent when --all read everything. */
-        readSince?: Date
-        /** The queue read the rows came from, so a detail opened later reads the same tip. */
-        eventChanges: ReadonlyMap<string, EventChange>
-        eventInvalid: EventListingResult["invalid"]
-        journals: Journals<Run>
+        journals: Journals<JournalSummary>
         /** The stop that stands, as the reading derived it. */
         stopped: StopFact | null
         /** The merge-check override table, active and expired entries alike (25296); empty on an event queue. */
         overrides: readonly OverrideFact[]
         /** Which drafts the rows list, the heads of the drafts this repository has not read, and how many older ones fold into a count. */
-        drafts?: Readonly<{ window: DraftWindow; unread: readonly string[]; older: number }>
+        drafts?: Readonly<{ unread: readonly string[]; older: number }>
         /** This host's standing submit requests, which no round has imported yet (the intake, not the published queue). */
         requested: number
       }>
-      function round(
-        declared: CapturedDeclaration,
-        draftWindow?: DraftWindow,
-        detail?: "include",
-      ): Promise<ListingRound>
-      function round(
-        declared: CapturedDeclaration,
-        draftWindow: DraftWindow | undefined,
-        detail: "omit",
-      ): Promise<ListingRound<JournalSummary>>
-      async function round(
-        declared: CapturedDeclaration,
-        draftWindow: DraftWindow = "7d",
-        detail: "include" | "omit" = "include",
-      ): Promise<ListingRound<JournalSummary>> {
+      async function round(declared: CapturedDeclaration): Promise<ListingRound> {
         const request = listingRequest
         // JSON keeps one row per opened segment and per local run. The human
         // table keeps each branch's current segment only.
@@ -6214,14 +6163,12 @@ export async function coreQueueCommand(
           all: request.all,
           ...(request.all === true || request.drafts === true ? {} : { recent: { env } }),
           drafts: request.drafts,
-          draftWindow,
-          journalDetail: detail,
+          journalDetail: "omit",
           onRetry: (message) => io.stderr(message),
         })
         const { journals, all, drafts, observation } = reading
         // 47524: a standing request is no published row, so the line counts it beside the waiting changes (`yrd ls` names them).
         const requested = standingSubmitRequests(workdir, config.target.branch).requested.length
-        // The run-history lens is for stats and watch detail. List is the
         // current head of each branch in both output formats; JSON expands
         // that head by run unless --latest selects its single row.
         const unfiltered = watchRows(all, { journals, perRun: options.json === true })
@@ -6355,18 +6302,10 @@ export async function coreQueueCommand(
             observation,
             scope,
           },
-          eventChanges: reading.changes,
-          eventInvalid: reading.invalid,
           journals,
           queue,
-          // Pre-M8 a repository has exactly one queue: the target's branch, on
-          // this repository. M8 turns this list of one into N.
-          queues: [{ branch: config.target.branch, label: config.target.branch, path: repo }],
+          branch: config.target.branch,
           runner,
-          // Every row, per run, whatever the filter: the box counts the queue,
-          // not the view, and a change checked twice made two decisions.
-          decisions: decisionsOfRows(unfiltered),
-          ...(request.all === true ? {} : { readSince: new Date(Date.now() - READ_HORIZON_MS) }),
           ...(pause === undefined ? {} : { pause: pauseLine(pause) }),
           ...(diagnostics.facts.absent === undefined ? {} : { journalAbsent: diagnostics.facts.absent }),
           scope: pageScope,
@@ -6381,7 +6320,6 @@ export async function coreQueueCommand(
             : {
                 drafts: {
                   unread: drafts.undated.map((draft) => draft.head),
-                  window: draftWindow,
                   older: drafts.older ?? 0,
                 },
               }),
@@ -6456,17 +6394,10 @@ export async function coreQueueCommand(
           { cause: why },
         )
       }
-      /**
-       * The page a human reads, drawn by the watch's own components once
-       * (watch-print.tsx): the pause first, the queue's name, the pills, the
-       * table in the state colours, the RUNNER box. Reached through a dynamic
-       * import so that `--json` and every command that prints no table never
-       * load React or silvery's renderer (the cold-graph test pins it).
-       */
       const page = async (one: Awaited<ReturnType<typeof round>>): Promise<string> => {
         const { printListing } = await import("./watch-print.tsx")
         const single = one.rows.length === 1 ? one.rows[0] : undefined
-        const snapshot = await snapshotOf(one, repositoryHere(io.cwd), selection)
+        const snapshot = snapshotOf(one)
         const formatCommand = (argv: readonly string[]) =>
           formatQueueCommand(io, formatStoredQueueAddress(snapshot.queue), argv)
         const listing = await printListing(snapshot, {
@@ -6503,7 +6434,7 @@ export async function coreQueueCommand(
       }
 
       if (request.watch !== true) {
-        const one = await round(captured, undefined, "omit")
+        const one = await round(captured)
         if (options.json === true) emit(io, true, one.data, "")
         else {
           // The read leaves its garbage (journal text, decoded histories) uncollected, and drawing stacks its own on
@@ -6518,178 +6449,6 @@ export async function coreQueueCommand(
         // flag, opting a caller into treating the same zero as failure.
         if (request.requireMatch === true && selectedNothing(request.terms, one.changes)) return 1
         return 0
-      }
-
-      // A terminal with a keyboard on the other end gets the pane. It is
-      // reached through a dynamic import so that `yrd --version`, `yrd submit`
-      // and every one-shot queue command never load React or the reconciler at
-      // all — the same separation the retired build script named, restored
-      // with it.
-      if ((options.interactive === true || options.watchSource !== undefined) && options.json !== true) {
-        const first = await round(captured, undefined, "omit")
-        if (first.observation.contract === "root-v1" && first.observation.outcome === "invalid") {
-          io.stderr(`${first.observation.message}\n`)
-          return 2
-        }
-        if (selectedNothing(request.terms, first.changes)) {
-          io.stderr(missedSelector(request.terms ?? [], first.queue, first.changes.length))
-          return 2
-        }
-        let ending: YrdCliExitCode | undefined
-        // The queue read the LAST round made: a detail opened between rounds
-        // reads the same tips the table shows, never a fresher or staler one.
-        let eventChanges = first.eventChanges
-        let eventInvalid = first.eventInvalid
-        let journals = first.journals
-        let seen: Readonly<{ drafts?: Readonly<{ unread: readonly string[] }> }> = first
-        const formatCommand = (argv: readonly string[]) =>
-          formatQueueCommand(io, formatStoredQueueAddress(first.queue), argv)
-        const initialSnapshot = await snapshotOf(first, repositoryHere(io.cwd), selection)
-        const source: WatchSource = {
-          id: first.queue,
-          label: formatStoredQueueAddress(first.queue),
-          formatCommand,
-          resolveRunAddress: async (operand) => {
-            const selected = parseQueueAddress(first.queue)
-            if (selected.kind !== "remote") {
-              throw new Error(`${first.queue}: a local queue has no portable run address`)
-            }
-            const full = operand.startsWith("#") ? `${formatQueueAddress(selected)}${operand}` : operand
-            const address = parseRunAddress(full)
-            if (address.queue.canonical !== selected.canonical) {
-              throw new Error(`${address.canonical}: selected queue is ${formatQueueAddress(selected)}`)
-            }
-            const lookup = await lookupRunIndex(
-              createEventStore(repo, config.target.remote, selectionFor(git), runnerFor(git).backend),
-              address.queue.queue,
-              address.number,
-            )
-            if (lookup.kind === "unknown") {
-              throw new Error(
-                `${RUN_INDEX_CODES.unknown}: ${address.canonical} has no entry at ${runIndexRef(address.queue.queue)}:${runIndexPath(address.number)} on ${address.queue.transport}; index high-water is ${lookup.knownThrough} (gaps may exist)`,
-              )
-            }
-            return {
-              canonical: address.canonical,
-              id: lookup.record.id,
-              number: lookup.number,
-              startedAt: lookup.record.startedAt,
-            }
-          },
-          load: async (asked) => {
-            const refreshed = await declaration()
-            if (refreshed === undefined) throw new Error(`${targetLabel} no longer carries a .yrd.yml`)
-            await sightDrafts(seen)
-            const next = await round(refreshed, asked?.draftWindow, "omit")
-            seen = next
-            if (next.observation.contract === "root-v1" && next.observation.outcome === "invalid") {
-              ending = 2
-              if (options.watchSource !== undefined) throw new Error(next.observation.message)
-              app.unmount()
-              io.stderr(`${next.observation.message}\n`)
-            }
-            eventChanges = next.eventChanges
-            eventInvalid = next.eventInvalid
-            journals = next.journals
-            return snapshotOf(next, repositoryHere(io.cwd), selection)
-          },
-          loadDiff: (item) => readDiff(git, config, item),
-          loadCommandOutput: (command) => Promise.resolve(readCommandOutput(command)),
-          open: async (item) => {
-            const summary = journalFor(item, journals)
-            const detailJournals =
-              summary === undefined
-                ? undefined
-                : readJournals(join(workdir, "logs"), {
-                    runIds: [summary.id],
-                    branch: summary.branch,
-                    runTerminal: (id) => terminalJournalRuns.has(id),
-                  })
-            if (detailJournals !== undefined) narrateJournalReading(io, detailJournals, said)
-            const journal = detailJournals === undefined ? undefined : journalFor(item, detailJournals)
-            const journalNote =
-              summary === undefined || journal !== undefined
-                ? undefined
-                : (detailJournals?.absent ??
-                  `${summary.branch}@${summary.head}: journal detail unavailable in selected run ${summary.id}; no matching run facts were read`)
-            if (item.row.state === "direct") {
-              return {
-                row: item.row,
-                run: runOf(item.row, config.target.branch, [], item.run?.id ?? item.row.run, item.run?.number),
-                checks: [],
-                ...(journal === undefined ? {} : { journal }),
-                ...(journalNote === undefined ? {} : { note: journalNote }),
-              }
-            }
-            const selected = eventChanges.get(item.row.branch)
-            const defect = eventInvalid.get(item.row.branch)
-            if (defect !== undefined) {
-              return Promise.resolve({
-                row: item.row,
-                run: runOf(item.row, config.target.branch, [], item.run?.id ?? item.row.run, item.run?.number),
-                checks: [],
-                note: `Raw events: ${formatCommand(["queue", "show", item.row.branch, "--json"])}`,
-              })
-            }
-            if (selected === undefined) throw new Error(`event change ${item.row.branch} left the selected listing`)
-            const detail = await openEventDetail(
-              git,
-              config,
-              item,
-              config.target.branch,
-              repo,
-              selected,
-              journal,
-              workdir,
-            )
-            const diagnostics = item.row.diagnostics ?? journal?.diagnostics
-            const notes = [
-              detail.note,
-              journalNote,
-              ...(item.row.diagnostic === undefined
-                ? []
-                : [`Raw events: ${formatCommand(["queue", "show", item.row.branch, "--json"])}`]),
-              ...(diagnostics?.length
-                ? [`Inspect matching rows: ${formatCommand(["queue", "list", "--all", "--json", item.row.branch])}`]
-                : []),
-            ].filter((note) => note !== undefined)
-            return notes.length === 0
-              ? detail
-              : {
-                  ...detail,
-                  ...(diagnostics === undefined ? {} : { row: { ...detail.row, diagnostics } }),
-                  note: notes.join("; "),
-                }
-          },
-          snapshot: initialSnapshot,
-        }
-        if (options.watchSource !== undefined) {
-          options.watchSource(source)
-          return 0
-        }
-        const { WatchPane } = await import("./watch-pane.tsx")
-        const { run } = await import("silvery/runtime")
-        const { createElement } = await import("react")
-        const { WATCH_RUN_OPTIONS } = await import("./watch-run-options.ts")
-        using _crash = await (await import("./watch-crash-record.ts")).installWatchCrashRecord()
-        const app = await run(
-          createElement(WatchPane, {
-            ...source,
-            snapshot: initialSnapshot,
-            intervalMs: Math.max(1, request.intervalSeconds ?? 5) * 1000,
-            onEnding:
-              request.terms === undefined || request.terms.length === 0
-                ? undefined
-                : (code) => {
-                    if (ending !== undefined) return
-                    ending = code
-                    app.unmount()
-                  },
-          }),
-          WATCH_RUN_OPTIONS,
-        )
-        await app.waitUntilExit()
-        return ending ?? 0
       }
 
       // The watch. A selector runs to an ending and exits with the ending's
@@ -6718,9 +6477,9 @@ export async function coreQueueCommand(
        * its next tick — a watch is a LOOP and a hot queue must never end one.
        * Every other failure still ends the watch.
        */
-      const roundOrSayExhausted = async (): Promise<ListingRound<JournalSummary> | undefined> => {
+      const roundOrSayExhausted = async (): Promise<ListingRound | undefined> => {
         try {
-          return await round(declared, undefined, "omit")
+          return await round(declared)
         } catch (error) {
           if (!(error instanceof EventRefsAcquireExhausted || error instanceof EventRefsMoved)) throw error
           io.stderr(`yrd: ${error.message}\n`)
@@ -6742,19 +6501,15 @@ export async function coreQueueCommand(
           return 2
         }
         first = false
-        // A real terminal is redrawn in place; a pipe or a test keeps every
-        // round, because a watch whose output is being read later is a log —
-        // and a log's rounds carry the instant they were printed: the
-        // `updated HH:MM:SS` stamp of the retired watch (item 30), under the
-        // queue's name, where the live pane shows the RUNNER timer instead.
-        if (io.color === true) io.stdout("\u001b[H\u001b[2J")
+        const ending = selected ? endingCode(one.changes.map((row) => row.row.state)) : undefined
         if (options.json === true) emit(io, true, one.data, "")
-        else io.stdout(`${stampRound(await page(one), shownQueueAddress(one.queue), new Date())}\n`)
-        if (one.observation.contract === "root-v1" && one.observation.outcome === "invalid") return 2
-        if (selected) {
-          const ending = endingCode(one.changes.map((row) => row.row.state))
-          if (ending !== undefined) return ending
+        else {
+          const text = stampRound(await page(one), shownQueueAddress(one.queue), new Date())
+          const shown = ending === undefined ? firstScreen(text, io.rows) : text
+          io.stdout(`${io.color === true ? "\u001b[H\u001b[2J" : ""}${shown}\n`)
         }
+        if (one.observation.contract === "root-v1" && one.observation.outcome === "invalid") return 2
+        if (ending !== undefined) return ending
         if (stopped()) return 0
         const ended = await pauseAndRefresh()
         if (ended !== undefined) return ended
@@ -8535,6 +8290,14 @@ export function sleepAfterRace(intervalMs: number): number {
   return Math.min(intervalMs, RACE_RETRY_MS)
 }
 
+/** What fits in `height` lines. A page starts with what runs now, so its oldest rows go, and the last line counts them. */
+export function firstScreen(text: string, height: number | undefined): string {
+  const lines = text.split("\n")
+  if (height === undefined || lines.length < height) return text
+  const shown = lines.slice(0, Math.max(1, height - 2))
+  return [...shown, `… ${String(lines.length - shown.length)} more lines; yrd list prints them all`].join("\n")
+}
+
 /** One printed round of the text watch, with `updated HH:MM:SS` under the queue's name (item 30). */
 function stampRound(text: string, queue: string, at: Date): string {
   const stamp = `updated ${clock(at)}`
@@ -8557,9 +8320,7 @@ function missedSelector(terms: readonly string[], queue: string, matched: number
   )
 }
 
-/** One reading of the queue as the pane consumes it. */
-
-/** Select check evidence from one opened segment, shared by history and watch detail. */
+/** Select check evidence from one opened segment. */
 async function eventCheckViews(
   git: Git,
   config: QueueConfig,
@@ -8596,263 +8357,51 @@ async function eventCheckViews(
   return { checks: views, ...(note === undefined ? {} : { note }) }
 }
 
-/** Open exactly the event tip shown in the table, including every event in its history. */
-export async function openEventDetail(
-  git: Git,
-  config: QueueConfig,
-  item: WatchRow,
-  label: string,
-  repo: string,
-  selected: EventChange,
-  journal?: JournalRun,
-  workdir?: string,
-): Promise<ChangeDetail> {
-  const { row } = item
-  if (
-    row.format !== "event" ||
-    selected.commit !== row.head ||
-    selected.status !== row.state ||
-    selected.tip === undefined
-  ) {
-    throw new Error(`event detail for ${row.branch} disagrees with the selected table row`)
-  }
-  const events = await readChangeEvents(
-    // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
-    createEventStore(repo, config.target.remote, selectionFor(git), runnerFor(git).backend),
-    label,
-    row.branch,
-    selected.tip,
-  )
-  const { checks: views, note } = await eventCheckViews(
-    git,
-    config,
-    row,
-    events,
-    row.live === undefined
-      ? undefined
-      : { name: row.live.check, ...(row.live.log === undefined ? {} : { log: row.live.log }) },
-    item.run?.checks,
-    workdir,
-    selected.adoptedBase,
-  )
-  return {
-    row,
-    run: runOf(row, label, views, item.run?.id ?? row.run, item.run?.number),
-    checks: views.map(readOutput),
-    events,
-    ...(journal === undefined ? {} : { journal }),
-    ...(await headFacts(git, config, row)),
-    ...(note === undefined ? {} : { note }),
-  }
-}
-
-/** The base a change's own commits are counted and diffed from: the record's, else the target as it stands. */
-async function baseOf(git: Git, config: QueueConfig, row: Row): Promise<string> {
-  if (row.base !== undefined) return row.base
-  return (await git(["merge-base", `refs/remotes/${config.target.remote}/${config.target.branch}`, row.head])).trim()
-}
-
-/** What git says about the head: body, the commits past the base, the diff's size, or why it says nothing. */
-async function headFacts(
-  git: Git,
-  config: QueueConfig,
-  row: Row,
-): Promise<Pick<ChangeDetail, "body" | "commits" | "diffStat" | "gitAbsent">> {
-  try {
-    const base = await baseOf(git, config, row)
-    const body = (await git(["log", "-1", "--format=%b", row.head])).trimEnd()
-    const dates = (await git(["log", "--format=%cI", `${base}..${row.head}`]))
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line !== "")
-      .map((line) => new Date(line))
-      .filter((at) => !Number.isNaN(at.getTime()))
-    const numstat = (await git(["diff", "--numstat", base, row.head])).split("\n").filter((line) => line.trim() !== "")
-    let additions = 0
-    let deletions = 0
-    for (const line of numstat) {
-      const [added, removed] = line.split("\t")
-      additions += Number.parseInt(added ?? "0", 10) || 0
-      deletions += Number.parseInt(removed ?? "0", 10) || 0
-    }
-    const last = dates[0]
-    const first = dates.at(-1)
-    return {
-      ...(body === "" ? {} : { body }),
-      commits: {
-        count: dates.length,
-        ...(first === undefined ? {} : { first }),
-        ...(last === undefined ? {} : { last }),
-      },
-      diffStat: { additions, deletions, files: numstat.length },
-    }
-  } catch (error) {
-    return {
-      gitAbsent: `git could not read ${row.head.slice(0, 12)} here (${firstLine(error)}): the body, the commits and the diff are not shown`,
-    }
-  }
-}
-
-/** How much of a diff the fold holds: the head of it, so a generated-file change never becomes the pane's memory. */
-const DIFF_HEAD_BYTES = 256 * 1024
-
-/** The unified diff of a change against its base, read only when its fold opens. */
-async function readDiff(git: Git, config: QueueConfig, item: WatchRow): Promise<DiffText> {
-  try {
-    const base = await baseOf(git, config, item.row)
-    const text = await git(["diff", "--no-color", base, item.row.head])
-    if (text.trim() === "") return { why: `git diff ${base.slice(0, 12)} ${item.row.head.slice(0, 12)} is empty` }
-    if (text.length <= DIFF_HEAD_BYTES) return { text }
-    return {
-      text: `${text.slice(0, DIFF_HEAD_BYTES)}\n… ${String(text.length - DIFF_HEAD_BYTES)} more bytes not shown`,
-    }
-  } catch (error) {
-    return { why: `git could not diff ${item.row.head.slice(0, 12)} here: ${firstLine(error)}` }
-  }
-}
-
-async function snapshotOf(
+function snapshotOf(
   round: Readonly<{
     rows: readonly WatchRow[]
     unfiltered: readonly WatchRow[]
     queue: string
-    queues: readonly WatchQueue[]
+    branch: string
     pause?: string
     journalAbsent?: string
     observation: GitObservation
     runner: RunnerFacts
-    decisions: readonly RunDecision[]
-    readSince?: Date
     stopped: StopFact | null
     overrides?: readonly OverrideFact[]
-    drafts?: Readonly<{ window: DraftWindow; unread: readonly string[]; older: number }>
+    drafts?: Readonly<{ unread: readonly string[]; older: number }>
     requested?: number
   }>,
-  authorRepo: string | undefined,
-  selection: Parameters<typeof createLocalEventStore>[1],
-): Promise<WatchSnapshot> {
-  // Fetched objects make a remote draft readable, but submit selects an actual
-  // local branch in the invoking formatter's repository, not the queue reader.
-  const heads =
-    authorRepo !== undefined && round.unfiltered.some((item) => item.row.state === "draft")
-      ? await listRefs("refs/heads/", createLocalEventStore(authorRepo, selection))
-      : new Map<string, string>()
-  const localDraft = (item: WatchRow): WatchRow => {
-    const localHead = item.row.state === "draft" ? heads.get(`refs/heads/${item.row.branch}`) : undefined
-    return localHead === undefined ? item : { ...item, localHead }
-  }
+): WatchSnapshot {
   return {
     at: new Date(),
     observation: round.observation,
-    decisions: round.decisions,
-    ...(round.readSince === undefined ? {} : { readSince: round.readSince }),
     queue: round.queue,
-    queues: round.queues,
-    rows: round.rows.map(localDraft),
-    unfiltered: round.unfiltered.map(localDraft),
+    branch: round.branch,
+    rows: round.rows,
+    unfiltered: round.unfiltered,
     runner: round.runner,
     stopped: round.stopped,
     ...(round.overrides === undefined ? {} : { overrides: round.overrides }),
     ...(round.drafts === undefined
       ? {}
-      : { drafts: { unread: round.drafts.unread.length, window: round.drafts.window, older: round.drafts.older } }),
+      : { drafts: { unread: round.drafts.unread.length, older: round.drafts.older } }),
     ...(round.requested === undefined ? {} : { requested: round.requested }),
     ...(round.pause === undefined ? {} : { pause: round.pause }),
     ...(round.journalAbsent === undefined ? {} : { journalAbsent: round.journalAbsent }),
   }
 }
 
-/** How much of one check's log the pane holds: the tail, so a huge log never becomes the pane's memory. */
-const LOG_TAIL_BYTES = 64 * 1024
-
-/**
- * A check with what its log actually holds. Every way there is no output has
- * its own sentence — no path recorded, the file is not on this machine, it
- * could not be read — because an empty pane that does not say what it looked
- * for is the failure this whole port is against.
- */
-/**
- * One git command's output from the round's raw files (25441): stdout, then
- * stderr, each tail-limited like a check's log and cut at a line boundary, so
- * the first line shown is a whole one. The row is written when the command has
- * finished, so these files are complete. Missing here means this is not the
- * machine the queue runs on, and the sentence says where it looked.
- */
-export function readCommandOutput(command: JournalCommand): DiffText {
-  if (command.stdout === undefined) {
-    // hh 38654: a clean invocation that only ran plumbing keeps no raw file, and that is a fact to state, never an
-    // empty pane. The row still carries what a reader needs: what ran, how it exited, how long it took.
-    if (command.output === "not-kept") {
-      return {
-        why: `output not kept (succeeded, plumbing): ${command.args.join(" ")} exited ${String(command.exit ?? 0)}${command.ms === undefined ? "" : ` in ${String(command.ms)} ms`}`,
-      }
-    }
-    return { why: command.failure ?? "the journal names no output file for this command" }
-  }
-  const parts: string[] = []
-  for (const path of [command.stdout, command.stderr]) {
-    if (path === undefined) continue
-    let bytes: Buffer
-    try {
-      bytes = readRetainedFile(path)
-    } catch (error) {
-      return {
-        why:
-          (error as NodeJS.ErrnoException).code === "ENOENT"
-            ? `no output at ${path} on this machine; the queue writes its journal where it runs (looked for ${path} and ${path}.gz)`
-            : `the output at ${path} could not be read: ${error instanceof Error ? error.message : String(error)}`,
-      }
-    }
-    let text = bytes.toString("utf8")
-    if (bytes.length > LOG_TAIL_BYTES) {
-      const tail = bytes.subarray(bytes.length - LOG_TAIL_BYTES).toString("utf8")
-      const firstBreak = tail.indexOf("\n")
-      text = firstBreak === -1 ? tail : tail.slice(firstBreak + 1)
-    }
-    const clean = stripAnsi(text).trimEnd()
-    if (clean !== "") parts.push(clean)
-  }
-  return { text: parts.join("\n") }
-}
-
-function readOutput(check: CheckView): CheckPanel {
-  if (check.log === undefined) {
-    return { ...check, why: "no log path is recorded for this check" }
-  }
+function runningLogNote(log: string | undefined): string | undefined {
+  if (log === undefined) return "no log path is recorded for this check"
   try {
-    const bytes = readRetainedFile(check.log)
-    const size = bytes.length
-    const text = bytes.toString("utf8")
-    // A log is evidence, and its colors are not: vitest and friends write
-    // chalk backgrounds, and a background inside a Text is a strict-render
-    // refusal that took the whole pane down on 2026-09-05 (soak, minute one).
-    const output = stripAnsi(size > LOG_TAIL_BYTES ? text.slice(-LOG_TAIL_BYTES) : text)
-    // An empty log means two different things either side of a check's ending:
-    // one that is still running has yet to write its first line, and one that
-    // has ended never wrote one. Since a check's log is created before its
-    // child starts (check.ts), the running case is now the ORDINARY reading of
-    // a check in its first seconds, and a pane that drops the word `running`
-    // there tells a watcher nothing about whether the queue is alive.
-    if (output.trim() === "") {
-      const why =
-        check.state === "running"
-          ? `running; its log at ${check.log} is empty so far`
-          : `the log at ${check.log} is empty`
-      return { ...check, why }
-    }
-    return { ...check, output }
+    return readRetainedFile(log).toString("utf8").trim() === ""
+      ? `running; its log at ${log} is empty so far`
+      : undefined
   } catch (error) {
-    const why =
-      (error as NodeJS.ErrnoException).code === "ENOENT"
-        ? check.state === "running"
-          ? // A check's log is created before its child starts, so a running
-            // check's log is never merely unwritten: it exists on the machine
-            // the queue runs on. Missing HERE means this is not that machine,
-            // which is the same fact the ended arm below reports.
-            `running, but no log at ${check.log} on this machine; the queue writes its logs where it runs (looked for ${check.log} and ${check.log}.gz)`
-          : `no log at ${check.log} on this machine; the queue writes its logs where it runs (looked for ${check.log} and ${check.log}.gz)`
-        : `the log at ${check.log} could not be read: ${error instanceof Error ? error.message : String(error)}`
-    return { ...check, why }
+    return (error as NodeJS.ErrnoException).code === "ENOENT"
+      ? `running, but no log at ${log} on this machine; the queue writes its logs where it runs (looked for ${log} and ${log}.gz)`
+      : `the log at ${log} could not be read: ${error instanceof Error ? error.message : String(error)}`
   }
 }
 
@@ -8872,7 +8421,7 @@ function checkLines(check: CheckView): readonly string[] {
   const exit = check.result?.exit === undefined ? "" : ` exit=${check.result.exit}`
   const ms = check.result?.ms === undefined ? "" : ` ${mediaDuration(check.result.ms)}`
   const log =
-    (check.state === "running" ? readOutput(check).why : undefined) ??
+    (check.state === "running" ? runningLogNote(check.log) : undefined) ??
     (check.log === undefined ? undefined : `log ${check.log}`)
   const state =
     check.state === "not-run"
@@ -9141,8 +8690,9 @@ function narrateJournalReading(
   ]
   if (parts.length > 0) {
     const line = `yrd: run journals in ${journals.dir}: ${parts.join("; ")}\n`
-    if (!said.has(line)) {
-      said.add(line)
+    const kind = line.replace(/\d+/gu, "#")
+    if (!said.has(kind)) {
+      said.add(kind)
       io.stderr(line)
     }
   }
@@ -9241,6 +8791,8 @@ type EventHistoryRow = Readonly<{
   row: Row
   events: readonly (Pick<Event, "id" | "type" | "props" | "links"> & Partial<Pick<Event, "writer">>)[]
 }>
+
+type DraftWindow = "7d" | "all"
 
 interface EventListingCache {
   queuePrefix: string

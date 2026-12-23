@@ -44,7 +44,7 @@ it("one long title in ten rows is cut, the other nine set the width, and a warni
     } satisfies Row,
   }))
   const queue = "github.com/beorn/hh-dev#main"
-  const page = await printListing({ at, queue, queues: [], rows, unfiltered: rows }, { color: false, columns: 300 })
+  const page = await printListing({ at, queue, branch: "main", rows, unfiltered: rows }, { color: false, columns: 300 })
   expect(Math.max(...page.split("\n").map((line) => line.length))).toBe(120)
   expect(page.match(/a short title task\/\d/gu)).toHaveLength(9)
   expect(page).toContain("\u26A0\uFE0E a short title task/5")

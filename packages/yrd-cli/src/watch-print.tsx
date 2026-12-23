@@ -1,12 +1,6 @@
 /**
- * The page plain `yrd list` (= `yrd queue list`) prints: the watch's own
- * screen, once, to a string. The retired CLI drew its one-shot list through
- * silvery's `renderString` (output.tsx at dc1142b3) — a Table with STATE bold
- * in the state's colour, the queue pills and the RUNNER box above it — and the
- * flag day replaced that with a bare line per row. This restores the one-shot
- * print through the SAME components the live pane draws with, so the plain
- * list and the watch cannot show different columns, colours or words for the
- * same change: one renderer, drawn once here and every round there.
+ * The page `yrd queue list` (= `yrd list`) prints once and `yrd watch` prints
+ * every round, drawn to a string.
  *
  * Reached only through `await import()` from the list command's human path:
  * `--json`, `--version` and every one-shot command that prints no table stay
@@ -16,19 +10,20 @@
 
 import React from "react"
 import { Box, Text, renderString } from "silvery"
-import { BandBreakRows, ListStack, LoudPause, QueueLine, bandPlan, bandedRows } from "./watch-frame.tsx"
-import { TimeText } from "./watch-primitives.tsx"
-import { NowProvider } from "./watch-clock.ts"
 import {
-  ListHeader,
-  ListRow,
-  TopLine,
-  changesWidth,
-  listLayout,
-  separatorBefore,
-  type LineStatus,
-} from "./watch-list.tsx"
-import { queueLineStatus, type WatchSnapshot } from "./watch-pane.tsx"
+  ListStack,
+  LoudPause,
+  QueueLine,
+  RunnerBox,
+  bandOf,
+  bandedRows,
+  lineStatus,
+  type WatchSnapshot,
+} from "./watch-frame.tsx"
+import { TimeText } from "./watch-primitives.tsx"
+import { ListHeader, ListRow, TopLine, changesWidth, listLayout, separatorBefore } from "./watch-list.tsx"
+import { formatHms, toHms } from "./watch-format.ts"
+import { runnerOf } from "./watch-runner-reading.ts"
 import { shownQueueAddress } from "./address.ts"
 
 export type ListingPrintOptions = Readonly<{
@@ -49,115 +44,98 @@ const PAGE_MIN_WIDTH = 120
 
 function listingPlan(snapshot: WatchSnapshot, options: ListingPrintOptions) {
   const terminal = Math.max(40, options.columns)
-  // The bands, their order and their rules all come from watch-frame.tsx: a
-  // page that spelled them here is how the pane drifted last time.
-  const rows = bandedRows(snapshot.rows, false)
-  const queue = { digit: 1, label: shownQueueAddress(snapshot.queue) }
-  const roomy = listLayout(rows, terminal, snapshot.at, undefined, queue, { separateColumns: true })
-  const otherCells = terminal - (roomy.taskWidth ?? 0)
+  const rows = bandedRows(snapshot.rows)
+  const roomy = listLayout(rows, terminal, snapshot.at)
+  const otherCells = terminal - roomy.taskWidth
   const widths = rows.map((item) => changesWidth(item.row)).sort((left, right) => left - right)
   const nineInTenNeed = widths[Math.ceil((widths.length * 9) / 10) - 1] ?? 0
   const columns = Math.min(terminal, Math.max(PAGE_MIN_WIDTH, otherCells + nineInTenNeed))
-  const layout = { ...roomy, taskWidth: columns - otherCells }
-  const plan = bandPlan(rows, columns - 2, "bare")
-  return { rows, columns, queue, layout, plan }
+  return {
+    rows,
+    columns,
+    layout: { ...roomy, taskWidth: columns - otherCells },
+    drafts: rows.some((item) => bandOf(item.row) === "drafts"),
+    runnerAt: rows.filter((item) => bandOf(item.row) !== "done").length,
+  }
 }
 
-/** The same page components, with only this batch's rows mounted. */
-export function ListingPage({
+/** The page's lines from row `start` to row `end`: the first batch opens it, the last one closes it. */
+function ListingPage({
   snapshot,
   options,
-  prepared,
-  start = 0,
+  prepared: { rows, columns, layout, drafts, runnerAt },
+  start,
   end,
 }: {
   snapshot: WatchSnapshot
   options: ListingPrintOptions
-  prepared?: ReturnType<typeof listingPlan>
-  start?: number
-  end?: number
+  prepared: ReturnType<typeof listingPlan>
+  start: number
+  end: number
 }) {
-  const { rows, columns, queue, layout, plan } = prepared ?? listingPlan(snapshot, options)
-  const stop = end ?? rows.length
   const first = start === 0
-  const last = stop === rows.length
+  const last = end === rows.length
+  const runner = <RunnerBox snapshot={snapshot} layout={layout} formatCommand={options.formatCommand} />
   return (
-    <NowProvider readAt={snapshot.at} live={false}>
-      <Box flexDirection="column" width={columns} minWidth={0}>
-        {first ? (
+    <Box flexDirection="column" width={columns} minWidth={0}>
+      {first ? (
+        <>
+          <LoudPause snapshot={snapshot} />
+          <Text wrap="truncate">{shownQueueAddress(snapshot.queue)}</Text>
+          <TopLine branch={snapshot.branch} {...topLine(snapshot)} />
+          <QueueLine snapshot={snapshot} columns={columns} />
+          {snapshot.journalAbsent === undefined ? null : (
+            <Text color="$fg-muted" wrap="wrap">
+              {snapshot.journalAbsent}
+            </Text>
+          )}
+          {options.scope === undefined ? null : (
+            <Text color="$fg-muted" wrap="wrap">
+              {options.scope}
+            </Text>
+          )}
+        </>
+      ) : null}
+      <ListStack snapshot={first ? snapshot : { ...snapshot, observation: undefined }}>
+        {first ? <ListHeader layout={layout} /> : null}
+        {rows.slice(start, end).map((item, offset) => {
+          const index = start + offset
+          const separator = separatorBefore(rows, index)
+          const key = `${item.row.branch}@${item.row.head}#${item.run?.id ?? item.row.run ?? String(index)}`
+          return (
+            <Box key={key} flexDirection="column" minWidth={0}>
+              {drafts && index === 0 ? (
+                <Text color="$fg-muted" wrap="truncate">
+                  {"─".repeat(columns - 2)}
+                </Text>
+              ) : null}
+              {index === runnerAt ? runner : null}
+              {separator === undefined ? null : (
+                <Text bold>
+                  <TimeText text={separator} />
+                </Text>
+              )}
+              <ListRow item={item} layout={layout} now={snapshot.at} />
+            </Box>
+          )
+        })}
+        {last ? (
           <>
-            {/* The pause rides RUNNER's rail; only a page with no run journal says it up here. */}
-            <LoudPause snapshot={snapshot} />
-            {/* The queue's own name, as a stranger spells it — the line a logged round's `updated` stamp sits under. */}
-            <Text wrap="truncate">{queue.label}</Text>
-            <TopLine queues={snapshot.queues} status={printedStatus(snapshot)} />
-            <QueueLine snapshot={snapshot} columns={columns} />
-            {snapshot.journalAbsent === undefined ? null : (
-              <Text color="$fg-muted" wrap="wrap">
-                {snapshot.journalAbsent}
+            {runnerAt === rows.length ? runner : null}
+            {rows.length === 0 ? <Text color="$fg-muted">nothing in line</Text> : null}
+            {(options.trailer ?? []).map((line) => (
+              <Text key={line} wrap="wrap">
+                {line}
               </Text>
-            )}
-            {options.scope === undefined ? null : (
-              <Text color="$fg-muted" wrap="wrap">
-                {options.scope}
-              </Text>
-            )}
+            ))}
+            {options.scope === undefined ? (
+              // A draft is a row and no change: the queue line counts the drafts.
+              <Text color="$fg-muted">{`${String(rows.filter((item) => item.row.state !== "draft").length)} change(s) · ${String(rows.filter((item) => item.row.state === "draft").length)} draft(s) · one row each`}</Text>
+            ) : null}
           </>
         ) : null}
-        {/* Drafts, waiting, the runner, done — the one band order (watch-frame.tsx). */}
-        <ListStack snapshot={first ? snapshot : { ...snapshot, observation: undefined }}>
-          {first ? <ListHeader layout={layout} /> : null}
-          {rows.slice(start, stop).map((item, offset) => {
-            const index = start + offset
-            const separator = separatorBefore(rows, index)
-            const key = `${item.row.branch}@${item.row.head}#${item.run?.id ?? item.row.run ?? String(index)}`
-            return (
-              <Box key={key} flexDirection="column" minWidth={0}>
-                <BandBreakRows
-                  brk={plan.before.get(index)}
-                  snapshot={snapshot}
-                  layout={layout}
-                  formatCommand={options.formatCommand}
-                />
-                {separator === undefined ? null : (
-                  <Text bold>
-                    <TimeText text={separator} />
-                  </Text>
-                )}
-                <ListRow
-                  item={item}
-                  layout={layout}
-                  cursor={false}
-                  live={false}
-                  queueDigit={queue.digit}
-                  queueLabel={queue.label}
-                />
-              </Box>
-            )
-          })}
-          {last ? (
-            <>
-              <BandBreakRows
-                brk={plan.after}
-                snapshot={snapshot}
-                layout={layout}
-                formatCommand={options.formatCommand}
-              />
-              {rows.length === 0 ? <Text color="$fg-muted">nothing in line</Text> : null}
-              {(options.trailer ?? []).map((line) => (
-                <Text key={line} wrap="wrap">
-                  {line}
-                </Text>
-              ))}
-              {options.scope === undefined ? (
-                // A draft is a row and no change: the queue line counts the drafts.
-                <Text color="$fg-muted">{`${String(rows.filter((item) => item.row.state !== "draft").length)} change(s) · ${String(rows.filter((item) => item.row.state === "draft").length)} draft(s) · one row each`}</Text>
-              ) : null}
-            </>
-          ) : null}
-        </ListStack>
-      </Box>
-    </NowProvider>
+      </ListStack>
+    </Box>
   )
 }
 
@@ -194,8 +172,20 @@ export async function printListing(snapshot: WatchSnapshot, options: ListingPrin
   return parts.join("\n").replace(/\s+$/u, "")
 }
 
-/** The top line's status on a print: no reason beside the word, because the LoudPause line above says it in full. */
-function printedStatus(snapshot: WatchSnapshot): LineStatus {
-  const { reason: _saidAbove, ...status } = queueLineStatus(snapshot, snapshot.at)
-  return status
+/** What the line does and for how long it has done it. */
+function topLine(snapshot: WatchSnapshot): Readonly<{ word: string; color: string; timer?: string }> {
+  const line = runnerOf(snapshot, snapshot.at)
+  const { word, color } = lineStatus(snapshot, line)
+  const service = snapshot.runner?.service
+  const since =
+    word === "PAUSED"
+      ? snapshot.stopped?.since
+      : word === "STOPPED"
+        ? service?.kind === "stopped"
+          ? service.since
+          : undefined
+        : ((service?.kind === "beating" ? service.since : undefined) ?? snapshot.runner?.latest?.startedAt)
+  if (since !== undefined) return { word, color, timer: formatHms(snapshot.at.getTime() - new Date(since).getTime()) }
+  const said = word === "STOPPED" ? undefined : line.duration?.match(/\b\d+:\d+(?::\d+)?\b/u)?.[0]
+  return { word, color, ...(said === undefined ? {} : { timer: toHms(said) }) }
 }

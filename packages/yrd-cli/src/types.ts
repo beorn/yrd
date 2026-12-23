@@ -78,6 +78,8 @@ export type YrdCliIO = {
   color?: boolean
   /** The terminal's width in cells, for the pages that lay out to it; absent, they assume 120. */
   columns?: number
+  /** The terminal's height in lines: a watch draws no more than fits. Absent for a pipe or a file. */
+  rows?: number
   /** Without a target, read current external uses once per cleanup round.
    * With a canonical absolute target, read every current host use overlapping it, including owner leases.
    * Paths are absolute and reasons are opaque text. An unavailable reader preserves automatic

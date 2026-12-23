@@ -21,17 +21,8 @@
 import { incidentLine, type Row } from "@yrd/queue-core"
 import { STATE_WORDS, skewMarker, stateGlyph, stateWord } from "./watch-format.ts"
 
-export type Notice = Readonly<{
-  glyph: string
-  /** What the change IS, in the core's own word. */
-  word: string
-  /** Why it is that, when the row carries a why. */
-  cause?: string
-  /** Whose move the change is and why; incident guidance is part of the cause. */
-  next?: string
-}>
-
-export function watchNotice(row: Row, joinedRun = false): Notice {
+/** The notice as one line: state, then cause, then whose move it is. */
+export function noticeLine(row: Row, joinedRun = false): string {
   const live = row.live
   const position = row.position === undefined ? "" : ` #${String(row.position)}`
   const cause =
@@ -49,27 +40,10 @@ export function watchNotice(row: Row, joinedRun = false): Notice {
       ? `went around the queue${skewMarker(row)}`
       : stateWord({ state: row.state, format: row.format, unknownKinds: row.unknownKinds })
   const state = joinedRun ? `change ${word}` : word
-  const next = row.next === undefined ? undefined : `${row.next.owner} — ${row.next.because}`
-  return {
-    glyph: stateGlyph(row),
-    // The overlay says what is happening RIGHT NOW; the state still says what
-    // the records say, and both are on the line, because a change under a
-    // check reads submitted until its checked record merges and that is an
-    // answer, not a bug to paper over.
-    word:
-      live === undefined ? `${state}${position}` : `${state}${position}, ${STATE_WORDS.checking.word} ${live.check}`,
-    ...(cause === undefined ? {} : { cause }),
-    ...(next === undefined ? {} : { next }),
-  }
-}
-
-/** The notice as one line: state, then cause, then whose move it is. */
-export function noticeLine(row: Row, joinedRun = false): string {
-  const notice = watchNotice(row, joinedRun)
   return [
-    `${notice.glyph} ${notice.word}`,
-    notice.cause === undefined ? undefined : notice.cause,
-    notice.next === undefined ? undefined : `next: ${notice.next}`,
+    `${stateGlyph(row)} ${state}${position}${live === undefined ? "" : `, ${STATE_WORDS.checking.word} ${live.check}`}`,
+    cause,
+    row.next === undefined ? undefined : `next: ${row.next.owner} — ${row.next.because}`,
   ]
     .filter((part): part is string => part !== undefined)
     .join("  ·  ")

@@ -14,22 +14,10 @@
  * asking "where does this branch stand" rather than "what has the queue done".
  */
 
-import type {
-  EventChange,
-  JournalSummary,
-  Row,
-  WatchRow as CoreWatchRow,
-  WatchRowOptions as CoreWatchRowOptions,
-} from "@yrd/queue-core"
-import { stateGlyph, stateWord } from "./watch-format.ts"
-export { watchRows, watchRowKey } from "@yrd/queue-core"
-/** List rendering consumes row facts; detail remains on the eager journal reader. */
-export type WatchRow = CoreWatchRow<JournalSummary> &
-  Readonly<{
-    /** Local branch tip in the formatter's authoring repository, observed by the loader. */
-    localHead?: string
-  }>
-export type WatchRowOptions = CoreWatchRowOptions<JournalSummary>
+import type { EventChange, JournalSummary, WatchRow as CoreWatchRow } from "@yrd/queue-core"
+import { stateWord } from "./watch-format.ts"
+export { watchRows } from "@yrd/queue-core"
+export type WatchRow = CoreWatchRow<JournalSummary>
 
 /**
  * The fields `matchesTerm` checks a term against, named for a reader who gets
@@ -82,11 +70,6 @@ export function filterRows(rows: readonly WatchRow[], terms: readonly string[]):
   const wanted = terms.map((term) => term.trim()).filter((term) => term !== "")
   if (wanted.length === 0) return rows
   return rows.filter((row) => wanted.some((term) => matchesTerm(row, term)))
-}
-
-/** The glyph for a row: the running one while a check runs on it, else its state's — the one table in watch-primitives. */
-export function rowGlyph(row: Row): string {
-  return stateGlyph(row)
 }
 
 /**
