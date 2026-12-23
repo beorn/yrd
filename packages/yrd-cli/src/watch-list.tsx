@@ -40,7 +40,6 @@ import {
   friendlyPath,
   hasWarning,
   queueRunText,
-  revertWarningLine,
   runIdentifier,
   stateColor,
   stateGlyph,
@@ -130,7 +129,7 @@ export function truncateWithEllipsis(str: string, maxLen: number): string {
   return `${str.slice(0, maxLen - 1)}…`
 }
 
-/** A change's title: its warnings first, then its subject, or what stands in for a subject nobody has read. */
+/** A change's title, marked when it carries a warning: its subject, or what stands in for a subject nobody has read. */
 function titleOf(row: Row): string {
   const title =
     row.subject ??
@@ -141,8 +140,7 @@ function titleOf(row: Row): string {
           ? "not yet read"
           : row.head.slice(0, 12)
         : `${row.head.slice(0, 12)} (subject not fetched)`)
-  const warnings = row.diagnostic ?? (row.revertWarning === undefined ? undefined : revertWarningLine(row))
-  return `${hasWarning(row) ? "\u26A0\uFE0E " : ""}${warnings === undefined ? title : `${warnings} · ${title}`}`
+  return `${hasWarning(row) ? "\u26A0\uFE0E " : ""}${title}`
 }
 
 /** How wide a row's CHANGES cell is with nothing cut: its title, its branch and its suffix. */
