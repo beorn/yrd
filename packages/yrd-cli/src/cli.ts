@@ -1987,7 +1987,7 @@ function buildProgram(
     .action(async (names, options) => {
       const json = (options as { json?: boolean }).json
       const { queue, repo, selection, workdir } = await resolveQueueLocation(cwd(), undefined, env, "reader")
-      // The queue's own copy holds the settings it runs by, and a seat's Git may refuse the remote.
+      // The queue's own copy, also one due for a refresh: a check takes only settings and base; origin may be refused.
       const copy = join(workdir, "repo")
       const read = existsSync(copy) ? mirrorReadInstant(copy) : undefined
       const recent = read !== undefined && Date.now() - read.getTime() < 24 * 3_600_000

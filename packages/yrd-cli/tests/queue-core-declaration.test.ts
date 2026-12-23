@@ -7752,11 +7752,12 @@ describe("a queue is the selected origin branch carrying config", () => {
       await git(["for-each-ref", "--exclude=refs/gitomic"]),
     ]
     const before = await shared()
+    const { workdir } = await resolveQueueLocation(repo, undefined, process.env, "reader")
+    await invalidateMirrorStamp(join(workdir, "repo"), "origin")
     const checked = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "check", "verify"], checked.io), checked.stderr()).toBe(0)
     expect(checked.stdout()).toContain("verify pass exit=0")
     expect(await shared()).toEqual(before)
-    const { workdir } = await resolveQueueLocation(repo, undefined, process.env, "reader")
     rmSync(join(workdir, "repo", MIRROR_REFRESHED_AT))
     const asked = capture(repo)
     expect(await runYrdProcess(["bun", "yrd", "check", "verify"], asked.io)).not.toBe(0)
