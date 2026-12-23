@@ -870,7 +870,7 @@ async function submitGitlink(w: GitlinkWorld, branch: string, sha: string): Prom
 }
 
 /** A change that touches no runtime pin, only a root file, submitted to the queue (hh #43233). */
-async function submitPlain(w: GitlinkWorld, branch: string): Promise<void> {
+async function submitPlain(w: World, branch: string): Promise<void> {
   await w.git(["checkout", "--quiet", "-b", branch, "main"])
   const file = `${branch.replaceAll("/", "-")}.txt`
   writeFileSync(join(w.work, file), `${branch}\n`)
@@ -5581,7 +5581,6 @@ describe("yrd queue up, the service", () => {
     const runUp = async (
       w: GitlinkWorld,
       afterRound: (outcome: QueueRunOutcome, round: number) => Promise<void>,
-      extra: Readonly<{ relaunchDeferCapMs?: number }> = {},
       boundMs = 30_000,
     ) => {
       const run = capture(w.work)
@@ -5596,7 +5595,6 @@ describe("yrd queue up, the service", () => {
             command: "up",
             intervalSeconds: 0,
             stop: stop.signal,
-            ...extra,
             afterRound: async (outcome) => {
               round += 1
               await afterRound(outcome, round)
@@ -6345,6 +6343,40 @@ describe("yrd queue up, the service", () => {
     })
     expect(rounds).toBe(2)
   }, 30_000)
+
+  it("relaunches a busy foreign queue when the wait since the first newer version is over (47709)", async () => {
+    const runtime = await gitlinkWorld()
+    const target = await world(true, "train: 1\n")
+    for (const branch of ["task/one", "task/two", "task/three"]) await submitPlain(target, branch)
+    const component = gitIn(join(runtime.work, "submodule"))
+    await identity(component)
+    const merged: string[] = []
+    const run = capture(target.work)
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true })
+    try {
+      const exit = await runtime.command(
+        target.work,
+        run.io,
+        {
+          command: "up",
+          intervalSeconds: 0,
+          afterRound: async (outcome) => {
+            merged.push(...outcome.merged)
+            if (merged.length > 1) vi.setSystemTime(Date.now() + 31 * 60_000)
+            writeFileSync(join(runtime.work, "submodule/lib.txt"), `version ${merged.length}\n`)
+            await component(["commit", "--quiet", "-am", "a newer version"])
+            await runtime.git(["commit", "--quiet", "-am", "run the newer version"])
+          },
+        },
+        { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
+      )
+      expect(exit, run.stderr()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(records(run).at(-1)).toMatchObject({ reason: "gitlink-moved", from: runtime.a })
+    expect(merged).toEqual(["task/one", "task/two"])
+  }, 90_000)
 
   it.each(["missing pin", "unreadable source"] as const)(
     "names a foreign deployment with a %s in health",
