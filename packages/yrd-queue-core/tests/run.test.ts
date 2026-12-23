@@ -20,23 +20,20 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { rm } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { afterAll, describe, expect, it, vi } from "vitest"
-import { createProcess, processStartIdentity, writeProcessGroupRecord } from "@yrd/process"
+import { processStartIdentity, writeProcessGroupRecord } from "@yrd/process"
 import * as gitomic from "gitomic"
 import { openEvents } from "gitomic/events"
 import type { RefUpdate } from "gitomic"
-import { gitEnvironment } from "../src/git.ts"
 import { readCheckTrailer } from "../src/check.ts"
 import * as rootChanges from "../src/root-changes.ts"
 import * as gitRunners from "../src/git.ts"
-import { incidentTrailers } from "../src/incident.ts"
 import { drainPendingNotifies, notifyDrainLogPath, recordNotifyReceipt } from "../src/notify-drain.ts"
 import { type PendingNotifyRow, readPendingNotifies } from "../src/notify-pending.ts"
 import { journalKey, openLog, readRunLog, readJournals, recentCasRefusals } from "../src/log.ts"
-import { reminderDue } from "../src/override.ts"
 import { writeFixesMainMark } from "../src/fixes-main-mark.ts"
 import type { IdleRound } from "../src/run.ts"
 import {
@@ -47,10 +44,8 @@ import {
   changeInput,
   changesRef,
   drop,
-  mergedByRun,
   lookupRunIndex,
   markWithdrawn,
-  pauseRef,
   queueRef,
   queueRefPrefix,
   queueRun,
@@ -61,21 +56,15 @@ import {
   retireLocalBranch,
   refAt,
   runCheck,
-  runDiedInPreamble,
   selectionFor,
   submit,
   trailer,
-  trailers,
   withdraw,
-  writeQueueIntent,
   writeQueueEvent,
-  OverrideRefused,
-  parseUntil,
   writeQueueOverride,
 } from "../src/index.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import type { CheckedTree, CheckSpec, Git, PauseRecord, QueueRunOptions, QueueRunOutcome } from "../src/index.ts"
-import { resolveGitSelection } from "../src/git.ts"
+import type { CheckedTree, Git, QueueRunOptions, QueueRunOutcome } from "../src/index.ts"
 import * as verifying from "../src/verifying.ts"
 import {
   appendChangeEvent,
@@ -101,20 +90,6 @@ const pendingNotifies = (workdir: string) =>
 const roots: string[] = []
 // The real queue child needs GitSuper even when the worker's PATH is sealed.
 const CHANGES = queueRefPrefix("main")
-const PAUSE_REF = pauseRef("main")
-// A rival writer's stuck record is a whole incident, as every real one is: since
-// 25301 the round reads the queue again after its merge, and a reader refuses a
-// stuck record that does not carry one.
-const RIVAL_STUCK_TRAILERS = [
-  ...incidentTrailers({
-    code: "yrd-rival-writer",
-    subject: "another queue got there first",
-    via: "a rival writer in this test",
-    evidence: "/dev/null",
-    next: "nothing: a test fixture",
-  }),
-  ["Reason", "crash"],
-] as const
 
 /** Intercept the real Gitomic publication seam while retaining its shell backend. */
 function beforeGitomicPublish(
@@ -2599,7 +2574,7 @@ it("reruns a check the bound killed before it named a verdict", async () => {
     script,
     [
       "#!/bin/sh",
-      `if [ ! -e '${marker}' ]; then touch '${marker}'; sleep 30; fi`,
+      `if [ ! -e '${marker}' ]; then touch '${marker}'; exec sleep 30; fi`,
       `echo 'YRD-CHECK-RESULT {"result":"pass","exit":0}'`,
       "",
     ].join("\n"),
@@ -2608,7 +2583,7 @@ it("reruns a check the bound killed before it named a verdict", async () => {
 
   const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
-    checks: [{ name: "verify", run: script, timeoutMs: 1000 }],
+    checks: [{ name: "verify", run: `exec ${script}`, timeoutMs: 1000 }],
     notify: undefined,
   })
 
@@ -2649,7 +2624,7 @@ it("withdraws a change whose check the bound killed twice once the phase has jud
     [
       "#!/bin/sh",
       'if [ -e two.txt ]; then echo \'YRD-CHECK-RESULT {"result":"pass","exit":0}\'; exit 0; fi',
-      "sleep 30",
+      "exec sleep 30",
       "",
     ].join("\n"),
   )
@@ -2664,7 +2639,7 @@ it("withdraws a change whose check the bound killed twice once the phase has jud
       // The judging check gets a bound a loaded host cannot eat: only the bound it is killed
       // at matters to this test, and a 500 ms judge flakes when a shell spawn is slow.
       { name: "judge", run: judged, timeoutMs: 60000 },
-      { name: "verify", run: script, timeoutMs: 500 },
+      { name: "verify", run: `exec ${script}`, timeoutMs: 500 },
     ],
     notify: undefined,
   })
@@ -2702,12 +2677,12 @@ it("stops the line when the rerun is also a verdictless bound kill", async () =>
   await createWorldEventQueue(w)
   await submitCommit(w, "task/bound-kill-stuck", "one.txt")
   const script = join(w.workdir, "bound-kill-always.sh")
-  writeFileSync(script, ["#!/bin/sh", "sleep 30", ""].join("\n"))
+  writeFileSync(script, ["#!/bin/sh", "exec sleep 30", ""].join("\n"))
   chmodSync(script, 0o755)
 
   const outcome = await queueRun({
     ...(await w.options({ exit: 0 })),
-    checks: [{ name: "verify", run: script, timeoutMs: 500 }],
+    checks: [{ name: "verify", run: `exec ${script}`, timeoutMs: 500 }],
     notify: undefined,
   })
 
@@ -4580,14 +4555,7 @@ it("leaves the whole batch unlanded when an operator pause wins the queue lease"
 
 it.each([
   ["a migration", "migrations/change.sql", undefined],
-  ["queue check selection code", "packages/yrd-scope/src/check.ts", undefined],
-  ["process control code", "packages/yrd-process/src/pid.ts", undefined],
-  ["bay code", "packages/yrd-bay/src/worktree.ts", undefined],
-  ["habd code", "ag/packages/habd/src/runtime.ts", undefined],
-  ["Claude hook registration", ".claude/settings.local.json", undefined],
-  ["agent hook code", ".agents/hooks/on-stop.sh", undefined],
   ["nested hook code", "tools/agent-rig/hooks/on-stop.sh", undefined],
-  ["agent hook registration", ".agents/settings.json", undefined],
   ["a CTO-reviewed change", "reviewed.txt", "7c814aa0-e0b4-424a-98ed-d655a5925e57"],
 ])(
   "checks %s alone and keeps the queue order",
@@ -7449,57 +7417,6 @@ async function editDeclarationAroundQueue(w: World, text: string): Promise<strin
   return (await w.git(["rev-parse", "HEAD"])).trim()
 }
 
-/**
- * Main gets a real `package.json` depending on a local `file:` package at
- * `from`'s version, plus a REAL `bun.lock` a real, offline `bun install`
- * wrote for it (both committed, so every worktree the queue makes inherits
- * them already consistent). The returned branch then raises that dependency
- * to `to`'s version in `package.json` ALONE, never touching the lockfile —
- * @i/10-yrd/24140's own repro for a `bun install --frozen-lockfile` that
- * refuses without naming what moved. No network: `file:` resolves locally.
- */
-async function submitRaisedDependency(
-  w: World,
-  branch: string,
-  name: string,
-  from: string,
-  to: string,
-): Promise<Readonly<{ head: string }>> {
-  const manifest = (version: string): string =>
-    `${JSON.stringify({ dependencies: { [name]: `file:./vendor-${version}` }, name: "fixture-root", version: "0.0.0" }, null, 2)}\n`
-  await w.git(["checkout", "--quiet", "main"])
-  for (const version of [from, to]) {
-    const vendor = join(w.work, `vendor-${version}`)
-    mkdirSync(vendor, { recursive: true })
-    writeFileSync(join(vendor, "package.json"), `${JSON.stringify({ name, version }, null, 2)}\n`)
-  }
-  writeFileSync(join(w.work, "package.json"), manifest(from))
-  // The only moment a lockfile is GENERATED rather than diffed: a real `bun
-  // install` against the BEFORE state, offline, in the fixture's own work
-  // tree.
-  const install = spawnSync("bun", ["install"], { cwd: w.work, encoding: "utf8" })
-  if (install.status !== 0) {
-    throw new Error(`fixture setup: bun install failed seeding the lockfile: ${install.stderr}\n${install.stdout}`)
-  }
-  await w.git(["add", "package.json", "bun.lock", `vendor-${from}`, `vendor-${to}`])
-  await w.git(["commit", "--quiet", "-m", `depend on ${name}@${from}`])
-  await w.git(["push", "--quiet", "origin", "main"])
-
-  await w.git(["checkout", "--quiet", "-b", branch, "main"])
-  writeFileSync(join(w.work, "package.json"), manifest(to))
-  await w.git(["add", "package.json"])
-  await w.git(["commit", "--quiet", "-m", `raise ${name} to ${to}`])
-  const head = (await w.git(["rev-parse", "HEAD"])).trim()
-  await w.git(["checkout", "--quiet", "main"])
-  await submit(w.git, "origin", {
-    branch,
-    submitter: "@dev/2",
-    target: { branch: "main", remote: "origin" },
-    issue: "@i/10-yrd/24140",
-  })
-  return { head }
-}
-
 /** Every record of a run's log, in order. */
 function logRecords(outcome: QueueRunOutcome): readonly Record<string, unknown>[] {
   return readFileSync(outcome.log, "utf8")
@@ -7530,11 +7447,6 @@ function checkLogFor(outcome: QueueRunOutcome, branch: string, phase: string, na
     throw new Error(`no ended check row for ${branch} ${phase} ${name} in ${outcome.log}`)
   }
   return log
-}
-
-/** One trailer of a commit, as `git log` reads it back. */
-async function trailerOn(w: World, commit: string, key: string): Promise<string> {
-  return (await w.git(["log", "-1", `--format=%(trailers:key=${key},valueonly)`, commit])).trim()
 }
 
 /** One program the queue ran, as it recorded itself: the name it goes by, then its `key=value` fields. */
@@ -7601,18 +7513,6 @@ function runParents(w: World): readonly string[] {
   return readdirSync(parent, { recursive: true })
     .map(String)
     .filter((name) => name !== "pool" && !name.startsWith("pool/"))
-}
-
-/** Nothing judged a worktree the setup had not prepared first. */
-function everyCheckWasPrepared(order: readonly (readonly [string, string])[]): void {
-  for (const [index, [what, where]] of order.entries()) {
-    if (what !== "check") continue
-    const prepared = order.slice(0, index).some(([earlier, at]) => earlier === "setup" && at === where)
-    expect(
-      prepared,
-      `a check ran in ${where}, which no setup prepared:\n${order.map((row) => row.join(" ")).join("\n")}`,
-    ).toBe(true)
-  }
 }
 
 /** A remote setup fault that clears after the settled-base check when requested. */
@@ -7683,16 +7583,6 @@ async function settleMergedNotices(
 }
 
 /**
- * A notify entry whose transport answered and refused: exit 4, the reason on
- * its last stdout line and the daemon's words on stderr, as the root's
- * notifier says a deaf mailbox refused the send (24581).
- */
-const REFUSING_NOTIFIER = `sh -c 'echo "tribe refused (24581)"; echo daemon refused the send >&2; exit 4'`
-
-/** The one line a refused entry's reason is, as the refusing notifier above prints it. */
-const REFUSAL = "tribe refused (24581)"
-
-/**
  * A process id that named a process and does not any more: a child run to
  * completion and reaped. The only honest way to write a dead run's pid file,
  * since any number picked out of the air could be a process that is running.
@@ -7712,52 +7602,6 @@ function processIsRunning(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "EPERM"
   }
-}
-
-/** A worktree of `main` registered under `<workdir>/worktrees/<run>/`, as a queue run makes one, with a pid file claiming it for `pid`. */
-async function worktreeOfRun(w: World, run: string, pid: number): Promise<string> {
-  const directory = join(w.workdir, "worktrees", run)
-  const path = join(directory, "submit", run)
-  mkdirSync(directory, { recursive: true })
-  await w.git(["worktree", "add", "--quiet", "--detach", path, "main"])
-  // A check writes into the tree it judges, so no worktree a run left behind
-  // is ever clean; `git worktree remove` refuses exactly this.
-  writeFileSync(join(path, "what-a-check-left.txt"), "output\n")
-  writeFileSync(join(directory, ".pid"), `${String(pid)}\n`)
-  return path
-}
-
-/**
- * A merge candidate composed exactly the way `composeCandidate` composes one
- * — in a throwaway worktree of `main`, a plain `git merge --no-ff` of `head`
- * onto the target's current tip — but never pushed anywhere: what a queue run
- * would have on disk the instant after git-super hands back a commit, before
- * that run has settled anything about it (@i/10-yrd/24344).
- */
-async function composeMergeCandidate(w: World, head: string, message: string): Promise<string> {
-  const path = join(w.workdir, "..", "compose-scratch")
-  await w.git(["worktree", "add", "--quiet", "--detach", path, "main"])
-  const wt = gitIn(path)
-  await wt(["merge", "--quiet", "--no-ff", "-m", message, head])
-  const commit = (await wt(["rev-parse", "HEAD"])).trim()
-  await w.git(["worktree", "remove", "--force", path])
-  return commit
-}
-
-/**
- * A dead run's leftover on-merge worktree at `<workdir>/worktrees/<run>/merge/<head-12>`,
- * checked out at `commit` — exactly what `composeCandidate`'s own `prepare`
- * leaves behind when the run that made it dies before removing it
- * (@i/10-yrd/24344, mirroring `worktreeOfRun` above for the "merge" phase).
- */
-async function deadMergeWorktree(w: World, run: string, head: string, commit: string, pid: number): Promise<string> {
-  const directory = join(w.workdir, "worktrees", run)
-  const path = join(directory, "merge", head.slice(0, 12))
-  mkdirSync(join(directory, "merge"), { recursive: true })
-  await w.git(["worktree", "add", "--quiet", "--detach", path, commit])
-  writeFileSync(join(path, "what-a-check-left.txt"), "output\n")
-  writeFileSync(join(directory, ".pid"), `${String(pid)}\n`)
-  return path
 }
 
 describe("a check log is written once", () => {

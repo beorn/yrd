@@ -2281,7 +2281,7 @@ it("retries a merge close that the queue's own stop aborted, when the next runne
     resolve: [
       "sh",
       "-c",
-      'if test -f "$2"; then printf \'{"keys":["issue-aborted"]}\\n\'; exit 0; fi; touch "$1"; sleep 30',
+      'if test -f "$2"; then printf \'{"keys":["issue-aborted"]}\\n\'; exit 0; fi; touch "$1"; exec sleep 30',
       "resolve",
       started,
       live,
@@ -2514,7 +2514,7 @@ const closeAcrossStarts = async (issue: string, declared: Record<string, unknown
         '  fail) echo "km daemon is not running" >&2; exit 1 ;;',
         // km's own refusal while hab holds km-daemon desired-stopped (tools/km-cli-host.ts, #37333 waste @chief 5d2aebbb).
         `  stopped) printf '%s\\n' '${KM_WRITER_STOPPED}' >&2; exit 1 ;;`,
-        "  hang) sleep 30; exit 1 ;;",
+        "  hang) exec sleep 30 ;;",
         "esac",
         'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
       ].join("\n"),
@@ -2727,7 +2727,7 @@ it.each([
     const live = join(fixtureRoot, "live-provider")
     const started = join(fixtureRoot, "call-started")
     const lastUntilTheStop = (call: "resolve" | "close") =>
-      call === cutOff ? 'if ! test -f "$1"; then touch "$2"; sleep 30; exit 1; fi; ' : ""
+      call === cutOff ? 'if ! test -f "$1"; then touch "$2"; exec sleep 30; fi; ' : ""
     const { repo, workdir, calls, git, store } = await eventQueue((providerCalls) => ({
       ...eventDeclared(join(fixtureRoot, "event-calls")),
       resolve: [

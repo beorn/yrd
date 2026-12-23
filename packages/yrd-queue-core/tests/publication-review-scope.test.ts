@@ -56,8 +56,8 @@ const go = async () => ({
 })
 
 describe("singletonPublicationPath", () => {
-  it("admits a reversible change to a batch", async () => {
-    expect(await singletonPublicationPath(scopeGit(["tools/fast-check.ts"]), [], change())).toBeUndefined()
+  it.each(["tools/fast-check.ts", "packages/web/src/hooks/use-room.ts"])("admits %s to a batch", async (path) => {
+    expect(await singletonPublicationPath(scopeGit([path]), [], change())).toBeUndefined()
   })
 
   it.each([
@@ -66,9 +66,15 @@ describe("singletonPublicationPath", () => {
     ["the queue declaration", ".yrd.yml"],
     ["a git hook", ".githooks/pre-commit"],
     ["an agent hook", ".agents/hooks/stop.sh"],
+    ["a nested agent hook", "tools/agent-rig/hooks/on-stop.sh"],
     ["agent settings", ".claude/settings.local.json"],
+    ["agent hook registration", ".agents/settings.json"],
     ["queue source", "packages/yrd-queue-core/src/check.ts"],
+    ["check selection source", "packages/yrd-scope/src/check.ts"],
+    ["process control source", "packages/yrd-process/src/pid.ts"],
+    ["bay source", "packages/yrd-bay/src/worktree.ts"],
     ["daemon source", "packages/habd/src/main.ts"],
+    ["a component's daemon source", "ag/packages/habd/src/runtime.ts"],
     ["a guard", "tools/no-raw-deletes.guard.ts"],
   ])("sends %s to a round of its own", async (_label, path) => {
     expect(await singletonPublicationPath(scopeGit([path]), [], change())).toBe(path)

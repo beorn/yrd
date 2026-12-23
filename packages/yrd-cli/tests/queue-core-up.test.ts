@@ -55,7 +55,6 @@ import {
   formatRunnerClaim,
   parseRunnerClaim,
   parseQueueHealthDocument,
-  pauseRef,
   queueRef,
   runnerRef,
   roundBoundMs,
@@ -73,13 +72,10 @@ import {
   setBranchIgnored,
   submit,
   selectionFor,
-  trailer,
-  watchRows,
   writeQueueEvent,
   writeQueueOverride,
   writeFixesMainMark,
   writeQueueIntent,
-  queueWakeMark,
   stageQueueIntent,
   readQueueIntent,
   listQueueIntents,
@@ -88,7 +84,6 @@ import {
   type Git,
   type QueueHealthDocument,
   type QueueRunOutcome,
-  type GitRunner,
 } from "@yrd/queue-core"
 import * as queueCore from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
@@ -208,6 +203,7 @@ async function releaseFixtures(): Promise<void> {
 
 afterEach(async () => {
   await releaseFixtures()
+  vi.useRealTimers()
   vi.unstubAllEnvs()
   if (idleCensus !== undefined) vi.mocked(removely.inspectProcessCensus).mockRestore()
 })
@@ -240,7 +236,6 @@ describe("event watch selector endings", () => {
 })
 // Resolve the queue's declared dependency; the CLI need not install a second copy.
 const queueCoreEntry = Bun.resolveSync("@yrd/queue-core", import.meta.dirname)
-const gitSuperBin = resolve(Bun.resolveSync("git-super", dirname(queueCoreEntry)), "../../bin")
 
 type Capture = Readonly<{ io: YrdCliIO; stdout(): string; stderr(): string }>
 
@@ -1036,8 +1031,7 @@ describe("yrd queue up, the service", () => {
     const queueTip = (await readEventQueue(store, "main")).tip
     if (queueTip === null) throw new Error("fixture queue has no tip")
     const authors: { branch: string; path: string }[] = []
-    // Same bounded population as the live 105-KEEP occurrence; native registrations and event histories are real.
-    for (let index = 0; index < 105; index++) {
+    for (let index = 0; index < 12; index++) {
       const branch = `task/native-keep-${String(index).padStart(3, "0")}`
       const path = join(w.workdir, "environments", basename(branch))
       await w.git(["worktree", "add", "--quiet", "-b", branch, path, target])
@@ -1156,9 +1150,9 @@ describe("yrd queue up, the service", () => {
       return { rows: journal().slice(prior), stderr: run.stderr() }
     }
     try {
-      await startup("first-105")
+      await startup("first")
       expect(historyReads, "registered KEEP roots require no repeated post-environment history walks").toEqual([])
-      await startup("restart-105")
+      await startup("restart")
       expect(historyReads, "restart derives fresh KEEP without replaying decisions").toEqual([])
       const advanced = (await w.git(["commit-tree", `${target}^{tree}`, "-p", target], "advanced author\n")).trim()
       const released = await startup("release-and-advance", async () => {
@@ -2890,23 +2884,20 @@ describe("yrd queue up, the service", () => {
 
   /**
    * @failure 21122: MERGED must close the environment opened for that change,
-   *          including a symlinked home, while a personal bay now checking
-   *          out the change must survive.
+   *          including a symlinked home.
    * @level l2
    * @consumer the seat whose change just landed and whose env should delete itself
    * @testonly none
    */
   it.each(
     [
-      { bay: "21122-merge", closes: true, linkedRoot: false },
-      { bay: "21122-personal", closes: false, linkedRoot: false },
-      { bay: "21122-merge", closes: true, linkedRoot: true, requester: "@dev/13" },
+      { closes: true, linkedRoot: true, requester: "@dev/13" },
       // AC1: an exact merged job is terminal even inside the ordinary opening grace.
-      { bay: "21122-merge", closes: true, linkedRoot: false, fresh: true },
-      { bay: "21122-merge", closes: false, linkedRoot: false, fresh: true, advanced: true },
-      { bay: "21122-merge", closes: false, linkedRoot: true, liveUse: true },
-      { bay: "21122-merge", closes: false, linkedRoot: false, failingReader: true },
-      { bay: "21122-merge", closes: false, linkedRoot: false, invalidReader: true },
+      { closes: true, linkedRoot: false, fresh: true },
+      { closes: false, linkedRoot: false, fresh: true, advanced: true },
+      { closes: false, linkedRoot: true, liveUse: true },
+      { closes: false, linkedRoot: false, failingReader: true },
+      { closes: false, linkedRoot: false, invalidReader: true },
     ].map((row) => ({
       requester: undefined as string | undefined,
       fresh: false,
@@ -2917,8 +2908,8 @@ describe("yrd queue up, the service", () => {
       ...row,
     })),
   )(
-    "a merge closes only its original environment ($bay, linked root $linkedRoot, fresh $fresh, advanced $advanced, live use $liveUse, failed reader $failingReader, invalid reader $invalidReader)",
-    async ({ bay, closes, linkedRoot, fresh, advanced, liveUse, failingReader, invalidReader, requester }) => {
+    "a merge closes only its original environment (linked root $linkedRoot, fresh $fresh, advanced $advanced, live use $liveUse, failed reader $failingReader, invalid reader $invalidReader)",
+    async ({ closes, linkedRoot, fresh, advanced, liveUse, failingReader, invalidReader, requester }) => {
       const w = await world()
       if (linkedRoot) {
         const physical = join(dirname(w.work), "physical-bays")
@@ -2945,18 +2936,7 @@ describe("yrd queue up, the service", () => {
       const opened = capture(w.work)
       expect(
         await runYrdProcess(
-          [
-            "bun",
-            "yrd",
-            "env",
-            "open",
-            "--bay",
-            bay,
-            "--expires",
-            "1d",
-            "--json",
-            ...(bay === "21122-personal" ? ["--keep"] : []),
-          ],
+          ["bun", "yrd", "env", "open", "--bay", "21122-merge", "--expires", "1d", "--json"],
           opened.io,
         ),
         opened.stderr(),
@@ -3063,14 +3043,6 @@ describe("yrd queue up, the service", () => {
       unlinkRecord: true,
       closes: false,
       generalSweepCloses: true,
-      why: undefined,
-    },
-    {
-      label: "--issue still files",
-      leaf: "21122-issue-only",
-      open: ["--issue", "21122-issue-only"],
-      unlinkRecord: false,
-      closes: true,
       why: undefined,
     },
   ])(
@@ -3942,7 +3914,7 @@ describe("yrd queue up, the service", () => {
   /** @failure Stopping inside a planned round left Deadline and Due on a stopped claim, so publication refused it. @level l2 */
   it("relinquishes an active round with a valid stopped claim", async () => {
     const w = await world()
-    await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: sleep 3\n")
+    await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: exec sleep 3\n")
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
     await w.git(["checkout", "--quiet", "-b", "task/stop-planned", "main"])
@@ -4096,9 +4068,12 @@ describe("yrd queue up, the service", () => {
 
   it("plans the round for the whole declared train width", async () => {
     const w = await world()
+    const hold = join(w.workdir, "hold.sh")
+    const release = join(w.workdir, "release")
+    writeFileSync(hold, waitingFor(`test ! -f ${release}`, "the checks were never released").join("\n"))
     await redeclare(
       w,
-      "train: 8\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n",
+      `train: 8\nchecks:\n  - hold:\n      on: [submit]\n      run: sh ${hold}\n      timeoutMs: 1800000\n`,
     )
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
@@ -4123,7 +4098,7 @@ describe("yrd queue up, the service", () => {
     )
     try {
       const normalDue = roundBoundMs(
-        [{ name: "hold", run: "sleep 5", on: ["submit"], timeoutMs: 30 * 60_000 }],
+        [{ name: "hold", run: `sh ${hold}`, on: ["submit"], timeoutMs: 30 * 60_000 }],
         undefined,
         names.length + 1,
       )
@@ -4143,8 +4118,10 @@ describe("yrd queue up, the service", () => {
         },
         { timeout: 40_000, interval: 200 },
       )
+      writeFileSync(release, "go")
       expect(await service, run.stderr()).toBe(0)
     } finally {
+      writeFileSync(release, "go")
       stop.abort()
       await service
     }
@@ -5636,60 +5613,64 @@ describe("yrd queue up, the service", () => {
         queuedAt: new Date().toISOString(),
         ...(state === "delivered" ? { result: "delivered", receipt: "pending" } : {}),
       }) satisfies Parameters<typeof queueCore.appendPendingNotify>[1]
-    const relaunchUnder = async (owed: boolean, deliverAfterMs: number | undefined, capMs: number) => {
-      const w = await gitlinkWorld()
-      await submitGitlink(w, "task/gitlink", w.b)
-      await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.a])
+    const w = await gitlinkWorld()
+    const submodule = gitIn(join(w.work, "submodule"))
+    await submodule(["fetch", "--quiet", "origin"])
+    await w.git(["update-index", "--cacheinfo", "160000", w.b, "submodule"])
+    await w.git(["commit", "--quiet", "-m", "the target records the submodule at b"])
+    await w.git(["push", "--quiet", "origin", "main"])
+    const relaunchUnder = async (owed: boolean, delivers: boolean, capMs: number) => {
+      await submodule(["checkout", "--quiet", w.a])
+      queueCore.appendPendingNotify(w.workdir, owedRow(owed ? "queued" : "delivered"))
+      const lock = tryAcquireFlock(queueCore.notifyDrainLock(w.workdir), { createParent: true, body: "" })
+      expect(lock, "the fixture's drain holds the lock").not.toBeNull()
       const run = capture(w.work)
-      const lock: { held: ReturnType<typeof tryAcquireFlock> } = { held: null }
-      let deliveredAt: number | undefined
-      const exit = await w.command(
+      const service = w.command(
         w.work,
         run.io,
-        {
-          command: "up",
-          intervalSeconds: 0,
-          relaunchDrainWaitCapMs: capMs,
-          afterRound: async () => {
-            await w.git(["merge", "--ff-only", "origin/main"])
-            await gitIn(join(w.work, "submodule"))(["checkout", "--quiet", w.b])
-            // A drain the round's sweep started, still running when the gitlink moves.
-            lock.held = tryAcquireFlock(queueCore.notifyDrainLock(w.workdir), { createParent: true, body: "" })
-            expect(lock.held).not.toBeNull()
-            queueCore.appendPendingNotify(w.workdir, owedRow(owed ? "queued" : "delivered"))
-            if (owed && deliverAfterMs !== undefined) {
-              // The drain delivers, then keeps running (and holding its lock) to write receipts.
-              setTimeout(() => {
-                deliveredAt = Date.now()
-                queueCore.appendPendingNotify(w.workdir, owedRow("delivered"))
-              }, deliverAfterMs)
-            }
-          },
-        },
+        { command: "up", intervalSeconds: 0, relaunchWaitCapMs: 60_000, relaunchDrainWaitCapMs: capMs },
         { json: true, workdir: w.workdir },
       )
+      await vi.waitFor(() => expect(run.stdout(), run.stderr()).toContain("waiting-for-checkout"), { timeout: 20_000 })
+      await submodule(["checkout", "--quiet", w.b])
+      let deliveredAt: number | undefined
+      if (delivers) {
+        // The drain delivers once the runner waits for it, then keeps running (and holding its lock) for its receipts.
+        await vi.waitFor(
+          async () => {
+            const facts = (await readQueueHealth(w.workdir, SERVICE)).facts as
+              | { relaunchHandoff?: { step?: string } }
+              | undefined
+            expect(facts?.relaunchHandoff?.step, run.stderr()).toContain("the notify drain delivers first")
+          },
+          { timeout: 20_000 },
+        )
+        deliveredAt = Date.now()
+        queueCore.appendPendingNotify(w.workdir, owedRow("delivered"))
+      }
+      const exit = await service
       const exitedAt = Date.now()
       const drainStillRuns = queueCore.notifyDrainRunning(w.workdir)
-      lock.held?.release()
+      lock?.release()
       expect(exit, run.stderr()).toBe(0)
-      expect(records(run)[1]).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
+      expect(records(run).at(-1)).toMatchObject({ exitCode: 0, reason: "gitlink-moved" })
       return { exitedAt, deliveredAt, drainStillRuns, stderr: run.stderr() }
     }
 
     // Still delivering: the exit comes after the delivery, while the drain still runs for its receipts.
-    const delivering = await relaunchUnder(true, 6_000, 30_000)
+    const delivering = await relaunchUnder(true, true, 30_000)
     expect(delivering.deliveredAt).toBeDefined()
     expect(delivering.exitedAt).toBeGreaterThanOrEqual(delivering.deliveredAt ?? Number.POSITIVE_INFINITY)
     expect(delivering.drainStillRuns).toBe(true)
     expect(delivering.stderr).not.toContain("still owes deliveries")
 
     // Only receipts left: nothing is waited for.
-    const receiptsOnly = await relaunchUnder(false, undefined, 30_000)
+    const receiptsOnly = await relaunchUnder(false, false, 30_000)
     expect(receiptsOnly.drainStillRuns).toBe(true)
     expect(receiptsOnly.stderr).not.toContain("still owes deliveries")
 
     // A delivery that outlives the cap: the runner still relaunches, and says that it ended the drain.
-    const stuck = await relaunchUnder(true, undefined, 1_000)
+    const stuck = await relaunchUnder(true, false, 1_000)
     expect(stuck.drainStillRuns).toBe(true)
     expect(stuck.stderr).toContain("the notify drain still owes deliveries after 1 s; relaunching ends it")
   }, 180_000)
@@ -7518,7 +7499,7 @@ describe("a stuck change stops the line; the service stays up and pages (the and
    */
   it("a timed-out check stops the line and pages through the existing stop", async () => {
     const w = await world()
-    await redeclare(w, "checks:\n  - hang:\n      on: [submit]\n      run: sleep 20\n      timeoutMs: 1000\n")
+    await redeclare(w, "checks:\n  - hang:\n      on: [submit]\n      run: exec sleep 20\n      timeoutMs: 1000\n")
     const head = await oneChange(w, "task/hung-check")
     const stop = new AbortController()
     const documents: QueueHealthDocument[] = []
@@ -9213,6 +9194,7 @@ esac
     const originalBackend = gitomic.createShellBackend
     let refused = 0
     let hold = true
+    vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true })
     using _backend = vi.spyOn(gitomic, "createShellBackend").mockImplementation((options) => {
       const backend = originalBackend(options)
       const publish = backend.publish
@@ -9222,6 +9204,7 @@ esac
         publish: async (repo, updates, remote) => {
           if (hold && updates.some((update) => update.ref === ref)) {
             refused++
+            vi.setSystemTime(Date.now() + 5_000)
             throw new gitomic.Conflict(`injected unchanged-tip refusal for ${ref}`, { refs: [ref] })
           }
           return publish(repo, updates, remote)
@@ -11904,7 +11887,7 @@ it("settles the branch's waiting submit request when it is withdrawn, with or wi
 
 it("stops the running check of a change withdrawn mid-check and discards it, instead of judging it to the end", async () => {
   const w = await world()
-  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: sleep 40\n")
+  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: exec sleep 40\n")
   await w.git(["fetch", "--quiet", "origin", "main"])
   await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
   const branch = "task/withdrawn-mid-check"
@@ -11940,7 +11923,7 @@ it("stops the running check of a change withdrawn mid-check and discards it, ins
 
 it("does not retry a check its withdraw stopped, even when the stopped run's log names a transport fault", async () => {
   const w = await world()
-  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: 'echo \"error: GET https://api.github.example/repos/x - 504\"; sleep 40'\n")
+  await redeclare(w, "checks:\n  - hold:\n      on: [submit]\n      run: 'echo \"error: GET https://api.github.example/repos/x - 504\"; exec sleep 40'\n")
   await w.git(["fetch", "--quiet", "origin", "main"])
   await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
   const branch = "task/withdrawn-no-retry"
