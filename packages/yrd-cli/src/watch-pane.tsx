@@ -219,6 +219,8 @@ export type WatchSnapshot = Readonly<{
   overrides?: readonly OverrideFact[]
   /** Which drafts the rows list, and how many drafts have a head this repository has not read. */
   drafts?: Readonly<{ window: DraftWindow; unread: number; older?: number }>
+  /** This host's standing submit requests, which no round has imported yet: the intake side of the queue line. */
+  requested?: number
 }>
 
 // The natural sizes the monitor used, and the ratio it settled on: 0.65 is the

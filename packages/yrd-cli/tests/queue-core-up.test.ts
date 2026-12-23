@@ -509,7 +509,7 @@ it("consumes a staged local submit before picking and archives a named source re
 it.each([
   ["the oldest request", undefined, "task/one", "task/two"],
   ["the marked request", "task/two", "task/two", "task/one"],
-])("takes in and merges %s before it takes in the rest", async (_, marked, first, second) => {
+])("takes in every standing request in one round, %s first", async (_, marked, first, second) => {
   const w = await world()
   const authorPath = join(dirname(w.work), "author")
   await w.git(["clone", "--quiet", w.work, authorPath])
@@ -541,19 +541,23 @@ it.each([
   const store = createEventStore(w.work, "origin", selectionFor(w.git))
   const round = async () => {
     const run = capture(w.work)
-    const options = { workdir: w.workdir, populateReference: true, submitIntakeMs: 0 }
-    expect(await queueCommand(w.work, run.io, { command: "run" }, options), run.stderr()).toBe(0)
+    expect(
+      await queueCommand(w.work, run.io, { command: "run" }, { workdir: w.workdir, populateReference: true }),
+      run.stderr(),
+    ).toBe(0)
+    return run.stderr()
   }
-  const wake = queueWakeMark(w.workdir)
-  await round()
+  const said = await round()
+  const takenIn = said
+    .split("\n")
+    .filter((line) => line.startsWith("yrd: queued "))
+    .map((line) => line.split(" ")[2])
+  expect(takenIn).toEqual([first, second])
   expect((await readStatus(store, "main", first)).status).toBe("merged")
+  expect((await readStatus(store, "main", second)).status).toBe("merged")
   await w.git(["fetch", "--quiet", "origin", "+refs/*:refs/seen/*"])
   const opened = await w.git(["log", "--format=%B", "--glob=refs/seen/*"])
   expect(opened).toContain('Submitter-Provenance: {"name":"@dev/2","source":"explicit"}')
-  expect(listQueueIntents(w.workdir)).toHaveLength(1)
-  expect(queueWakeMark(w.workdir)).not.toBe(wake)
-  await round()
-  expect((await readStatus(store, "main", second)).status).toBe("merged")
   expect(listQueueIntents(w.workdir)).toEqual([])
 })
 

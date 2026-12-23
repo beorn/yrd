@@ -62,6 +62,10 @@ export function LoudPause({ snapshot }: { snapshot: Pick<WatchSnapshot, "pause">
  * entirely. The stop is the reading's own (`stopped`, queue-core `stopFact`):
  * a stuck stop names the change it waits on, and an operator's pause names
  * none and says who paused.
+ *
+ * A standing submit request is not a published row, so `waiting` never counts
+ * it; the line says its own count beside the waiting changes (47524) instead
+ * of drawing "0 waiting" over a backlog the intake has not taken in.
  */
 export function queueLine(snapshot: WatchSnapshot, now: Date, width: number): string {
   const { held, waiting } = lineOf(snapshot.unfiltered)
@@ -89,6 +93,7 @@ export function queueLine(snapshot: WatchSnapshot, now: Date, width: number): st
         .map(({ row }) => `${row.branch}@${row.head}`),
     ).size + (snapshot.drafts?.older ?? 0)
   const unread = snapshot.drafts?.unread ?? 0
+  const requested = snapshot.requested ?? 0
   const draftWord = STATE_WORDS.draft.word
   const drafts =
     drafted === 0 && unread === 0
@@ -103,6 +108,7 @@ export function queueLine(snapshot: WatchSnapshot, now: Date, width: number): st
     const parts = [
       `${String(waiting.length)} ${STATE_WORDS.waiting.word}${level < 2 && breakdown !== "" ? `: ${breakdown}` : ""}`,
     ]
+    if (requested > 0) parts.push(`${String(requested)} not yet taken in`)
     if (held?.live !== undefined) {
       const ran = mediaDuration(now.getTime() - held.live.since.getTime())
       parts.push(`${STATE_WORDS.checking.word}${names ? ` ${held.branch}` : ""}${times ? ` for ${ran}` : ""}`)

@@ -966,8 +966,6 @@ export async function coreQueueCommand(
      * composing from a seat's checkout leaves that tree exactly as it found it.
      */
     populateReference?: boolean
-    /** How long one round takes submit requests in once a change is queued; {@link SUBMIT_INTAKE_MS} by default. */
-    submitIntakeMs?: number
     /** #41244: how the round-end sweep starts the detached notify drain; production leaves it absent. */
     spawnDrain?: (input: Readonly<{ argv: readonly string[]; cwd: string; env: NodeJS.ProcessEnv }>) => void
   }> = {},
@@ -2599,8 +2597,6 @@ export async function coreQueueCommand(
         )
       }
     }
-    const until = performance.now() + (options.submitIntakeMs ?? SUBMIT_INTAKE_MS)
-    let queued = 0
     let marked: string | undefined
     try {
       marked = readFixesMainMark(workdir, queue)?.branch
@@ -2613,11 +2609,6 @@ export async function coreQueueCommand(
     for (const { file } of requests) {
       const intent = readQueueIntent(file)
       if (intent?.intent !== "submit" || intent.queue !== queue) continue
-      if (queued > 0 && performance.now() >= until) {
-        wakeQueue(workdir)
-        io.stderr("yrd: submit intake paused so the queued changes can merge; the other requests follow this round\n")
-        break
-      }
       const staged = stageQueueIntent(file)
       try {
         if (options.populateReference !== true) {
@@ -2650,7 +2641,6 @@ export async function coreQueueCommand(
           imported,
         )
         settleQueueIntent(staged, { kind: "submitted", head: submitted.head, at: new Date().toISOString() })
-        queued++
         io.stderr(`yrd: queued ${intent.branch} at ${submitted.head} from local request ${file}\n`)
         await notifyAdmissionWarning(submitted, intent.submitter)
         await launchSubmitEvent({
@@ -6548,6 +6538,8 @@ export async function coreQueueCommand(
         overrides: readonly OverrideFact[]
         /** Which drafts the rows list, the heads of the drafts this repository has not read, and how many older ones fold into a count. */
         drafts?: Readonly<{ window: DraftWindow; unread: readonly string[]; older: number }>
+        /** This host's standing submit requests, which no round has imported yet (the intake, not the published queue). */
+        requested: number
       }>
       function round(
         declared: CapturedDeclaration,
@@ -6584,6 +6576,8 @@ export async function coreQueueCommand(
           onRetry: (message) => io.stderr(message),
         })
         const { journals, all, drafts, observation } = reading
+        // 47524: a standing request is no published row, so the line counts it beside the waiting changes (`yrd ls` names them).
+        const requested = standingSubmitRequests(workdir, config.target.branch).requested.length
         // The run-history lens is for stats and watch detail. List is the
         // current head of each branch in both output formats; JSON expands
         // that head by run unless --latest selects its single row.
@@ -6730,6 +6724,7 @@ export async function coreQueueCommand(
           changes,
           stopped,
           overrides,
+          requested,
           ...(drafts === undefined
             ? {}
             : {
@@ -8960,11 +8955,6 @@ export async function roundPhase(
   }
 }
 
-/**
- * No round merges while requests are taken in, and each one costs remote calls (median 14 s on Hightea, 2026-12-18).
- * Once one is queued, the intake stops after this long and the rest follow the round.
- */
-export const SUBMIT_INTAKE_MS = 30_000
 /** How often the sleep between rounds looks at the wake file: a submit starts a round within this, not the interval. */
 export const WAKE_POLL_MS = 250
 /** hh #42637: how often a sleeping service reads its declared outboxes; a directory read, so not every wake poll. */
@@ -9258,6 +9248,7 @@ async function snapshotOf(
     stopped: StopFact | null
     overrides?: readonly OverrideFact[]
     drafts?: Readonly<{ window: DraftWindow; unread: readonly string[]; older: number }>
+    requested?: number
   }>,
   authorRepo: string | undefined,
   selection: Parameters<typeof createLocalEventStore>[1],
@@ -9287,6 +9278,7 @@ async function snapshotOf(
     ...(round.drafts === undefined
       ? {}
       : { drafts: { unread: round.drafts.unread.length, window: round.drafts.window, older: round.drafts.older } }),
+    ...(round.requested === undefined ? {} : { requested: round.requested }),
     ...(round.pause === undefined ? {} : { pause: round.pause }),
     ...(round.journalAbsent === undefined ? {} : { journalAbsent: round.journalAbsent }),
   }
