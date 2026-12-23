@@ -270,7 +270,7 @@ export type SubmitRequest = Readonly<{
   head?: string
   /** The queue's target: the branch it merges on, at the remote holding it. */
   target: Target
-  /** Target declaration commit captured by the CLI; admission must not run newer code with older policy. */
+  /** The target commit whose declaration the CLI captured; the submit is judged against it without another read. */
   expectedTargetHead?: string
   /**
    * The queue ref and its retired pause ref from the CLI's declaration fetch, objects included (28867 B1). Admission
@@ -283,8 +283,6 @@ export type SubmitRequest = Readonly<{
   issue?: string
   /** The host's judgment whether two differing raw issue keys name one issue (31060); absent, keys compare exactly. */
   sameIssue?: SameIssue
-  /** Target-owned process policy. The host runs it; core only interprets its verdict. */
-  admit?: (issue: string, branch: string, head: string, targetHead: string) => Promise<AdmissionVerdict>
   /** Target-declared checks the host runs on the submitted head before a change opens; core only interprets the verdict. */
   preSubmit?: (branch: string, head: string) => Promise<PreSubmitVerdict>
 }>
@@ -295,19 +293,6 @@ export type PreSubmitVerdict = Readonly<
 
 /** The fixed prefix of every line saying a declared check was not judged, so a skip never reads as a pass. */
 export const PRE_SUBMIT_SKIPPED = "yrd: pre-submit skipped: "
-
-export type AdmissionVerdict = Readonly<
-  | { kind: "admit" }
-  | { kind: "refuse"; reason: string }
-  | { kind: "warn"; reason: string }
-  | { kind: "cannot-judge"; reason: string }
->
-export type AdmissionOutcome = Readonly<
-  | { kind: "skipped"; reason: string }
-  | { kind: "admitted" }
-  | { kind: "warn"; reason: string }
-  | { kind: "cannot-judge"; reason: string }
->
 
 /**
  * A host's answer to whether two differing raw issue keys name one issue (31060). Core parses no key; the host
@@ -361,9 +346,6 @@ export type Submitted = Readonly<{
   published: readonly PublishedGitlink[]
   verifying: SubmitVerification
   issue?: IssueResolution
-  admission: AdmissionOutcome
-  /** Present only when this submit appended a new warning event; its caller sends one notification. */
-  admissionWarning?: Readonly<{ event: string; reason: string; at: string }>
   /**
    * Present only when this submit appended a `reverted-paths` warning (#27363): the compose put a
    * target advance back, or could not prove it did not. Durable in the change chain either way.
@@ -796,7 +778,6 @@ export type SubmitInspection = Readonly<{
   base: string
   verifying: SubmitVerification
   issue?: IssueResolution
-  admission: AdmissionOutcome
   /** An operator or stuck stop is echoed; maintenance refuses intake. */
   stop?: PauseRecord
 }>
@@ -882,24 +863,11 @@ async function admitSubmitAtHead(
   head: string,
 ): Promise<SubmitAdmission> {
   refuseTarget(request.branch, request.target.branch)
-  // 29087: with no admission policy to judge, a caller-captured target head
-  // needs no remote re-read: the declaration capture read it remotely
-  // seconds ago, and queue rounds re-read the current declaration before
-  // executing anything. With a policy declared, the re-read below is the
-  // stale-declaration guard and stays.
-  const captured = request.admit === undefined ? request.expectedTargetHead : undefined
+  // A captured target head needs no second remote read: a queue round reads the current declaration before it runs.
   const targetHead =
-    captured ?? (await readRemoteCommit(git, request.target.remote, `refs/heads/${request.target.branch}`))
+    request.expectedTargetHead ??
+    (await readRemoteCommit(git, request.target.remote, `refs/heads/${request.target.branch}`))
   if (targetHead === undefined) throw new Error(`${targetName(request.target)} has no advertised target branch`)
-  if (
-    request.admit !== undefined &&
-    request.expectedTargetHead !== undefined &&
-    request.expectedTargetHead !== targetHead
-  ) {
-    throw new Error(
-      `${targetName(request.target)} moved from declared ${request.expectedTargetHead} to ${targetHead} before admission; rerun submit to read its current .yrd.yml`,
-    )
-  }
   const bound = freshnessLine(targetHead)
   if (await isAncestor(git, head, targetHead)) {
     // The target may have advanced past this branch's exact landing. Consult
@@ -941,37 +909,6 @@ async function admitSubmitAtHead(
     base,
     head,
   )
-  let admission: AdmissionOutcome
-  if (request.admit === undefined) {
-    admission = { kind: "skipped", reason: "target declares no admission command" }
-  } else {
-    const issueValue = issue?.issue ?? ""
-    const issueLabel = issue?.issue ?? "unbound issue"
-    let verdict: AdmissionVerdict
-    try {
-      verdict = await request.admit(issueValue, request.branch, head, targetHead)
-    } catch (cause) {
-      verdict = {
-        kind: "cannot-judge",
-        reason: `admission for ${issueLabel} threw before a verdict: ${String(cause)}`,
-      }
-    }
-    switch (verdict.kind) {
-      case "admit":
-        admission = { kind: "admitted" }
-        break
-      case "refuse":
-        throw new Error(`admission refused ${request.branch}@${head} for ${issueLabel}: ${verdict.reason}`)
-      case "warn":
-      case "cannot-judge":
-        admission = verdict
-        break
-      default: {
-        const unreachable: never = verdict
-        throw new Error(`unknown admission verdict: ${String(unreachable)}`)
-      }
-    }
-  }
   if (request.preSubmit !== undefined) {
     let verdict: PreSubmitVerdict
     try {
@@ -1078,7 +1015,6 @@ async function admitSubmitAtHead(
     root,
     operational,
     ...(issue === undefined ? {} : { issue }),
-    admission,
     ...(stop === undefined ? {} : { stop }),
   }
 }
@@ -1414,59 +1350,26 @@ async function submitEvent(
       ...(replaces === undefined ? {} : { replaces }),
       title: `${request.submitter} submitted ${request.branch} to ${targetName(request.target)}${placeLine}`,
     })
-    const warningReason =
-      inspected.admission.kind === "cannot-judge" || inspected.admission.kind === "warn"
-        ? inspected.admission.reason
-        : undefined
-    const warningKind = inspected.admission.kind === "warn" ? "policy-warning" : undefined
     const warningAt = new Date()
-    // #27363: the compose revert detector reports through its OWN durable admission-warning,
-    // beside the admission policy warning and never folded into it.
     const revertFinding = revertedPathsFinding(
       inspected.verifying.state === "verified" ? inspected.verifying.reverted : undefined,
     )
-    type PendingWarning = Readonly<{
-      input: ReturnType<typeof changeInput>
-      kind: "policy-warning" | "reverted-paths" | undefined
-      reason: string
-    }>
-    const warningInputs: readonly PendingWarning[] = [
-      ...(warningReason === undefined
-        ? []
-        : [
-            {
-              input: changeInput("admission-warning", {
-                at: warningAt,
-                commit: head,
-                queueTip: ops.queue.tip,
-                reason: warningReason,
-                ...(warningKind === undefined ? {} : { warningKind }),
-                title: `admission ${warningKind === undefined ? "could not judge" : "policy warning"} ${request.branch}@${head.slice(0, 12)}`,
-              }),
-              kind: warningKind as PendingWarning["kind"],
-              reason: warningReason,
-            },
-          ]),
-      ...(revertFinding === undefined
-        ? []
-        : [
-            {
-              input: changeInput("admission-warning", {
-                at: warningAt,
-                commit: head,
-                queueTip: ops.queue.tip,
-                reason: revertFinding.reason,
-                title: `admission reverted paths ${request.branch}@${head.slice(0, 12)}`,
-                warningKind: "reverted-paths" as const,
-              }),
-              kind: "reverted-paths" as const,
-              reason: revertFinding.reason,
-            },
-          ]),
-    ]
+    const warning =
+      revertFinding === undefined
+        ? undefined
+        : changeInput("admission-warning", {
+            at: warningAt,
+            commit: head,
+            queueTip: ops.queue.tip,
+            reason: revertFinding.reason,
+            title: `admission reverted paths ${request.branch}@${head.slice(0, 12)}`,
+            warningKind: "reverted-paths",
+          })
     let retry = false
     let retryOpened: Event | undefined
-    let written: readonly PendingWarning[] = []
+    let warned = false
+    const isWarning = (event: Event): boolean =>
+      event.type === "admission-warning" && event.props.some(([key, value]) => key === "Commit" && value === head)
     // Lease the authoritative queue tip beside this change. A new maintenance
     // event between the read and publish makes the whole atomic push fail.
     const decideSubmit = (events: readonly Event[]) => {
@@ -1474,7 +1377,7 @@ async function submitEvent(
       if (selected.ref === ref && selected.history !== undefined && events.length === 0) {
         throw new Conflict(`${ref} moved after submit selected its history; retry submit`, { refs: [ref] })
       }
-      written = []
+      warned = false
       const current = projectChain(events)
       refuseMergedSubmit(events, ref, root, request.branch, head)
       retry =
@@ -1491,23 +1394,18 @@ async function submitEvent(
               `withdraw the opening before submitting with ${request.ctoVerdict}`,
           )
         }
-        if (warningInputs.length === 0) return []
+        if (warning === undefined) return []
         const currentSegment = events.slice(events.findLastIndex((event) => event.type === "opened"))
-        written = warningInputs.filter(
-          (warning) =>
-            !currentSegment.some(
-              (event) =>
-                event.type === "admission-warning" &&
-                event.props.some(([key, value]) => key === "Commit" && value === head) &&
-                admissionWarningReason(event) === warning.reason &&
-                event.props.find(([key]) => key === "Warning-Kind")?.[1] === warning.kind,
-            ),
+        warned = !currentSegment.some(
+          (event) =>
+            isWarning(event) &&
+            admissionWarningReason(event) === revertFinding?.reason &&
+            event.props.find(([key]) => key === "Warning-Kind")?.[1] === "reverted-paths",
         )
-        return written.map((warning) => warning.input)
+        return warned ? [warning] : []
       }
-      written = warningInputs
-      const decided = [...decide(events, input), ...warningInputs.map((warning) => warning.input)]
-      return decided
+      warned = warning !== undefined
+      return warning === undefined ? decide(events, input) : [...decide(events, input), warning]
     }
     const also = [
       { ref: branchRef, expect: branchAt, oid: head },
@@ -1591,17 +1489,10 @@ async function submitEvent(
     if (openedEvent === undefined) throw new Error(`${ref} in ${root}: submit published no opened event`)
     const submitterProvenance = readSubmitterProvenance(openedEvent)
     const ctoVerdict = readCtoVerdict(openedEvent)
-    const appended = result.events.filter(
-      (event) =>
-        event.type === "admission-warning" && event.props.some(([key, value]) => key === "Commit" && value === head),
-    )
-    const warningEvents = written.map((warning, index) => {
-      const event = appended[appended.length - written.length + index]?.id
-      if (event === undefined) throw new Error(`${ref} in ${root}: submit published no admission-warning event`)
-      return { event, kind: warning.kind, reason: warning.reason }
-    })
-    const policyWarning = warningEvents.find((warning) => warning.kind !== "reverted-paths")
-    const revertWarning = warningEvents.find((warning) => warning.kind === "reverted-paths")
+    const warningEvent = warned ? result.events.findLast(isWarning) : undefined
+    if (warned && warningEvent === undefined) {
+      throw new Error(`${ref} in ${root}: submit published no admission-warning event`)
+    }
     if (retry) {
       const latest = await readEventOps(store, git, request.target.branch, inspected.targetHead)
       refuseMaintenance(latest.stop, remote, request.target.branch, published)
@@ -1616,27 +1507,17 @@ async function submitEvent(
       retry,
       published,
       verifying: inspected.verifying,
-      admission: inspected.admission,
-      ...(policyWarning !== undefined
-        ? {
-            admissionWarning: {
-              event: policyWarning.event,
-              reason: policyWarning.reason,
-              at: warningAt.toISOString(),
-            },
-          }
-        : {}),
-      ...(revertWarning !== undefined
-        ? {
+      ...(warningEvent === undefined || revertFinding === undefined
+        ? {}
+        : {
             revertWarning: {
               at: warningAt.toISOString(),
-              coverage: revertFinding?.coverage ?? "complete",
-              count: revertFinding?.count ?? 0,
-              event: revertWarning.event,
-              reason: revertWarning.reason,
+              coverage: revertFinding.coverage,
+              count: revertFinding.count,
+              event: warningEvent.id,
+              reason: revertFinding.reason,
             },
-          }
-        : {}),
+          }),
       ...(inspected.issue === undefined ? {} : { issue: inspected.issue }),
       ...(ops.stop === undefined ? {} : { stop: ops.stop }),
     }

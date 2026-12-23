@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Nine settings that no queue used are gone (hh #47872): `admission`, `environments`, `teardown`, `ignore`,
+  `archive-after` and `revert-guard`; in a check `long` and `omitCheckoutDirectories`; in a notice `tree`. A round and
+  `yrd check` refuse a declaration that still has one. Commands that only address a queue (`submit`, `list`, `env open`,
+  `env close`) name a leftover top-level key or `omitCheckoutDirectories` and go on, so an older branch can still be
+  submitted. What is different now:
+  - `yrd env close` runs nothing of the project's before it removes an environment, and `yrd env open --full` is gone:
+    every environment is a full checkout.
+  - The search for reverted paths still runs and still warns. It can no longer refuse a change.
+  - In `--json`, `yrd submit` has no `admission`, `yrd check` no `materializations` and `yrd env close` no `teardown`; its
+    stage `teardown` is now `recheck`.
+  - `@yrd/queue-core` no longer exports `holdQueueNotifyTree`, `assertPlainEventQueueConfig`, `resolveRemote`,
+    `AdmissionOutcome` and `AdmissionVerdict`.
+
 - A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
   component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
   or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close

@@ -8,7 +8,6 @@
 
 import { describe, expect, it, vi } from "vitest"
 import { onceEachHistoricalKey, parseConfig, queueName } from "../src/config.ts"
-import { assertPlainEventQueueConfig } from "../src/event-config.ts"
 
 const TARGET = { branch: "release/1.x", remote: "yrd" } as const
 const SOURCE = { at: "captured-target-A", blob: "b".repeat(40), target: TARGET } as const
@@ -20,7 +19,6 @@ describe("the queue declaration grammar", () => {
     const helper = ["/bin/bun", "--no-env-file", "/owned/app/run.ts", "github-queue-credential"]
     const config = parseConfig(`github-credential-helper: ${JSON.stringify(helper)}\n`, SOURCE)
     expect(config.githubCredentialHelper).toEqual(helper)
-    expect(() => assertPlainEventQueueConfig(config, "run")).not.toThrow()
     expect(parseConfig("{}\n", SOURCE).githubCredentialHelper).toBeUndefined()
   })
 
@@ -73,23 +71,6 @@ describe("the queue declaration grammar", () => {
     }
   })
 
-  it("reads a bounded pre-submit admission command", () => {
-    expect(
-      parseConfig("admission:\n  run: bun tools/yrd-admission.ts\n  timeoutMs: 15000\n", SOURCE).admission,
-    ).toEqual({
-      run: "bun tools/yrd-admission.ts",
-      timeoutMs: 15000,
-    })
-  })
-  it.each([
-    ["missing run", "admission:\n  timeoutMs: 15000\n"],
-    ["empty run", "admission:\n  run: ''\n  timeoutMs: 15000\n"],
-    ["missing timeout", "admission:\n  run: true\n"],
-    ["unbounded timeout", "admission:\n  run: true\n  timeoutMs: 0\n"],
-    ["unknown key", "admission:\n  run: true\n  timeoutMs: 15000\n  extra: ignored\n"],
-  ])("refuses %s in admission", (_name, declaration) => {
-    expect(() => parseConfig(declaration, SOURCE)).toThrow(/admission/u)
-  })
   it("reads pre-submit as the checks: entry names submit runs first", () => {
     expect(
       parseConfig(
@@ -176,46 +157,6 @@ describe("the queue declaration grammar", () => {
     }
   })
 
-  it("reads checkout directory omissions as literal paths on a named check", () => {
-    const config = parseConfig(
-      "checks:\n  - typecheck:\n      run: bun run typecheck\n      omitCheckoutDirectories: [vendor/term/content/artifacts]\n",
-      SOURCE,
-    )
-    expect(config.checks[0]?.omitCheckoutDirectories).toEqual(["vendor/term/content/artifacts"])
-  })
-
-  it.each(["{path: corpus}", "[12]", "['']", "[/corpus]", "[vendor/../corpus]", "['vendor/term/*']"])(
-    "refuses malformed checkout directory omissions %s",
-    (value) => {
-      expect(() =>
-        parseConfig(
-          `checks:\n  - typecheck:\n      run: bun run typecheck\n      omitCheckoutDirectories: ${value}\n`,
-          SOURCE,
-        ),
-      ).toThrow(
-        /checks\[0\] typecheck: omitCheckoutDirectories: must be a list of literal normalized repository-relative directories/u,
-      )
-    },
-  )
-
-  it("reads environment checkout omissions as a sorted set of literal paths (hh#39162)", () => {
-    const config = parseConfig(
-      "environments:\n  omitCheckoutDirectories: [vendor/term/content/b, vendor/term/content/a, vendor/term/content/b]\n",
-      SOURCE,
-    )
-    expect(config.environments).toEqual({ omitCheckoutDirectories: ["vendor/term/content/a", "vendor/term/content/b"] })
-    expect(parseConfig("{}\n", SOURCE).environments).toBeUndefined()
-  })
-
-  it.each(["[]", "[/corpus]", "[vendor/../corpus]", "['vendor/term/*']", "corpus"])(
-    "refuses malformed environment omissions %s (hh#39162)",
-    (value) => {
-      expect(() => parseConfig(`environments:\n  omitCheckoutDirectories: ${value}\n`, SOURCE)).toThrow(
-        /environments\.omitCheckoutDirectories: must be a non-empty list of literal normalized repository-relative directories/u,
-      )
-    },
-  )
-
   it("reads derivable: and refuses a malformed one", () => {
     expect(parseConfig("derivable:\n  segments: [node_modules]\n", SOURCE).derivable).toEqual({ segments: ["node_modules"] })
     expect(parseConfig("{}\n", SOURCE).derivable).toBeUndefined()
@@ -224,19 +165,11 @@ describe("the queue declaration grammar", () => {
     }
   })
 
-  it("refuses an unknown field inside environments (hh#39162)", () => {
-    expect(() => parseConfig("environments:\n  omit: [a]\n", SOURCE)).toThrow(/environments/u)
-  })
-
   it("reads every supported field and supplies only the declared defaults", () => {
     const config = parseConfig(
       [
         "setup: bun install --frozen-lockfile",
         "derive: bun tools/derive.ts",
-        "teardown: bun run clean",
-        "archive-after: never",
-        "revert-guard: refuse",
-        "ignore: [draft/*, 'scratch/**']",
         "checks:",
         "  - verify:",
         "      run: bun run verify",
@@ -267,7 +200,6 @@ describe("the queue declaration grammar", () => {
     )
 
     expect(config).toEqual({
-      archiveAfter: "never",
       blob: SOURCE.blob,
       checks: [
         {
@@ -289,7 +221,6 @@ describe("the queue declaration grammar", () => {
         },
       ],
       health: { declared: true, stallAfterMs: 60 * 60_000 },
-      ignore: ["draft/*", "scratch/**"],
       notify: [
         { name: "submitter", on: ["merged", "failed", "cancelled"], run: "bun tools/notify.ts --to submitter" },
         { name: "supervisor", on: ["stuck"], run: "bun tools/notify.ts --to supervisor" },
@@ -302,64 +233,21 @@ describe("the queue declaration grammar", () => {
       ],
       setup: "bun install --frozen-lockfile",
       derive: "bun tools/derive.ts",
-      revertGuard: "refuse",
       target: TARGET,
       train: 4,
-      teardown: "bun run clean",
     })
     expect(parseConfig("{}\n", SOURCE)).toEqual({
-      archiveAfter: "never",
       blob: SOURCE.blob,
       checks: [],
       health: { declared: false, stallAfterMs: 45 * 60_000 },
-      ignore: [],
       notify: [],
-      revertGuard: "observe",
       setup: undefined,
       target: TARGET,
-      teardown: undefined,
       train: 4,
     })
   })
 
-  // #41244: an entry declares that it reads the target checkout; absent, it runs outside every repository.
-  it("reads tree: true on a notify entry and refuses a non-boolean", () => {
-    const config = parseConfig(
-      "notify:\n  - release:\n      on: [merged]\n      tree: true\n      run: bash deploy/release.sh\n" +
-        "  - plain:\n      run: bun tools/yrd-notify.ts\n",
-      SOURCE,
-    )
-    expect(config.notify).toEqual([
-      { name: "release", on: ["merged"], run: "bash deploy/release.sh", tree: true },
-      { name: "plain", on: expect.any(Array), run: "bun tools/yrd-notify.ts" },
-    ])
-    expect(config.notify[1]).not.toHaveProperty("tree")
-    expect(() =>
-      parseConfig("notify:\n  - bad:\n      tree: yes\n      run: bun tools/yrd-notify.ts\n", SOURCE),
-    ).toThrow(/tree: must be true or false/)
-  })
-
   it.each([
-    [
-      "positive retention is halted",
-      "archive-after: 1\n",
-      /yrd-archive-after-disabled: \.yrd\.yml archive-after 1 days: ref deletion is disabled; the only accepted value is never/u,
-    ],
-    [
-      "zero retention",
-      "archive-after: 0\n",
-      /yrd-archive-after-invalid: \.yrd\.yml archive-after: the only accepted value is never/u,
-    ],
-    [
-      "fractional retention",
-      "archive-after: 1.5\n",
-      /yrd-archive-after-invalid: \.yrd\.yml archive-after: the only accepted value is never/u,
-    ],
-    [
-      "string retention",
-      "archive-after: soon\n",
-      /yrd-archive-after-invalid: \.yrd\.yml archive-after: the only accepted value is never/u,
-    ],
     // 25669 (@cto fa6f3457 rider 2): the stall threshold is validated like every other key, never defaulted over.
     ["a scalar health", "health: 45m\n", /yrd-health-invalid: \.yrd\.yml health: must be a mapping/u],
     ["an unknown health key", "health:\n  stall: 45m\n", /\.yrd\.yml health: unknown key stall \(known: stallAfter\)/u],
@@ -378,48 +266,8 @@ describe("the queue declaration grammar", () => {
       "health:\n  stallAfter: 5m\n",
       /yrd-health-stall-after-below-floor: \.yrd\.yml health\.stallAfter 5m is below the round budget of 10m/u,
     ],
-    ["scalar ignore", "ignore: draft/*\n", /yrd-ignore-pattern-invalid: \.yrd\.yml ignore: must be a list/u],
-    // 27363 (@cto 32105469): revert-guard is a SCALAR top-level key; refuse is
-    // the one accepted word and absent means observe. A mapping, a boolean, or
-    // any other word refuses loud with the known list.
-    [
-      "an explicit observe",
-      "revert-guard: observe\n",
-      /yrd-revert-guard-invalid: \.yrd\.yml revert-guard: the only accepted value is refuse; received "observe"/u,
-    ],
-    [
-      "a boolean revert-guard",
-      "revert-guard: true\n",
-      /yrd-revert-guard-invalid: \.yrd\.yml revert-guard: the only accepted value is refuse; received true/u,
-    ],
-    [
-      "a mapping revert-guard",
-      "revert-guard:\n  mode: refuse\n",
-      /yrd-revert-guard-invalid: \.yrd\.yml revert-guard: the only accepted value is refuse/u,
-    ],
-    ["empty pattern", "ignore: ['']\n", /yrd-ignore-pattern-invalid: \.yrd\.yml ignore entry 0: pattern is empty/u],
-    [
-      "negated pattern",
-      "ignore: ['!draft/*']\n",
-      /yrd-ignore-pattern-invalid: \.yrd\.yml ignore entry 0: pattern starts with !/u,
-    ],
-    [
-      "absolute pattern",
-      "ignore: ['/draft/*']\n",
-      /yrd-ignore-pattern-invalid: \.yrd\.yml ignore entry 0: pattern starts with \/ /u,
-    ],
-    [
-      "NUL pattern",
-      'ignore: ["draft\\0bad"]\n',
-      /yrd-ignore-pattern-invalid: \.yrd\.yml ignore entry 0: pattern contains NUL/u,
-    ],
   ] as const)("refuses %s", (_name, text, problem) => {
     expect(() => parseConfig(text, SOURCE)).toThrow(problem)
-  })
-
-  it("reads the scalar revert-guard and defaults to observe when absent", () => {
-    expect(parseConfig("revert-guard: refuse\n", SOURCE).revertGuard).toBe("refuse")
-    expect(parseConfig("{}\n", SOURCE).revertGuard).toBe("observe")
   })
 
   // 27187: a read that never RUNS the declaration (submit, list) hears the names of
@@ -441,6 +289,14 @@ describe("the queue declaration grammar", () => {
       const heard: string[][] = []
       parseConfig("setup: bun install\n", { ...SOURCE, newerKeys: (keys) => heard.push([...keys]) })
       expect(heard).toEqual([])
+    })
+    it("names the former check field and skips it, where a strict read refuses", () => {
+      const former = "checks:\n  - verify:\n      run: bun run verify\n      omitCheckoutDirectories: [old]\n"
+      expect(() => parseConfig(former, SOURCE)).toThrow(/checks\[0\] verify: unknown key omitCheckoutDirectories/u)
+      const heard: string[][] = []
+      const config = parseConfig(former, { ...SOURCE, newerKeys: (keys) => heard.push([...keys]) })
+      expect(heard).toEqual([["omitCheckoutDirectories"]])
+      expect(config.checks[0]).not.toHaveProperty("omitCheckoutDirectories")
     })
     it.each([
       ["a retired key", "workdir: /var/tmp/yrd\n", /unknown key workdir .*git config yrd\.workdir/u],
@@ -470,7 +326,7 @@ describe("the queue declaration grammar", () => {
 
     it("refuses in a strict read, as the queue's round reads it", () => {
       expect(() => parseConfig(mixed, SOURCE)).toThrow(
-        /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
+        /on: must be submit-refused or merged or failed or stuck or merged-direct/u,
       )
     })
 
@@ -568,7 +424,7 @@ describe("the queue declaration grammar", () => {
     [
       "unknown ending",
       "notify:\n  - everyone:\n      on: landed\n      run: bun x\n",
-      /on: must be admission-warning or submit-refused or merged or failed or stuck or merged-direct/u,
+      /on: must be submit-refused or merged or failed or stuck or merged-direct/u,
     ],
     [
       "check-only notify key",

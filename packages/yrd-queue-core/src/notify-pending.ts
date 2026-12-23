@@ -2,8 +2,8 @@
  * The merged notices a round queues instead of delivering (#41244).
  *
  * A merge used to pay for every notify entry inside its own round: ~50 s of a ~57 s merge. The round now appends
- * one row per (ending, entry) here before the step returns, and a detached drain delivers it under the same pooled
- * notify tree. The journal is append-only JSONL and its LAST row per key wins, so a crash between any two writes
+ * one row per (ending, entry) here before the step returns, and a detached drain delivers it.
+ * The journal is append-only JSONL and its LAST row per key wins, so a crash between any two writes
  * leaves a readable state rather than a torn rewrite; the key is `endingId:entry`, so a second round reading the
  * same ending cannot queue it twice.
  */

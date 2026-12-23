@@ -64,10 +64,6 @@ export type CheckSpec = Readonly<{
   run: string
   /** The bound; the plan's default is thirty minutes. */
   timeoutMs?: number
-  /** Long-tier configuration overrides. */
-  long?: Readonly<{
-    timeoutMs: number
-  }>
   /** Environment names passed through from the queue's own environment. */
   environmentPassthrough?: readonly string[]
   /** The phases the check runs in; absent means merge (ruling A1). */
@@ -76,8 +72,6 @@ export type CheckSpec = Readonly<{
   scripts?: readonly string[]
   /** Opt in to the queue-provided, immutable program root for this check. */
   programRoot?: true
-  /** Directories the manual check and shared setup can run without. */
-  omitCheckoutDirectories?: readonly string[]
 }>
 
 export const DEFAULT_CHECK_BOUND_MS = 30 * 60 * 1000
@@ -90,9 +84,9 @@ export const DEFAULT_CHECK_BOUND_MS = 30 * 60 * 1000
  */
 export const TRANSPORT_RETRY_LIMIT = 1
 
-/** The timeout the check runner will actually give this declaration and tier. */
-export function effectiveCheckTimeoutMs(spec: CheckSpec, tier: "normal" | "long" = "normal"): number {
-  return (tier === "long" ? spec.long?.timeoutMs : undefined) ?? spec.timeoutMs ?? DEFAULT_CHECK_BOUND_MS
+/** The timeout the check runner will actually give this declaration. */
+export function effectiveCheckTimeoutMs(spec: CheckSpec): number {
+  return spec.timeoutMs ?? DEFAULT_CHECK_BOUND_MS
 }
 
 /** Detection bounds for steps that cannot be cancelled safely mid-operation. */
@@ -130,12 +124,7 @@ export const STEP_STATES = {
 } as const satisfies Record<keyof typeof STEP_BOUNDS_MS, RunnerClaimState>
 
 /** The declared upper bound for one frozen line, including one transport retry. */
-export function roundBoundMs(
-  checks: readonly CheckSpec[],
-  setup: string | undefined,
-  candidates: number,
-  tier: "normal" | "long" = "normal",
-): number {
+export function roundBoundMs(checks: readonly CheckSpec[], setup: string | undefined, candidates: number): number {
   if (!Number.isSafeInteger(candidates) || candidates < 1) {
     throw new TypeError(`round Candidates must be a positive safe integer: ${String(candidates)}`)
   }
@@ -152,7 +141,7 @@ export function roundBoundMs(
   const phaseWorktrees = STEP_BOUNDS_MS.prepare + STEP_BOUNDS_MS.remove
   const perCandidateSteps = baseCandidateSteps + phaseWorktrees * (1 + 2 * programRootOccurrences)
   const declaredChecks = activeChecks.reduce(
-    (sum, check) => sum + (check.on ?? ["merge"]).length * effectiveCheckTimeoutMs(check, tier),
+    (sum, check) => sum + (check.on ?? ["merge"]).length * effectiveCheckTimeoutMs(check),
     0,
   )
   const setupBounds =
@@ -966,7 +955,7 @@ export async function runCheck(run: RunCheck): Promise<CheckResult> {
   // set it only after its declaration and absolute queue argument agreed.
   delete env.YRD_PROGRAM_ROOT
   if (programRoot !== undefined) env.YRD_PROGRAM_ROOT = programRoot
-  const timeoutMs = effectiveCheckTimeoutMs(run.spec, run.tier)
+  const timeoutMs = effectiveCheckTimeoutMs(run.spec)
   delete env.YRD_CHECK_TIMEOUT_MS
   env.YRD_CHECK_TIMEOUT_MS = String(timeoutMs)
   delete env.YRD_CHECK_TIER

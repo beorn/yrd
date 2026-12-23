@@ -95,7 +95,6 @@ const NOTIFY_SHAPE = "notify: [- <name>: {on: [merged, failed], run: <command>}]
 // `submit-refused` is delivered to entries on failed or submit-refused (hh #41036, @cto
 // 2c18e11f): a refusal at admission is a failure before the queue held the change.
 export const ENDINGS = [
-  "admission-warning",
   "submit-refused",
   "merged",
   "failed",
@@ -142,13 +141,6 @@ export type Notifier = Readonly<{
    * this entry an `outbox` record while the directory holds an entry.
    */
   outbox?: string
-  /**
-   * #41244: this entry reads the target's checkout, so the queue prepares one and runs the entry there. Absent,
-   * the entry gets no checkout and runs in an empty directory outside every repository, so an undeclared git or
-   * file read fails loudly instead of answering the queue's own tree. Declare it only for an entry that reads the
-   * merged tree; preparing a checkout costs seconds per dispatch.
-   */
-  tree?: boolean
 }>
 
 export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boolean }>
@@ -156,19 +148,8 @@ export type QueueHealthConfig = Readonly<{ stallAfterMs: number; declared: boole
 export type QueueConfig = Readonly<{
   /** The branch the queue merges on, at the remote holding it; `origin#main` unless declared. */
   target: Target
-  /** Ref deletion is halted; the only accepted retention policy is never. */
-  archiveAfter: "never"
   /** Maximum number of queued changes one automatic round can judge. */
   train?: number
-  /**
-   * The compose revert detector's switch (27363, @cto 32105469). `refuse` is
-   * the ONE accepted word: a signature hit or an incomplete/ambiguous proof
-   * sticks the named change before CAS. ABSENT is `observe` — a durable warning,
-   * never a stuck change.
-   */
-  revertGuard: "observe" | "refuse"
-  /** Whole-branch Bun.Glob patterns that suppress unsubmitted drafts. */
-  ignore: readonly string[]
   /**
    * Target-owned retention policy (hh 34952, @cto 72645433). `holds` is an opaque argv the queue's round sweep and
    * `yrd logs prune` run once per destructive pass, before anything is removed or compressed: it answers which
@@ -176,11 +157,6 @@ export type QueueConfig = Readonly<{
    * keeps the whole pass.
    */
   retention?: Readonly<{ holds: readonly string[] }>
-  /**
-   * hh#39162: what every `yrd env open` environment leaves out of its checkout. The same literal repository-relative
-   * directories a check's `omitCheckoutDirectories` takes; `yrd env open --full` keeps them for work that reads them.
-   */
-  environments?: Readonly<{ omitCheckoutDirectories: readonly string[] }>
   /**
    * Ignored outputs an automatic environment close may drop, in git super's IgnoredAllowlist form (the
    * census's "derivable": dirs and paths from the checkout root, suffixes, and segments: a directory name at any
@@ -192,8 +168,6 @@ export type QueueConfig = Readonly<{
     suffixes?: readonly string[]
     segments?: readonly string[]
   }>
-  /** Target-owned pre-submit policy command. Exit 1 refuses; failures to judge warn. */
-  admission?: Readonly<{ run: string; timeoutMs: number }>
   /**
    * The `checks:` entries `yrd submit` runs on the submitted head in the submitter's own clean checkout, before the
    * change opens: names only, answered by the checks this declaration lists. The queue-side check stays — this is an
@@ -235,8 +209,6 @@ export type QueueConfig = Readonly<{
    * instead of refusing every submit: the string `derive:` stays exactly what every earlier reader parses.
    */
   deriveRootPaths?: readonly string[]
-  /** One shell command run before closing a retained environment. */
-  teardown?: string
   /** What the queue notifies, per ending; empty when the declaration names none. */
   notify: readonly Notifier[]
   /**
@@ -280,7 +252,7 @@ export class UnknownConfigKey extends Error {
  * that must know every key is the one in the queue, not the one in the submitter's
  * environment (27176 added `derive:` on 2026-10-02 and every older environment's
  * `yrd submit` refused `unknown key derive` until this). A RETIRED key refuses in
- * every read; so does an unknown field inside `checks:` or any nested block.
+ * every read; so does an unknown field inside `checks:` or any nested block, but for {@link FORMER_CHECK_KEYS}.
  */
 export type ReadConfigOptions = Readonly<{
   newerKeys?: (keys: readonly string[]) => void
@@ -343,15 +315,12 @@ export function parseConfig(
   const setup = optionalString(declared, "setup")
   const derive = optionalString(declared, "derive")
   const deriveRootPaths = readDeriveRootPaths(declared["derive-root-paths"])
-  const teardown = optionalString(declared, "teardown")
-  const admission = readAdmission(declared.admission)
   const publicationReviewPaths = readReviewPaths("publication-review-paths", declared["publication-review-paths"])
   const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
   const githubCredentialHelper = readGithubCredentialHelper(declared["github-credential-helper"])
   const verdictSeat = readVerdictSeat(declared["verdict-seat"])
   const passRequired = readPassRequired(declared["pass-required"])
   const retention = readRetention(declared.retention)
-  const environments = readEnvironments(declared.environments)
   const derivable = readDerivable(declared.derivable)
   const eventActor = readEventActor(declared["event-actor"])
   // queue-30s phase 0(c), @cto 13ab61c1: wrapped here, once, so every runner of these lines gets one cached env.
@@ -359,13 +328,11 @@ export function parseConfig(
   const inDevEnv = (run: string): string => (devEnv === "nix" ? inNixDevEnv(run) : run)
   // One read of `checks:`, so `pre-submit:` can only name entries this declaration actually declares, and the
   // dev-env wrapping below happens once for both moments (the submit-time run gets the same wrapped line).
-  const checks = readChecks(declared.checks).map((check) =>
+  const checks = readChecks(declared.checks, newerKeys).map((check) =>
     devEnv === undefined || check.run.trim() === "true" ? check : { ...check, run: inDevEnv(check.run) },
   )
   const preSubmit = readPreSubmit(declared["pre-submit"], checks)
   return {
-    archiveAfter: readArchiveAfter(declared["archive-after"]),
-    revertGuard: readRevertGuard(declared["revert-guard"]),
     ...(eventActor === undefined ? {} : { eventActor }),
     blob,
     // A check declared `run: "true"` is the declared-off form, so it stays bare: matched trimmed, as check.ts's
@@ -373,8 +340,6 @@ export function parseConfig(
     checks,
     ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),
-    ignore: readIgnore(declared.ignore),
-    ...(admission === undefined ? {} : { admission }),
     ...(preSubmit === undefined ? {} : { preSubmit }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
@@ -382,13 +347,11 @@ export function parseConfig(
     ...(verdictSeat === undefined ? {} : { verdictSeat }),
     ...(passRequired === undefined ? {} : { passRequired }),
     ...(retention === undefined ? {} : { retention }),
-    ...(environments === undefined ? {} : { environments }),
     ...(derivable === undefined ? {} : { derivable }),
     notify,
     setup: setup === undefined ? undefined : inDevEnv(setup),
     ...(derive === undefined ? {} : { derive }),
     ...(deriveRootPaths === undefined ? {} : { deriveRootPaths }),
-    teardown,
     target,
     train: readTrainWidth(declared.train),
   }
@@ -417,33 +380,6 @@ function readTrainWidth(value: unknown): number {
   throw new Error(`.yrd.yml train: expected a positive integer, received ${JSON.stringify(value)}`)
 }
 
-function readArchiveAfter(value: unknown): "never" {
-  if (value === undefined || value === "never") return "never"
-  if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) {
-    throw new Error(
-      `yrd-archive-after-disabled: .yrd.yml archive-after ${value} days: ref deletion is disabled; the only accepted value is never`,
-    )
-  }
-  throw new Error(
-    `yrd-archive-after-invalid: .yrd.yml archive-after: the only accepted value is never; received ${JSON.stringify(value)}`,
-  )
-}
-
-/**
- * `revert-guard` (27363, @cto 32105469): the compose revert detector's one
- * public switch. `refuse` is the SINGLE accepted word and an absent key means
- * observe-only — the same single-value shape as `archive-after: never`, and the
- * value is never inferred from a bad one. A mapping, a boolean or any other
- * word refuses loud with the accepted value.
- */
-function readRevertGuard(value: unknown): "observe" | "refuse" {
-  if (value === undefined) return "observe"
-  if (value === "refuse") return "refuse"
-  throw new Error(
-    `yrd-revert-guard-invalid: .yrd.yml revert-guard: the only accepted value is refuse; received ${JSON.stringify(value)}`,
-  )
-}
-
 /**
  * `health: { stallAfter: <duration> }` (25669, @cto fa6f3457). Validated like
  * every other key: a malformed duration, or one under the round budget (a round
@@ -469,31 +405,6 @@ function readHealth(value: unknown): QueueHealthConfig {
     )
   }
   return { declared: true, stallAfterMs: ms }
-}
-
-function readIgnore(value: unknown): readonly string[] {
-  if (value === undefined) return []
-  if (!Array.isArray(value)) {
-    throw new Error("yrd-ignore-pattern-invalid: .yrd.yml ignore: must be a list of Bun.Glob patterns")
-  }
-  return value.map((pattern, index) => {
-    const where = `.yrd.yml ignore entry ${index}`
-    if (typeof pattern !== "string") {
-      throw new Error(`yrd-ignore-pattern-invalid: ${where}: pattern must be a string`)
-    }
-    if (pattern.length === 0) throw new Error(`yrd-ignore-pattern-invalid: ${where}: pattern is empty`)
-    if (pattern.includes("\0")) throw new Error(`yrd-ignore-pattern-invalid: ${where}: pattern contains NUL`)
-    if (pattern.startsWith("!")) throw new Error(`yrd-ignore-pattern-invalid: ${where}: pattern starts with !`)
-    if (pattern.startsWith("/")) throw new Error(`yrd-ignore-pattern-invalid: ${where}: pattern starts with / `)
-    try {
-      new Bun.Glob(pattern)
-    } catch (cause) {
-      throw new Error(`yrd-ignore-pattern-invalid: ${where}: invalid Bun.Glob pattern ${JSON.stringify(pattern)}`, {
-        cause,
-      })
-    }
-    return pattern
-  })
 }
 
 /**
@@ -569,7 +480,7 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     value,
     "notify",
     ENDINGS,
-    ["outbox", "tree"],
+    ["outbox"],
     unknownEvents === undefined
       ? undefined
       : (_where, name, unknown) => {
@@ -582,22 +493,18 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
     const on = (entry.on ?? DEFAULT_ENDINGS) as readonly Ending[]
     const outbox = entry.body.outbox
     const where = `.yrd.yml notify ${entry.name}`
-    if (entry.body.tree !== undefined && typeof entry.body.tree !== "boolean") {
-      throw new Error(`${where}: tree: must be true or false`)
-    }
-    const tree = entry.body.tree === true ? { tree: true as const } : {}
     // hh #40243: the directory and the event come together or not at all, so an
     // entry can neither wait on an outbox nobody reads nor hear an event with no
     // directory to deliver from.
     if (outbox === undefined) {
       if (on.includes("outbox")) throw new Error(`${where}: on: outbox needs outbox: <absolute directory>`)
-      return { name: entry.name, on, run: entry.run, ...tree }
+      return { name: entry.name, on, run: entry.run }
     }
     if (typeof outbox !== "string" || !isAbsolute(outbox)) {
       throw new Error(`${where}: outbox: must be an absolute directory`)
     }
     if (!on.includes("outbox")) throw new Error(`${where}: outbox: is declared only with outbox in on:`)
-    return { name: entry.name, on, run: entry.run, outbox, ...tree }
+    return { name: entry.name, on, run: entry.run, outbox }
   })
 }
 
@@ -605,13 +512,17 @@ function readNotify(value: unknown, unknownEvents?: ReadConfigOptions["unknownNo
  * `checks:`, the same named list. `on:` names the phases, `submit`, `merge` or
  * both; absent means merge.
  */
-function readChecks(value: unknown): readonly CheckSpec[] {
-  return namedCommands(
+function readChecks(value: unknown, newerKeys: ReadConfigOptions["newerKeys"]): readonly CheckSpec[] {
+  const former = newerKeys === undefined ? [] : FORMER_CHECK_KEYS
+  const entries = namedCommands(
     value,
     "checks",
     ["submit", "merge"],
-    ["timeoutMs", "environmentPassthrough", "scripts", "programRoot", "long", "omitCheckoutDirectories"],
-  ).map((entry, index) => {
+    ["timeoutMs", "environmentPassthrough", "scripts", "programRoot", ...former],
+  )
+  const carried = former.filter((key) => entries.some(({ body }) => key in body))
+  if (carried.length > 0) newerKeys?.(carried)
+  return entries.map((entry, index) => {
     const { body, name } = entry
     const where = `.yrd.yml checks[${index}] ${name}`
     const scripts = body.scripts
@@ -636,31 +547,10 @@ function readChecks(value: unknown): readonly CheckSpec[] {
     if (programRoot !== undefined && programRoot !== true) {
       throw new Error(`${where}: programRoot: must be true when present`)
     }
-    const omitCheckoutDirectories = body.omitCheckoutDirectories
-    if (
-      omitCheckoutDirectories !== undefined &&
-      (!Array.isArray(omitCheckoutDirectories) || !omitCheckoutDirectories.every(isLiteralCheckoutDirectory))
-    ) {
-      throw new Error(
-        `${where}: omitCheckoutDirectories: must be a list of literal normalized repository-relative directories`,
-      )
-    }
-    const long = body.long
-    if (long !== undefined) {
-      if (!isRecord(long)) {
-        throw new Error(`${where}: long: must be a mapping of long-tier options`)
-      }
-      onlyKeys(long, ["timeoutMs"], `${where} long`)
-      if (typeof long.timeoutMs !== "number" || long.timeoutMs <= 0) {
-        throw new Error(`${where} long: timeoutMs: must be a positive number`)
-      }
-    }
     return {
       environmentPassthrough: passthrough as readonly string[] | undefined,
-      ...(long === undefined ? {} : { long: { timeoutMs: long.timeoutMs as number } }),
       name,
       on: entry.on as readonly ("submit" | "merge")[] | undefined,
-      ...(omitCheckoutDirectories === undefined ? {} : { omitCheckoutDirectories }),
       ...(programRoot === true ? { programRoot: true as const } : {}),
       run: entry.run,
       scripts: scripts as readonly string[] | undefined,
@@ -678,33 +568,30 @@ function isLiteralCheckoutDirectory(path: unknown): path is string {
   )
 }
 
-// Ruling A6's set, plus environment setup/teardown: every key here has a
+/** Check fields that older declarations still carry and nothing reads. */
+const FORMER_CHECK_KEYS = ["omitCheckoutDirectories"]
+
+// Ruling A6's set, plus environment setup: every key here has a
 // consumer, and one nobody reads is still refused. A fresh worktree has
 // submodules and nothing else, so the target says how to finish it once
 // instead of every check prefixing its own `run:` with the same install.
 const TOP_KEYS = [
-  "admission",
   "pre-submit",
   "publication-review-paths",
   "verdict-paths",
   "verdict-seat",
   "pass-required",
-  "archive-after",
   "checks",
   "derive",
   "derive-root-paths",
   "derivable",
   "dev-env",
-  "environments",
   "event-actor",
   "github-credential-helper",
   "health",
-  "ignore",
   "setup",
-  "teardown",
   "notify",
   "retention",
-  "revert-guard",
   "train",
 ] as const
 
@@ -749,19 +636,6 @@ function readReviewPaths(
   return [...new Set(value)]
 }
 
-function readAdmission(value: unknown): QueueConfig["admission"] {
-  if (value === undefined) return undefined
-  if (!isRecord(value)) throw new Error(".yrd.yml admission: must be a mapping with run and timeoutMs")
-  onlyKeys(value, ["run", "timeoutMs"], ".yrd.yml admission")
-  if (typeof value.run !== "string" || value.run.trim() === "" || value.run !== value.run.trim()) {
-    throw new Error(".yrd.yml admission.run: must be a non-empty command without surrounding whitespace")
-  }
-  if (!Number.isSafeInteger(value.timeoutMs) || (value.timeoutMs as number) < 1) {
-    throw new Error(".yrd.yml admission.timeoutMs: must be a positive integer")
-  }
-  return { run: value.run, timeoutMs: value.timeoutMs as number }
-}
-
 /** `pre-submit:`'s names, each answered by a declared `checks:` entry and named once; a typo refuses here, by name. */
 function readPreSubmit(value: unknown, checks: readonly CheckSpec[]): readonly string[] | undefined {
   if (value === undefined) return undefined
@@ -800,19 +674,6 @@ function readEventActor(value: unknown): string | undefined {
     )
   }
   return value
-}
-
-function readEnvironments(value: unknown): QueueConfig["environments"] {
-  if (value === undefined) return undefined
-  if (!isRecord(value)) throw new Error(".yrd.yml environments: must be a mapping with omitCheckoutDirectories")
-  onlyKeys(value, ["omitCheckoutDirectories"], ".yrd.yml environments")
-  const directories = value.omitCheckoutDirectories
-  if (!Array.isArray(directories) || directories.length === 0 || !directories.every(isLiteralCheckoutDirectory)) {
-    throw new Error(
-      ".yrd.yml environments.omitCheckoutDirectories: must be a non-empty list of literal normalized repository-relative directories",
-    )
-  }
-  return { omitCheckoutDirectories: [...new Set(directories as string[])].sort() }
 }
 
 const DERIVABLE_KEYS = ["dirs", "paths", "suffixes", "segments"] as const
@@ -889,7 +750,7 @@ const RETIRED: Readonly<Record<string, string>> = {
  * would then REFUSE are env close and release capture (a checkout or environment whose head predates that commit)
  * and event-run's creation-declaration read (a queue created before it that has not yet recorded notify floors);
  * `declarationFor` only degrades to a note. No retention window bounds these: environments and checkouts live until
- * closed and queue history is never archived (archive-after: never), so the cutoff is a census, not a date: no open
+ * closed and ended queue history is kept in the archive, so the cutoff is a census, not a date: no open
  * environment or checkout whose head lacks 2b689e9d3bce, and every queue created before it holds notify floors.
  * For fixes-main-markers (retired in #43911 row 51, 4522f8c03d), this entry is transitional: delete it once no
  * consumer queue (currently Hightea's `.yrd.yml`) or live historical read path still declares `fixes-main-markers`.

@@ -142,7 +142,7 @@ Submit refuses a repository whose queue has never run a round: when the queue di
   tmp/                                           TMPDIR for checks
 ```
 
-`yrd check` and `yrd env` use the current repository and `git config yrd.workdir`, otherwise `<git-common-dir>/yrd`. Environments live at `<workdir>/environments/<sha-prefix>-<run id>/`, with setup and teardown logs under `<workdir>/logs/environments/<name>/`. Branch environments opened with `--bay` live under `.bays`.
+`yrd check` and `yrd env` use the current repository and `git config yrd.workdir`, otherwise `<git-common-dir>/yrd`. Environments live at `<workdir>/environments/<sha-prefix>-<run id>/`, with setup logs under `<workdir>/logs/environments/<name>/`. Branch environments opened with `--bay` live under `.bays`.
 
 ## History and archiving
 
@@ -159,7 +159,7 @@ $ yrd queue archive --queue main --min-age 30 --state merged --limit 200 --json
 - The preview and the real run select the same refs: filter by state and age, oldest ending first, then the limit.
 - Each history gets an `archived` event, then one atomic remote update creates the archive ref and deletes the live one. A conflict stops the pass; a remote without atomic push support is refused.
 - After each move, the remote is read back. A mismatch stops with `archive-custody-readback` and exit 2; tell the queue owner the error and the ref pair before continuing.
-- Archiving keeps history and does not reduce the total number of refs. It never runs from the queue loop; `.yrd.yml` only accepts `archive-after: never`.
+- Archiving keeps history and does not reduce the total number of refs. Each round also archives by itself, as its last step: at most 50 histories that ended at least seven days ago.
 - Submitting a new head on an archived branch brings its history back to live. Resubmitting the same merged head is still refused.
 
 ## Exit codes in detail

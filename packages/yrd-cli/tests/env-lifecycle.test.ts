@@ -720,7 +720,7 @@ async function command(
   return { exit, stderr, stdout }
 }
 
-async function world(setup: string, teardown?: string): Promise<World> {
+async function world(setup: string): Promise<World> {
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-env-open-"))
   roots.push(root)
   const seed = gitIn(root)
@@ -733,10 +733,7 @@ async function world(setup: string, teardown?: string): Promise<World> {
   await git(["config", "user.name", "yrd"])
   await git(["config", "worktree.poolRoot", join(root, "worktrees")])
   await git(["checkout", "--quiet", "-b", "main"])
-  writeFileSync(
-    join(work, ".yrd.yml"),
-    `setup: ${JSON.stringify(setup)}\n${teardown === undefined ? "" : `teardown: ${JSON.stringify(teardown)}\n`}`,
-  )
+  writeFileSync(join(work, ".yrd.yml"), `setup: ${JSON.stringify(setup)}\n`)
   await git(["add", ".yrd.yml"])
   await git(["commit", "--quiet", "-m", "declare environment setup"])
   await git(["push", "--quiet", "origin", "main"])
@@ -1866,12 +1863,11 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     expect(existsSync(admin)).toBe(false)
   })
 
-  /** @failure A preview reaches teardown/removal or preservation, or promises removal without custody proof.
+  /** @failure A preview reaches removal or preservation, or promises removal without custody proof.
    * @level l2 @consumer WIP cleanup callers inspecting an environment before any delete
    */
   it.each([false, true])("previews admission without lifecycle writes (preserve=%s)", async (preserve) => {
-    const teardown = preserve ? "printf touched > ../preview-teardown-ran.txt" : undefined
-    const w = await world(":", teardown)
+    const w = await world(":")
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
     const { path } = await openEnvironment(w.work, head)
     // 33552: the preview asks the worktree CLI's preserve --check like the call does, so it needs the CLI; the stub
@@ -1918,20 +1914,18 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
             "census",
             preserve ? "preserve" : "clean",
           ],
-          notChecked: ["component-custody", "retention", "remote-reread", "teardown"],
+          notChecked: ["component-custody", "retention", "remote-reread"],
           preserve: { requested: preserve, dirty: preserve ? ["?? root-dirt.txt"] : [] },
-          teardown: teardown ?? null,
           liveEnvironmentUseChecked: true,
         })
         expect(JSON.parse(output.stdout())).not.toHaveProperty("wouldRemove")
       } else {
         expect(output.stdout()).toContain("would be admitted")
-        expect(output.stdout()).toMatch(/component custody.*retention.*teardown.*real close/is)
+        expect(output.stdout()).toMatch(/component custody.*retention.*real close/is)
       }
       expect(existsSync(path)).toBe(true)
       expect(await w.git(["worktree", "list", "--porcelain", "-z"])).toBe(registration)
       expect(await w.git(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(refs)
-      expect(existsSync(join(dirname(path), "preview-teardown-ran.txt"))).toBe(false)
       if (preserve) expect(readFileSync(join(path, "root-dirt.txt"), "utf8")).toBe("keep these bytes\n")
     }
     if (preserve) expect(readFileSync(log, "utf8")).toBe("check\ncheck\n")
@@ -2038,10 +2032,10 @@ console.log(JSON.stringify(args.includes("--component-custody")
             "elapsed",
             "inspect",
             "private-check",
+            "recheck",
             "removal",
             "resolve",
             "retirement",
-            "teardown",
           ])
         } else {
           expect(JSON.parse(closed.stdout())).toMatchObject(
@@ -2103,7 +2097,6 @@ console.log(JSON.stringify(args.includes("--component-custody")
       exitOverride?: number
       stderr?: string
       noReceipt?: boolean
-      failIfPathExists?: string
       /** Repositories the stub reports as consulted and skipped, as bearly does since 29392 (29406). */
       skipped?: ReadonlyArray<{ path: string; head: string; reason: string }>
       /**
@@ -2115,11 +2108,6 @@ console.log(JSON.stringify(args.includes("--component-custody")
       check?: "real" | "old-tool" | "refuse" | "pass" | "nothing" | "preserved" | "exit-5"
       /** Append "check" or "preserve" per invocation to this file. */
       log?: string
-      /**
-       * Fault seam (30814): every preserve after the first answers clean, exit 3. The real tool re-saves surviving dirt
-       * on a second pass, so this ending is reachable only through a tool fault or a future tool change.
-       */
-      cleanAfterFirst?: boolean
     } = {},
   ): void {
     mkdirSync(join(root, "tools"), { recursive: true })
@@ -2127,12 +2115,10 @@ console.log(JSON.stringify(args.includes("--component-custody")
       .replace("__BAD_PATH__", options.badPath === true ? "true" : "false")
       .replace("__STDERR__", JSON.stringify(options.stderr ?? ""))
       .replace("__NO_RECEIPT__", options.noReceipt === true ? "true" : "false")
-      .replace("__FAIL_IF_PATH_EXISTS__", JSON.stringify(options.failIfPathExists ?? ""))
       .replace("__EXIT_OVERRIDE__", options.exitOverride === undefined ? '""' : String(options.exitOverride))
       .replace("__SKIPPED__", JSON.stringify(options.skipped ?? []))
       .replace("__CHECK_MODE__", JSON.stringify(options.check ?? "real"))
       .replace("__LOG__", JSON.stringify(options.log ?? ""))
-      .replaceAll("__CLEAN_AFTER_FIRST__", options.cleanAfterFirst === true ? "true" : "false")
     writeFileSync(join(root, "tools", "worktree.ts"), source)
   }
 
@@ -2230,22 +2216,12 @@ const exitOverride = __EXIT_OVERRIDE__
 const skipped = __SKIPPED__
 process.stderr.write(__STDERR__)
 if (__NO_RECEIPT__) process.exit(exitOverride === "" ? 1 : Number(exitOverride))
-const failIfPathExists = __FAIL_IF_PATH_EXISTS__
-if (failIfPathExists !== "" && existsSync(join(target, failIfPathExists))) {
-  console.error("stub worktree: second preserve refused after teardown")
-  process.exit(9)
-}
 const receipt = (body) => {
   const out = bad ? { ...body, schema: "stub-worktree-preserve/1" } : { ...body }
   if (badPath) delete out.path
   process.stdout.write(JSON.stringify(out) + "\\n")
 }
 const slot = basename(target)
-const firstDone = process.argv[1] + "." + basename(target) + ".first-done"
-if (__CLEAN_AFTER_FIRST__ && existsSync(firstDone)) {
-  receipt({ schema: "bearly-worktree-preserve/1", slot, path: target, preserved: false, reason: "clean", ref: null, sha: null, submodules: [], skipped })
-  process.exit(3)
-}
 if (required.length === 0) {
   receipt({ schema: "bearly-worktree-preserve/1", slot, path: target, preserved: false, reason: "clean", ref: null, sha: null, submodules: [], skipped })
   process.exit(exitOverride === "" ? 3 : Number(exitOverride))
@@ -2263,7 +2239,6 @@ const save = (cwd) => {
 }
 const submodules = dirtyComponents.map((path) => ({ path, ...save(join(target, path)) }))
 const root = save(target)
-if (__CLEAN_AFTER_FIRST__) writeFileSync(firstDone, "")
 receipt({ schema: "bearly-worktree-preserve/1", slot, path: target, preserved: true, reason: "dirty", ref: root.ref, sha: root.sha, submodules, skipped })
 process.exit(exitOverride === "" ? 0 : Number(exitOverride))
 `
@@ -2316,11 +2291,9 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     expect(run.stderr()).toContain("submodules: vendor/dependency@")
     expect(existsSync(path)).toBe(false)
 
-    // The help names both saves now that teardown writes are preserved.
     const help = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", "--help"], help.io)).toBe(0)
     expect(help.stdout()).not.toContain("a staged version that differs from it is not kept")
-    expect(help.stdout()).toMatch(/preserve again\s+after a successful teardown/u)
 
     // The receipt's root ref (the environment's own issue branch, as the real preserve writes it) resolves in the
     // root store yrd handed `git super --preserved`; what the snapshot holds is the real tool's fact, proven in the
@@ -2368,119 +2341,12 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
   })
 
   /**
-   * @failure 30814: teardown can change tracked, staged and untracked bytes after the first save.
-   *          The existing preserve close test has no teardown write, so it cannot detect that loss.
-   * @level l2 (real close, teardown and Git ref)
-   * @consumer every preserved environment with a teardown hook
-   */
-  it("preserves teardown writes with a second save descended from the first", async () => {
-    const w = await world(
-      ":",
-      "printf 'after\\n' > root-dirt.txt; printf 'new\\n' > teardown-new.txt; git add root-dirt.txt",
-    )
-    installStubWorktreePreserve(w.work)
-    const { path, branch } = await openAttachedEnvironment(
-      w.work,
-      (await w.git(["rev-parse", "HEAD"])).trim(),
-      "preserve-2",
-    )
-    writeFileSync(join(path, "root-dirt.txt"), "before\n")
-
-    const run = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "close", path, "--preserve", "--json"], run.io),
-      run.stderr(),
-    ).toBe(0)
-    expect(existsSync(path)).toBe(false)
-    const ref = `refs/heads/${branch}`
-    expect((await w.git(["show", `${ref}^:root-dirt.txt`])).trim()).toBe("before")
-    expect((await w.git(["show", `${ref}:root-dirt.txt`])).trim()).toBe("after")
-    expect((await w.git(["show", `${ref}:teardown-new.txt`])).trim()).toBe("new")
-  })
-
-  /**
-   * @failure 30814: a no-op second receipt once overwrote the first save's ref list and
-   *          allowed author retirement to consume its branch. Existing no-op coverage starts clean.
-   * @level l2 @consumer preserved close with an unchanged teardown
-   */
-  it("keeps first-pass custody when a second preserve answers clean (fault seam)", async () => {
-    // The real tool re-saves surviving dirt on a second pass, so a clean second answer is reachable only through a tool
-    // fault or a future tool change, and that is exactly why yrd must not trust it to replace the first pass's custody.
-    const w = await world(":", ":")
-    const head = (await w.git(["rev-parse", "HEAD"])).trim()
-    const { path: author, branch } = await openAttachedEnvironment(w.work, head, "custody-noop")
-    installStubWorktreePreserve(w.work, { cleanAfterFirst: true })
-    writeFileSync(join(author, "root-dirt.txt"), "before\n")
-    const run = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "close", author, "--preserve", "--json"], run.io),
-      run.stderr(),
-    ).toBe(0)
-    expect(existsSync(author)).toBe(false)
-    // The first pass's custody (the issue branch, moved to its snapshot) survives the clean second answer.
-    const saved = (await w.git(["rev-parse", `refs/heads/${branch}`])).trim()
-    expect(saved).not.toBe(head)
-    expect((await w.git(["rev-parse", `${saved}^`])).trim()).toBe(head)
-  }, 60_000)
-
-  /**
-   * @failure 30814: a second-pass refusal must leave the source and report the
-   *          first pass's completed ref. Existing refusal tests fail before any save.
-   * @level l2 @consumer preserved close whose teardown creates a new custody need
-   */
-  it("keeps the environment and first custody ref when the second save fails", async () => {
-    const w = await world(":", "printf 'after\\n' > teardown-new.txt")
-    installStubWorktreePreserve(w.work, { failIfPathExists: "teardown-new.txt" })
-    const { path, branch } = await openAttachedEnvironment(
-      w.work,
-      (await w.git(["rev-parse", "HEAD"])).trim(),
-      "preserve-4",
-    )
-    writeFileSync(join(path, "root-dirt.txt"), "before\n")
-    const run = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "close", path, "--preserve", "--json"], run.io),
-      run.stderr(),
-    ).toBe(2)
-    const ref = `refs/heads/${branch}`
-    expect(run.stderr()).toContain(`preservation after teardown failed; completed custody refs: ${ref}`)
-    expect(existsSync(path)).toBe(true)
-    expect(readFileSync(join(path, "teardown-new.txt"), "utf8")).toBe("after\n")
-    expect((await w.git(["show", `${ref}:root-dirt.txt`])).trim()).toBe("before")
-  })
-
-  /**
-   * @failure 30814: teardown failure after publication must retain the source
-   *          and name completed custody; existing teardown failure starts clean.
-   * @level l2 @consumer a preserved environment with a failing teardown
-   */
-  it("keeps the environment and first custody ref when teardown fails", async () => {
-    const w = await world(":", "exit 23")
-    installStubWorktreePreserve(w.work)
-    const { path, branch } = await openAttachedEnvironment(
-      w.work,
-      (await w.git(["rev-parse", "HEAD"])).trim(),
-      "preserve-5",
-    )
-    writeFileSync(join(path, "root-dirt.txt"), "before\n")
-    const run = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "close", path, "--preserve", "--json"], run.io),
-      run.stderr(),
-    ).toBe(2)
-    const ref = `refs/heads/${branch}`
-    expect(run.stderr()).toContain(`completed custody refs: ${ref}`)
-    expect(existsSync(path)).toBe(true)
-    expect((await w.git(["show", `${ref}:root-dirt.txt`])).trim()).toBe("before")
-  })
-
-  /**
    * @failure 30814: a successful preservation receipt can be stale by the removal
    *          edge. Earlier tests check only immediate CLI success, never fresh remote custody.
    * @level l2 @consumer a close whose published branch disappears before removal
    */
   it.each(["deleted", "rewound"] as const)("keeps the environment when fresh remote custody is %s", async (mode) => {
-    const w = await world(":", ":")
+    const w = await world(":")
     installStubWorktreePreserve(w.work)
     const { path, branch } = await openAttachedEnvironment(
       w.work,
@@ -2506,10 +2372,10 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
   /**
    * @failure 30814: reading a mutable origin alias at removal could inspect a
    *          different remote than the one selected when custody was published.
-   * @level l2 @consumer a teardown or concurrent writer changing local remote config
+   * @level l2 @consumer a concurrent writer changing local remote config
    */
   it("reads custody from the captured push URL after origin is repointed", async () => {
-    const w = await world(":", ":")
+    const w = await world(":")
     installStubWorktreePreserve(w.work)
     const { path } = await openAttachedEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim(), "preserve-7")
     writeFileSync(join(path, "root-dirt.txt"), "before\n")
@@ -2965,70 +2831,70 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     ["unavailable", false],
     ["malformed", false],
     ["held", true],
-  ] as const)(
-    "preserves an environment before teardown when host live-use evidence is %s (dryRun=%s)",
-    async (evidence, dryRun) => {
-      const fixture = await world(":", "printf touched > ../host-use-teardown-ran.txt")
-      const { path } = await openEnvironment(fixture.work, (await fixture.git(["rev-parse", "HEAD"])).trim())
-      const registration = await fixture.git(["worktree", "list", "--porcelain", "-z"])
-      const output = capture(fixture.work)
-      output.io.liveEnvironmentUse = vi.fn(async (target?: string) => {
-        expect(target).toBe(realpathSync(path))
-        if (evidence === "unavailable") throw new Error("host owner evidence unreadable")
-        if (evidence === "malformed") return [{ path: "relative/owner", reason: "invalid host use" }]
-        return [{ path: join(path, "nested"), reason: "active owner" }]
-      })
-      expect(
-        await runYrdProcess(
-          ["bun", "yrd", "env", "close", path, "--json", ...(dryRun ? ["--dry-run"] : [])],
-          output.io,
-        ),
-        output.stderr(),
-      ).toBe(2)
-      expect(output.stderr()).toContain(
-        evidence === "held"
-          ? `live use: active owner (${join(path, "nested")})`
-          : evidence === "unavailable"
-            ? "host owner evidence unreadable"
-            : "absolute paths and nonempty reasons",
-      )
-      expect(existsSync(path)).toBe(true)
-      expect(await fixture.git(["worktree", "list", "--porcelain", "-z"])).toBe(registration)
-      expect(existsSync(join(dirname(path), "host-use-teardown-ran.txt"))).toBe(false)
-    },
-  )
+  ] as const)("keeps an environment when host live-use evidence is %s (dryRun=%s)", async (evidence, dryRun) => {
+    const fixture = await world(":")
+    const { path } = await openEnvironment(fixture.work, (await fixture.git(["rev-parse", "HEAD"])).trim())
+    const registration = await fixture.git(["worktree", "list", "--porcelain", "-z"])
+    const output = capture(fixture.work)
+    output.io.liveEnvironmentUse = vi.fn(async (target?: string) => {
+      expect(target).toBe(realpathSync(path))
+      if (evidence === "unavailable") throw new Error("host owner evidence unreadable")
+      if (evidence === "malformed") return [{ path: "relative/owner", reason: "invalid host use" }]
+      return [{ path: join(path, "nested"), reason: "active owner" }]
+    })
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "close", path, "--json", ...(dryRun ? ["--dry-run"] : [])], output.io),
+      output.stderr(),
+    ).toBe(2)
+    expect(output.stderr()).toContain(
+      evidence === "held"
+        ? `live use: active owner (${join(path, "nested")})`
+        : evidence === "unavailable"
+          ? "host owner evidence unreadable"
+          : "absolute paths and nonempty reasons",
+    )
+    expect(existsSync(path)).toBe(true)
+    expect(await fixture.git(["worktree", "list", "--porcelain", "-z"])).toBe(registration)
+  })
 
-  it.each(["teardown", "final preparation"] as const)(
-    "preserves a host use acquired during %s at the final removal read",
-    async (phase) => {
-      const fixture = await world(":", phase === "teardown" ? "printf active > ../late-host-use.txt" : undefined)
-      const { path } = await openEnvironment(fixture.work, (await fixture.git(["rev-parse", "HEAD"])).trim())
-      const marker = join(dirname(path), "late-host-use.txt")
-      const output = capture(fixture.work)
-      output.io.liveEnvironmentUse = async () => (existsSync(marker) ? [{ path, reason: "new active owner" }] : [])
-      let preparations = 0
-      await expect(
-        closeEnvironment(path, { json: true }, output.io, undefined, "delegate", async () => {
-          preparations += 1
-          if (phase === "final preparation" && preparations === 2) writeFileSync(marker, "active")
-        }),
-      ).rejects.toThrow(`live use: new active owner (${path})`)
-      expect(preparations).toBe(2)
-      expect(existsSync(marker)).toBe(true)
-      expect(existsSync(path)).toBe(true)
-      expect(await fixture.git(["worktree", "list", "--porcelain", "-z"])).toContain(path)
-    },
-  )
+  it("keeps an environment whose host use begins during the final preparation", async () => {
+    const fixture = await world(":")
+    const { path } = await openEnvironment(fixture.work, (await fixture.git(["rev-parse", "HEAD"])).trim())
+    const output = capture(fixture.work)
+    let preparations = 0
+    output.io.liveEnvironmentUse = async () => (preparations === 2 ? [{ path, reason: "new active owner" }] : [])
+    await expect(
+      closeEnvironment(path, { json: true }, output.io, undefined, "delegate", async () => {
+        preparations += 1
+      }),
+    ).rejects.toThrow(`live use: new active owner (${path})`)
+    expect(preparations).toBe(2)
+    expect(existsSync(path)).toBe(true)
+    expect(await fixture.git(["worktree", "list", "--porcelain", "-z"])).toContain(path)
+  })
+
+  /** @failure Work written after the first check goes with the environment. @level l2 @consumer every env close */
+  it("keeps an environment that gets a new file after the first check", async () => {
+    const w = await world(":")
+    const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    const run = capture(w.work)
+    const late = join(path, "late.txt")
+    await expect(
+      closeEnvironment(path, { json: true }, run.io, undefined, "delegate", async () => writeFileSync(late, "changed")),
+    ).rejects.toThrow()
+    expect(readFileSync(late, "utf8")).toBe("changed")
+    expect(await w.git(["worktree", "list", "--porcelain", "-z"])).toContain(path)
+  })
 
   /**
-   * @failure 28120: direct close removed an unrelated process's cwd and ran teardown first.
+   * @failure Direct close removed an unrelated process's cwd.
    * @level l2 (real CLI and native cwd holder in a temporary retained worktree)
    * @consumer callers closing an environment still used by another process
    */
   it.runIf(process.platform === "linux").each(["CLI sibling", "caller child"])(
-    "refuses a live cwd holder (%s) before teardown (28120)",
+    "refuses a live cwd holder (%s) (28120)",
     async (invocation) => {
-      const w = await world(":", "printf touched > ../holder-teardown-ran.txt")
+      const w = await world(":")
       const selected = (await w.git(["rev-parse", "HEAD"])).trim()
       const { path } = await openEnvironment(w.work, selected)
       const cli = join(dirname(fileURLToPath(import.meta.url)), "../../../bin/yrd.ts")
@@ -3070,7 +2936,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         expect(closed.stderr).toContain("a process can enter after the check")
         expect(existsSync(path)).toBe(true)
         expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
-        expect(existsSync(join(dirname(path), "holder-teardown-ran.txt"))).toBe(false)
       } finally {
         holder.kill()
         await holder.exited
@@ -3078,49 +2943,19 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     },
   )
 
-  /**
-   * @failure 28120: teardown could start a holder after the first safe admission.
-   * @level l2 (real teardown starts a native process in the temporary worktree)
-   * @consumer close callers whose declared teardown leaves background work
-   */
-  it.runIf(process.platform === "linux")(
-    "keeps a holder started by teardown at the fresh removal check (28120)",
-    async () => {
-      const program =
-        'import { writeFileSync } from "node:fs"; writeFileSync("../teardown-holder.pid", String(process.pid)); setInterval(() => {}, 1000)'
-      const launcher = `const child = Bun.spawn([process.execPath, "-e", ${JSON.stringify(program)}],
-        { cwd: process.cwd(), stdin: "ignore", stdout: "ignore", stderr: "ignore" });
-      child.unref();
-      for (let attempt = 0; attempt < 200; attempt++) {
-        if (await Bun.file("../teardown-holder.pid").exists()) process.exit(0);
-        await Bun.sleep(10);
-      }
-      child.kill(); await child.exited; throw new Error("teardown holder did not become ready");`
-      const w = await world(":", `'${process.execPath.replaceAll("'", "'\\''")}' -e '${launcher}'`)
-      const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
-      const marker = join(dirname(path), "teardown-holder.pid")
-      processCensus.mockImplementation(async () =>
-        fixtureCensus(await realProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2_000 }), [
-          process.pid,
-          ...(existsSync(marker) ? [Number(readFileSync(marker, "utf8"))] : []),
-        ]),
-      )
-      try {
-        const closed = capture(w.work)
-        expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(2)
-        const pid = Number(readFileSync(marker, "utf8"))
-        expect(closed.stderr()).toContain(`process ${pid} has CWD`)
-        expect(existsSync(path)).toBe(true)
-        expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
-      } finally {
-        if (existsSync(marker)) {
-          const pid = Number(readFileSync(marker, "utf8"))
-          process.kill(pid, "SIGTERM")
-          await vi.waitFor(() => expect(existsSync(`/proc/${pid}/cwd`)).toBe(false))
-        }
-      }
-    },
-  )
+  /** @failure A process that enters after the first check loses its directory. @level l2 @consumer every env close */
+  it("keeps a holder that enters after the first check (28120)", async () => {
+    const w = await world(":")
+    const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    const free = await removely.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2_000 })
+    const held = await holderCensus(4242, path)
+    processCensus.mockResolvedValue(held).mockResolvedValueOnce(free).mockClear()
+    const closed = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(2)
+    expect(processCensus).toHaveBeenCalledTimes(2)
+    expect(closed.stderr()).toContain("process 4242 has CWD")
+    expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
+  })
 
   /**
    * @failure 28120: absent ancestry evidence was treated as permission to close from inside.
@@ -3130,7 +2965,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
   it.runIf(process.platform === "linux")(
     "names the outside-environment cure when invocation ancestry is unreadable (28120)",
     async () => {
-      const w = await world(":", "printf touched > ../ancestry-teardown-ran.txt")
+      const w = await world(":")
       const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
       const observed = await removely.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2_000 })
       const census = processCensus.mockResolvedValue({
@@ -3145,7 +2980,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         expect(closed.stderr()).toContain("ancestry unavailable")
         expect(closed.stderr()).toContain("run the close from outside the environment")
         expect(existsSync(path)).toBe(true)
-        expect(existsSync(join(dirname(path), "ancestry-teardown-ran.txt"))).toBe(false)
       } finally {
         census.mockRestore()
       }
@@ -3211,11 +3045,9 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     },
   )
 
-  // #27156: existence admission precedes teardown and every child-content read. 28740 removed the
-  // declared-private exclusion, so an opened environment now carries the child materialized; the refusal
-  // is the initialized case, and this proves it runs BEFORE any teardown of the checkout.
-  it("private custody gates close before teardown", async () => {
-    const w = await world(":", "printf touched > ../private-teardown-ran.txt")
+  // An opened environment carries a declared-private child materialized, so its custody is judged like any other.
+  it("keeps an environment whose private checkout has no proven custody", async () => {
+    const w = await world(":")
     await addMaterializedDependency(w)
     await w.git(["config", "-f", ".gitmodules", "submodule.vendor/dependency.private", "true"])
     await w.git(["add", ".gitmodules"])
@@ -3227,7 +3059,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(existsSync(gitfile)).toBe(true)
     const closed = capture(w.work)
     const exit = await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io)
-    const teardown = join(dirname(path), "private-teardown-ran.txt")
     expect(exit, closed.stderr()).toBe(2)
     expect(closed.stderr()).toContain("vendor/dependency")
     expect(closed.stderr()).toContain("private checkout, custody not proven")
@@ -3241,7 +3072,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect((JSON.parse(closed.stdout()) as { command?: string }).command).toContain("private-store verify")
     expect(existsSync(path)).toBe(true)
     expect(existsSync(gitfile)).toBe(true)
-    expect(existsSync(teardown)).toBe(false)
   })
 
   // #27120 AC1 (chief ruling c8a3b06d): the unreadable stage. `entryPresent` (env-commands.ts) names the
@@ -3753,18 +3583,18 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(existsSync(path)).toBe(true)
   })
 
-  it.each(["initial", "after teardown"])(
+  it.each(["initial", "last"])(
     "public refuse mode reports a kept environment at the %s census without queueing",
     async (phase) => {
-      const w = await world(":", "true")
+      const w = await world(":")
       const head = (await w.git(["rev-parse", "HEAD"])).trim()
-      const { path } = await openAttachedEnvironment(w.work, head, `refuse-${phase.replaceAll(" ", "-")}`)
+      const { path } = await openAttachedEnvironment(w.work, head, `refuse-${phase}`)
       const complete = await removely.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2_000 })
       const incomplete = await incompleteCensus()
       for (const json of [true, false]) {
         processCensus.mockReset()
         processCensus.mockResolvedValue(incomplete)
-        if (phase === "after teardown") processCensus.mockResolvedValueOnce(complete)
+        if (phase === "last") processCensus.mockResolvedValueOnce(complete)
         const run = capture(w.work)
         const error = await publicCli
           .closeEnvironment(path, { json }, run.io, {
@@ -3994,7 +3824,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
   })
 
   it("refuses dirty submodules even when repository configuration normally hides them", async () => {
-    const w = await world(":", "printf touched > ../teardown-ran.txt")
+    const w = await world(":")
     await addMaterializedDependency(w)
     await w.git(["config", "submodule.vendor/dependency.ignore", "all"])
     const selected = (await w.git(["rev-parse", "HEAD"])).trim()
@@ -4007,7 +3837,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(closed.stderr()).toContain("git switch -c task/<issue>, then --preserve")
     expect(closed.stderr()).not.toContain("re-run with --preserve")
     expect(readFileSync(userWork, "utf8")).toBe("user edits\n")
-    expect(existsSync(join(dirname(path), "teardown-ran.txt"))).toBe(false)
   })
 
   /**
@@ -5010,21 +4839,20 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     }
   })
 
-  it.each([false, true])("closes a registered clean environment with declared teardown=%s", async (teardown) => {
-    const w = await world(":", teardown ? 'printf "%s\\n" "$YRD_CANDIDATE_SHA" > ../closed.txt' : undefined)
-    if (teardown) await addMaterializedDependency(w)
+  it.each([false, true])("closes a registered clean environment (submodule=%s)", async (submodule) => {
+    const w = await world(":")
+    if (submodule) await addMaterializedDependency(w)
     const selected = (await w.git(["rev-parse", "HEAD"])).trim()
     const { path } = await openEnvironment(w.work, selected)
     // Close reads the retained commit, never the caller's edited declaration.
-    writeFileSync(join(w.work, ".yrd.yml"), "teardown: exit 23\n")
+    writeFileSync(join(w.work, ".yrd.yml"), "setup: [\n")
     const closed = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io), closed.stderr()).toBe(0)
     expect(JSON.parse(closed.stdout())).toMatchObject({ closed: path })
     expect(closed.stderr()).toContain("owner leases were not checked because no host reader is wired")
     expect(existsSync(path)).toBe(false)
     expect(await w.git(["worktree", "list", "--porcelain", "-z"])).not.toContain(path)
-    if (teardown) {
-      expect(readFileSync(join(dirname(path), "closed.txt"), "utf8")).toBe(`${selected}\n`)
+    if (submodule) {
       expect(closed.stderr()).toContain("retained environment removal proof")
       const proofLine = closed
         .stderr()
@@ -5079,9 +4907,9 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
   })
 
   it.each(["unknown", "outside", "symlink-outside", "dirty-tracked", "dirty-untracked", "locked"])(
-    "refuses %s before running teardown or removing data",
+    "refuses %s before removing data",
     async (kind) => {
-      const w = await world(":", "printf touched > ../teardown-ran.txt")
+      const w = await world(":")
       const selected = (await w.git(["rev-parse", "HEAD"])).trim()
       const { path } = await openEnvironment(w.work, selected)
       let target = path
@@ -5115,26 +4943,8 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       )
       expect(await w.git(["worktree", "list", "--porcelain", "-z"])).toBe(before)
       expect(existsSync(target)).toBe(true)
-      expect(existsSync(join(dirname(path), "teardown-ran.txt"))).toBe(false)
-      expect(existsSync(join(w.work, "teardown-ran.txt"))).toBe(false)
     },
   )
-
-  it.each(["fail", "dirty"])("preserves the worktree when teardown ends %s", async (kind) => {
-    const w = await world(
-      ":",
-      kind === "fail" ? "printf 'teardown exploded\\n' >&2; exit 23" : "printf changed > teardown-left.txt",
-    )
-    const selected = (await w.git(["rev-parse", "HEAD"])).trim()
-    const { path } = await openEnvironment(w.work, selected)
-    const closed = capture(w.work)
-    expect(await runYrdProcess(["bun", "yrd", "env", "close", path], closed.io)).toBe(2)
-    expect(closed.stdout()).toBe("")
-    expect(closed.stderr()).toContain(kind === "fail" ? "teardown exploded" : "dirty")
-    expect(existsSync(path)).toBe(true)
-    expect(await w.git(["worktree", "list", "--porcelain", "-z"])).toContain(path)
-    if (kind === "dirty") expect(readFileSync(join(path, "teardown-left.txt"), "utf8")).toBe("changed")
-  })
 
   /**
    * @failure Automatic close can discard GitSuper's borrowed KEEP result or fail to forward its no-rehome policy.
@@ -5391,14 +5201,14 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
 
   /**
    * @failure 34777: with an incomplete census, a preview whose other checks all pass must still read as not admitted
-   *          and exit nonzero, and its preserve check must stay a check: no preserve, no teardown, no request.
+   *          and exit nonzero, and its preserve check must stay a check: no preserve, no request.
    * @level   l2 (injected incomplete census, real worktree, stub worktree CLI preserve --check that passes)
    * @consumer every seat whose sandbox cannot read every same-UID pid and previews a --preserve close
    */
   it.runIf(process.platform === "linux")(
     "an incomplete-census preview whose other checks pass stays not admitted and nonzero, writing nothing (34777)",
     async () => {
-      const w = await world(":", "printf touched > ../preview-teardown-ran.txt")
+      const w = await world(":")
       const state = join(dirname(w.work), "preview-state")
       await w.git(["config", "yrd.workdir", state])
       const log = join(w.work, "preserve-calls.log")
@@ -5426,7 +5236,6 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         }
         expect(readFileSync(log, "utf8")).toBe("check\n")
       }
-      expect(existsSync(join(dirname(path), "preview-teardown-ran.txt"))).toBe(false)
       expect(existsSync(closeRequestFile(state, path))).toBe(false)
       expect(await w.git(["worktree", "list", "--porcelain", "-z"])).toBe(registration)
       expect(await w.git(["for-each-ref", "--format=%(refname) %(objectname)"])).toBe(refsBefore)

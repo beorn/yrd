@@ -69,7 +69,7 @@ A failed check's log is on the machine running the queue.
 
 1. Refuses the queue branch, reads your branch head, then fetches the queue branch's current commit (without merging it into your branch). Operator and stuck stops accept the submit; a maintenance stop refuses it.
 2. Checks shared history, and refuses a head the queue branch already contains.
-3. Resolves the issue, if any, and runs the queue branch's optional `admission` command ([config.md](config.md#admission)). Changes without an issue skip admission and say so.
+3. Resolves the issue, if any.
 4. Publishes each moved submodule commit to its remote under `refs/git-super/pins/<sha>`. A pin ref already at that commit is a retry; one at another commit refuses and never moves. `--prepare` stops here.
 5. Composes your commit onto the queue branch and settles gitlinks. A conflict refuses before any change opens. Your commit is never changed.
 6. Pushes the branch head and the change's first record in one atomic push, with leases against the values just read. A concurrent maintenance stop refuses the whole push.
@@ -77,7 +77,7 @@ A failed check's log is on the machine running the queue.
 
 `--dry-run` does the same verification without pushing or opening a change. Submit reads the queue branch at one instant; it does not reserve it.
 
-**Before lockfile regeneration.** If your dependency installer needs an unpublished submodule commit, run `yrd submit fix-login --prepare` first, then regenerate lockfiles, commit them, and run a normal `yrd submit`. `--prepare` validates the branch, issue and admission, publishes each moved submodule commit, and prints the permanent refs. It does not open a change or run checks, and it cannot be combined with `--dry-run` or `--gitlink`.
+**Before lockfile regeneration.** If your dependency installer needs an unpublished submodule commit, run `yrd submit fix-login --prepare` first, then regenerate lockfiles, commit them, and run a normal `yrd submit`. `--prepare` validates the branch and issue, publishes each moved submodule commit, and prints the permanent refs. It does not open a change or run checks, and it cannot be combined with `--dry-run` or `--gitlink`.
 
 **Submitting submodule commits only (`--gitlink`).** This builds one commit on top of the current queue branch that only moves the named gitlinks, and submits it. It needs existing gitlink paths, full commit SHAs that the submodule remotes hold, and `--issue`.
 
@@ -131,11 +131,11 @@ An environment is a separate Git worktree for one branch or commit.
 - `--bay <name>` opens or adopts exactly `task/<name>`. `--issue <ref>` uses `task/<last segment of the ref>`, or an existing `task/<full ref>` if there is one. Two issues with the same last segment cannot share a branch; the refusal suggests `--bay <name> --issue <ref>`.
 - With `--issue`, a first commit with a `Refs:` trailer records the binding before setup. A matching binding adds nothing; a conflicting one refuses.
 - `--hold [reason]` locks the worktree before setup, so a later failure leaves it locked. The reason defaults to `manual`. `env list --json` reports it as `hold` (`null` when unlocked). It is free text, not proof of ownership. `git worktree unlock <path>` clears it.
-- `yrd env close` runs teardown from the environment's current commit, then removes it. It refuses a held, dirty, locked, unregistered or out-of-root path, and keeps the environment if teardown fails. Submodule stores are kept.
+- `yrd env close` removes a clean environment. It refuses a held, dirty, locked, unregistered or out-of-root path. Submodule stores are kept.
 - After close, one line counts retained directories and names `yrd env retained` for the full census. The census reads manifests without a size walk and reports live, expired, legacy, missing-`notCompared`, malformed and manifest-less stores. It names missing fields and absent roots explicitly.
 - `retained --retire-expired` defaults to a dry run of at most 20 selected expired entries. Supply every managed estate root with repeated `--namespace`, and an external evidence directory with `--artifact-dir`. Legacy, missing-`notCompared`, malformed and manifest-less stores stay outside automatic selection; other entries still need every git-super retirement gate.
 - Repeat `--borrower-namespace <path>` with `--retire-expired` to include additional borrower roots in both proofs. `.retired` ageing stays within the managed `--namespace` roots.
 - Review the dry-run list before `--apply`; apply requires repeated `--entry <name>` options naming those exact direct children. An explicit list larger than `--limit` is refused in either mode, never shortened. Output preserves git-super's per-entry outcomes and reasons, scan and lease timings, and any completed deletions before a stop. A partial or timed-out operation exits nonzero; inspect evidence before retrying. Bulk deletion removes the manifest first, so an interrupted remainder appears as manifest-less and stays outside automatic selection. The batch call alone has a 1,200-second outer bound; other Git calls retain their ordinary bound.
-- `close --dry-run` reads those admission checks and reports `admitted`, `checked` and `notChecked` (`--json` gives the machine view). It changes no refs or files and files no close request. Component custody, retention, remote re-read and teardown remain unproved until the real close. With `--preserve`, it reports dirty entries without saving them.
+- `close --dry-run` reads those admission checks and reports `admitted`, `checked` and `notChecked` (`--json` gives the machine view). It changes no refs or files and files no close request. Component custody, retention and the remote re-read remain unproved until the real close. With `--preserve`, it reports dirty entries without saving them.
 - `close` also refuses while a submodule marked `private = true` in `.gitmodules` is checked out in the environment.
 - In a superproject, `git super status`, `git super diff` and `git super push` work across submodule boundaries.

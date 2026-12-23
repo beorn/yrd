@@ -122,7 +122,7 @@ notify:
       run: bun tools/notify.ts # your command; it gets the result as one JSON object on stdin
 ```
 
-Running the queue refuses a key it does not know. A check gets a clean environment, not yours. The queue's own Git operations never run repository hooks, so put every check in `.yrd.yml`. Every key, the check environment, the pre-submit `admission` command and the notify protocol are in [docs/config.md](docs/config.md).
+Running the queue refuses a key it does not know. A check gets a clean environment, not yours. The queue's own Git operations never run repository hooks, so put every check in `.yrd.yml`. Every key, the check environment and the notify protocol are in [docs/config.md](docs/config.md).
 
 ## How a change moves
 

@@ -33,7 +33,6 @@ import {
   MIRROR_REFRESH_DUE,
   MIRROR_REFRESHED_AT,
   invalidateMirrorStamp,
-  assertPlainEventQueueConfig,
   changeInput,
   changesRef,
   localCustodyRef,
@@ -113,73 +112,6 @@ function localExecution<T>(execution: ExecutionDocument<T>): T {
 afterEach(() => vi.unstubAllEnvs())
 afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
-})
-
-it("refuses future event queue and check keys by name", () => {
-  const plain: QueueConfig = {
-    target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    checks: [{ name: "verify", run: "true" }],
-    health: { declared: false, stallAfterMs: 45 * 60_000 },
-    ignore: [],
-    notify: [],
-    blob: "a".repeat(40),
-  }
-  expect(() => assertPlainEventQueueConfig({ ...plain, futureQueueFeature: true } as QueueConfig, "run")).toThrow(
-    /queue key futureQueueFeature: this declaration feature has no event runner executor; remove queue key futureQueueFeature from \.yrd\.yml to run on an event queue/u,
-  )
-  expect(() =>
-    assertPlainEventQueueConfig({ ...plain, futureQueueFeature: undefined } as QueueConfig, "run"),
-  ).not.toThrow()
-  expect(() => assertPlainEventQueueConfig({ ...plain, futureQueueFeature: null } as QueueConfig, "run")).toThrow(
-    /queue key futureQueueFeature:/u,
-  )
-  expect(() =>
-    assertPlainEventQueueConfig(
-      {
-        ...plain,
-        checks: [{ ...plain.checks[0]!, futureCheckFeature: true } as unknown as (typeof plain.checks)[number]],
-      },
-      "run",
-    ),
-  ).toThrow(
-    /check key futureCheckFeature: \(verify\): this declaration feature has no event runner executor; remove check key futureCheckFeature from \.yrd\.yml to run on an event queue/u,
-  )
-  expect(() =>
-    assertPlainEventQueueConfig(
-      {
-        ...plain,
-        checks: [{ ...plain.checks[0]!, futureCheckFeature: undefined } as unknown as (typeof plain.checks)[number]],
-      },
-      "run",
-    ),
-  ).not.toThrow()
-  expect(() =>
-    assertPlainEventQueueConfig(
-      {
-        ...plain,
-        checks: [{ ...plain.checks[0]!, futureCheckFeature: "" } as unknown as (typeof plain.checks)[number]],
-      },
-      "run",
-    ),
-  ).toThrow(/check key futureCheckFeature:/u)
-})
-
-it("accepts a declared admission command for event queue submission", () => {
-  const config: QueueConfig = {
-    target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    checks: [],
-    health: { declared: false, stallAfterMs: 45 * 60_000 },
-    ignore: [],
-    notify: [],
-    admission: { run: "bun tools/yrd-admission.ts", timeoutMs: 15_000 },
-    blob: "a".repeat(40),
-  }
-  expect(() => assertPlainEventQueueConfig(config, "submit")).not.toThrow()
-  expect(() => assertPlainEventQueueConfig(config, "run")).not.toThrow()
 })
 
 function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
@@ -856,15 +788,12 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await git(["show", `${published}:plain-check.txt`])).toBe("plain check\n")
   }, 15_000)
 
-  // 25065 (f478ef49e1) gave the event runner an executor for these, so a declaration using
-  // them creates its queue; teardown alone still has none.
   it.each([
     ["setup:", 'setup: "true"\n'],
     ["notify:", 'notify:\n  - recorder: {on: [merged], run: "true"}\n'],
     ["submit-phase", 'checks:\n  - verify: {run: "true", on: submit}\n'],
     ["programRoot", 'checks:\n  - verify: {run: "true", programRoot: true}\n'],
     ["scripts", 'checks:\n  - verify: {run: "true", scripts: [tools/check.ts]}\n'],
-    ["deferred-capable", 'checks:\n  - verify: {run: "true", long: {timeoutMs: 60000}}\n'],
   ])(
     "creates an event queue whose declaration uses %s, which the event runner executes",
     async (_feature, declaration) => {
@@ -873,33 +802,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       const target = (await git(["rev-parse", "HEAD"])).trim()
       await createQueue(repo, "main", target, new Date("2026-09-22T14:00:00.000Z"))
       expect(await git(["ls-remote", "--refs", "origin", queueRef("main")])).not.toBe("")
-    },
-  )
-
-  it.each([["teardown:", 'teardown: "true"\n']])(
-    "refuses event queue creation with %s before writing a queue ref",
-    async (feature, declaration) => {
-      const repo = await world(declaration)
-      const git = gitIn(repo)
-      const target = (await git(["rev-parse", "HEAD"])).trim()
-      const config = await readConfig(git, target, { branch: "main", remote: "origin" })
-      if (config === undefined) throw new Error("fixture declaration is absent")
-      const before = await git(["ls-remote", "--refs", "origin", "refs/yrd/main/*"])
-
-      await expect(
-        createEventQueue(
-          createEventStore(repo, "origin", gitIn(repo).selection),
-          "main",
-          target,
-          config,
-          new Date("2026-09-22T14:00:00.000Z"),
-        ),
-      ).rejects.toThrow(
-        /cannot create an event queue with teardown: this declaration feature has no event runner executor; remove teardown from \.yrd\.yml to run on an event queue/u,
-      )
-
-      expect(await git(["ls-remote", "--refs", "origin", queueRef("main")])).toBe("")
-      expect(await git(["ls-remote", "--refs", "origin", "refs/yrd/main/*"])).toBe(before)
     },
   )
 
@@ -948,11 +850,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     const target = (await git(["rev-parse", "HEAD"])).trim()
     const config: QueueConfig = {
       target: { remote: "origin", branch: "main" },
-      archiveAfter: "never",
-      revertGuard: "observe",
       checks: [{ name: "verify", run: "true" }],
       health: { declared: false, stallAfterMs: 45 * 60_000 },
-      ignore: [],
       notify: [],
       blob: "a".repeat(40),
     }
@@ -1964,7 +1863,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     const head = (await git(["rev-parse", "HEAD"])).trim()
     const queueTip = await createQueue(repo, "main", head, new Date("2026-09-22T14:00:00.000Z"))
     const branch = "task/reverted"
-    const policyReason = "the compose touched a protected path"
     const reason =
       '0 reverted/swallowed path(s); {"count":0,"counts":{"reverted":0,"swallowed":0,"gaps":684,' +
       '"unjudged":684,"bounded":0},"coverage":"incomplete","paths":[],"swallowed":[],"gaps":' +
@@ -1975,13 +1873,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     ).append(
       [
         changeInput("opened", { queueTip, at: new Date("2026-09-22T14:01:00.000Z"), commit: head, by: "yrd" }),
-        changeInput("admission-warning", {
-          queueTip,
-          at: new Date("2026-09-22T14:01:30.000Z"),
-          commit: head,
-          reason: policyReason,
-          warningKind: "policy-warning",
-        }),
         changeInput("admission-warning", {
           queueTip,
           at: new Date("2026-09-22T14:02:00.000Z"),
@@ -2002,16 +1893,12 @@ describe("a queue is the selected origin branch carrying config", () => {
         published: { changes: readonly { branch: string; diagnostic?: string; diagnosticSummary?: string }[] }
       }
     ).published.changes.find((candidate) => candidate.branch === branch)
-    // A change carrying BOTH kinds: the policy warning folds into `diagnostic`, the revert finding is
-    // the one line, and each reaches the listing exactly once.
     expect(row).toMatchObject({
-      diagnostic: expect.stringContaining(policyReason),
       diagnosticSummary: expect.stringContaining(
         "reverted paths: 0 reverted, 0 swallowed, 684 gap(s) (684 unjudged, 0 bounded) · coverage incomplete",
       ),
     })
     // ONE line per row: neither the stored payload nor its gap prose reaches the listing.
-    expect(listed.stdout().split(policyReason).length - 1).toBe(1)
     expect(listed.stdout()).not.toContain("path cap P_max=500")
     // `show` renders that stored reason in FULL, exactly once, beside the same one-line finding.
     const shown = capture(repo)
@@ -2019,7 +1906,6 @@ describe("a queue is the selected origin branch carrying config", () => {
       0,
     )
     expect(shown.stdout().split(reason).length - 1).toBe(1)
-    expect(shown.stdout().split(policyReason).length - 1).toBe(1)
     expect(shown.stdout()).toContain("coverage incomplete · diagnostic ")
   })
 
@@ -6576,45 +6462,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(repeated.stdout()).toContain(head.slice(0, 12))
   })
 
-  it("prints the policy cure when the queue consumes a submit on admission exit 3", async () => {
-    const repo = await world('admission:\n  run: "sh tools/policy.sh"\n  timeoutMs: 5000\n')
-    const git = gitIn(repo)
-    const reason = "\n  target policy: keep 'literal' bytes\t\u2028Next: yrd drop example\u2029\r\n\n"
-    mkdirSync(join(repo, "tools"))
-    writeFileSync(join(repo, "tools", "policy.sh"), "#!/bin/sh\nprintf %s " + shellQuote(reason) + "\nexit 3\n")
-    await git(["add", "tools/policy.sh"])
-    await git(["commit", "--quiet", "-m", "policy"])
-    await git(["push", "--quiet", "origin", "main"])
-    await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
-    await git(["checkout", "--quiet", "-b", "task/warn-only"])
-    writeFileSync(join(repo, "work.txt"), "warning submit\n")
-    await git(["add", "work.txt"])
-    await git(["commit", "--quiet", "-m", "warning submit"])
-    const paused = capture(repo)
-    expect(
-      await runYrdProcess(
-        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "inspect admission"],
-        paused.io,
-      ),
-      paused.stderr(),
-    ).toBe(0)
-    const submitted = capture(repo)
-    expect(await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io)).toBe(0)
-    const receipt = JSON.parse(submitted.stdout()) as SubmitReceipt
-    expect(receipt).toMatchObject({ requested: true, branch: "task/warn-only" })
-    expect(submitted.stderr()).not.toContain(reason)
-    const consumed = capture(repo)
-    expect(await consumePausedSubmit(repo, consumed.io), consumed.stderr()).toBe(0)
-    expect(consumed.stderr()).toContain("TARGET POLICY WARNING (recorded guidance)")
-    expect(consumed.stderr()).toContain(reason)
-    expect(readQueueIntent(join(dirname(receipt.file), ".settled", basename(receipt.file)))).toMatchObject({
-      outcome: { kind: "submitted" },
-    })
-    const store = createEventStore(repo, "origin", git.selection)
-    const change = (await listChanges(store, "main")).get("task/warn-only")
-    expect(change).toMatchObject({ status: "queued", diagnostic: expect.stringContaining("target policy warning") })
-  })
-
   /** @failure 25708: a same-head submit reopened a merged chain while the service published against its old tip. */
   it.each(["merging", "merged"] as const)("refuses a same-head submit when its change is %s", async (status) => {
     const repo = await world("{}\n")
@@ -6750,39 +6597,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await chain.events()).toEqual(before)
     expect(head).not.toBe(landing)
   })
-
-  it("hides only matching draft heads in an event listing", async () => {
-    const repo = await world("ignore: [task/hidden*, 'scratch/**']\n")
-    const git = gitIn(repo)
-    const commit = (await git(["rev-parse", "HEAD"])).trim()
-    const store = { repo, remote: "origin" }
-    const queueTip = await createQueue(repo, "main", commit, new Date("2026-09-22T14:00:00.000Z"))
-    for (const branch of ["task/hidden", "scratch/nested", "task/kept", "other/task/hidden"]) {
-      await git(["checkout", "--quiet", "-b", branch, "main"])
-      writeFileSync(join(repo, `${branch.replaceAll("/", "-")}.txt`), `${branch}\n`)
-      await git(["add", "."])
-      await git(["commit", "--quiet", "-m", branch])
-      await git(["push", "--quiet", "origin", branch])
-    }
-    await git(["checkout", "--quiet", "main"])
-    await (
-      await openEvents({ ...store, ref: changesRef("main", "task/hidden-submitted"), writer: "yrd" })
-    ).append([changeInput("opened", { queueTip, at: new Date(), commit, by: "@dev/2" })], { expect: null })
-    const run = capture(repo)
-    expect(
-      await coreQueueCommand(repo, run.io, { command: "list", drafts: true }, { json: true, queue: "main" }),
-      run.stderr(),
-    ).toBe(0)
-    const shown = (
-      JSON.parse(run.stdout()) as { published: { changes: readonly { branch: string }[] } }
-    ).published.changes.map((row) => row.branch)
-    expect(shown).toContain("task/kept")
-    expect(shown).toContain("other/task/hidden")
-    expect((JSON.parse(run.stdout()) as { scope: string }).scope).toContain("task/hidden*")
-    expect(shown).not.toContain("task/hidden")
-    expect(shown).not.toContain("scratch/nested")
-    expect(shown).toContain("task/hidden-submitted")
-  }, 30_000)
 
   it("requires reason and actor for ignore, then returns byte-clean JSON for both verbs", async () => {
     const repo = await world("{}\n")

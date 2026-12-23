@@ -1,6 +1,5 @@
 import { shellQuote } from "git-super/shell-command"
 import { inspectCheckoutGitMetadata } from "git-super"
-import { readCommitPath } from "git-super/commit-graph"
 import {
   existsSync,
   appendFileSync,
@@ -30,7 +29,7 @@ import {
   readPostMergeIssueDiagnostics,
 } from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
-import { createEnvironmentCleanup, environmentBytes, type ClosedEnvironment } from "./env-cleanup.ts"
+import { createEnvironmentCleanup, type ClosedEnvironment } from "./env-cleanup.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
@@ -58,7 +57,6 @@ import {
   sweepRoundOutputInRound,
   verdictProblem,
 } from "./log-retention.ts"
-import { runAdmission } from "./admission.ts"
 import { runPreSubmit } from "./pre-submit.ts"
 import {
   CHANGE_REF_DIAGNOSTICS,
@@ -69,7 +67,6 @@ import {
   trailers,
   archivedChangesPrefix,
   archiveQueue,
-  assertPlainEventQueueConfig,
   changeName,
   listQueueIntentsInRequestOrder,
   listStagedQueueIntents,
@@ -265,7 +262,6 @@ import {
   type LocalSource,
   type Git,
   type IssueResolution,
-  type AdmissionOutcome,
   type Submitted,
   type GitRunner,
   type GitObservation,
@@ -297,7 +293,6 @@ import {
   withRemoteSeam,
   openEvents,
   discardWorktree,
-  holdQueueNotifyTree,
   removeWorktreeRunScaffold,
   type SubmitGitlink,
   queueWakeMark,
@@ -1448,23 +1443,6 @@ export async function coreQueueCommand(
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
   const tempRoot = queueTempRoot(workdir, env ?? process.env)
-  const admissionFor = (declared: CapturedDeclaration) => {
-    const admission = declared.config.admission
-    if (admission === undefined) return undefined
-    return (issue: string, branch: string, head: string, targetHead: string) =>
-      runAdmission(
-        git,
-        repo,
-        workdir,
-        targetHead,
-        admission,
-        { issue, branch, head },
-        env ?? process.env,
-        options.populateReference,
-        io.reportGitAuthCure,
-      )
-  }
-  const admit = admissionFor(captured)
   const preSubmitFor = (declared: CapturedDeclaration) => {
     const names = declared.config.preSubmit
     if (names === undefined) return undefined
@@ -1557,16 +1535,6 @@ export async function coreQueueCommand(
   const retentionSettled = new Set<string>()
   // When the target declares a holds judge (34952), its last judged pass: at most one per spacing, this service start.
   const retentionPace: RetentionPace = {}
-  const withNotifier = async <T>(notify: () => Promise<T>): Promise<T> => {
-    // Recovery runs in after-round housekeeping, outside the scope that held
-    // this lock for the round's verdict. A later round can hold it independently.
-    const hold = await holdQueueNotifyTree(workdir)
-    try {
-      return await notify()
-    } finally {
-      hold.release()
-    }
-  }
   const housekeepingFor = (): ReturnType<typeof openLog> => {
     if (housekeepingLog !== undefined) return housekeepingLog
     const opened = openLog(join(workdir, "logs", "post-merge"))
@@ -1637,7 +1605,6 @@ export async function coreQueueCommand(
           return pid !== undefined && pidPresence(pid) === "absent" && verdicts.every((verdict) => !verdict.held)
         },
         report: (line) => io.stderr(`yrd: ${line}\n`),
-        withNotifier,
         ...(signal === undefined ? {} : { signal: signal }),
       })
     } catch (cause) {
@@ -1741,12 +1708,7 @@ export async function coreQueueCommand(
         where: `${config.target.remote}#${config.target.branch}`,
         readChange: (branch) => readClosedChange(eventStore, config.target.branch, branch),
         tell: (retired) =>
-          tellEnvRetired(
-            { config, git, repo, targetSha: outcome.target, workdir, tempRoot, env },
-            retired,
-            outcome.run,
-            io,
-          ),
+          tellEnvRetired({ config, git, repo, targetSha: outcome.target, workdir, env }, retired, outcome.run, io),
         io,
       })
       let proofs: Awaited<ReturnType<typeof cleanupEnvironments>>
@@ -1974,7 +1936,7 @@ export async function coreQueueCommand(
           // (37513, @cto 68bee3e1): the declaration's post-merge-abandoned entry decides who.
           abandoned: (context, given) =>
             tellPostMergeAbandoned(
-              { config, git, repo, targetSha: context.target, workdir, tempRoot, env },
+              { config, git, repo, targetSha: context.target, workdir, env },
               given,
               (branch) => readClosedChange(eventStore, config.target.branch, branch),
               io,
@@ -2039,7 +2001,6 @@ export async function coreQueueCommand(
   ): Promise<QueueRunOutcome | ReadFailedRound | RetryExhaustedRound | LegacyOverrideRound | undefined> => {
     let outcome: QueueRunOutcome
     try {
-      assertPlainEventQueueConfig(config, "run")
       const baseOptions = runOptions(
         repo,
         declared,
@@ -2203,18 +2164,6 @@ export async function coreQueueCommand(
       throw error
     }
   }
-  const echoAdmission = (outcome: AdmissionOutcome, dryRun = false): void => {
-    if (outcome.kind === "warn") {
-      io.stderr(
-        `yrd: TARGET POLICY WARNING (recorded guidance): ${outcome.reason}; ${dryRun ? "dry run would proceed without publishing" : "submit proceeds with a recorded change warning"}\n`,
-      )
-    }
-    if (outcome.kind === "cannot-judge") {
-      io.stderr(
-        `yrd: TARGET POLICY CANNOT JUDGE (recorded guidance): ${outcome.reason}; ${dryRun ? "dry run would proceed without publishing" : "submit proceeds with a recorded change warning"}\n`,
-      )
-    }
-  }
   const echoRevertWarning = (submitted: Submitted): void => {
     const revert = submitted.revertWarning
     if (revert === undefined) return
@@ -2226,47 +2175,6 @@ export async function coreQueueCommand(
   const echoComponentAuthors = (published: Awaited<ReturnType<typeof prepareSubmit>>["published"]): void => {
     for (const row of published) {
       if (row.authorUnavailable !== undefined) io.stderr(`yrd: ${row.authorUnavailable}\n`)
-    }
-  }
-  const notifyAdmissionWarning = async (submitted: Submitted, submitter: string): Promise<void> => {
-    const warning = submitted.admissionWarning
-    if (warning === undefined) return
-    try {
-      const deliveries = await dispatchNotifications(
-        {
-          git,
-          repo,
-          targetSha: captured.oid,
-          workdir,
-          tempRoot,
-          notify: config.notify,
-          setup: config.setup,
-          env: env ?? process.env,
-          populateReference: options.populateReference,
-          reportGitAuthCure: io.reportGitAuthCure,
-        },
-        "admission-warning",
-        [
-          {
-            record: "admission-warning",
-            change: `${submitted.branch}@${submitted.head}`,
-            endingId: warning.event,
-            endedAt: warning.at,
-            submitter,
-            ...(submitted.issue === undefined ? {} : { issue: submitted.issue.issue }),
-            reason: warning.reason,
-          },
-        ],
-      )
-      for (const delivery of deliveries) {
-        if (delivery.delivery !== "sent") {
-          io.stderr(
-            `yrd: admission-warning ${warning.event} notification ${delivery.name} ${delivery.delivery}: ${delivery.failure ?? "no target notify entry declared"}\n`,
-          )
-        }
-      }
-    } catch (cause) {
-      io.stderr(`yrd: admission-warning ${warning.event} notification could not run: ${String(cause)}\n`)
     }
   }
 
@@ -2464,13 +2372,11 @@ export async function coreQueueCommand(
               env: env ?? process.env,
               stderr: (text) => io.stderr(text),
             }),
-            admit: admissionFor(declared),
           },
           imported,
         )
         settleQueueIntent(staged, { kind: "submitted", head: submitted.head, at: new Date().toISOString() })
         io.stderr(`yrd: queued ${intent.branch} at ${submitted.head} from local request ${file}\n`)
-        await notifyAdmissionWarning(submitted, intent.submitter)
         await launchSubmitEvent({
           io,
           git,
@@ -2484,7 +2390,6 @@ export async function coreQueueCommand(
           ...(options.launchEvent === undefined ? {} : { launch: options.launchEvent }),
         })
         await echoStop(submitted.stop)
-        echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
         echoComponentAuthors(submitted.published)
       } catch (cause) {
@@ -2504,12 +2409,8 @@ export async function coreQueueCommand(
               repo,
               targetSha: declared.oid,
               workdir,
-              tempRoot,
               notify: declared.config.notify,
-              setup: declared.config.setup,
               env: env ?? process.env,
-              populateReference: options.populateReference,
-              reportGitAuthCure: io.reportGitAuthCure,
             },
             "submit-refused",
             [
@@ -2764,19 +2665,14 @@ export async function coreQueueCommand(
           // Everything the pass reads is fixed now: it may start after a later round has begun.
           const round = outcome
           const journal = housekeepingFor()
-          const outside = {
-            ...outsideRoundOf({
-              config: declared.config,
-              git,
-              repo,
-              targetSha: round.target,
-              workdir,
-              tempRoot,
-              ...(env === undefined ? {} : { env }),
-              ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
-            }),
-            reportGitAuthCure: io.reportGitAuthCure,
-          }
+          const outside = outsideRoundOf({
+            config: declared.config,
+            git,
+            repo,
+            targetSha: round.target,
+            workdir,
+            ...(env === undefined ? {} : { env }),
+          })
           conflictPasses.start(
             () => noticeConflicts(outside, round.waiting ?? [], round.roundMerged ?? [], journal, round.run),
             () =>
@@ -3812,9 +3708,7 @@ export async function coreQueueCommand(
             repo,
             targetSha: captured.oid,
             workdir,
-            tempRoot,
             ...(options.env === undefined ? {} : { env: options.env }),
-            ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
           },
           written.kind === "clear" ? "clear" : written.kind === "replaced" ? "replace" : "set",
           noticed,
@@ -4018,7 +3912,6 @@ export async function coreQueueCommand(
       if (request.prepare === true && request.pins !== undefined) {
         throw new Error("--prepare cannot be combined with --gitlink; prepare an existing authored branch")
       }
-      assertPlainEventQueueConfig(config, "submit")
       const sameIssue = issueComparer({
         projectRoot: repo,
         cwd: repo,
@@ -4068,7 +3961,6 @@ export async function coreQueueCommand(
           ...(fetchedQueue === undefined ? {} : { fetchedQueueRefs: fetchedQueue }),
           issue: canonicalIssue,
           sameIssue,
-          admit,
         }
         if (request.dryRun === true) {
           const inspected = await withRemoteSeam("inspectSubmitAtHead", () =>
@@ -4083,7 +3975,6 @@ export async function coreQueueCommand(
               targetHead: prepared.targetHead,
               dryRun: true,
               verifying: inspected.verifying,
-              admission: inspected.admission,
               freshness: freshnessLine(inspected.targetHead),
               stopped: stopFact(inspected.stop),
             },
@@ -4094,7 +3985,6 @@ export async function coreQueueCommand(
               formatDryRunExcluded(inspected.verifying.state === "verified" ? inspected.verifying : undefined),
           )
           await echoStop(inspected.stop)
-          echoAdmission(inspected.admission, true)
           return 0
         }
         await git(["update-ref", `refs/heads/${prepared.branch}`, prepared.head, "0".repeat(prepared.head.length)])
@@ -4129,7 +4019,6 @@ export async function coreQueueCommand(
             `${prepared.branch}: submitted successfully; local carrier ref cleanup failed (remaining ref preserved): ${String(cleanup)}\n`,
           )
         }
-        await notifyAdmissionWarning(submitted, request.submitter)
         const { stop: acceptedUnder, ...accepted } = submitted
         await launchSubmitEvent({
           io,
@@ -4151,7 +4040,6 @@ export async function coreQueueCommand(
               .join(""),
         )
         await echoStop(acceptedUnder)
-        echoAdmission(submitted.admission)
         echoRevertWarning(submitted)
         echoComponentAuthors(submitted.published)
         return 0
@@ -4167,14 +4055,13 @@ export async function coreQueueCommand(
         ...(fetchedQueue === undefined ? {} : { fetchedQueueRefs: fetchedQueue }),
         ...(request.issue === undefined ? {} : { issue: request.issue }),
         sameIssue,
-        admit,
         preSubmit: preSubmitFor(captured),
       }
       // Operator and stuck stops accept submits (the andon, operator 2026-09-16).
       // A maintenance stop refuses in the shared inspection before this echo.
       if (request.prepare === true) {
         const prepared = await prepareSubmit(git, config.target.remote, submission)
-        const { head, targetHead, base, published, admission, stop, issue } = prepared
+        const { head, targetHead, base, published, stop, issue } = prepared
         emit(
           io,
           options.json,
@@ -4184,7 +4071,6 @@ export async function coreQueueCommand(
             targetHead,
             base,
             published,
-            admission,
             stopped: stopFact(stop),
             ...issueOutput(io, branch, issue),
           },
@@ -4193,11 +4079,6 @@ export async function coreQueueCommand(
         )
         await echoStop(stop)
         echoComponentAuthors(published)
-        if (admission.kind === "warn" || admission.kind === "cannot-judge") {
-          io.stderr(
-            `preparation target policy ${admission.kind === "warn" ? "warning" : "could not judge"} (recorded guidance): ${admission.reason}\n`,
-          )
-        }
         return 0
       }
       if (request.dryRun === true) {
@@ -4211,7 +4092,6 @@ export async function coreQueueCommand(
             change: changeName({ branch, head }),
             dryRun: true,
             verifying,
-            admission: inspected.admission,
             submitter: request.submitter,
             target: targetName(config.target),
             targetHead,
@@ -4225,11 +4105,9 @@ export async function coreQueueCommand(
             formatDryRunExcluded(verifying.state === "verified" ? verifying : undefined),
         )
         await echoStop(inspected.stop)
-        echoAdmission(inspected.admission, true)
         return 0
       }
       const submitted = await submitWithInspection(git, config.target.remote, submission)
-      await notifyAdmissionWarning(submitted, request.submitter)
       await launchSubmitEvent({
         io,
         git,
@@ -4252,7 +4130,6 @@ export async function coreQueueCommand(
             .join(""),
       )
       await echoStop(acceptedUnder)
-      echoAdmission(submitted.admission)
       echoRevertWarning(submitted)
       echoComponentAuthors(submitted.published)
       return 0
@@ -4403,19 +4280,14 @@ export async function coreQueueCommand(
     }
     case "drain-notify": {
       const summary = await drainPendingNotifies(
-        {
-          ...outsideRoundOf({
-            config,
-            git,
-            repo,
-            targetSha: captured.oid,
-            workdir,
-            tempRoot,
-            ...(options.env === undefined ? {} : { env: options.env }),
-            ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
-          }),
-          reportGitAuthCure: io.reportGitAuthCure,
-        },
+        outsideRoundOf({
+          config,
+          git,
+          repo,
+          targetSha: captured.oid,
+          workdir,
+          ...(options.env === undefined ? {} : { env: options.env }),
+        }),
         // The receipt the round used to write inline is caught up here, from the journal row the drain settled. The
         // sweep that started this drain names its time, so the drain's sweep row times the launch (42724).
         {
@@ -4799,7 +4671,7 @@ export async function coreQueueCommand(
             roundPlan = {
               round: openedAt,
               due: new Date(
-                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, checkAllowance, upRoundTier),
+                Date.parse(openedAt) + roundBoundMs(activeChecks, activeSetup, checkAllowance),
               ).toISOString(),
               candidates,
             }
@@ -4836,7 +4708,7 @@ export async function coreQueueCommand(
             }
             const spec = activeChecks.find((check) => check.name === record.name)
             if (spec === undefined) throw new Error(`runner check ${record.name} has no declaration for its bound`)
-            return effectiveCheckTimeoutMs(spec, upRoundTier)
+            return effectiveCheckTimeoutMs(spec)
           })()
           setRunnerState(
             record.name === "setup" || record.purpose === "program-root-setup" ? "provisioning" : "checking",
@@ -6072,7 +5944,6 @@ export async function coreQueueCommand(
             repo,
             targetSha: outcome.target,
             workdir,
-            tempRoot,
             env,
           }
           await tellOutboxes(outboxContext, outboxTold, io)
@@ -6248,18 +6119,12 @@ export async function coreQueueCommand(
           reading.acquisition === undefined
             ? `Read event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, branch heads at ${config.target.remote}, and direct target commits after the queue declaration.`
             : `Read ${reading.acquisition.read} of ${reading.acquisition.retained} retained change histories: every nonterminal change and endings within 24 h by recorded ending Time. Global history diagnostics and direct target commits were not checked; use --all for full scope. Draft branches and unlinked journals were not read.`
-        const ignoreScope =
-          config.ignore.length === 0
-            ? undefined
-            : `Excluded draft heads matching .yrd.yml ignore: ${config.ignore.map((pattern) => JSON.stringify(pattern)).join(", ")}.`
-        const scope = [filteredScope, statusLine(), baseScope, ignoreScope]
-          .filter((part) => part !== undefined)
-          .join(" ")
+        const scope = [filteredScope, statusLine(), baseScope].filter((part) => part !== undefined).join(" ")
         const pageScope = [
           filteredScope,
           pageAsOf(),
           ...(reading.acquisition === undefined
-            ? ["every change, draft branch and direct commit", ignoreScope]
+            ? ["every change, draft branch and direct commit"]
             : ["open changes and the last 24 hours", "--all shows everything"]),
         ]
           .filter((part) => part !== undefined)
@@ -6603,74 +6468,9 @@ export async function coreQueueCommand(
         onInvocation: journal.writeGitInvocation,
       }
       const checkGit = gitIn(repo, undefined, selection, gitOptions)
-      const materializations: Array<{
-        path: string
-        mode: "full" | "sparse"
-        omittedPaths: readonly string[]
-        omittedTrackedFiles: number
-        allocatedBytes: number | "unknown"
-        allocationFailure?: string
-        role?: "program" | "subject"
-      }> = []
-      let plannedOmissions: readonly string[] | undefined
-      const recordMaterialization = async (
-        path: string,
-        omittedPaths: readonly string[],
-        omittedTrackedFiles: number,
-        role?: "program" | "subject",
-      ): Promise<void> => {
-        const started = Date.now()
-        let allocationFailure: string | undefined
-        const allocatedBytes = await environmentBytes(path, (reason) => {
-          allocationFailure = reason
-        })
-        const receipt = {
-          path,
-          mode: omittedPaths.length === 0 ? ("full" as const) : ("sparse" as const),
-          omittedPaths,
-          omittedTrackedFiles,
-          allocatedBytes,
-          ...(allocationFailure === undefined ? {} : { allocationFailure }),
-          ...(role === undefined ? {} : { role }),
-        }
-        materializations.push(receipt)
-        journal.write({ kind: "step", name: "check materialization", head, ms: Date.now() - started, ...receipt })
-      }
       try {
         const tree = await checkedTree(repo, captured.oid, undefined, selection, gitOptions)
         if (tree.candidate !== head) throw new Error(`check subject moved: expected ${head}, read ${tree.candidate}`)
-        const pathGit = {
-          run: async (request: { repo: string; args: readonly string[] }) => ({
-            code: 0,
-            stdout: await checkGit.at(request.repo)(request.args),
-            stderr: "",
-          }),
-        }
-        const declaredDirectories = new Set<string>()
-        for (const spec of specs) {
-          if (spec.programRoot === true) continue
-          for (const directory of spec.omitCheckoutDirectories ?? []) {
-            if (declaredDirectories.has(directory)) continue
-            const entry = await readCommitPath(pathGit, repo, head, directory).catch((error: unknown) => {
-              throw new Error(
-                `${spec.name}: omitCheckoutDirectories cannot read path ${JSON.stringify(directory)} at ${head}: ${error instanceof Error ? error.message : String(error)}`,
-                { cause: error },
-              )
-            })
-            if (entry?.type !== "tree") {
-              throw new Error(
-                `${spec.name}: omitCheckoutDirectories path ${JSON.stringify(directory)} not a directory in tree at ${head}`,
-              )
-            }
-            declaredDirectories.add(directory)
-          }
-        }
-        const omissions = [...declaredDirectories]
-          .filter((directory) =>
-            specs.every((spec) => spec.programRoot !== true && spec.omitCheckoutDirectories?.includes(directory)),
-          )
-          .sort()
-        plannedOmissions = omissions
         const branch = (await git(["rev-parse", "--abbrev-ref", "HEAD"])).trim()
         const logDir = join(workdir, "checks", changeName({ branch, head }), run, "check")
         // The worktrees root of this run, claimed before anything is made in it:
@@ -6707,7 +6507,6 @@ export async function coreQueueCommand(
                 reportGitAuthCure: io.reportGitAuthCure,
                 plumbing: options.log?.child("worktree"),
                 setup: config.setup,
-                observeWorktree: (path, role) => recordMaterialization(path, [], 0, role),
               })
             } else {
               // Legacy checks keep their existing shared HEAD tree and shell semantics.
@@ -6721,10 +6520,8 @@ export async function coreQueueCommand(
                   gitOptions,
                   plumbing: options.log?.child("worktree"),
                   targetSha: captured.oid,
-                  ...(omissions.length === 0 ? {} : { omitCheckoutDirectories: omissions }),
                   ...(config.setup === undefined ? {} : { setup: { logDir, run: config.setup, tmpdir: tempRoot } }),
                 })
-                await recordMaterialization(prepared.path, omissions, prepared.omittedTrackedFiles ?? 0)
               }
               result = await runCheck({
                 cwd: prepared.path,
@@ -6763,10 +6560,9 @@ export async function coreQueueCommand(
             checks: results,
             command: "check",
             head,
-            materializations,
             ...(dirty === "" ? {} : { uncommitted: dirty.split("\n").length }),
           },
-          `${results.map((result) => `${result.name} ${result.result} exit=${String(result.exit)} ${String(result.durationMs)} ms (log ${result.log})${result.why === undefined ? "" : `: ${result.why}`}`).join("\n")}${unjudged}${materializations.map(({ mode, omittedTrackedFiles, allocatedBytes, allocationFailure, role, omittedPaths }) => `\ncheckout${role === undefined ? "" : ` ${role}`} ${mode}, ${omittedTrackedFiles} omitted tracked files, ${allocatedBytes} allocated bytes${omittedPaths.length === 0 ? "" : ` (${omittedPaths.join(", ")})`}${allocationFailure === undefined ? "" : ` (${allocationFailure})`}`).join("")}`,
+          `${results.map((result) => `${result.name} ${result.result} exit=${String(result.exit)} ${String(result.durationMs)} ms (log ${result.log})${result.why === undefined ? "" : `: ${result.why}`}`).join("\n")}${unjudged}`,
         )
         return results.some((result) => result.result === "stuck")
           ? 2
@@ -6779,13 +6575,6 @@ export async function coreQueueCommand(
           head,
           name: "check",
           reason: error instanceof Error ? error.message : String(error),
-          ...(materializations.length === 0 && plannedOmissions !== undefined
-            ? {
-                mode: plannedOmissions.length === 0 ? "full" : "sparse",
-                requestedOmissions: plannedOmissions,
-                allocatedBytes: "unknown",
-              }
-            : {}),
         })
         throw error
       } finally {
@@ -6927,16 +6716,12 @@ export async function coreQueueCommand(
 
       const queue = queueName(config.target, await remoteUrl(git, config.target.remote))
       const baseScope = `Read event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, branch heads at ${config.target.remote}, and direct target commits after the queue declaration.`
-      const ignoreScope =
-        config.ignore.length === 0
-          ? undefined
-          : `Excluded draft heads matching .yrd.yml ignore: ${config.ignore.map((pattern) => JSON.stringify(pattern)).join(", ")}.`
       const filteredScope =
         request.terms === undefined || request.terms.length === 0
           ? undefined
           : `${String(filtered.length)} of ${String(unfiltered.length)} change(s) match ${request.terms.join(" or ")}` +
             (filtered.length === 0 ? `. Checked ${LS_FILTER_FIELDS}.${await inOtherQueues(request.terms)}` : "")
-      const scopeParts = [filteredScope, statusLine(), baseScope, ignoreScope].filter((part) => part !== undefined)
+      const scopeParts = [filteredScope, statusLine(), baseScope].filter((part) => part !== undefined)
       const scope = scopeParts.length === 0 ? undefined : scopeParts.join(" ")
 
       const lsResult = queueLs(filtered, {
@@ -7495,9 +7280,7 @@ export type OutsideRoundTellContext = Readonly<{
   repo: string
   targetSha: string
   workdir: string
-  tempRoot: string
   env?: NodeJS.ProcessEnv
-  populateReference?: boolean
 }>
 
 type TellDelivery = Readonly<{
@@ -7516,10 +7299,7 @@ function outsideRoundOf(context: OutsideRoundTellContext): OutsideRound {
     repo: context.repo,
     targetSha: context.targetSha,
     workdir: context.workdir,
-    tempRoot: context.tempRoot,
-    ...(context.config.setup === undefined ? {} : { setup: context.config.setup }),
     ...(context.env === undefined ? {} : { env: context.env }),
-    ...(context.populateReference === undefined ? {} : { populateReference: context.populateReference }),
   }
 }
 
@@ -7536,7 +7316,7 @@ async function handToEntries(
 ): Promise<readonly TellDelivery[]> {
   let handed: readonly TellDelivery[]
   try {
-    handed = await run({ ...outsideRoundOf(context), reportGitAuthCure: io.reportGitAuthCure })
+    handed = await run(outsideRoundOf(context))
   } catch (error) {
     handed = [{ delivery: "failed", failure: error instanceof Error ? error.message : String(error), name: "notify" }]
   }
@@ -7848,7 +7628,6 @@ function runOptions(
   const { config, oid } = declared
   return {
     checks: config.checks,
-    ...(config.environments === undefined ? {} : { environments: config.environments }),
     ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
     ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
     ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
@@ -7868,7 +7647,6 @@ function runOptions(
     // `derive:` regenerates what the merged gitlinks decide, inside the queue's compose (27176).
     ...(config.derive === undefined ? {} : { derive: config.derive }),
     ...(config.deriveRootPaths === undefined ? {} : { deriveRootPaths: config.deriveRootPaths }),
-    teardown: config.teardown,
     target: config.target,
     targetSha: oid,
     train: config.train,
@@ -9456,15 +9234,12 @@ export async function readEventListing(
       : options.branch === undefined
         ? await readDrafts(
             git,
-            withoutIgnoredDraftHeads(
-              {
-                heads: new Map([...heads].filter(([branch]) => !invalid.has(branch))),
-                changes: [...changes].flatMap(([branch, change]) =>
-                  change.commit === undefined ? [] : [{ change: { branch, head: change.commit } }],
-                ),
-              },
-              config.ignore,
-            ),
+            {
+              heads: new Map([...heads].filter(([branch]) => !invalid.has(branch))),
+              changes: [...changes].flatMap(([branch, change]) =>
+                change.commit === undefined ? [] : [{ change: { branch, head: change.commit } }],
+              ),
+            },
             { targetSha: targetOid, since },
           )
         : { dated: [], undated: [], older: 0 }
@@ -9721,19 +9496,6 @@ export function assertEventListingFence(
     ) {
       throw new EventListingMoved(ref, undefined, tip)
     }
-  }
-}
-
-/** Prefilter only advertised draft heads; a submitted change remains in the listing. */
-function withoutIgnoredDraftHeads(
-  source: Parameters<typeof readDrafts>[1],
-  patterns: readonly string[],
-): Parameters<typeof readDrafts>[1] {
-  if (patterns.length === 0) return source
-  const globs = patterns.map((pattern) => new Bun.Glob(pattern))
-  return {
-    heads: new Map([...source.heads].filter(([branch]) => !globs.some((glob) => glob.match(branch)))),
-    changes: source.changes,
   }
 }
 

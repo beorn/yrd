@@ -309,9 +309,7 @@ async function world(
         FAKE_HOLD: check.hold ?? "",
         PATH: `${gitSuperBin}:${process.env.PATH ?? ""}`,
       },
-      // #41244: the recorder's command is absolute, but these tests assert the notify SETUP and its tree, so the
-      // entry declares that it reads the checkout.
-      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier, tree: true }],
+      notify: [{ name: "recorder", on: ["merged", "failed", "stuck", "merged-direct"], run: notifier }],
       // What the CLI passes for a queue-owned clone (`QueueLocation.owned`).
       // A run against a seat's checkout leaves that tree alone instead, which
       // is the other branch and lives in reference.test.ts.
@@ -1119,40 +1117,6 @@ it("runs a check-free event change through one atomic merge", async () => {
   expect(runParents(w)).toEqual([])
 })
 
-/** @failure 26272: cleanup erases a run parent that still holds a file beside its worktree.
- * @level l3 @consumer queue operator and notifier
- */
-it("keeps nonempty queue and notify parents after their worktrees close", async () => {
-  const w = await world({ notifyNames: ["marker"] })
-  await createWorldEventQueue(w)
-  await submitCommit(w, "task/parent-content", "one.txt")
-  const options = {
-    ...(await w.options({ exit: 0, setup: "touch ../keep" })),
-    checks: [],
-    notify: [{ name: "marker", on: ["merged" as const], run: "touch ../keep", tree: true }],
-  }
-
-  const warnings: string[] = []
-  const warning = vi.spyOn(console, "warn").mockImplementation((...message: unknown[]) => {
-    warnings.push(message.map(String).join(" "))
-  })
-  const outcome = await queueRun(options).finally(() => warning.mockRestore())
-
-  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/parent-content"] })
-  await settleMergedNotices(w, options.notify, options.setup)
-  const parent = join(w.workdir, "worktrees")
-  const names = readdirSync(parent)
-  // #28503 moved the check tree into the pool, so the round's OWN parent has no
-  // worktree beside it and is correctly removed. #34755 moved the notify tree into
-  // the pool too: no per-dispatch notify parent exists any more, and the file its
-  // notify wrote beside its worktree stays in the pooled slot, which no cleanup removes.
-  expect(names).not.toContain(outcome.run)
-  expect(names.filter((name) => name.startsWith("notify-"))).toEqual([])
-  const slot = join(parent, "pool", "outside-round")
-  expect(readdirSync(slot)).toEqual(expect.arrayContaining(["keep", "notify"]))
-  expect(warnings.filter((line) => line.startsWith("yrd: kept non-empty worktree run directory "))).toEqual([])
-})
-
 it("leaves an idle event round unnumbered and the next index value at one (26193)", async () => {
   const w = await world()
   await createWorldEventQueue(w)
@@ -1922,66 +1886,6 @@ it("stops an event queue at a stuck change", async () => {
   expect((await readStatus(store, "main", "task/b")).status).toBe("queued")
 })
 
-/** @failure A `revert-guard: refuse` compose whose proof was bounded-only merged anyway: the caller
- *           nested the named stick inside the admission-warning branch, and a bounded search warns
- *           nobody (#28000), so the refusal the setting promises was skipped and the change landed.
- * @level l3 @consumer the queue operator who set revert-guard: refuse
- */
-it("refuses a bounded-only revert-guard proof under refuse instead of merging it", async () => {
-  const w = await world()
-  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
-  await createWorldEventQueue(w)
-  // The candidate carries the refusal in its own config, as a real refused change does.
-  await w.git(["checkout", "--quiet", "-b", "task/refuse", "main"])
-  writeFileSync(join(w.work, "one.txt"), "one.txt\n")
-  writeFileSync(join(w.work, ".yrd.yml"), `${readFileSync(join(w.work, ".yrd.yml"), "utf8")}revert-guard: refuse\n`)
-  await w.git(["add", "one.txt", ".yrd.yml"])
-  await w.git(["commit", "--quiet", "-m", "one.txt under refuse"])
-  const head = (await w.git(["rev-parse", "HEAD"])).trim()
-  await w.git(["checkout", "--quiet", "main"])
-  await submit(w.git, "origin", {
-    branch: "task/refuse",
-    issue: "@i/10-yrd/1",
-    submitter: "@dev/2",
-    target: { branch: "main", remote: "origin" },
-  })
-
-  const verify = verifying.verifyCandidate
-  // Exactly the report #28000 makes silent: the guard RAN, reached its declared window, found
-  // nothing. `observe` says nothing here; `refuse` must still stop, because the window can hide a
-  // revert — the same window-cap regression the policy unit row drives.
-  using _bounded = vi.spyOn(verifying, "verifyCandidate").mockImplementation(async (options) => {
-    const outcome = await verify(options)
-    if (outcome.state !== "verified") return outcome
-    return {
-      ...outcome,
-      verifying: {
-        ...outcome.verifying,
-        reverted: {
-          base: { base: w.target, state: "single" },
-          count: 0,
-          coverage: "incomplete",
-          gaps: [{ depth: 0, kind: "bounded", path: ".", reason: "target history window W=50 exhausted" }],
-          paths: [],
-          swallowed: [],
-        },
-      },
-    }
-  })
-
-  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined })
-
-  expect(outcome).toMatchObject({ exitCode: 2, merged: [], stuck: ["task/refuse"] })
-  expect(await remoteTarget(w)).toBe(w.target)
-  expect((await readStatus(store, "main", "task/refuse")).status).toBe("stuck")
-  const stuck = logRecords(outcome).find((row) => row.code === "yrd-revert-guard-refused")
-  expect(stuck, "the named stick must be yrd-revert-guard-refused").toBeDefined()
-  expect(String(stuck?.reason ?? ""), "the stick must name the bound it refused on").toContain("window")
-  await w.git(["fetch", "--quiet", "origin", "main"])
-  const onTarget = spawnSync("git", ["merge-base", "--is-ancestor", head, "origin/main"], { cwd: w.work })
-  expect(onTarget.status, "the refused change must never reach the target").toBe(1)
-})
-
 /** @failure A resumed event queue still refused its stuck head, so the operator could not restart the line.
  * @level l3 @consumer queue operator
  */
@@ -2350,7 +2254,7 @@ it("records a missing event check log as stuck instead of retrying it (26089)", 
   })
 })
 
-/** @failure Event admission or the queue-owned notification setup ran without the queue caller marker.
+/** @failure Event admission ran without the queue caller marker.
  * @level l3 @consumer queue operator and submitter
  */
 it("runs submit and merge checks with setup before each phase and retains both verdicts", async () => {
@@ -2363,15 +2267,12 @@ it("runs submit and merge checks with setup before each phase and retains both v
   const outcome = await queueRun(options)
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/two-phases"] })
-  await settleMergedNotices(w, undefined, w.setupCommand(0))
   const checkLines = readFileSync(w.checkLog, "utf8").trim().split("\n")
-  // Submit, then notify; the merge phase reuses the submit phase's setup in the same pooled tree, because
-  // the composed merge moves no install input past it (queue-30s phase 0(c)), and says so in its own row.
-  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(2)
+  // The merge phase reuses the submit phase's setup: the composed merge moves no install input past it.
+  expect(checkLines.filter((line) => line.startsWith("setup cwd="))).toHaveLength(1)
   expect(logRecords(outcome)).toContainEqual(
     expect.objectContaining({ kind: "setup-reused", branch: "task/two-phases", phase: "merge" }),
   )
-  expect(checkLines.find((line) => /^setup cwd=.*\/notify repo=/u.test(line))).toMatch(/ queue=1$/u)
   expect(checkLines).toEqual(
     expect.arrayContaining([
       expect.stringMatching(/^setup cwd=.* queue=1$/u),
@@ -2985,7 +2886,6 @@ it("a resubmission between merged and the notice record stays queued, and the ru
       git: w.git,
       repo: w.work,
       targetSha: queuedRow.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
     },
@@ -3108,7 +3008,6 @@ it.each([
       git: w.git,
       repo: w.work,
       targetSha: queuedRow.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
     },
@@ -3153,7 +3052,6 @@ it("a change chain moved any other way during the notice still stops the run wit
       git: w.git,
       repo: w.work,
       targetSha: queuedRow.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: [{ name: "recorder", on: ["merged"], run: notifier.run }],
     },
@@ -3236,7 +3134,6 @@ it("queues a merged notice off the merge step, delivers it once, and records the
       git: w.git,
       repo: w.work,
       targetSha: row.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
     },
@@ -3268,7 +3165,6 @@ it("queues a merged notice off the merge step, delivers it once, and records the
       git: w.git,
       repo: w.work,
       targetSha: row.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
     }),
@@ -3302,7 +3198,6 @@ it("a receipt write that throws leaves the receipt owed, never skips the row beh
       git: w.git,
       repo: w.work,
       targetSha: row.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: entries,
     },
@@ -3333,7 +3228,6 @@ it("a receipt write that throws leaves the receipt owed, never skips the row beh
       git: w.git,
       repo: w.work,
       targetSha: row.targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify: entries,
     },
@@ -3717,17 +3611,6 @@ it("repairs an ending whose event notice was not yet recorded", async () => {
   expect(messages(w)).toHaveLength(2)
 })
 
-/** @failure An event queue could accept teardown while no executor exists for it.
- * @level l2 @consumer queue operator and declaration author
- */
-it("refuses event teardown until an executor exists", async () => {
-  const w = await world()
-  await createWorldEventQueue(w)
-  await expect(queueRun({ ...(await w.options({ exit: 0 })), notify: undefined, teardown: "true" })).rejects.toThrow(
-    /cannot run an event queue with teardown: this declaration feature has no event runner executor; remove teardown from \.yrd\.yml to run on an event queue/u,
-  )
-})
-
 /** @failure A deferred change stayed in the queue but its submitter and supervisor never heard why (25741 P3).
  * @level l3 @consumer queue submitter and supervisor
  */
@@ -3800,7 +3683,6 @@ it("resumes a deferred event in the long tier with its declared phase retained",
   const checks = [
     {
       ...base.checks[0]!,
-      long: { timeoutMs: 60_000 },
       run: 'if [ "$YRD_CHECK_TIER" = long ]; then exit 0; fi; echo \'YRD-CHECK-RESULT {"result":"deferred","reason":"outside normal window","projectedMs":60000,"boundMs":1000}\'; exit 3',
     },
   ]
@@ -7850,9 +7732,8 @@ function messages(w: World): readonly Record<string, string>[] {
 async function settleMergedNotices(
   w: World,
   notify: Parameters<typeof drainPendingNotifies>[0]["notify"] = [
-    { name: "recorder", on: ["merged"], run: w.notifier, tree: true },
+    { name: "recorder", on: ["merged"], run: w.notifier },
   ],
-  setup?: string,
 ): Promise<void> {
   const rows = readPendingNotifies(w.workdir)
   if (rows.length === 0) return
@@ -7863,10 +7744,8 @@ async function settleMergedNotices(
       git: w.git,
       repo: w.work,
       targetSha,
-      tempRoot: join(w.workdir, "tmp"),
       workdir: w.workdir,
       notify,
-      ...(setup === undefined ? {} : { setup }),
     },
     { record: (row) => recordNotifyReceipt(store, "main", row) },
   )
@@ -8582,7 +8461,6 @@ describe("#41727 an idle round lists and stops unless the clock or a local file 
           git: w.git,
           repo: w.work,
           targetSha: row.targetSha,
-          tempRoot: join(w.workdir, "tmp"),
           workdir: w.workdir,
           notify: [{ name: "recorder", on: ["merged"], run: w.notifier }],
         },

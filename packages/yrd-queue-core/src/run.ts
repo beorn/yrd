@@ -65,8 +65,6 @@ export type QueueRunOptions = Readonly<{
   train?: number
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
-  /** The checkout omissions declared by the target for author and compose environments. */
-  environments?: QueueConfig["environments"]
   /** Target-declared paths whose publication requires a review by the host authority. */
   publicationReviewPaths?: readonly string[]
   /** Target-declared paths that need the same verdict but may land in a batch (`verdict-paths`). */
@@ -137,8 +135,6 @@ export type QueueRunOptions = Readonly<{
   derive?: string
   /** The root files the target's `derive-root-paths:` lets that command regenerate, carried on the derive's carrier. */
   deriveRootPaths?: readonly string[]
-  /** The target's retained-environment teardown; event queues refuse it until #25065 defines its event evidence. */
-  teardown?: string
   /** The blob the checks were read from, recorded on every checked record. */
   configBlob: string
   /** The queue workdir: its logs, its worktrees and its durable stores; on the root filesystem. */

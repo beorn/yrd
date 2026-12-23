@@ -4034,7 +4034,7 @@ describe("yrd queue up, the service", () => {
     const w = await world()
     await redeclare(
       w,
-      "train: 1\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n      long:\n        timeoutMs: 5400000\n",
+      "train: 1\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n",
     )
     await w.git(["fetch", "--quiet", "origin", "main"])
     await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
@@ -4101,36 +4101,9 @@ describe("yrd queue up, the service", () => {
             throw new Error("checking claim has no round Due plan")
           }
           expect(Date.parse(claim.deadline) - Date.parse(claim.since)).toBe(30 * 60_000)
-          const normalDue = roundBoundMs(
-            [
-              {
-                name: "hold",
-                run: "sleep 5",
-                on: ["submit"],
-                timeoutMs: 30 * 60_000,
-                long: { timeoutMs: 90 * 60_000 },
-              },
-            ],
-            undefined,
-            1,
-            "normal",
+          expect(Date.parse(claim.due) - Date.parse(claim.round)).toBe(
+            roundBoundMs([{ name: "hold", run: "sleep 5", on: ["submit"], timeoutMs: 30 * 60_000 }], undefined, 1),
           )
-          const longDue = roundBoundMs(
-            [
-              {
-                name: "hold",
-                run: "sleep 5",
-                on: ["submit"],
-                timeoutMs: 30 * 60_000,
-                long: { timeoutMs: 90 * 60_000 },
-              },
-            ],
-            undefined,
-            1,
-            "long",
-          )
-          expect(normalDue).toBeLessThan(longDue)
-          expect(Date.parse(claim.due) - Date.parse(claim.round)).toBe(normalDue)
           expect((await readQueueHealth(w.workdir, SERVICE)).facts?.runnerClaim).toMatchObject({
             state: "checking",
             deadline: claim.deadline,
@@ -4190,7 +4163,6 @@ describe("yrd queue up, the service", () => {
         [{ name: "hold", run: "sleep 5", on: ["submit"], timeoutMs: 30 * 60_000 }],
         undefined,
         names.length + 1,
-        "normal",
       )
       await vi.waitFor(
         async () => {
@@ -10707,10 +10679,7 @@ describe("yrd merge, the verb beside submit (ADR-0015 decision 5)", () => {
       ].join("\n"),
     )
     chmodSync(script, 0o755)
-    await redeclare(
-      w,
-      `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n      long: {timeoutMs: 5400000}\n`,
-    )
+    await redeclare(w, `checks:\n  - verdict:\n      on: [submit]\n      run: ${script}\n`)
     const head = await submitted(w, "task/judged", file)
 
     // The queue has admitted the head; merge judges that existing change.
@@ -11161,15 +11130,7 @@ describe("yrd queue run --tier long", () => {
 
     await redeclare(
       w,
-      [
-        "checks:",
-        "  - tier-check:",
-        `      run: ${checkScript}`,
-        "      timeoutMs: 1800000",
-        "      long:",
-        "        timeoutMs: 5400000",
-        "",
-      ].join("\n"),
+      ["checks:", "  - tier-check:", `      run: ${checkScript}`, "      timeoutMs: 1800000", ""].join("\n"),
     )
 
     await w.git(["checkout", "--quiet", "-b", "task/older", "main"])
