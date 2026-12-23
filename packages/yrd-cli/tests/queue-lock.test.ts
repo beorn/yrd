@@ -7,7 +7,7 @@
  * call site every round-runner shares. These legs hold what the queue relies
  * on from it and one process cannot show: another process's hold is seen as a
  * hold, and a holder that dies releases the lock whatever it leaves running.
- * That two rounds in one workdir never overlap is `queue-core-up.test.ts`'s,
+ * That two rounds in one workdir never overlap is `queue-core-rounds.test.ts`'s,
  * where two real rounds record any overlap.
  */
 
