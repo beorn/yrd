@@ -519,6 +519,7 @@ export {
 export type { RemoteCalls, SshCall, SshOwnership } from "./remote-calls.ts"
 export {
   MIRROR_LOCK_WAIT_MS,
+  MIRROR_REFRESH_DUE,
   MIRROR_REFRESHED_AT,
   invalidateMirrorStamp,
   mirrorLocation,

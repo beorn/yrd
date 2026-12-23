@@ -11,7 +11,14 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { MIRROR_REFRESHED_AT, MirrorUnavailable, queueStatusRefspecs, refreshQueueStatusStore } from "../src/mirror.ts"
+import {
+  invalidateMirrorStamp,
+  MIRROR_REFRESHED_AT,
+  mirrorReadInstant,
+  MirrorUnavailable,
+  queueStatusRefspecs,
+  refreshQueueStatusStore,
+} from "../src/mirror.ts"
 import { changesRef } from "../src/events.ts"
 
 const roots: string[] = []
@@ -96,6 +103,17 @@ describe("the queue-owned status store is refreshed by the queue's tick", () => 
     })
     expect(again.outcome).toBe("fresh")
     expect(counted.fetches()).toBe(afterFirst)
+  })
+
+  it("keeps the time after a writer published, and fetches at the next tick whatever its age", async () => {
+    const { url, queue, store } = await world()
+    const refresh = () =>
+      refreshQueueStatusStore({ storePath: store, url, queue, gitIn: (cwd) => gitIn(cwd), maxAgeMs: 60_000 })
+    const { asOf } = await refresh()
+    await invalidateMirrorStamp(store, url)
+    expect(mirrorReadInstant(store)).toEqual(asOf)
+    expect((await refresh()).outcome).toBe("fetched")
+    expect((await refresh()).outcome).toBe("fresh")
   })
 
   it("refuses a store whose stamp names another remote instead of overwriting it", async () => {

@@ -30,6 +30,7 @@ import {
   archivedChangesPrefix,
   readChangeEvents,
   readBranchHistory,
+  MIRROR_REFRESH_DUE,
   MIRROR_REFRESHED_AT,
   invalidateMirrorStamp,
   assertPlainEventQueueConfig,
@@ -7711,6 +7712,57 @@ describe("a queue is the selected origin branch carrying config", () => {
     }
   })
 
+  /** @failure A branch of another queue reads as "no change". @level l2 @consumer seats that ask from another repository */
+  it("names the queue on this computer that has the branch when the one read has not", async () => {
+    const repo = await world("{}\n")
+    const git = gitIn(repo)
+    const target = (await git(["rev-parse", "HEAD"])).trim()
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
+    await git(["push", "--quiet", "origin", "main:release/1.x", `main:${changesRef("release/1.x", "task/topic")}`])
+    for (const queue of ["main", "release/1.x"]) {
+      await createQueue(repo, queue, target, new Date())
+      await fillStatusStore(repo, queue, "origin", queue)
+    }
+    const other = `${join(dirname(repo), "remote.git")}#release/1.x`
+    for (const command of [
+      ["ls", "topic"],
+      ["list", "topic"],
+      ["queue", "show", "task/topic"],
+    ]) {
+      const run = capture(repo)
+      expect(await runYrdProcess(["bun", "yrd", ...command, "--queue", "main"], run.io), run.stderr()).toBe(0)
+      expect(run.stdout().replace(/\s+/gu, " ")).toContain(`${other} has task/topic: add --queue ${other}.`)
+    }
+    const unread = capture(repo)
+    expect(await runYrdProcess(["bun", "yrd", "list", "--queue", "release"], unread.io)).not.toBe(0)
+    expect(unread.stderr()).toContain(`Queues this computer has read: ${other}; choose one with --queue.`)
+  })
+
+  /** @failure `yrd check` needs a remote that a seat's Git refuses. @level l2 @consumer seats that check before a submit */
+  it("runs a check by the queue's own copy, and asks origin only where there is none", async () => {
+    const repo = await world('checks:\n  - verify: {run: "true"}\n')
+    const git = gitIn(repo)
+    await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
+    vi.stubEnv("YRD_WORKDIR", join(dirname(repo), "state"))
+    await fillStatusStore(repo)
+    await git(["remote", "set-head", "origin", "main"])
+    await git(["config", "url.refused-here://.insteadOf", join(dirname(repo), "remote.git")])
+    const shared = async () => [
+      await git(["config", "--local", "--list"]),
+      await git(["for-each-ref", "--exclude=refs/gitomic"]),
+    ]
+    const before = await shared()
+    const checked = capture(repo)
+    expect(await runYrdProcess(["bun", "yrd", "check", "verify"], checked.io), checked.stderr()).toBe(0)
+    expect(checked.stdout()).toContain("verify pass exit=0")
+    expect(await shared()).toEqual(before)
+    const { workdir } = await resolveQueueLocation(repo, undefined, process.env, "reader")
+    rmSync(join(workdir, "repo", MIRROR_REFRESHED_AT))
+    const asked = capture(repo)
+    expect(await runYrdProcess(["bun", "yrd", "check", "verify"], asked.io)).not.toBe(0)
+    expect(asked.stderr()).toContain("refused-here")
+  })
+
   it("refuses malformed config from the queue branch and names what it read", async () => {
     const repo = await world("checks: [{\n")
     const run = capture(repo)
@@ -8784,7 +8836,8 @@ describe("exact-tip origin retirement of a draft", () => {
     )
     const store = createEventStore(repo, "origin", git.selection)
     if (mode === "ancestor") {
-      expect(existsSync(statusStamp), "only applied retirement invalidates the warm status cache").toBe(preview)
+      const due = join(dirname(statusStamp), MIRROR_REFRESH_DUE)
+      expect(existsSync(due), "only applied retirement makes the warm status cache due").toBe(!preview)
     }
     if (preview) {
       expect(await git(["ls-remote", "origin"])).toBe(previewOrigin)

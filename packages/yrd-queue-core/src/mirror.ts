@@ -32,6 +32,8 @@ import { transportFaultIn } from "./setup-transport.ts"
 
 /** The file inside a mirror holding the ISO instant its last refresh completed. */
 export const MIRROR_REFRESHED_AT = "yrd-refreshed-at"
+/** Stands from a queue writer's publish until the next refresh, which then fetches whatever the stamp's age. */
+export const MIRROR_REFRESH_DUE = "yrd-refresh-due"
 
 /** How long a refresh waits for another writer of the same mirror before refusing. */
 export const MIRROR_LOCK_WAIT_MS = 5 * 60_000
@@ -172,7 +174,7 @@ export function mirrorRefreshedAt(path: string): Date | undefined {
 }
 
 function recordedScope(path: string, legacyMayRefresh: boolean): MirrorStamp | undefined {
-  if (mirrorRefreshedAt(path) === undefined) return undefined
+  if (existsSync(join(path, MIRROR_REFRESH_DUE)) || mirrorRefreshedAt(path) === undefined) return undefined
   try {
     return readMirrorStamp(path)
   } catch (error) {
@@ -267,6 +269,7 @@ export async function refreshMirror(options: RefreshMirrorOptions): Promise<Mirr
     `${JSON.stringify({ at: refreshedAt.toISOString(), asOf: asOf.toISOString(), remote, refspecs })}\n`,
   )
   renameSync(`${stamp}.tmp`, stamp)
+  rmSync(join(path, MIRROR_REFRESH_DUE), { force: true })
   return await result(outcome, refreshedAt, asOf)
 }
 
@@ -338,15 +341,15 @@ export async function refreshQueueStatusStore(
 }
 
 /**
- * A queue writer invalidates the local status view after publishing remote refs.
- * Use the refresh lock so an in-flight fetch cannot publish a fresh stamp after
- * this unlink. An absent store has no cached view and its first reader creates it.
+ * A queue writer makes the local status view due for a refresh after publishing remote refs; the time of the last
+ * refresh stays readable. Under the refresh lock, so an in-flight fetch cannot clear the mark. An absent store has no
+ * cached view: the queue's next tick creates it.
  */
 export async function invalidateMirrorStamp(path: string, url: string): Promise<void> {
   if (!existsSync(path)) return
   try {
     using _lock = await lockMirror(url, path, MIRROR_LOCK_WAIT_MS)
-    rmSync(join(path, MIRROR_REFRESHED_AT), { force: true })
+    writeFileSync(join(path, MIRROR_REFRESH_DUE), "")
   } catch (error) {
     throw new MirrorUnavailable(
       url,

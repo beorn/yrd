@@ -40,6 +40,7 @@ import {
   gitIn,
   isQueueEventShapeUnreadable,
   lookupRunIndex,
+  mirrorReadInstant,
   missingVerdictReason,
   PRE_SUBMIT_SKIPPED,
   readConfig,
@@ -1530,7 +1531,7 @@ function buildProgram(
     "the change under a check, every change in line, the ended newest first, then the drafts; filters are case-insensitive OR terms"
   // The legend, one line per state from the one word table (watch-words.ts), read when the program is built.
   const STATES_HELP = legendLines().join("\n")
-  const WATCH_FLAG_HELP = "refresh until the selected change ends, exiting with its code as yrd check does"
+  const WATCH_FLAG_HELP = "refresh until the selected change ends: exit 0 merged, 1 failed or withdrawn, 2 stuck"
   const queueList = async (filters: readonly string[] | undefined, options: unknown): Promise<void> => {
     const { interval, json, latest, status, watch, queue, requireMatch, all, drafts, fresh } = options as {
       interval?: number
@@ -1736,7 +1737,7 @@ function buildProgram(
     program
       .command("watch [filter...]")
       .description(
-        "queue list with --watch implied: refresh until the selected change ends. " +
+        `queue list with --watch implied: ${WATCH_FLAG_HELP}. ` +
           "The run journal is local to the machine the queue runs on, so off it the check running now, " +
           "the run id, the RUNNER box and the check clocks are absent and the watch says where it looked.",
       ),
@@ -1985,11 +1986,16 @@ function buildProgram(
     .option("--json", "emit stable JSON")
     .action(async (names, options) => {
       const json = (options as { json?: boolean }).json
+      const { queue, repo, selection, workdir } = await resolveQueueLocation(cwd(), undefined, env, "reader")
+      // The queue's own copy holds the settings it runs by, and a seat's Git may refuse the remote.
+      const copy = join(workdir, "repo")
+      const read = existsSync(copy) ? mirrorReadInstant(copy) : undefined
+      const recent = read !== undefined && Date.now() - read.getTime() < 24 * 3_600_000
       const taken = await coreQueueCommand(
-        unaddressedRepository(cwd()) ?? cwd(),
+        repo,
         io,
         { command: "check", names: names as readonly string[] },
-        { json, env, log: log() },
+        { json, env, log: log(), queue, selection, workdir, ...(recent ? { remote: copy } : {}) },
       )
       setExit(taken)
     })

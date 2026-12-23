@@ -347,7 +347,7 @@ const ISSUE_DISPLAY_READ_CAP = 4
 
 import { queueTempRoot, workdirOf } from "./workdir.ts"
 import { usableCloseRequests } from "./env-close-requests.ts"
-import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
+import { originHead, queuesBeside, retainedComponentStoreHere } from "./queue-location.ts"
 import { formatDeclarationSkewCure, saysUnknownNames } from "./version.ts"
 import {
   launchIssueEvent,
@@ -1012,6 +1012,17 @@ export async function coreQueueCommand(
   // The caller's own checkout, kept before a local status store replaces `repo`: a commit the caller names
   // (stats --since <commit>) is theirs, and the store holds only what the queue tick fetched (hh #40878).
   const callerRepo = repo
+  /** The other queues on this computer, each as `say` writes it; a copy that cannot be read is said, never thrown. */
+  const otherQueues = async (folder: string, say: (queue: string, branch: string) => string, term?: string) => {
+    try {
+      const others = await queuesBeside(folder, options.selection, env, term)
+      return others.map((other) => say(shownQueueAddress(other.queue), other.branch)).join("")
+    } catch (error) {
+      return ` (the other queues here were not read: ${error instanceof Error ? error.message : String(error)})`
+    }
+  }
+  const queuesToChoose = async (store: string): Promise<string> =>
+    `Queues this computer has read:${(await otherQueues(dirname(store), (name) => ` ${name}`)) || " none"}; choose one with --queue.`
   if (options.localStatusStore !== undefined) {
     if (
       request.command !== "list" &&
@@ -1021,10 +1032,8 @@ export async function coreQueueCommand(
     ) {
       throw new Error("the local queue status store is only for list/show/ls/stats")
     }
-    if (!existsSync(options.localStatusStore.path)) {
-      throw new Error(`queue status store ${options.localStatusStore.path} is absent`)
-    }
     repo = options.localStatusStore.path
+    if (!existsSync(repo)) throw new Error(`queue status store ${repo} is absent. ${await queuesToChoose(repo)}`)
   }
   if (options.populateReference === true) await preflightQueueGitConfig(repo, env, io.reportGitAuthCure)
   const selection = options.selection ?? (await resolveGitSelection(repo, { env }))
@@ -1089,7 +1098,7 @@ export async function coreQueueCommand(
         `this machine has never read ${remote}#${queue}: ${repo} holds no ${queueRef(queue)} and no change refs, ` +
           "so queue state is unknown without refresh. Run " +
           `\`${formatQueueCommand(io, actual, ["queue", request.command, "--fresh"])}\` ` +
-          "to ask the remote, or let the queue service's next tick refresh this store.",
+          `to ask the remote, or let the queue service's next tick refresh this store. ${await queuesToChoose(repo)}`,
       )
     }
   }
@@ -1429,6 +1438,11 @@ export async function coreQueueCommand(
     }
   }
   const workdir = options.workdir ?? (await workdirOf(git, { env }))
+  /** What an answer that found nothing adds: which other queue on this computer has such a branch. */
+  const inOtherQueues = async (terms: readonly string[]): Promise<string> => {
+    const say = (name: string, branch: string) => ` ${name} has ${branch}: add --queue ${name}.`
+    return (await Promise.all(terms.map((term) => otherQueues(workdir, say, term)))).join("")
+  }
   const cleanupEnvironments = createEnvironmentCleanup()
   mkdirSync(workdir, { recursive: true })
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
@@ -6229,7 +6243,7 @@ export async function coreQueueCommand(
           request.terms === undefined || request.terms.length === 0
             ? undefined
             : `${String(documentRows.length)} of ${String(listed.filter((item) => item.row.state !== "draft").length)} change(s) match ${request.terms.join(" or ")}` +
-              (documentRows.length === 0 ? `. Checked ${FILTER_FIELDS}.` : "")
+              (documentRows.length === 0 ? `. Checked ${FILTER_FIELDS}.${await inOtherQueues(request.terms)}` : "")
         const baseScope =
           reading.acquisition === undefined
             ? `Read event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, branch heads at ${config.target.remote}, and direct target commits after the queue declaration.`
@@ -6497,7 +6511,8 @@ export async function coreQueueCommand(
         // change that is not there. It is refused loudly, with what was asked
         // for and where it was looked for.
         if (first && selectedNothing(request.terms, one.changes)) {
-          io.stderr(missedSelector(request.terms ?? [], one.queue, one.changes.length))
+          const elsewhere = await inOtherQueues(request.terms ?? [])
+          io.stderr(missedSelector(request.terms ?? [], one.queue, one.changes.length, elsewhere))
           return 2
         }
         first = false
@@ -6920,7 +6935,7 @@ export async function coreQueueCommand(
         request.terms === undefined || request.terms.length === 0
           ? undefined
           : `${String(filtered.length)} of ${String(unfiltered.length)} change(s) match ${request.terms.join(" or ")}` +
-            (filtered.length === 0 ? `. Checked ${LS_FILTER_FIELDS}.` : "")
+            (filtered.length === 0 ? `. Checked ${LS_FILTER_FIELDS}.${await inOtherQueues(request.terms)}` : "")
       const scopeParts = [filteredScope, statusLine(), baseScope, ignoreScope].filter((part) => part !== undefined)
       const scope = scopeParts.length === 0 ? undefined : scopeParts.join(" ")
 
@@ -7086,7 +7101,7 @@ export async function coreQueueCommand(
             ? `current: ${reading.currentScope.openIssueCount} open IDs, ${reading.currentScope.archivedChainCount} archived chains read. Read every live chain. Historical direct accounting is outside this reading.`
             : request.all === true
               ? `Read all event change chains in ${queueRefPrefix(config.target.branch)}/changes/ and ${archivedChangesPrefix(config.target.branch)}, and direct target commits at ${config.target.remote}; draft branches are outside this reading.`
-              : `Read ${changesRef(config.target.branch, request.branch as string)} and ${archivedChangesPrefix(config.target.branch)}${request.branch as string} at ${config.target.remote}; draft branches are outside this reading.`
+              : `Read ${changesRef(config.target.branch, request.branch as string)} and ${archivedChangesPrefix(config.target.branch)}${request.branch as string} at ${config.target.remote}; draft branches are outside this reading.${histories.length === 0 ? await inOtherQueues(branches) : ""}`
         if (request.compact === true) {
           emit(
             io,
@@ -8313,10 +8328,10 @@ function selectedNothing(terms: readonly string[] | undefined, rows: readonly Wa
 }
 
 /** What was asked for, where it was looked for, and what the read leaves out. */
-function missedSelector(terms: readonly string[], queue: string, matched: number): string {
+function missedSelector(terms: readonly string[], queue: string, matched: number, elsewhere = ""): string {
   return (
     `yrd: nothing in ${queue} matches ${terms.join(" or ")}. The queue read holds ${String(matched)} ` +
-    "matching change(s); ended changes older than 24 h are not read; --all reads them.\n"
+    `matching change(s); ended changes older than 24 h are not read; --all reads them.${elsewhere}\n`
   )
 }
 

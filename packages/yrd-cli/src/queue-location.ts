@@ -1,14 +1,16 @@
-import { existsSync, mkdirSync, realpathSync } from "node:fs"
+import { existsSync, globSync, mkdirSync, realpathSync } from "node:fs"
 import { homedir } from "node:os"
 import { fileURLToPath } from "node:url"
 import { shellQuote } from "git-super/shell-command"
 import { dirname, join, resolve } from "node:path"
 import {
+  archivedChangesPrefix,
   configValue,
   gitIn,
   populateReferenceStores,
   preflightQueueGitConfig,
   queueName,
+  queueRefPrefix,
   queueTransportUrl,
   remoteHead,
   remoteUrl,
@@ -34,6 +36,33 @@ export function retainedComponentStoreHere(path: string): string | undefined {
   if (!existsSync(join(root, "HEAD")) || !existsSync(join(root, "objects"))) return undefined
   if (!existsSync(join(root, "refs"))) return undefined
   return root
+}
+
+/**
+ * The other queues whose own copy stands beside `workdir` on this computer, by address, each with the first change
+ * branch it records whose name holds `term`. A queue's folder is `<host>/<owner>/<repo>~<branch>` (queueRoot).
+ */
+export async function queuesBeside(
+  workdir: string,
+  selection: GitSelection | undefined,
+  env: NodeJS.ProcessEnv,
+  term = "",
+): Promise<readonly Readonly<{ queue: string; branch: string }>[]> {
+  const host = dirname(dirname(workdir))
+  const found: { queue: string; branch: string }[] = []
+  for (const copy of globSync("*/*~*/repo", { cwd: host }).map((path) => join(host, path))) {
+    const folder = dirname(copy)
+    if (folder === workdir) continue
+    const git = gitIn(copy, undefined, selection ?? (await resolveGitSelection(copy, { env })), { env })
+    const name = decodeURIComponent(folder.slice(folder.lastIndexOf("~") + 1))
+    const kept = [`${queueRefPrefix(name)}/changes/`, archivedChangesPrefix(name)]
+    const patterns = kept.map((prefix) => `${prefix}**/*${term}*`)
+    const ref = (await git(["for-each-ref", "--count=1", "--format=%(refname)", ...patterns])).trim()
+    if (ref === "") continue
+    const branch = kept.reduce((rest, prefix) => rest.replace(prefix, ""), ref)
+    found.push({ queue: (await originQueueAddress(git, name)).canonical, branch })
+  }
+  return found
 }
 
 export type QueueLocation = Readonly<{
