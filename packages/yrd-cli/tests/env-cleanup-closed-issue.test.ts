@@ -168,9 +168,6 @@ async function world(options: Readonly<{ issue?: string; pushBranch: boolean }>)
 function configFor(target: string): QueueConfig {
   return {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },

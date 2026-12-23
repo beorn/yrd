@@ -2187,7 +2187,6 @@ function buildProgram(
       ).preset("manual"),
     )
     .option("--keep", "record this environment as standing so a merge of its branch does not close it")
-    .option("--full", "keep the directories the target's environments.omitCheckoutDirectories leaves out")
     .option(
       "--expires <duration|instant>",
       "keep a bay with no issue until this expiry (duration such as 12h or 7d, at most 7 days, or an ISO instant)",
@@ -2278,11 +2277,11 @@ function buildProgram(
 
   env_
     .command("close <path>")
-    .description("run teardown and remove a clean, unlocked environment, retaining its submodule stores")
+    .description("remove a clean, unlocked environment, retaining its submodule stores")
     .addHelpSection(
       "Preview (--dry-run):",
       "Read the same admission checks without changing the environment, its branches or the queue. The environment would be admitted; " +
-        "component custody, retention and teardown are proved only by the real close. " +
+        "component custody and retention are proved only by the real close. " +
         "Remote re-read is also not performed, except that --preserve asks the worktree preserve check, which reads the owning " +
         "remotes and may refresh their fetch caches and objects (no branch or custody ref). An incomplete census fails without filing a close request.",
     )
@@ -2306,9 +2305,9 @@ function buildProgram(
     )
     .option(
       "--preserve",
-      `preserve a dirty environment's uncommitted root and component bytes before teardown, then preserve again after a successful teardown before removal (otherwise a dirty environment is refused); either save retains its custody refs and author branches`,
+      `preserve a dirty environment's uncommitted root and component bytes before the removal (otherwise a dirty environment is refused); the save retains its custody refs and author branches`,
     )
-    .option("--dry-run", "preview admission and intended preservation/teardown without changing refs or files")
+    .option("--dry-run", "preview admission and intended preservation without changing refs or files")
     .option("--json", "emit stable JSON")
     .action(async (path, options) =>
       // #43200: the verb shares the host's four heavy git slots with drop; the queue's own close round does not wait.

@@ -21,7 +21,7 @@
  * git transcript. The caller hands in a logger only when trace is on.
  */
 
-import { existsSync, lstatSync, readdirSync, readlinkSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
 import { BUSY_PREFIX } from "git-super/exclusive"
@@ -41,7 +41,6 @@ import {
   gitIn,
   gitSuperRefusal,
   mergeBase,
-  refAt,
   runnerFor,
   resolveGitSelection,
   seamProcess,
@@ -76,8 +75,6 @@ export type Worktree = Readonly<{
    * tree it builds carries an empty list.
    */
   excludedSubmodules: readonly string[]
-  /** Count reported by Git-super after the requested directories were kept absent. */
-  omittedTrackedFiles?: number
   /** Remove the worktree and everything under it. */
   remove(): Promise<void>
 }>
@@ -90,7 +87,6 @@ export type FreshWorktree = Readonly<{
    * (29560); git-super's merge refuses an exclusion whose pin differs at HEAD, the target or their one merge base.
    */
   excludedSubmodules?: readonly string[]
-  omitCheckoutDirectories?: readonly string[]
   /**
    * Whether this repository is the queue's OWN clone, and may therefore be
    * given the stores it lends.
@@ -141,8 +137,6 @@ export async function freshWorktree(
   // An invalid commit makes ls-tree fail; only empty output means absence.
   const modules = await git(["ls-tree", commit, "--", ".gitmodules"])
   const excluded: readonly string[] = [...new Set(options.excludedSubmodules ?? [])].sort()
-  const omissions = options.omitCheckoutDirectories ?? []
-  let omittedTrackedFiles: number | undefined
   if (excluded.length > 0) {
     // Only a declared submodule can be left out; any other path is the caller's error, never dropped (@cto 7015ba5e).
     const declared = await declaredSubmodules(git, commit)
@@ -157,7 +151,7 @@ export async function freshWorktree(
       )
     }
   }
-  if (modules.trim() === "" && omissions.length === 0) {
+  if (modules.trim() === "") {
     // A commit that declares no submodules has no boundary for git-super to
     // cross. `worktreeWithoutSubmodules` re-asks that question rather than
     // trusting this branch, so a refactor that moves the call cannot silently
@@ -220,7 +214,6 @@ export async function freshWorktree(
         "--reference",
         repo,
         ...excluded.flatMap((excludedPath) => ["--exclude-submodule", excludedPath]),
-        ...omissions.flatMap((directory) => ["--omit-checkout-directory", directory]),
       ])
     } catch (error) {
       const refusal = formatGitSuperWorktreeRefusal(error, path, commit)
@@ -254,14 +247,6 @@ export async function freshWorktree(
         `malformed git-super result for worktree ${path} at ${commit}: no complete matching materialization; inspect git worktree list before retrying`,
       )
     }
-    if (omissions.length > 0) {
-      const count = (result as { omittedTrackedFiles?: unknown }).omittedTrackedFiles
-      if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) {
-        await removeWorktree(git, path, repo, options)
-        throw new Error(`git-super returned no verified omitted file count for ${path} at ${commit}`)
-      }
-      omittedTrackedFiles = count
-    }
     // A COMPOSE THAT SUCCEEDED IS NOT THE SAME AS A COMPOSE THAT BORROWED. With
     // the reference populated every gitlink should come off local disk, so a
     // fetch here says a store is behind and an absent one says a level had no
@@ -287,7 +272,6 @@ export async function freshWorktree(
   return {
     commit,
     excludedSubmodules: excluded,
-    ...(omittedTrackedFiles === undefined ? {} : { omittedTrackedFiles }),
     path,
     remove: async () => {
       await removeWorktree(git, path, repo, options)
@@ -368,7 +352,6 @@ export type PrepareWorktree = Readonly<{
   gitOptions?: GitInvocationOptions
   /** The target every base is measured against: `YRD_BASE_SHA` is the merge base of it and the worktree's HEAD. */
   targetSha: string
-  omitCheckoutDirectories?: readonly string[]
   /** Whether `repo` is the queue's own clone; see {@link FreshWorktree.populateReference}. */
   populateReference?: boolean
   reportGitAuthCure?: (event: GitAuthCure) => void
@@ -419,100 +402,6 @@ export async function checkedTree(
     )
   }
   return { base, candidate }
-}
-
-/** One file the candidate changed, as the merge commit records it and as it lies on disk. */
-export type JudgedFile = Readonly<{
-  path: string
-  /** The blob the merge commit records at `path`. */
-  committed: string
-  /** The bytes actually on disk in the judged root, hashed; `absent` if the file is not there. */
-  ondisk: string
-  same: boolean
-}>
-
-/**
- * WHAT THE CHECKS ARE ABOUT TO READ, HASHED — the answer to "was this the right
- * tree", asked before anything is judged rather than reconstructed afterwards.
- *
- * 24573: the queue judged a change on a merge root whose `tools/affected-tests.ts`
- * did not carry a symbol the candidate had added, on a file the other side had
- * not touched in the entire range. Three rounds of a good change were spent on
- * it, and nobody could say which step produced the wrong bytes, because the root
- * is torn down as the run ends and every diagnosis had to be an inference from
- * behaviour. Behaviour cannot separate `the module was stale` from `my logic is
- * wrong`; both read as `the answer is not what I expected`.
- *
- * THIS COMPARISON IS DELIBERATELY SELF-REFERENTIAL. It asks whether the root
- * contains the commit it CLAIMS to be — the blob oid the merge commit records
- * against the hash of the bytes on disk — and takes no candidate sha as input.
- * A check given the candidate sha can be fooled by being handed the wrong one;
- * this cannot. A disagreement names root construction outright. Agreement means
- * the bytes were right and whatever went wrong lives above the filesystem, in
- * resolution, which is the half no instrument could reach.
- *
- * ONLY THE PATHS THE CANDIDATE CHANGED, because those are the ones a stale tree
- * silently reverts and the only ones worth two hashes each. Gitlinks are skipped:
- * a submodule path is a directory here and its pin is already journalled by the
- * settle rows.
- *
- * A file the merge DELETED is reported with `ondisk: "absent"` and `same: true`
- * rather than omitted — the row says the deletion was carried out, which is a
- * different fact from the path never having been looked at.
- */
-export async function judgedTreeDigest(
-  worktree: string,
-  tree: CheckedTree,
-  process?: Process,
-  selection?: GitSelection,
-  options: GitInvocationOptions = {},
-): Promise<readonly JudgedFile[]> {
-  const resolved = selection ?? (await resolveGitSelection(worktree, { process, env: options.env }))
-  const wt = gitIn(worktree, process, resolved, options)
-  // --raw carries the mode, which is the only way to tell a gitlink from a file
-  // without a second call per path; -z because a path may carry anything.
-  const raw = await wt(["diff", "--raw", "--no-renames", "-z", tree.base, tree.candidate])
-  const fields = raw.split("\0")
-  const files: JudgedFile[] = []
-  for (let index = 0; index < fields.length; index += 1) {
-    const meta = fields[index]
-    if (meta === undefined || !meta.startsWith(":")) continue
-    const path = fields[index + 1]
-    if (path === undefined || path === "") continue
-    index += 1
-    // ":<srcmode> <dstmode> <srcsha> <dstsha> <status>"
-    const destinationMode = meta.slice(1).split(" ")[1]
-    if (destinationMode === "160000") continue
-    // The merge commit does not carry this path only when the candidate
-    // deleted it. `refAt` reserves undefined for that Git answer and leaves
-    // every unreadable object or invocation fault loud.
-    const committed = (await refAt(wt, `${tree.candidate}:${path}`, "blob")) ?? "deleted"
-    let ondisk: string
-    try {
-      const onDiskPath = join(worktree, path)
-      // Git hashes a symlink's stored link text. `hash-object -- path` follows
-      // it, so feed readlink's bytes through the same Git object hasher.
-      ondisk = lstatSync(onDiskPath).isSymbolicLink()
-        ? (await wt(["hash-object", "--stdin"], readlinkSync(onDiskPath))).trim()
-        : (await wt(["hash-object", "--", path])).trim()
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        // The deleted candidate path is absent on disk: a reported, matching
-        // deletion, never a missing observation.
-        ondisk = "absent"
-      } else {
-        throw new Error(
-          `cannot hash judged path ${path} in ${worktree}: ${error instanceof Error ? error.message : String(error)}`,
-          {
-            cause: error,
-          },
-        )
-      }
-    }
-    const same = committed === "deleted" ? ondisk === "absent" : committed === ondisk
-    files.push({ committed, ondisk, path, same })
-  }
-  return files
 }
 
 /**
@@ -612,9 +501,6 @@ export async function prepareWorktree(
     ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
     ...(options.reportGitAuthCure === undefined ? {} : { reportGitAuthCure: options.reportGitAuthCure }),
     ...(options.env === undefined ? {} : { env: options.env }),
-    ...(options.omitCheckoutDirectories === undefined
-      ? {}
-      : { omitCheckoutDirectories: options.omitCheckoutDirectories }),
     ...(options.gitOptions === undefined ? {} : { gitOptions: options.gitOptions }),
     ...(options.plumbing === undefined ? {} : { plumbing: options.plumbing }),
     ...(options.process === undefined ? {} : { process: options.process }),
@@ -639,15 +525,6 @@ export async function prepareWorktree(
         starting: options.starting,
         tree,
       })
-      for (const directory of options.omitCheckoutDirectories ?? []) {
-        try {
-          lstatSync(join(worktree.path, directory))
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
-          throw error
-        }
-        throw new Error(`setup repopulated omitted checkout directory ${JSON.stringify(directory)} at ${commit}`)
-      }
     }
     return prepared
   } catch (error) {
@@ -753,9 +630,8 @@ export function removeEmptyWorktreeRunDirectory(directory: string): void {
  *
  * The tell is simple: a checkout is the directory carrying a `.git` entry. Keeping EVERY such directory is
  * a superset of keeping the ones a removal would preserve, so this cannot under-protect, and a tree that
- * survives without having been named is named here. It is the same tree whether it is a legacy check's, a
- * program root's `P`/`C`, or one left by a preparation that failed after its worktree existed: none of
- * them is scaffold.
+ * survives without having been named is named here. It is the same tree whether it is a check's or one left
+ * by a preparation that failed after its worktree existed: neither is scaffold.
  *
  * Never throws on a kept tree and never touches the caller's verdict — a cleanup that replaced a pass or a
  * SetupFailed with its own error would be the very defect this closes (C4).

@@ -25,7 +25,6 @@ import {
   revertedPathsCounts,
   revertedPathsNotice,
   revertedPathsReason,
-  revertGuardAction,
   type RevertGuardReport,
 } from "../src/revert-guard.ts"
 import { verifyCandidate } from "../src/verifying.ts"
@@ -162,7 +161,6 @@ describe("revert guard (27363)", () => {
     expect(report.paths).toEqual([])
     expect(report.swallowed).toEqual([])
     expect(revertedPathsFinding(report)).toBeUndefined()
-    expect(revertGuardAction(report, "observe")).toBe("clean")
   })
 
   it("S2 positive (28557): a revert of a target advance made after the base still warns", async () => {
@@ -246,7 +244,6 @@ describe("revert guard (27363)", () => {
     const report = await detect({ checkoutAt: w.checkoutAt, target }, base, base)
     expect(report.coverage).toBe("complete")
     expect(report.paths.map((row) => row.path)).toContain("a.txt")
-    expect(revertGuardAction(report, "refuse")).toBe("stick")
   })
 
   it("touched: a path ending in a space that the target changed is still walked (28195)", async () => {
@@ -271,7 +268,6 @@ describe("revert guard (27363)", () => {
     const report = await detect({ checkoutAt: w.checkoutAt, target }, base, base)
     expect(report.coverage).toBe("complete")
     expect(report.paths.map((row) => row.path)).toContain(odd)
-    expect(revertGuardAction(report, "refuse")).toBe("stick")
   })
 
   /**
@@ -417,37 +413,6 @@ describe("revert guard (27363)", () => {
     expect(revertedPathsNotice("admission policy warning task/x@abc123: no kind")).toBeUndefined()
   })
 
-  it("policy: a hit warns by default and sticks only under refuse, and a gap never goes clean", () => {
-    const clean: RevertGuardReport = {
-      base: { base: "a".repeat(40), state: "single" },
-      count: 0,
-      coverage: "complete",
-      gaps: [],
-      paths: [],
-      swallowed: [],
-    }
-    expect(revertGuardAction(clean, "observe")).toBe("clean")
-    expect(revertGuardAction(clean, "refuse")).toBe("clean")
-    const hit: RevertGuardReport = {
-      ...clean,
-      count: 1,
-      paths: [{ base: "b", candidate: "c", mode: "100644", path: "vendor/dep/a.txt", target: "t" }],
-    }
-    expect(revertGuardAction(hit, "observe")).toBe("warn")
-    expect(revertGuardAction(hit, "refuse")).toBe("stick")
-    const gap: RevertGuardReport = {
-      base: { state: "none" },
-      count: 0,
-      coverage: "incomplete",
-      gaps: [],
-      paths: [],
-      swallowed: [],
-    }
-    expect(revertGuardAction(gap, "observe")).toBe("warn")
-    expect(revertGuardAction(gap, "refuse")).toBe("stick")
-    expect(revertGuardAction(undefined, "refuse")).toBe("clean")
-  })
-
   it("the compose wires the finding through: a stale-base candidate reports the reverted interior path", async () => {
     const w = await composeWorld()
     const verified = await verifyCandidate({
@@ -468,7 +433,7 @@ describe("revert guard (27363)", () => {
 })
 
 describe("revert guard review regressions (27363)", () => {
-  it("bounds (#28000, #29963): a reached history window reports coverage incomplete with what the bound proves, warns nobody, and refusal still sticks", async () => {
+  it("bounds (#28000, #29963): a reached history window reports coverage incomplete with what the bound proves, and warns nobody", async () => {
     const w = await cappedWorld()
     const root = await w.checkoutAt(w.candidate)
     const capped = await detectReverted({
@@ -492,12 +457,8 @@ describe("revert guard review regressions (27363)", () => {
           gap.reason.includes("older target history was not read"),
       ),
     ).toBe(true)
-    // `observe` must mean "nobody could judge this change": a bounded search warns nobody (0 reverted paths plus a
-    // warning on every change touching an established path is a warning with no signal).
+    // 0 reverted paths plus a warning on every change touching an established path is a warning with no signal.
     expect(revertedPathsFinding(capped)).toBeUndefined()
-    expect(revertGuardAction(capped, "observe")).toBe("clean")
-    // Refusal never loosens for it: the cap CAN hide a real revert, as the full run below proves.
-    expect(revertGuardAction(capped, "refuse")).toBe("stick")
     // The full history finds the restore the cap hid: the cap, not the change, was the finding.
     const full = await detect(w, w.candidate, w.head)
     expect(full.paths.map((row) => row.path)).toContain("vendor/dep/a.txt")
@@ -506,7 +467,7 @@ describe("revert guard review regressions (27363)", () => {
   /**
    * #30354: when the walk was already bounded at the resolved divergence
    * base(s), a capped gap's reason names that bound and the unread
-   * remainder of that range. Coverage and refusal semantics do not move:
+   * remainder of that range. Coverage does not move:
    * a candidate can restore a value from history it carries (the original
    * cappedWorld above), so no range recount may call a capped walk
    * complete.
@@ -706,8 +667,7 @@ describe("revert guard review regressions (27363)", () => {
         kind === "restore" || kind === "multi-restore" ? ["vendor/dep/a.txt"] : [],
       )
       expect(report.swallowed.map((row) => row.path)).toEqual(kind === "swallowed" ? ["vendor/dep"] : [])
-      expect(revertGuardAction(report, "observe")).toBe(kind === "shared" ? "clean" : "warn")
-      expect(revertGuardAction(report, "refuse")).toBe(kind === "shared" ? "clean" : "stick")
+      expect(revertedPathsFinding(report) === undefined).toBe(kind === "shared")
       if (kind !== "multi-restore") {
         const clean = await detect(w, w.head, w.head)
         expect(clean.base).toEqual({ state: "multiple", bases: expect.arrayContaining(bases) })
@@ -716,8 +676,6 @@ describe("revert guard review regressions (27363)", () => {
         expect(clean.paths).toEqual([])
         expect(clean.swallowed).toEqual([])
         expect(revertedPathsFinding(clean)).toBeUndefined()
-        expect(revertGuardAction(clean, "observe")).toBe("clean")
-        expect(revertGuardAction(clean, "refuse")).toBe("clean")
       }
       await using native = createProcess({ cwd: root, env })
       const reorderedGit = gitIn(
@@ -774,8 +732,7 @@ describe("revert guard review regressions (27363)", () => {
       report.gaps.some((gap) => gap.kind === "unjudged" && gap.reason.includes("fixture ancestry read unavailable")),
     ).toBe(true)
     expect(revertedPathsReason(report)).toContain("revert audit undecidable")
-    expect(revertGuardAction(report, "observe")).toBe("warn")
-    expect(revertGuardAction(report, "refuse")).toBe("stick")
+    expect(revertedPathsFinding(report)).toBeDefined()
     if (failedLevel === "child" && report.base.state === "multiple") {
       for (const base of report.base.bases) expect(revertedPathsReason(report)).toContain(base)
     } else expect(report.base).toEqual({ state: "none" })
@@ -789,8 +746,7 @@ describe("revert guard review regressions (27363)", () => {
     expect(report.paths).toEqual([])
     expect(report.swallowed.map((row) => row.path)).toEqual(["vendor/dep"])
     expect(revertedPathsReason(report)).toContain("no merge base between the target and the change")
-    expect(revertGuardAction(report, "observe")).toBe("warn")
-    expect(revertGuardAction(report, "refuse")).toBe("stick")
+    expect(revertedPathsFinding(report)).toBeDefined()
   })
 
   it("add-only: the untouched paths cost one traversal per level, not one walk per path", async () => {
@@ -1156,7 +1112,7 @@ async function addOnlyWorld(): Promise<RegressionWorld> {
 /**
  * #28195, the discrimination: the target DELETED a path (its own advance) and the candidate, a child
  * of the target pin, restores the older value. The path is present at the candidate and ABSENT at the
- * target — an add-only diff row — yet it hides a revert and must still be judged and refused.
+ * target — an add-only diff row — yet it hides a revert and must still be judged.
  */
 async function targetDeletedWorld(): Promise<RegressionWorld> {
   const root = mkdtempSync(join(tmpdir(), "yrd-revert-deleted-"))
@@ -1196,11 +1152,9 @@ describe("revert guard path cap (28195)", () => {
     expect(report.paths).toEqual([])
     expect(report.swallowed).toEqual([])
     expect(revertedPathsFinding(report)).toBeUndefined()
-    expect(revertGuardAction(report, "observe")).toBe("clean")
-    expect(revertGuardAction(report, "refuse")).toBe("clean")
   })
 
-  it("restored-older-value: an added path the target deleted is still judged and still refused", async () => {
+  it("restored-older-value: an added path the target deleted is still judged and reported", async () => {
     const w = await targetDeletedWorld()
     const root = await w.checkoutAt(w.candidate)
     const report = await detectReverted({
@@ -1213,8 +1167,7 @@ describe("revert guard path cap (28195)", () => {
     })
     expect(report.paths.map((row) => row.path)).toContain("vendor/dep/a.txt")
     expect(revertedPathsFinding(report)?.reason).toContain("vendor/dep/a.txt")
-    expect(revertGuardAction(report, "observe")).toBe("warn")
-    expect(revertGuardAction(report, "refuse")).toBe("stick")
+    expect(revertedPathsFinding(report)).toBeDefined()
   })
 })
 

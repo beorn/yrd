@@ -133,26 +133,3 @@ export async function remoteUrl(git: Git, remote: string): Promise<string> {
   }
   return url
 }
-
-const YRD = "yrd"
-
-/**
- * The remote name for a declared `remote:`: the name itself when the
- * repository has it; else the declaration is a URL and the remote is `yrd`,
- * added at that URL when missing (§ The change: `yrd submit` adds the `yrd`
- * remote from `.yrd.yml` when missing). A name that is neither is loud.
- */
-export async function resolveRemote(git: Git, declared: string): Promise<string> {
-  const names = await remoteNames(git)
-  if (names.includes(declared)) return declared
-  if (!declared.includes(":") && !declared.includes("/")) {
-    throw new Error(`.yrd.yml remote: ${declared} is neither a remote of this repository nor a URL`)
-  }
-  if (names.includes(YRD)) {
-    const url = await remoteUrl(git, YRD)
-    if (url !== declared) throw new Error(`the remote ${YRD} is at ${url}, not at the declared ${declared}`)
-    return YRD
-  }
-  await git(["remote", "add", YRD, declared])
-  return YRD
-}

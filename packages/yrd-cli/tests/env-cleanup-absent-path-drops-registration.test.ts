@@ -116,9 +116,6 @@ async function world(submodule = false): Promise<
 function configFor(head: string): QueueConfig {
   return {
     target: { remote: "origin", branch: "main" },
-    archiveAfter: "never",
-    revertGuard: "observe",
-    ignore: [],
     checks: [],
     notify: [],
     health: { stallAfterMs: 0, declared: false },

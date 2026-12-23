@@ -1,32 +1,24 @@
 # The config, `.yrd.yml`, in detail
 
-The config is a file on the queue branch. Each round captures one commit of the queue branch and uses it for both the config and the base, so a later change to the file takes effect on the next round. The config never comes from the change, so a branch cannot change the checks that judge it.
+The config is a file on the queue branch. Each round captures one commit of the queue branch and uses it for both the config and the base, so a later change to the file takes effect on the next round. The config never comes from the change, so a branch cannot choose which checks judge it. The script a check runs does come from the change: a branch that edits one is judged by its own edit, so review it.
 
 ## Every key
 
 ```yml
 train: 4 # maximum changes an automatic round can judge; the default when the key is absent
 setup: bun install --frozen-lockfile # runs once in every fresh checkout the queue makes, before any check
-admission: # optional pre-submit command, run in a clean checkout of the queue branch
-  run: bun tools/admission.ts
-  timeoutMs: 15000 # required; covers the command itself, not preparing the checkout
 checks:
   - typecheck: # each check is one mapping of its name to its settings
-      run: bun "$YRD_PROGRAM_ROOT/tools/typecheck.ts"
+      run: bun tools/typecheck.ts
       on: [submit, merge] # submit: the change alone; merge: its merge with the queue branch; default: merge
       timeoutMs: 1800000 # default: 30 minutes
-      scripts: [tools/typecheck.ts] # must exist in the queue branch's copy; the change's copy is left alone
       environmentPassthrough: [GITHUB_TOKEN]
-      programRoot: true # also give the check the queue branch's program at $YRD_PROGRAM_ROOT
 notify: # the same shape as checks: a name, when it runs, what runs
   - submitter:
       on: [merged, failed, cancelled] # default: merged, failed, stuck, merged-direct, cancelled
       run: bun tools/notify.ts # gets the record as one JSON object on stdin
   - supervisor:
       on: [stuck, merged-direct]
-      run: bun tools/notify.ts --to ops
-  - admission-supervisor:
-      on: admission-warning
       run: bun tools/notify.ts --to ops
 health:
   stallAfter: 45m # waiting changes with none judged for this long is a stalled line; at least 10m
@@ -35,7 +27,7 @@ event-actor: yrd # the name the queue's own km events (merged, and a superseded 
 
 Rules about the file itself:
 
-- Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse.
+- Running the queue refuses a top-level key it does not read. Read-only tools (addressing, history) can opt into a `newerKeys` callback that reports unknown top-level keys and skips them. Retired keys and unknown nested fields still refuse, except `scripts` and `omitCheckoutDirectories` in a check: Yrd no longer reads them, and such a tool names and skips them.
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
 - `github-credential-helper` is an optional non-empty argv list of single-line strings, beginning with an absolute executable path. It is retained as `QueueConfig.githubCredentialHelper` for a host launcher to consume from its installed landing's committed declaration. The hh launcher checks executable/file operands and rejects mismatched environment overrides before loading the CLI; the generic queue parser does not execute the helper or change authentication by itself.
@@ -55,22 +47,6 @@ A check's environment is built, not inherited. It gets:
 - `YRD_REPO`: the path of the fresh checkout.
 - `PATH`, `HOME`, `SHELL`, `LANG`, `USER`, `LOGNAME`, `LC_*`, and a `TMPDIR` under the queue's work directory.
 - The variables named in `environmentPassthrough`.
-
-`programRoot: true` gives a check the queue branch's own program as well as the fresh checkout. The check names `$YRD_PROGRAM_ROOT` in its command, and the queue sets it last, so no passed-through value can replace it. Without `programRoot`, a check gets no `YRD_PROGRAM_ROOT`; the name is reserved either way. This limits what the queue supplies, not what an arbitrary shell command can read.
-
-`omitCheckoutDirectories` is an optional list of literal repository-relative directories that both setup and the named check can run without. A fresh manual `yrd check` checkout omits a directory only when every selected check declares that same directory. Omit the field or give an empty list for a full checkout. Program-root checks and queue runs use full checkouts. Each declared directory must resolve at the candidate commit, and setup must leave omitted directories absent. The check receipt records the checkout mode, omitted paths, omitted tracked-file count, and measured allocation.
-
-## Admission
-
-`admission` runs at submit time, before anything is pushed, in a clean checkout of the queue branch. It runs the queue branch's copy even if the submitted branch edits the script, and it runs without `setup:`.
-
-- It receives `YRD_ADMISSION_ISSUE`, `YRD_ADMISSION_BRANCH` and `YRD_ADMISSION_HEAD`.
-- Exit 0 admits. Exit 1 refuses, and its stdout is shown as the cure. Exit 3 warns with its stdout and still admits.
-- Any other exit, a signal, a timeout or a failure to run is "cannot judge". The submit goes ahead and records an `admission-warning` event, once per change and reason. A new warning runs the `notify` entry for `admission-warning` once; a missing entry or failed delivery is reported on stderr.
-- `--dry-run` runs admission and reports its verdict without publishing.
-- Stdout is read as text: whitespace and line breaks are kept, invalid UTF-8 becomes replacement characters, and empty output gets an explicit message.
-- If the queue branch moves between reading `.yrd.yml` and running admission, submit refuses and asks for a retry, so a newer policy never runs with an older config.
-- Changes with no issue skip admission and say so.
 
 ## Notifications
 
@@ -94,5 +70,4 @@ Every ending runs the `notify` entries whose `on:` lists it. The command gets th
 **Other records.**
 
 - `cancelled` is sent when the queue itself cancels a change because its remote branch is gone. An explicit `yrd drop` or `yrd queue withdraw` sends nothing.
-- `admission-warning`: see [Admission](#admission).
 - `observed` (opt in with `on: [observed]`): a notice from the submodule tool about the child repositories, as `{ "record": "observed", "notice": { "id": "…", "text": "…" } }`. It can repeat on later rounds.

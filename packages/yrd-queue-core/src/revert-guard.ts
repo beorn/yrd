@@ -26,11 +26,11 @@
  *    S3 discriminates by ancestry (isAncestor), so it is not ancestry-blind.
  *
  * A deliberate revert of a target change is indistinguishable from the incident, so
- * observation is always on and refusal is opt-in (`revert-guard: refuse`). Any named
+ * the guard reports on every compose and never refuses one. Any named
  * gap (`unjudged` or `bounded`) makes `coverage` `incomplete` (#29963); a search whose
  * only gaps are `bounded` states what the bounded reading proves (no revert within the
  * latest `W` first-parent target commits touching that path; older target history was
- * not read) and does not warn by itself in `observe` mode (#28000).
+ * not read) and does not warn by itself.
  */
 import { join } from "node:path"
 import { isAncestor, mergeBases, runnerFor, type Git } from "./git.ts"
@@ -769,26 +769,4 @@ function countsOf(value: unknown): RevertedPathsCounts | undefined {
     unjudged: unjudged as number,
     bounded: bounded as number,
   })
-}
-
-/** What the guard asks of a compose: nothing, a durable warning, or the named stick before CAS. */
-export type RevertGuardAction = "clean" | "warn" | "stick"
-
-/**
- * The policy table, in one place. A hit or an incomplete/ambiguous proof always warns; an
- * explicit `refuse` turns the same evidence into a stick. A complete, hit-free report is the
- * only "clean", so a skipped proof is never silently allowed.
- */
-export function revertGuardAction(
-  report: RevertGuardReport | undefined,
-  mode: "observe" | "refuse",
-): RevertGuardAction {
-  const finding = revertedPathsFinding(report)
-  if (finding !== undefined) return mode === "refuse" ? "stick" : "warn"
-  // #28000: a search that only reached its declared window does not WARN — a warning that fires on every change
-  // touching an established path carries no signal, so `observe` must mean "nobody could judge this change".
-  // Refusal never loosens for it, though: a bounded search can hide a revert (the window-cap regression test
-  // demonstrates exactly that), so `refuse` still sticks when any gap — bounded or unjudged — is on the report.
-  if (mode === "refuse" && report?.gaps.some((gap) => gap.kind === "bounded")) return "stick"
-  return "clean"
 }

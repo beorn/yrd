@@ -137,8 +137,6 @@ export type EnvOpenOptions = Readonly<{
   commit?: string
   hold?: string
   keep?: boolean
-  /** hh#39162: keep the target's `environments.omitCheckoutDirectories` in the checkout, for work that reads them. */
-  full?: boolean
   /** `<duration|instant>`; the only legitimate open with no `--issue`, because a detached commit cannot be bound. */
   expires?: string
 }>
@@ -170,7 +168,7 @@ export type EnvCloseOptions = Readonly<{
  * longer does: a close request this caller cannot certify is ACCEPTED, so it is
  * exit 0 with a `{ queued: true, closed: false }` receipt and the queue's round
  * is the certifying authority (@cto a12b2c1a). Only a true refusal (a holder
- * read inside the environment, or an uncertifiable request after teardown) and
+ * read inside the environment, or an uncertifiable request before the removal) and
  * a request this caller cannot write are non-zero. The value stays 4 because
  * the release paths and their callers read it.
  */
@@ -1146,8 +1144,6 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     { remote: "origin", branch: target },
     saysUnknownNames(`${target} (${base.slice(0, 12)})`, "env open", io),
   )
-  // hh#39162: what the target leaves out of every environment's checkout, unless --full keeps it.
-  const omitted = options.full === true ? [] : (config?.environments?.omitCheckoutDirectories ?? [])
   // 27147: a submodule the base declares `private = true` is left empty and uninitialized; a detached
   // environment's freshWorktree reads the declaration itself.
   let provisioned: { path: string; headSha: string; baseSha: string; adoption: ProvisionedBay["adoption"] | "detached" }
@@ -1156,13 +1152,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     const path = resolve(environments, name)
     if (!path.startsWith(`${environments}/`)) throw new Error(`environment name '${name}' escapes ${environments}`)
     mkdirSync(environments, { recursive: true })
-    await freshWorktree(
-      gitIn(root, provisioningProcess, selection),
-      root,
-      base,
-      path,
-      omitted.length === 0 ? {} : { omitCheckoutDirectories: omitted },
-    )
+    await freshWorktree(gitIn(root, provisioningProcess, selection), root, base, path)
     provisioned = { path, headSha: base, baseSha: base, adoption: "detached" }
   } else {
     const shadow = await branchPathConflict(git, branch)
@@ -1199,7 +1189,6 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
           ...(options.issue === undefined ? [] : ["--issue", options.issue]),
           ...(options.hold === undefined ? [] : ["--hold", options.hold]),
           ...(options.keep === true ? ["--keep"] : []),
-          ...(options.full === true ? ["--full"] : []),
           ...(options.expires === undefined ? [] : ["--expires", options.expires]),
           ...(options.json === true ? ["--json"] : []),
         ],
@@ -1216,7 +1205,6 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       branch,
       base,
       originUnreachable: resolvedBase.originUnreachable,
-      ...(omitted.length === 0 ? {} : { omitCheckoutDirectories: omitted }),
     })
     if (result.conclusion !== "success") {
       throw new Error(`yrd: could not open environment '${name}': ${result.error.message}`)
@@ -1322,10 +1310,6 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       `${branch} carries no bead id; open bead work with --issue <ref> — it names the branch task/<issue> and binds it with a Refs commit. ` +
         `This bay expires at ${expiresAt}\n`,
     )
-  }
-  // hh#39162: stderr, so --json stdout stays byte-identical for scripted callers.
-  if (omitted.length > 0) {
-    io.stderr(`${name}: left out of the checkout: ${omitted.join(", ")}; yrd env open --full keeps them\n`)
   }
   // `base` is the base the caller REQUESTED, resolved in the owning root repository — never the head the
   // environment happens to stand at: a reused branch's head is reported as `head`, not as `base` (27165).
@@ -2581,7 +2565,7 @@ async function droppedIssueRoutes(path: string, treeGit: Git, head: string, root
   )
 }
 
-/** Refuse before running user teardown; a dirty tree is work, not garbage. */
+/** Refuse a dirty tree before anything is removed: it is work, not garbage. */
 async function requireCleanState(
   state: EnvironmentCloseState,
   path: string,
@@ -3167,9 +3151,7 @@ export async function closeEnvironment(
   context?: CloseExecutionContext,
 ): Promise<YrdCliExitCode> {
   if (context !== undefined) closeWorkRemaining(context.budget)
-  // #41802 / 41966: a close's cost must be attributable to a STAGE, not only a total, so the drain's dominant
-  // stage is measured rather than inferred. Marks accumulate per name (inspection and admission run twice around
-  // teardown), and every JSON receipt carries them. Timings never decide anything: no branch reads `stages`.
+  // Every JSON receipt tells a close's cost per stage; no branch reads `stages`.
   const stageStartedAt = Date.now()
   const stages: Record<string, number> = {}
   let stageAt = stageStartedAt
@@ -3345,7 +3327,7 @@ export async function closeEnvironment(
   }
   markStage("private-check")
   // Admit the close before preserve can mutate any ref. The later admission still
-  // checks again after teardown; this census does not exclude concurrent writers.
+  // checks again before the removal; this census does not exclude concurrent writers.
   if (io.liveEnvironmentUse === undefined) {
     io.stderr("yrd: owner leases were not checked because no host reader is wired.\n")
   }
@@ -3409,11 +3391,8 @@ export async function closeEnvironment(
       `yrd: env close: the detached HEAD ${commit}'s ${closeState.heldOn.commits} commit(s) ahead of origin/main are all on ${closeState.heldOn.ref} (remote-tracking refs as of the last fetch); nothing to keep, so no ref is written\n`,
     )
   }
-  // Both saves use the same worktree preserve operation. Keep custody from the
-  // first pass even if the second pass reports no changes.
   const preservedRefs: string[] = []
   const custody: Array<{ path: string; ref: string; sha: string; remote: string }> = []
-  const custodyRemotes = new Map<string, string>()
   // 29406: the repositories the preserve consulted and skipped, named in the --json close receipt
   // below; undefined when no preserve ran, so the plain close receipt is unchanged.
   let skipped: WorktreePreserveReceipt["skipped"] | undefined
@@ -3429,9 +3408,9 @@ export async function closeEnvironment(
       closeState.admissibleGitlinks.length > 0 ||
       closeState.retainedComponents.length > 0 ||
       closeState.heldOn !== undefined)
-  const preserve = async (phase: "before teardown" | "after teardown"): Promise<void> => {
+  const preserve = async (): Promise<void> => {
     if (preserveSkipped()) {
-      io.stderr(`yrd: env close --preserve found nothing to preserve in ${path} ${phase}; the close proceeds\n`)
+      io.stderr(`yrd: env close --preserve found nothing to preserve in ${path}; the close proceeds\n`)
       return
     }
     let receipt: WorktreePreserveReceipt
@@ -3439,7 +3418,7 @@ export async function closeEnvironment(
       receipt = await preserveEnvironmentWorktree(process, root, path)
     } catch (error) {
       throw new Error(
-        `environment ${path} preservation ${phase} failed; completed custody refs: ${preservedRefs.length === 0 ? "none" : preservedRefs.join(", ")}; environment kept: ${error instanceof Error ? error.message : String(error)}`,
+        `environment ${path} preservation failed; completed custody refs: ${preservedRefs.length === 0 ? "none" : preservedRefs.join(", ")}; environment kept: ${error instanceof Error ? error.message : String(error)}`,
         { cause: error },
       )
     }
@@ -3459,41 +3438,26 @@ export async function closeEnvironment(
         remote = (await git.at(owner)(["remote", "get-url", "--push", "origin"])).trim()
       } catch (error) {
         throw new Error(
-          `environment ${path} preservation ${phase} wrote ${entry.ref} but cannot capture ${owner} origin push URL; completed custody refs: ${preservedRefs.join(", ")}; environment kept: ${String(error)}`,
+          `environment ${path} preservation wrote ${entry.ref} but cannot capture ${owner} origin push URL; completed custody refs: ${preservedRefs.join(", ")}; environment kept: ${String(error)}`,
           { cause: error },
         )
       }
       if (remote === "" || remote.includes("\n")) {
         throw new Error(
-          `environment ${path} preservation ${phase} wrote ${entry.ref} but ${owner} origin push URL is empty or ambiguous; environment kept`,
+          `environment ${path} preservation wrote ${entry.ref} but ${owner} origin push URL is empty or ambiguous; environment kept`,
         )
       }
-      const previous = custodyRemotes.get(entry.path)
-      if (previous !== undefined && previous !== remote) {
-        throw new Error(
-          `environment ${path} preservation ${phase} wrote ${entry.ref} but ${owner} origin push URL changed from ${previous} to ${remote} across custody passes; environment kept`,
-        )
-      }
-      custodyRemotes.set(entry.path, remote)
       custody.push({ ...entry, remote })
     }
-    skipped = [
-      ...(skipped ?? []),
-      ...receipt.skipped.filter(
-        (entry) =>
-          !skipped?.some(
-            (earlier) => earlier.path === entry.path && earlier.head === entry.head && earlier.reason === entry.reason,
-          ),
-      ),
-    ]
+    skipped = receipt.skipped
     const skippedNote =
       receipt.skipped.length === 0
         ? ""
         : `; skipped: ${receipt.skipped.map((entry) => `${entry.path}@${entry.head.slice(0, 12)} (${entry.reason})`).join(", ")}`
     io.stderr(
       receipt.preserved
-        ? `yrd: env close preserved ${receipt.reason ?? "dirty"} state of ${path} ${phase}: ${receipt.ref ?? "(no ref)"} (${(receipt.sha ?? "").slice(0, 12)})${receipt.submodules.length === 0 ? "" : `; submodules: ${receipt.submodules.map((entry) => `${entry.path}@${entry.sha.slice(0, 12)}`).join(", ")}`}${skippedNote}\n`
-        : `yrd: env close --preserve found nothing to preserve in ${path} ${phase}; the close proceeds${skippedNote}\n`,
+        ? `yrd: env close preserved ${receipt.reason ?? "dirty"} state of ${path}: ${receipt.ref ?? "(no ref)"} (${(receipt.sha ?? "").slice(0, 12)})${receipt.submodules.length === 0 ? "" : `; submodules: ${receipt.submodules.map((entry) => `${entry.path}@${entry.sha.slice(0, 12)}`).join(", ")}`}${skippedNote}\n`
+        : `yrd: env close --preserve found nothing to preserve in ${path}; the close proceeds${skippedNote}\n`,
     )
   }
   if (options.preserve === true) {
@@ -3511,7 +3475,7 @@ export async function closeEnvironment(
         )
       }
     }
-    if (options.dryRun !== true) await preserve("before teardown")
+    if (options.dryRun !== true) await preserve()
   } else {
     await requireCleanState(closeState, path, detached, dropped)
   }
@@ -3547,7 +3511,6 @@ export async function closeEnvironment(
         "component-custody",
         "retention",
         "remote-reread",
-        "teardown",
       ],
       ...(uncertifiedPreview === undefined
         ? {}
@@ -3561,20 +3524,17 @@ export async function closeEnvironment(
         requested: options.preserve === true,
         dirty: options.preserve === true ? closeState.dirty : [],
       },
-      teardown: config?.teardown ?? null,
       liveEnvironmentUseChecked: liveUseChecked,
     }
     if (options.json === true) io.stdout(`${JSON.stringify(preview)}\n`)
     else {
       io.stdout(
         uncertifiedPreview === undefined
-          ? `dry-run: ${path} would be admitted; component custody, retention and teardown are proved only by the real close.\n`
+          ? `dry-run: ${path} would be admitted; component custody and retention are proved only by the real close.\n`
           : `dry-run: ${path} is not certified (${uncertifiedPreview.refusal}); the other read-only checks passed ` +
-              `(${preview.checked.join(", ")}); census, component custody, retention and teardown remain unproved.\n`,
+              `(${preview.checked.join(", ")}); census, component custody and retention remain unproved.\n`,
       )
-      io.stdout(
-        `preserve: ${preview.preserve.requested ? JSON.stringify(preview.preserve.dirty) : "not requested"}\nteardown: ${preview.teardown ?? "(none)"}\n`,
-      )
+      io.stdout(`preserve: ${preview.preserve.requested ? JSON.stringify(preview.preserve.dirty) : "not requested"}\n`)
     }
     if (uncertifiedPreview !== undefined) {
       throw uncertified(path, uncertifiedPreview, "in preview; a real close would file a queue close request instead")
@@ -3677,40 +3637,6 @@ export async function closeEnvironment(
     return keep()
   }
   await beforeRemove?.()
-  if (config?.teardown !== undefined) {
-    if (automaticClose) {
-      const native = createGitWorktreeStore({
-        repo: root,
-        gitProcess: adaptProcessGit(process, { env }),
-        env: gitTransportEnvironment(env),
-        ...(context === undefined
-          ? {}
-          : { signal: context.budget.signal, remainingMs: () => context.budget.remainingMs() }),
-      })
-      await native.assertNoIgnoredPayload(path, derivable)
-    }
-    const artifacts = join(workdir, "logs", "environments", basename(path), runId())
-    const result = await runCheck({
-      cwd: path,
-      process,
-      tree: { base: commit, candidate: commit },
-      spec: { name: "teardown", run: config.teardown },
-      logDir: join(artifacts, "logs"),
-      tmpdir: join(artifacts, "tmp"),
-    })
-    if (result.result !== "pass") {
-      const output = readFileSync(result.log, "utf8").trim() || "(teardown produced no output)"
-      throw new Error(
-        `environment teardown ${result.result} in preserved environment ${path}; completed custody refs: ${preservedRefs.length === 0 ? "none" : preservedRefs.join(", ")}: exit ${String(result.exit)}${result.why === undefined ? "" : ` (${result.why})`}\ncommand: ${config.teardown}\n${output}\nlog ${result.log}`,
-      )
-    }
-    closeState = await inspectEnvironmentCloseState(path, treeGit, process, selection, detached, retainComponents, env)
-    if (options.preserve !== true) {
-      await requireCleanState(closeState, path, detached, dropped)
-    } else {
-      await preserve("after teardown")
-    }
-  }
   // A captured retirement handle can delete an unchanged author tip after
   // removal. Any custody pass retains every author branch, so capture only for
   // the ordinary clean close with no preservation ref.
@@ -3736,21 +3662,17 @@ export async function closeEnvironment(
   }
   const recheck = await admitEnvironmentClose(path, io, censusSource, context?.budget)
   if (recheck.kind === "needs-delegation") {
-    // Teardown already ran, so delegating now would run it twice in a context
-    // that cannot tell what this one did. Refuse loudly and preserve instead.
+    // The close has begun, so it is not handed to the queue any more: refuse loudly and keep the environment.
     throw uncertified(
       path,
       recheck,
-      "after teardown",
+      "in the last check before the removal",
       context === undefined ? undefined : { json: options.json === true, io },
     )
   }
-  markStage("teardown")
+  markStage("recheck")
   await beforeRemove?.()
-  // The root composition binds every selected owning destination to its
-  // authorized `origin`. Re-read that remote after teardown and final
-  // admission, with objects fetched into the owning store. Every pass's saved
-  // commit must remain reachable, even when a later pass was a no-op.
+  // Read each saved commit again at its owning `origin` after the last check: every one must still be reachable.
   for (const entry of custody) {
     // A child may have no primary checkout; its environment store still owns
     // the fetched objects until git-super transfers or retains that store.
