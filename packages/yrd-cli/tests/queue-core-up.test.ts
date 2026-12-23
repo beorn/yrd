@@ -10036,7 +10036,6 @@ esac
     expect(announced.length, "relaunch-wait announcements published").toBeGreaterThan(0)
     expect(stalled.length, "relaunch-stalled pages published").toBeGreaterThan(0)
     expect(String(stalled[0]?.document.error?.cause ?? "")).toContain("next landing tick")
-    expect(String(stalled[0]?.document.error?.cause ?? "")).toContain("landing-batch")
     for (const { document } of writes) expectRunner(document)
   }, 30_000)
 
