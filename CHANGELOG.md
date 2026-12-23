@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- An environment keeps no refs of its own any more (hh #47649, @cto 2026-12-22). `yrd env open` used to write one ref per
+  commit it stands on into every component store (`refs/yrd/env/*`), and a close moved them to
+  `refs/yrd/retained-custody/*`; every open and close walked all of them. They guarded only against Git pruning, which is
+  off in the shared stores: whoever turns it on there must first count who borrows from the store. Gone with them: the
+  sweep, a close that stopped with `custody-not-moved`, the ORPHAN lines of `env retained`, the repair of a
+  half-removed environment (the sweep caused those), and the package export `@yrd/cli/env-custody-ref`. When `env open`
+  reuses a branch it now names the newest commit of the branch's own, with its author and date. Old refs stay where they
+  are, harmless, until someone deletes them.
+
 - A `yrd issues view` asks its one question again, and only that (@cto 2026-12-20): its answer carried the computed
   `in_progress` columns although no caller printed them, so each view also read the whole environment inventory (a
   walk of every worktree) and ran the project's `list-page-serve` provider (km's whole list and activity), then waited

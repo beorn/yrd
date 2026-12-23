@@ -52,7 +52,8 @@ it("a retained batch TERMed with no live child exits on SIGTERM within its settl
     JSON.stringify({ retainUntil: "2020-01-01T00:00:00Z", writerLocks: [], notCompared: [] }),
   )
   const artifacts = join(root, "proof")
-  // Deterministic driver: raise a real SIGTERM right after custody reporting finishes, while no child process is live.
+  // Deterministic driver: the command reads `chunkSize` just before it starts the batch, when no child process is live,
+  // and that read raises a real SIGTERM.
   const driver = join(root, "driver.ts")
   writeFileSync(
     driver,
@@ -67,19 +68,18 @@ it("a retained batch TERMed with no live child exits on SIGTERM within its settl
       `    artifactDir: ${JSON.stringify(artifacts)},`,
       '    entry: ["old"],',
       "    json: true,",
+      "    get chunkSize() {",
+      "      if (!sent) process.kill(process.pid, 'SIGTERM')",
+      "      sent = true",
+      "      return undefined",
+      "    },",
       "  },",
       "  {",
       `    cwd: ${JSON.stringify(work)},`,
       "    color: false,",
       "    localBranchProtections: null,",
       "    stdout: (text) => { process.stdout.write(text) },",
-      "    stderr: (text) => {",
-      "      process.stderr.write(text)",
-      '      if (!sent && text.includes("holds no refs/yrd/retained-custody/")) {',
-      "        sent = true",
-      '        process.kill(process.pid, "SIGTERM")',
-      "      }",
-      "    },",
+      "    stderr: (text) => { process.stderr.write(text) },",
       "  },",
       ")",
       "process.exit(code)",

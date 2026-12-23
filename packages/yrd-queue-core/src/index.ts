@@ -248,7 +248,6 @@ export {
   isRepositoryAt,
   populateReferenceStores,
   ReferenceUnpopulated,
-  walkRecordedClosure,
 } from "./reference.ts"
 export type { PopulateReference, RecordedGitlink, ReferenceStore } from "./reference.ts"
 export {
