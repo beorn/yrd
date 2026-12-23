@@ -4589,7 +4589,7 @@ async function eventQueueRound(
     }
   }
   const trainWidth = options.only === undefined ? options.train : 1
-  let slots = trainWidth === undefined ? line : line.slice(0, Math.min(trainWidth, 4))
+  let slots = trainWidth === undefined ? line : line.slice(0, trainWidth)
   const deferSuffix = (branch: string, suffix: readonly SelectedChange[], reason: string): void => {
     if (suffix.length === 0) return
     const branches = suffix.map((change) => change.branch)
