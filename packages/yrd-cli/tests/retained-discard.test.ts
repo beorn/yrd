@@ -23,7 +23,7 @@ import {
   type SuperRun,
 } from "../src/retained-discard.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import type { YrdCliIO } from "../src/types.ts"
+import { capture } from "./support/capture.ts"
 
 const roots: string[] = []
 afterAll(() => {
@@ -32,19 +32,6 @@ afterAll(() => {
 
 const LOCAL = "1".repeat(40)
 const TREE = "2".repeat(40)
-
-function capture(cwd: string) {
-  let stdout = ""
-  let stderr = ""
-  const io: YrdCliIO = {
-    localBranchProtections: null,
-    color: false,
-    cwd,
-    stderr: (text) => void (stderr += text),
-    stdout: (text) => void (stdout += text),
-  } as YrdCliIO
-  return { io, stdout: () => stdout, stderr: () => stderr }
-}
 
 type World = Readonly<{
   root: string

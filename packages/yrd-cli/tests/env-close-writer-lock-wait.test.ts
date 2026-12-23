@@ -19,8 +19,8 @@ import { inspectProcessCensus, type ProcessCensus } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { closeEnvironment, gitSuperRefusalDetail, isWriterLockWaitFailure } from "../src/env-commands.ts"
-import type { YrdCliIO } from "../src/types.ts"
 import type { GitAuthCure } from "@yrd/queue-core"
+import { capture } from "./support/capture.ts"
 
 // The real remover still runs. This seam inserts author config only after the
 // CLI's status admission, so an earlier one-time preflight cannot satisfy it.
@@ -70,22 +70,6 @@ afterEach(() => {
 })
 
 type World = Readonly<{ git: ReturnType<typeof gitIn>; work: string }>
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stdout = ""
-  let stderr = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 async function world(): Promise<World> {
   const root = mkdtempSync(join(tmpdir(), "yrd-close-lock-wait-"))

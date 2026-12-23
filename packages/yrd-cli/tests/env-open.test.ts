@@ -23,8 +23,8 @@ import { runYrdProcess } from "../src/cli.ts"
 import { useFixtureService } from "./support/yrd-entry.ts"
 import { readEnvOpenRecord } from "../src/env-open-record.ts"
 import { formatYrdRuntimeVersion } from "../src/version.ts"
-import type { YrdCliIO } from "../src/types.ts"
 import { environmentProvisioningProcess, sharedIdentityMoved } from "../src/env-commands.ts"
+import { capture } from "./support/capture.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
@@ -60,22 +60,6 @@ afterAll(() => {
   for (const root of roots) rmSync(root, { force: true, recursive: true })
   delete process.env.HH_WORKTREE_HOME
 })
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stdout = ""
-  let stderr = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 type World = Readonly<{ git: Git; work: string }>
 

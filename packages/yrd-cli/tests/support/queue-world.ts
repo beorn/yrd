@@ -22,7 +22,7 @@ import { testGitIn as gitIn } from "../../../../tests/support/test-git-in.ts"
 import { createLogger, type ConditionalLogger, type Event } from "loggily"
 import { useFixtureService } from "./yrd-entry.ts"
 import { coreQueueCommand } from "../../src/queue-core-commands.ts"
-import type { YrdCliIO } from "../../src/types.ts"
+import type { Capture } from "./capture.ts"
 
 // A submodule at a local path: git refuses file transport for submodule clones
 // unless every git in the chain is told. Every git runner below and the
@@ -99,28 +99,6 @@ export async function releaseFixtures(): Promise<void> {
     return
   }
   deferred.push({ roots: released, runs: runs.map(({ done }) => done) })
-}
-
-export type Capture = Readonly<{ io: YrdCliIO; stdout(): string; stderr(): string }>
-
-export function capture(cwd: string): Capture {
-  let stdout = ""
-  let stderr = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      cwd,
-      color: false,
-      stdout(text) {
-        stdout += text
-      },
-      stderr(text) {
-        stderr += text
-      },
-    },
-    stdout: () => stdout,
-    stderr: () => stderr,
-  }
 }
 
 /** The JSON records the command wrote, one per line. */

@@ -25,29 +25,13 @@ import {
 } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import type { YrdCliIO } from "../src/types.ts"
 import { workdirOf } from "../src/workdir.ts"
+import { capture } from "./support/capture.ts"
 
 const roots: string[] = []
 afterAll(() => {
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stderr = ""
-  let stdout = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 it("30683: a never-submitted branch's dropped event starts its chain at origin and keeps the tip; no archive ref", async () => {
   const root = mkdtempSync(join(tmpdir(), "yrd-drop-local-archive-"))

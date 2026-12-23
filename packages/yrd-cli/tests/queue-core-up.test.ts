@@ -81,13 +81,12 @@ import { readRunnerFacts } from "../src/watch-runner.ts"
 import { transientPushRetry } from "../../yrd-queue-core/src/transient-push.ts"
 import { installSelectedGit } from "./support/selected-git.ts"
 import { fillStatusStore } from "./support/status-store.ts"
+import { capture, type Capture } from "./support/capture.ts"
 import {
   roots,
   idleCensus,
   tracked,
   queueCommand,
-  type Capture,
-  capture,
   records,
   allCleanupRows,
   waitForEnvironmentCleanup,

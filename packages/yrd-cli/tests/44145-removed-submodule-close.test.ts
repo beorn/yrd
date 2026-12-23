@@ -15,7 +15,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from "vitest"
 import * as removely from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import type { YrdCliIO } from "../src/types.ts"
+import { capture } from "./support/capture.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
@@ -46,22 +46,6 @@ beforeEach(async () => {
     coverage: { ...observed.coverage, complete: true, unreadable: [] },
   } as unknown as Awaited<ReturnType<typeof actual.inspectProcessCwds>>)
 })
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stdout = ""
-  let stderr = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 async function setupRemovedSubmoduleEnv(label: string) {
   const root = mkdtempSync(join(tmpdir(), `yrd-44145-${label}-`))

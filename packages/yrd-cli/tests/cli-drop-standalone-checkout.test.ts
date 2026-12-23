@@ -13,29 +13,13 @@ import { join } from "node:path"
 import { afterAll, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import type { YrdCliIO } from "../src/types.ts"
+import { capture } from "./support/capture.ts"
 
 const roots: string[] = []
 afterAll(() => {
   // raw-delete-allow: this file's own mkdtemp fixture roots, as cli-drop-retained-store.test.ts cleans its own
   for (const root of roots) rmSync(root, { recursive: true, force: true })
 })
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stderr = ""
-  let stdout = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 /** A plain clone of a bare origin, with a local branch whose tip origin main has (or has not) landed. */
 async function standaloneWorld(merged: boolean) {

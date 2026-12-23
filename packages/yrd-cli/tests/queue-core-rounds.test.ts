@@ -76,11 +76,11 @@ import { readRunnerFacts } from "../src/watch-runner.ts"
 import { resolveQueueLocation } from "../src/queue-location.ts"
 import type { YrdCliExitCode, YrdCliIO } from "../src/types.ts"
 import { fillStatusStore } from "./support/status-store.ts"
+import { capture } from "./support/capture.ts"
 import {
   queueCommand,
   deferred,
   releaseFixtures,
-  capture,
   records,
   allCleanupRows,
   waitForEnvironmentCleanup,
