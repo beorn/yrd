@@ -1433,6 +1433,7 @@ export async function mergesWithoutFollowUp(
       return logs.some((name) => name.startsWith(`${mergedEventOperationId(merge)}-`)) ? [] : [branch]
     })
   } catch (error) {
+    // silent-fallback-allow: `report` pages the failed read through the queue's health, and the line keeps landing
     report(`the merges at ${target} that miss their note cannot be read: ${String(error)}`)
     return []
   }
