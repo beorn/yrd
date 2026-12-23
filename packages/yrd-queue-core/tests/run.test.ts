@@ -4493,7 +4493,7 @@ it("lands six changes in one round when the queue declares train: 8", async () =
   expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual(branches)
 })
 
-it.each([[[0]], [[2]], [[1, 2]]])(
+it.each([[[0]], [[2]], [[3]], [[1, 2]]])(
   "lands the others together when the changes at %j break the shared check, and judges those alone",
   async (bad) => {
     const w = await world()
@@ -4539,6 +4539,36 @@ it.each([[[0]], [[2]], [[1, 2]]])(
   },
   60_000,
 )
+
+it("judges the change that breaks the shared check even when everyone behind it is withdrawn meanwhile", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const [culprit, ...behind] = ["task/train-0", "task/train-1", "task/train-2"]
+  for (const [index, branch] of [culprit!, ...behind].entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const [searching, left] = [join(w.workdir, "searching"), join(w.workdir, "left")]
+  const search = `touch ${JSON.stringify(searching)}; until test -f ${JSON.stringify(left)}; do sleep 0.1; done`
+  const run = `test -f train-2.txt || { ${search}; }; ! test -f train-0.txt`
+  const withdrawTheRest = async (): Promise<void> => {
+    await vi.waitUntil(() => existsSync(searching), { timeout: 50_000 })
+    const target = { branch: "main", remote: "origin" }
+    const onCancelled = (branch: string, head: string) =>
+      markWithdrawn(w.workdir, "main", branch, head, new Date().toISOString())
+    for (const branch of behind) await withdraw(w.git, "origin", { branch, by: "@dev/2", target, onCancelled })
+    writeFileSync(left, "")
+  }
+
+  const checks: QueueRunOptions["checks"] = [{ name: "shared", on: ["merge"], run }]
+  const options = { ...(await w.options({})), train: 3, checks }
+  const [outcome] = await Promise.all([queueRun(options), withdrawTheRest()])
+
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [culprit], stuck: [], target: w.target })
+  const change = await readStatus(store, "main", culprit!)
+  expect(change.reason).toContain("shared failed")
+  const events = await readChangeEvents(store, "main", culprit!, change.tip!)
+  expect(events.find((event) => event.type === "failed")?.props).toContainEqual(["Base", w.target])
+  for (const branch of behind) expect((await readStatus(store, "main", branch)).status).toBe("cancelled")
+}, 60_000)
 
 it("uses the advancing landed target for every serial fallback check and receipt", async () => {
   const w = await world()
