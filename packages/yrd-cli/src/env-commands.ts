@@ -3017,8 +3017,8 @@ export async function dropGoneEnvironment(
   } catch (cause) {
     throw new Error(
       `environment ${path} is gone, but its submodule stores could not be copied, so its registration stays: ` +
-        `${cause instanceof Error ? cause.message : String(cause)}; ` +
-        `git worktree remove --force ${shellQuote(path)} drops it together with those stores`,
+        `${cause instanceof Error ? cause.message : String(cause)}; cure that and run yrd env close ${shellQuote(path)} again. ` +
+        `Only when nothing in those stores is needed: git worktree remove --force ${shellQuote(path)} deletes them without a copy`,
       { cause },
     )
   }
@@ -3280,8 +3280,9 @@ export async function closeEnvironment(
   if (!existsSync(join(admin, "HEAD"))) {
     throw new Error(
       `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more. ` +
-        `Whether the folder still holds changes can't be read from here: compare it with its branch, move it out of the way, ` +
-        `then run git worktree remove --force ${shellQuote(path)} in ${root}`,
+        `Whether the folder, or the submodule stores in ${admin}/modules, still hold changes can't be read from here: ` +
+        `compare the folder with its branch, save what only those stores hold, move the folder out of the way, ` +
+        `then run git worktree remove --force ${shellQuote(path)} in ${root}, which deletes the stores`,
     )
   }
   const treeGit = git.at(path)

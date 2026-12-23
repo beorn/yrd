@@ -1857,12 +1857,12 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     const admin = (await gitIn(path)(["rev-parse", "--absolute-git-dir"])).trim()
     rmSync(join(admin, "HEAD"))
     await expect(closeEnvironment(path, { json: true }, capture(w.work).io)).rejects.toThrow(
-      `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more`,
+      `${admin} has no HEAD any more. Whether the folder, or the submodule stores in ${admin}/modules, still hold changes`,
     )
     expect(existsSync(join(path, "unpublished-work.txt"))).toBe(true)
     renameSync(path, `${path}-moved-away`)
     await expect(closeEnvironment(path, { json: true }, capture(w.work).io)).rejects.toThrow(
-      `environment ${path} is gone, but its submodule stores could not be copied, so its registration stays`,
+      /is gone, but its submodule stores could not be copied, .* run yrd env close \S+ again\. .*git worktree remove --force/su,
     )
     await w.git(["worktree", "remove", "--force", path])
     expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(path)
