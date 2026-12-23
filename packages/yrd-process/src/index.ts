@@ -38,6 +38,9 @@ export { describeRssAtKill, readRssAtKill, type RssAtKill } from "./rss-at-kill.
 
 export type ProcessRequest = Readonly<{
   argv: readonly string[]
+  /** An argument holds text a person may leave out, so `""` is passed on. Without it an empty argument is a value its
+   * caller lost, and the run is refused before anything starts. */
+  emptyArguments?: true
   cwd?: string
   env?: NodeJS.ProcessEnv
   stdin?: string | Uint8Array
@@ -479,7 +482,7 @@ export function createProcess(
           settled.resolve()
         },
       }
-      const argv = validateArgv(request.argv)
+      const argv = validateArgv(request.argv, request.emptyArguments === true)
       validateExtraStdio(request.extraStdio)
       if (request.timeoutMs !== undefined && (!Number.isSafeInteger(request.timeoutMs) || request.timeoutMs < 1)) {
         throw new RangeError("yrd: Process timeoutMs must be a positive integer")
@@ -1348,12 +1351,12 @@ function requireSpawnDirectory(argv: readonly string[], cwd: string): void {
   })
 }
 
-function validateArgv(value: unknown): readonly [string, ...string[]] {
+function validateArgv(value: unknown, emptyArguments: boolean): readonly [string, ...string[]] {
   if (!Array.isArray(value)) throw new TypeError("yrd: Process argv must contain non-empty strings")
   const input = value as readonly unknown[]
   const argv: string[] = []
   for (const arg of input) {
-    if (typeof arg !== "string" || arg.length === 0) {
+    if (typeof arg !== "string" || (arg.length === 0 && (!emptyArguments || argv.length === 0))) {
       throw new TypeError("yrd: Process argv must contain non-empty strings")
     }
     argv.push(arg)

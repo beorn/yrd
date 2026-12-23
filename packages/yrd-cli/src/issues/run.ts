@@ -1243,6 +1243,7 @@ export async function runIssuesVerb(
     try {
       result = await provider.run({
         argv,
+        ...(verb === "create" && request.values.body === "" ? { emptyArguments: true } : {}),
         cwd: options.cwd,
         env,
         signal: options.signal,

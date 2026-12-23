@@ -374,6 +374,9 @@ describe("Process", () => {
     expect(isolated.stdout).toBe(":job-1")
     expect(result.durationMs).toBeGreaterThanOrEqual(0)
     await expect(process.run({ argv: "printf unsafe" as never })).rejects.toThrow("argv")
+    await expect(process.run({ argv: ["printf", "<%s>", ""] })).rejects.toThrow("non-empty")
+    await expect(process.run({ argv: [""], emptyArguments: true })).rejects.toThrow("non-empty")
+    expect((await process.run({ argv: ["printf", "<%s>", "", "b"], emptyArguments: true })).stdout).toBe("<><b>")
   })
 
   it("reports the spawned child PID before awaiting its exit", async () => {
