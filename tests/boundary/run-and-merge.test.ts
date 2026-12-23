@@ -15,7 +15,7 @@
  *
  * The vocabulary is the plan's: change, check, result, queue run, target.
  */
-import { existsSync } from "node:fs"
+
 import { afterEach, describe, expect, it } from "vitest"
 import {
   advanceTargetAroundQueue,
@@ -58,12 +58,6 @@ function fake(log: string, exit: number): string {
 function passing(log: string) {
   return { hooks: true, checks: [{ name: "check", run: fake(log, 0) }] }
 }
-
-type ProgramObservation = Readonly<Record<string, string>> &
-  Readonly<{
-    line: string
-    phase: string
-  }>
 
 describe("the queue run", { timeout: 180_000 }, () => {
   /**

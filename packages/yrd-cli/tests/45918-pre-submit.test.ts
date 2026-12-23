@@ -82,7 +82,7 @@ test.each([
     "a timeout",
     async () => {
       const { root, head } = await repoAtHead()
-      return { root, head, run: "sleep 5" }
+      return { root, head, run: "exec sleep 5" }
     },
     /lint: not judged — over \d+ ms/iu,
   ],
@@ -90,7 +90,7 @@ test.each([
     "a spent total budget",
     async () => {
       const { root, head } = await repoAtHead()
-      return { root, head, run: "sleep 5", checks: [check("lint", "sleep 5"), check("later", "true")], named: ["lint", "later"], budget: { perCheckMs: 50, totalMs: 50 } }
+      return { root, head, run: "exec sleep 5", checks: [check("lint", "exec sleep 5"), check("later", "true")], named: ["lint", "later"], budget: { perCheckMs: 50, totalMs: 50 } }
     },
     /later: not run — the 0\.05 s submit-time budget was spent; run it by hand: true/iu,
   ],

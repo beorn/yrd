@@ -16,7 +16,7 @@ import type { Git } from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { bindBranchToIssue } from "../src/env-commands.ts"
-import type { YrdCliIO } from "../src/types.ts"
+import { capture } from "./support/capture.ts"
 
 process.env.GIT_CONFIG_COUNT = "1"
 process.env.GIT_CONFIG_KEY_0 = "protocol.file.allow"
@@ -27,22 +27,6 @@ afterAll(() => {
   for (const root of roots) safeRemoveSync(root, { within: realpathSync(tmpdir()), allowMissing: true })
   delete process.env.HH_WORKTREE_HOME
 })
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stdout = ""
-  let stderr = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
-}
 
 type World = Readonly<{ git: Git; work: string; bay: string; env: Git }>
 

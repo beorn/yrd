@@ -9,7 +9,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join, sep } from "node:path"
 import { afterAll, describe, expect, it, vi } from "vitest"
@@ -93,22 +92,6 @@ async function branchWithCommit(w: World, branch: string, file: string): Promise
   await w.git(["commit", "--quiet", "-m", file])
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   await w.git(["checkout", "--quiet", "main"])
-  return head
-}
-/** One more commit on `branch`, which must exist; returns its sha and leaves main checked out. */
-async function commitOn(w: World, branch: string, file: string): Promise<string> {
-  await w.git(["checkout", "--quiet", branch])
-  writeFileSync(join(w.work, file), `${file}\n`)
-  await w.git(["add", file])
-  await w.git(["commit", "--quiet", "-m", file])
-  const head = (await w.git(["rev-parse", "HEAD"])).trim()
-  await w.git(["checkout", "--quiet", "main"])
-  return head
-}
-/** Move the target: one commit on main, pushed to origin. */
-async function commitOnMain(w: World, file: string): Promise<string> {
-  const head = await commitOn(w, "main", file)
-  await w.git(["push", "--quiet", "origin", "main"])
   return head
 }
 async function remoteRefs(w: World): Promise<readonly string[]> {

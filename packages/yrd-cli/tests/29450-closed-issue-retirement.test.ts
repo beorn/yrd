@@ -25,6 +25,7 @@ import { openEvents } from "gitomic/events"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { retireMergedRootAuthor } from "../src/branch-retirement.ts"
 import type { YrdCliIO } from "../src/types.ts"
+import { capture } from "./support/capture.ts"
 
 const roots: string[] = []
 afterAll(() => {
@@ -85,22 +86,6 @@ async function recordChange(
   if (ending === "merged") events.push(changeInput("merged", { queueTip, at, commit: tip }))
   if (ending === "withdrawn") events.push(changeInput("cancelled", { queueTip, at, commit: tip, reason: "withdrawn" }))
   await chain.append(events, { expect: null })
-}
-
-function capture(cwd: string): Readonly<{ io: YrdCliIO; stderr(): string; stdout(): string }> {
-  let stderr = ""
-  let stdout = ""
-  return {
-    io: {
-      localBranchProtections: null,
-      color: false,
-      cwd,
-      stderr: (text) => void (stderr += text),
-      stdout: (text) => void (stdout += text),
-    },
-    stderr: () => stderr,
-    stdout: () => stdout,
-  }
 }
 
 function collector(): { rows: LogRecord[]; log: LocalBranchRetirement["log"] } {
