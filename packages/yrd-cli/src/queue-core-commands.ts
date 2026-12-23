@@ -328,7 +328,13 @@ import {
   wakeQueue,
   registeredWorktrees,
 } from "@yrd/queue-core"
-import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
+import {
+  formatQueueAddress,
+  formatStoredQueueAddress,
+  parseQueueAddress,
+  parseRunAddress,
+  shownQueueAddress,
+} from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
 import { noticeLine } from "./watch-notice.ts"
 import { FILTER_FIELDS, eventNoticeLines, filterRows, rowLine, watchRows, type WatchRow } from "./watch-rows.ts"
@@ -1172,6 +1178,15 @@ export async function coreQueueCommand(
     const asOf = statusAsOf ?? new Date().toISOString()
     const ageMs = Date.now() - Date.parse(asOf)
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
+  }
+  /** The same instant as a page says it: the hour, with its day once that is not today. */
+  const pageAsOf = (): string => {
+    if (statusSource === "local" && statusAsOf === undefined) {
+      return "As of an unknown time (this machine's copy has no refresh time)"
+    }
+    const now = new Date()
+    const at = statusAsOf === undefined ? now : new Date(statusAsOf)
+    return `As of ${at.toDateString() === now.toDateString() ? "" : `${at.toDateString().slice(4, 10)} `}${clock(at)}`
   }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
     localStatus === undefined
@@ -6648,10 +6663,20 @@ export async function coreQueueCommand(
           config.ignore.length === 0
             ? undefined
             : `Excluded draft heads matching .yrd.yml ignore: ${config.ignore.map((pattern) => JSON.stringify(pattern)).join(", ")}.`
-        // The filter result must be visible on the one-line page even when
-        // the local source and event-store scope are long.
-        const scopeParts = [filteredScope, statusLine(), baseScope, ignoreScope].filter((part) => part !== undefined)
-        const scope = scopeParts.length === 0 ? undefined : scopeParts.join(" ")
+        const scope = [filteredScope, statusLine(), baseScope, ignoreScope]
+          .filter((part) => part !== undefined)
+          .join(" ")
+        // The page says it in one line, the filter's result first; `--json` keeps the full account (operator,
+        // 2026-12-22).
+        const pageScope = [
+          filteredScope,
+          pageAsOf(),
+          ...(reading.acquisition === undefined
+            ? ["every change, draft branch and direct commit", ignoreScope]
+            : ["open changes and the last 24 hours", "--all shows everything"]),
+        ]
+          .filter((part) => part !== undefined)
+          .join(" · ")
         // The journal read's own coverage notes ride inside execution: they are
         // observations of this read, not facts about any change.
         const journal = journalFact(diagnostics)
@@ -6702,7 +6727,7 @@ export async function coreQueueCommand(
               ...(projectionFallback === undefined ? {} : { projectionFallbackReport: projectionFallback }),
             }),
             observation,
-            ...(scope === undefined ? {} : { scope }),
+            scope,
           },
           eventChanges: reading.changes,
           eventInvalid: reading.invalid,
@@ -6718,7 +6743,7 @@ export async function coreQueueCommand(
           ...(request.all === true ? {} : { readSince: new Date(Date.now() - READ_HORIZON_MS) }),
           ...(pause === undefined ? {} : { pause: pauseLine(pause) }),
           ...(diagnostics.facts.absent === undefined ? {} : { journalAbsent: diagnostics.facts.absent }),
-          ...(scope === undefined ? {} : { scope }),
+          scope: pageScope,
           rows,
           unfiltered,
           changes,
@@ -7098,7 +7123,7 @@ export async function coreQueueCommand(
         // queue's name, where the live pane shows the RUNNER timer instead.
         if (io.color === true) io.stdout("\u001b[H\u001b[2J")
         if (options.json === true) emit(io, true, one.data, "")
-        else io.stdout(`${stampRound(await page(one), one.queue, new Date())}\n`)
+        else io.stdout(`${stampRound(await page(one), shownQueueAddress(one.queue), new Date())}\n`)
         if (one.observation.contract === "root-v1" && one.observation.outcome === "invalid") return 2
         if (selected) {
           const ending = endingCode(one.changes.map((row) => row.row.state))

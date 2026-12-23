@@ -32,7 +32,7 @@ import type { RunnerLine } from "./watch-runner.ts"
 import { TitledBox } from "./watch-primitives.tsx"
 import type { WatchSnapshot } from "./watch-pane.tsx"
 import type { WatchRow } from "./watch-rows.ts"
-import { formatStoredQueueAddress } from "./address.ts"
+import { shownQueueAddress } from "./address.ts"
 
 export { lineOf, runnerOf } from "./watch-runner-reading.ts"
 
@@ -335,16 +335,31 @@ export function RunnerTitledBox({
   const snap = snapshot ?? _snapshot
   const now = useNow()
   const liveDuration = snap?.runner ? runnerOf(snap, now).duration : undefined
-  const activeLine = liveDuration !== undefined ? { ...line, duration: liveDuration } : line
+  const { word } = STATE_WORDS[line.state]
+  // STATUS already says the word the duration opens with ("idle 13:38").
+  const activeLine = { ...line, duration: (liveDuration ?? line.duration ?? "").replace(`${word} `, "") }
   const color = borderColor ?? runnerStatusColor(snap, activeLine)
-  const queueUrl = snap?.queue === undefined ? undefined : formatStoredQueueAddress(snap.queue)
+  const queueUrl = snap?.queue === undefined ? undefined : shownQueueAddress(snap.queue)
   const service = snap?.runner?.service.kind === "beating" ? snap.runner.service : undefined
   const readFailure = service?.readFailure
   const title = showQueueDigit ? `[${queueDigit}] ${STATE_WORDS.runner.word}` : STATE_WORDS.runner.word
+  // The box has its own cell widths: the runner's words ("provisioning 0:00") must not widen every row's columns.
+  const statusWidth = word.length + 2
+  const agentWidth = layout.agentWidth === 0 ? 0 : (activeLine.by ?? "").length
+  const ageRunWidth = activeLine.duration.length
+  const given = layout.statusWidth + layout.agentWidth + layout.ageRunWidth
+  const inBox = {
+    ...layout,
+    statusWidth,
+    agentWidth,
+    ageRunWidth,
+    // Its border and padding take four columns.
+    taskWidth: (layout.taskWidth ?? 40) + given - (statusWidth + agentWidth + ageRunWidth) - 4,
+  }
   return (
     <Box flexDirection="column" marginTop={marginTop} marginBottom={marginBottom} minWidth={0} width="100%">
       <TitledBox title={title} titleSuffix={queueUrl} flushTop borderColor={color}>
-        <RunnerRow line={activeLine} layout={layout} cursor={cursor} queueDigit={queueDigit} queueLabel={queueLabel} />
+        <RunnerRow line={activeLine} layout={inBox} cursor={cursor} queueDigit={queueDigit} queueLabel={queueLabel} />
         {service?.lastDelivery === undefined && service?.lastSweep === undefined ? null : (
           <Text wrap="wrap" minWidth={0}>{`notices: last delivered ${service?.lastDelivery ?? "unknown"}`}</Text>
         )}

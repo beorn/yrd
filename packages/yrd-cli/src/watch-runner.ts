@@ -1122,10 +1122,6 @@ export type RunnerLine = Readonly<{
   duration?: string
   /** Host-only detail, and the sentence that says so when there is none. */
   detail: string
-  /** The running check name when state is checking. */
-  subphase?: string
-  /** The running merge step name when state is merging. */
-  step?: string
 }>
 
 /** Render the hold only where its commands are shown, never during metadata reads. */
@@ -1270,39 +1266,12 @@ function runnerLineOf(
       let holdsText: string
       const byText: string | undefined = holding?.submitter
       let durationText: string
-      let subphase: string | undefined
-      let step: string | undefined
 
       if (activeStep !== undefined) {
         const stepName =
           activeStep.kind === "check" ? activeStep.name : activeStep.name === "worktree" ? "compose" : activeStep.name
         const stepElapsed = since(activeStep.start)
         durationText = stepElapsed
-
-        if (state === "provisioning") {
-          subphase = activeStep.name === "compose" || activeStep.name === "worktree" ? "composing" : "preparing"
-        } else if (state === "checking") {
-          subphase =
-            activeStep.name === "checking" || activeStep.name === "check"
-              ? undefined
-              : activeStep.name === "setup"
-                ? "preparing"
-                : activeStep.name
-        } else if (state === "merging") {
-          step = activeStep.name
-          subphase =
-            activeStep.name === "publish" || activeStep.name === "components"
-              ? "publishing components"
-              : activeStep.name === "merge" || activeStep.name === "push" || activeStep.name === "root"
-                ? "publishing root"
-                : activeStep.name === "notify"
-                  ? "notifying"
-                  : activeStep.name
-        } else if (state === "deprovisioning") {
-          subphase = activeStep.name === "retain" ? "retaining" : activeStep.name === "retire" ? "retiring" : "removing"
-        } else {
-          subphase = stepName
-        }
 
         if (activeStep.phase === "submit") {
           const entry =
@@ -1350,8 +1319,6 @@ function runnerLineOf(
         holds: holdsText,
         state,
         ...(byText === undefined ? {} : { by: byText }),
-        ...(subphase === undefined ? {} : { subphase }),
-        ...(step === undefined ? {} : { step }),
       }
     }
     case "stuck":

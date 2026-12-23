@@ -35,7 +35,6 @@ import { TimeText } from "./watch-primitives.tsx"
 import {
   RUNNER_GLYPH,
   STATE_WORDS,
-  AGE_RUN_MIN_WIDTH,
   ageRunText,
   clock,
   friendlyPath,
@@ -101,7 +100,6 @@ export type ListLayout = Readonly<{
   statusWidth: number
   ageRunWidth: number
   isSeparateColumns?: boolean
-  isFullQueue?: boolean
   taskWidth?: number
 }>
 
@@ -113,10 +111,10 @@ export function changesSuffix(row: Row): Readonly<{ text: string; color: string 
     return { color: "$fg-accent", text: row.reason }
   }
   if (row.state === "stuck" && row.reason !== undefined) {
-    return { color: "$fg-warning", text: `${STATE_WORDS.stuck.word}=${row.reason}` }
+    return { color: "$fg-warning", text: row.reason }
   }
   if (row.state === "cancelled" && row.reason !== undefined) {
-    return { color: "$fg-muted", text: `${STATE_WORDS.cancelled.word}=${row.reason}` }
+    return { color: "$fg-muted", text: row.reason }
   }
   return undefined
 }
@@ -132,8 +130,32 @@ export function truncateWithEllipsis(str: string, maxLen: number): string {
   return `${str.slice(0, maxLen - 1)}…`
 }
 
+/** A change's title: its warnings first, then its subject, or what stands in for a subject nobody has read. */
+function titleOf(row: Row): string {
+  const title =
+    row.subject ??
+    (row.state === "direct"
+      ? (row.reason ?? "")
+      : row.state === "draft"
+        ? row.at === undefined
+          ? "not yet read"
+          : row.head.slice(0, 12)
+        : `${row.head.slice(0, 12)} (subject not fetched)`)
+  const warnings = row.diagnostic ?? (row.revertWarning === undefined ? undefined : revertWarningLine(row))
+  return `${hasWarning(row) ? "\u26A0\uFE0E " : ""}${warnings === undefined ? title : `${warnings} · ${title}`}`
+}
+
+/** How wide a row's CHANGES cell is with nothing cut: its title, its branch and its suffix. */
+export function changesWidth(row: Row): number {
+  return titleOf(row).length + changesExtrasWidth(row.branch, changesSuffix(row)?.text)
+}
+
+function changesExtrasWidth(branch: string, suffix: string | undefined): number {
+  return (branch.length > 0 ? 1 + branch.length : 0) + (suffix === undefined ? 0 : 3 + suffix.length)
+}
+
 /**
- * Allocates display widths for the CHANGES column (25716):
+ * Allocates display widths for the CHANGES column (25716), when the row does not fit it whole:
  * - Branch name and error each take at most 50% of the column width.
  * - Title keeps the remainder and never less than a third.
  * - Anything cut ends with an ellipsis.
@@ -148,6 +170,9 @@ export function taskExtrasLayout(
   displayBranch: string
   displaySuffix?: string
 }> {
+  if (titleLength !== undefined && titleLength + changesExtrasWidth(branch, suffixText) <= taskWidth) {
+    return { minTitle: titleLength, displayBranch: branch, displaySuffix: suffixText }
+  }
   const minTitle =
     titleLength !== undefined ? Math.min(titleLength, Math.ceil(taskWidth / 3)) : Math.ceil(taskWidth / 3)
   const maxAllowedBranch = Math.max(1, Math.floor(taskWidth * 0.5) - 1)
@@ -198,29 +223,18 @@ export function taskExtrasLayout(
  * measured with them: the runner is a row now, not a box with its own
  * geometry.
  */
-/** The runner's status word with optional sub-phase / step (25716): "checking · affected-tests". */
-export function runnerStatusWord(line: RunnerLine): string {
-  const base = STATE_WORDS[line.state].word
-  const sub = line.subphase ?? line.step
-  if (sub !== undefined && sub !== "") {
-    return `${base} · ${sub}`
-  }
-  return base
-}
-
 export function listLayout(
   rows: readonly WatchRow[],
   columns: number,
   now: Date,
-  runner?: Pick<RunnerLine, "state" | "duration" | "by" | "subphase" | "step">,
+  runner?: Pick<RunnerLine, "state" | "duration" | "by">,
   queue: Readonly<{ digit: number; label: string }> = { digit: 1, label: "main" },
-  options?: { singleQueue?: boolean; separateColumns?: boolean; fullQueueRefs?: boolean },
+  options?: { singleQueue?: boolean; separateColumns?: boolean },
 ): ListLayout {
-  const runnerWord = runner === undefined ? "" : runnerStatusWord(runner as RunnerLine)
+  const runnerWord = runner === undefined ? "" : STATE_WORDS[runner.state].word
   const runIdOf = (item: WatchRow): string | undefined => item.run?.id ?? item.row.run
   const separate = options?.separateColumns ?? false
   const single = options?.singleQueue ?? true
-  const fullQueue = options?.fullQueueRefs ?? false
   const timeWidth = 5
   const statusWidth = Math.max(6, runnerWord.length + 2, ...rows.map((item) => stateWord(item.row).length + 2))
   const agentWidth =
@@ -235,19 +249,11 @@ export function listLayout(
       )
     : 0
   const ageRunWidth = Math.max(
-    AGE_RUN_MIN_WIDTH,
+    "AGE / RUN".length,
     (runner?.duration ?? "").length,
     ...rows.map((item) => ageRunText(item.row, now).length),
   )
-  const fixedExceptQ = timeWidth + statusWidth + agentWidth + (separate ? runWidth : 0) + ageRunWidth + 8
-  const maxAvailableForQ = Math.max(16, columns - fixedExceptQ - 60)
-  const qWidth = separate
-    ? fullQueue
-      ? Math.max(16, Math.min(queue.label.length, maxAvailableForQ))
-      : single
-        ? 0
-        : 3
-    : 0
+  const qWidth = separate && !single ? 3 : 0
   const queueRunWidth = separate
     ? 0
     : Math.min(
@@ -279,7 +285,6 @@ export function listLayout(
     queueRunWidth,
     ageRunWidth,
     isSeparateColumns: separate,
-    isFullQueue: fullQueue,
     taskWidth,
   }
 }
@@ -483,7 +488,7 @@ export function ListHeader({ layout }: { layout: ListLayout }) {
     <Cells layout={layout}>
       {{
         time: label("TIME"),
-        q: (layout.qWidth ?? 0) === 0 ? null : label(layout.isFullQueue ? "QUEUE" : "Q"),
+        q: (layout.qWidth ?? 0) === 0 ? null : label("Q"),
         run: label("RUN"),
         queueRun: label("QUEUE / RUN"),
         task: label("CHANGES"),
@@ -588,17 +593,7 @@ export const ListRow = memo(function ListRow({
   const suffix = changesSuffix(row)
   const at = clockOf(row)
   const timeText = at !== undefined ? clock(at) : "—"
-  const title =
-    row.subject ??
-    (row.state === "direct"
-      ? (row.reason ?? "")
-      : row.state === "draft"
-        ? row.at === undefined
-          ? "not yet read"
-          : row.head.slice(0, 12)
-        : `${row.head.slice(0, 12)} (subject not fetched)`)
-  const warnings = row.diagnostic ?? (row.revertWarning === undefined ? undefined : revertWarningLine(row))
-  const shownTitle = warnings === undefined ? title : `${warnings} · ${title}`
+  const shownTitle = titleOf(row)
   const computedTaskWidth =
     layout.taskWidth ??
     Math.max(
@@ -642,7 +637,7 @@ export const ListRow = memo(function ListRow({
           q:
             (layout.qWidth ?? 0) === 0 ? null : (
               <Text color={forced ?? held ?? "$fg-muted"} wrap="truncate">
-                {layout.isFullQueue ? queueLabel : String(queueDigit)}
+                {String(queueDigit)}
               </Text>
             ),
           run: (
@@ -658,7 +653,7 @@ export const ListRow = memo(function ListRow({
           task: (
             <Box flexDirection="row" minWidth={0} overflow="hidden">
               <Text color={forced ?? held} wrap="truncate" minWidth={0}>
-                {`${hasWarning(row) ? "\u26A0\uFE0E " : ""}${shownTitle}`}
+                {shownTitle}
               </Text>
               {displayBranch === "" ? null : (
                 <Text color={forced ?? held ?? "$fg-muted"} flexShrink={0}>
@@ -827,7 +822,7 @@ export function RunnerRow({
               </Text>
               <Text color={forced ?? color} wrap="truncate">
                 {" "}
-                {runnerStatusWord(line).replace(/[—\s]+$/u, "")}
+                {STATE_WORDS[line.state].word}
               </Text>
             </Box>
           ),
@@ -848,7 +843,7 @@ export function RunnerRow({
           {{
             time: null,
             q: null,
-            run: null,
+            run: <Text> </Text>,
             queueRun: null,
             task: (
               <Text color={forced ?? color} minWidth={0}>

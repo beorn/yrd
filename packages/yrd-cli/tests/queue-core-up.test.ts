@@ -7367,10 +7367,12 @@ describe("yrd queue list, the table", () => {
     const compact = capture(w.work)
     expect(await queueCommand(w.work, compact.io, { command: "list" }, { workdir: w.workdir })).toBe(0)
     expect(compact.stdout()).not.toContain("→ direct")
-    // The printed scope sentence wraps at the table width, so any space in it may be a line break.
     expect(compact.stdout()).toMatch(
-      /direct\s+target\s+commits\s+were\s+not\s+checked;\s+use\s+--all\s+for\s+full\s+scope/u,
+      /^As of \d\d:\d\d · open changes and the last 24 hours · --all shows everything\s*$/mu,
     )
+    const compactJson = capture(w.work)
+    expect(await queueCommand(w.work, compactJson.io, { command: "list" }, { json: true, workdir: w.workdir })).toBe(0)
+    expect(records(compactJson)[0]?.scope).toContain("direct target commits were not checked; use --all for full scope")
 
     const asJson = capture(w.work)
     expect(

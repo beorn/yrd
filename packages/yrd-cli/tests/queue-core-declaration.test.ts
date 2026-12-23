@@ -587,7 +587,7 @@ it("reads a fresh queue-owned store without remote Git calls and refreshes once 
   // not current (the refusal moved to the refresh, @cto b9269c70).
   const checkedOut = capture(repo)
   expect(await coreQueueCommand(repo, checkedOut.io, { command: "list" }, options), checkedOut.stderr()).toBe(0)
-  expect(checkedOut.stdout()).toContain("queue state as of unknown (local; remote not refreshed)")
+  expect(checkedOut.stdout()).toContain("As of an unknown time")
   await expect(
     refreshQueueStatusStore({ storePath: owned, url: remote, queue: "main", gitIn: (cwd) => gitIn(cwd) }),
   ).rejects.toThrow("index with checked-out files")
