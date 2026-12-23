@@ -4493,53 +4493,82 @@ it("lands six changes in one round when the queue declares train: 8", async () =
   expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual(branches)
 })
 
-it.each([0, 2])(
-  "a red combined check falls back to serial and names the failure at slot %i",
-  async (failedSlot) => {
+it.each([[[0]], [[2]], [[3]], [[1, 2]]])(
+  "lands the others together when the changes at %j break the shared check, and judges those alone",
+  async (bad) => {
     const w = await world()
     const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
     await createWorldEventQueue(w)
-    const branches = ["task/train-a", "task/train-b", "task/train-c", "task/train-d"]
+    const branches = [0, 1, 2, 3].map((index) => `task/train-${index}`)
     for (const [index, branch] of branches.entries()) {
-      await submitCommit(w, branch, index === failedSlot ? "one.txt" : `train-${index}.txt`)
+      await submitCommit(w, branch, `${bad.includes(index) ? "bad" : "good"}-${index}.txt`)
     }
-    const failedBranch = branches[failedSlot]!
-    const passingBranches = branches.filter((branch) => branch !== failedBranch)
-    const publishedTips: string[] = []
+    const failed = bad.map((index) => branches[index]!)
+    const merged = branches.filter((branch) => !failed.includes(branch))
+    const own = join(w.workdir, "own-checks")
+    const checks: QueueRunOptions["checks"] = [
+      { name: "own", on: ["submit"], run: `echo "$YRD_CANDIDATE_SHA $YRD_BASE_SHA" >> ${JSON.stringify(own)}` },
+      { name: "shared", on: ["merge"], run: "! ls bad-*.txt" },
+    ]
+    const published: string[] = []
     using _publication = beforeGitomicPublish(async (_repo, updates) => {
-      const main = updates.find(({ ref }) => ref === "refs/heads/main")
-      if (main?.oid === undefined || main.oid === null) return
-      expect(readFileSync(w.checkLog, "utf8").trim().split("\n").length).toBeGreaterThan(1)
-      expect((await w.git(["ls-tree", "--name-only", main.oid, "one.txt"])).trim()).toBe("")
-      publishedTips.push(main.oid)
+      const main = updates.find(({ ref }) => ref === "refs/heads/main")?.oid
+      if (typeof main === "string") published.push(main)
     })
 
-    const outcome = await queueRun({ ...(await w.options({ exit: 1 })), train: 4 })
+    const outcome = await queueRun({ ...(await w.options({})), checks, train: 4 })
 
-    expect(outcome).toMatchObject({
-      exitCode: 1,
-      merged: passingBranches,
-      failed: [failedBranch],
-      stuck: [],
-      deferred: [],
-    })
-    expect((await readStatus(store, "main", failedBranch)).reason).toContain("verify failed (exit 1;")
-    expect(logRecords(outcome)).toContainEqual(
-      expect.objectContaining({ kind: "observation", subject: "combined-check-failed", base: w.target }),
-    )
-    expect(publishedTips).toHaveLength(passingBranches.length)
+    expect(outcome).toMatchObject({ exitCode: 1, merged, failed, stuck: [], deferred: [] })
+    expect(published).toEqual([outcome.target])
+    expect(await remoteTarget(w)).toBe(outcome.target)
+    const passedOwnCheck = readFileSync(own, "utf8").trim().split("\n")
     let base = w.target
-    for (const branch of passingBranches) {
-      const change = await readStatus(store, "main", branch)
-      expect(change.status).toBe("merged")
-      expect((await w.git(["show", "-s", "--format=%P", change.candidate!])).trim().split(" ")[0]).toBe(base)
-      base = change.candidate!
+    for (const branch of merged) {
+      const candidate = (await readStatus(store, "main", branch)).candidate!
+      expect((await w.git(["show", "-s", "--format=%P", candidate])).trim().split(" ")[0]).toBe(base)
+      expect(passedOwnCheck).toContain(`${candidate} ${base}`)
+      base = candidate
     }
-    expect(await remoteTarget(w)).toBe(base)
     expect(outcome.target).toBe(base)
+    for (const branch of failed) {
+      const change = await readStatus(store, "main", branch)
+      expect(change.reason).toContain("shared failed")
+      const events = await readChangeEvents(store, "main", branch, change.tip!)
+      expect(events.find((event) => event.type === "failed")?.props).toContainEqual(["Base", outcome.target])
+    }
   },
   60_000,
 )
+
+it("judges the change that breaks the shared check even when everyone behind it is withdrawn meanwhile", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const [culprit, ...behind] = ["task/train-0", "task/train-1", "task/train-2"]
+  for (const [index, branch] of [culprit!, ...behind].entries()) await submitCommit(w, branch, `train-${index}.txt`)
+  const [searching, left] = [join(w.workdir, "searching"), join(w.workdir, "left")]
+  const search = `touch ${JSON.stringify(searching)}; until test -f ${JSON.stringify(left)}; do sleep 0.1; done`
+  const run = `test -f train-2.txt || { ${search}; }; ! test -f train-0.txt`
+  const withdrawTheRest = async (): Promise<void> => {
+    await vi.waitUntil(() => existsSync(searching), { timeout: 50_000 })
+    const target = { branch: "main", remote: "origin" }
+    const onCancelled = (branch: string, head: string) =>
+      markWithdrawn(w.workdir, "main", branch, head, new Date().toISOString())
+    for (const branch of behind) await withdraw(w.git, "origin", { branch, by: "@dev/2", target, onCancelled })
+    writeFileSync(left, "")
+  }
+
+  const checks: QueueRunOptions["checks"] = [{ name: "shared", on: ["merge"], run }]
+  const options = { ...(await w.options({})), train: 3, checks }
+  const [outcome] = await Promise.all([queueRun(options), withdrawTheRest()])
+
+  expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [culprit], stuck: [], target: w.target })
+  const change = await readStatus(store, "main", culprit!)
+  expect(change.reason).toContain("shared failed")
+  const events = await readChangeEvents(store, "main", culprit!, change.tip!)
+  expect(events.find((event) => event.type === "failed")?.props).toContainEqual(["Base", w.target])
+  for (const branch of behind) expect((await readStatus(store, "main", branch)).status).toBe("cancelled")
+}, 60_000)
 
 it("uses the advancing landed target for every serial fallback check and receipt", async () => {
   const w = await world()
@@ -5166,7 +5195,7 @@ it("leaves out a member withdrawn while its train lands one by one, and lands th
       markWithdrawn(w.workdir, "main", branch, head, new Date().toISOString())
     await withdraw(w.git, "origin", { branch: withdrawn, by: "@dev/2", target, onCancelled })
   })
-  const run = "if test -f train-0.txt && test -f train-1.txt && test -f train-2.txt; then exit 1; fi"
+  const run = "if test -f train-0.txt && test -f train-1.txt && test -f train-2.txt; then exit 2; fi"
 
   const checks: QueueRunOptions["checks"] = [{ name: "scoped", on: ["merge"], run }]
   const outcome = await queueRun({ ...(await w.options({})), train: 3, checks })

@@ -3509,21 +3509,20 @@ async function eventQueueRound(
     raises: RootChanges["changes"]
     singletonReason?: string
   }>
-  type CombinedCheckFailure = Readonly<{ combinedCheckFailure: string }>
+  type CombinedCheckFailure = Readonly<{ combinedCheckFailure: string; failedCheck?: string }>
   type CheckPhase = "submit" | "merge"
   type PreparedChecks = Readonly<{
     phase?: CheckPhase
     mergeBase?: string
-    installInputsMoved?: boolean
     logPrefix?: string
     combined?: true
+    only?: string
   }>
   type PassingChange = Readonly<{
     selectedChange: SelectedChange
     candidate: string
     tip: string
     evidence: { checks: EventCheck[]; base: string; config: string; commit: string; run: string }
-    installInputsMoved: boolean
     reason?: string
   }>
   const passing: PassingChange[] = []
@@ -3584,7 +3583,8 @@ async function eventQueueRound(
   const prepareChange = async (
     selectedChange: SelectedChange,
     base: string,
-    preparation: "serial" | "serial-recheck" | "batch" = "serial",
+    preparation: "serial" | "batch" = "serial",
+    logPrefix = "",
   ): Promise<PreparedChange | QueueRunOutcome | undefined> => {
     const { branch, commit: head } = selectedChange
     if (unconfirmed.has(branch) && selectedChange.status !== "merging") {
@@ -3611,9 +3611,7 @@ async function eventQueueRound(
       return publish(branch, head, candidate, tip, selectedChange.reason)
     }
     log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
-    const recheck = preparation === "serial-recheck"
-    const worktreeName = branch.replaceAll("/", "_") + (recheck ? "-serial-recheck" : "")
-    const path = join(options.workdir, "worktrees", log.id, worktreeName)
+    const path = join(options.workdir, "worktrees", log.id, logPrefix + branch.replaceAll("/", "_"))
     mkdirSync(join(options.workdir, "worktrees", log.id), { recursive: true })
     let verified: Awaited<ReturnType<typeof verifyCandidate>>
     try {
@@ -3640,13 +3638,7 @@ async function eventQueueRound(
                 derive: {
                   run: options.derive,
                   ...(options.deriveRootPaths === undefined ? {} : { rootPaths: options.deriveRootPaths }),
-                  logDir: join(
-                    options.workdir,
-                    "checks",
-                    `${branch}@${head}`,
-                    log.id,
-                    recheck ? "serial-compose" : "compose",
-                  ),
+                  logDir: join(options.workdir, "checks", `${branch}@${head}`, log.id, `${logPrefix}compose`),
                   tmpdir: options.tempRoot,
                 },
               }),
@@ -3954,7 +3946,7 @@ async function eventQueueRound(
       const installInputsMoved =
         options.noCheck === true || options.setup === undefined
           ? false
-          : (scope.installInputsMoved ?? (await installInputsChanged(git, base, candidate)))
+          : await installInputsChanged(git, scope.mergeBase ?? base, candidate)
       // A declaration that names NO check at all is the exception: its setup is
       // then the round's whole work, and skipping it would quietly make the
       // declaration inert rather than merely cheap.
@@ -4007,6 +3999,7 @@ async function eventQueueRound(
           }
           const checks = options.checks.filter((check) => {
             if (check.run === "true" || !(check.on ?? ["merge"]).includes(phase)) return false
+            if (scope.only !== undefined && check.name !== scope.only) return false
             const overridden =
               phase === "merge" &&
               operational.overrides.entries.some(
@@ -4216,6 +4209,7 @@ async function eventQueueRound(
       if (scope.combined === true && stoppedCheck !== undefined) {
         return {
           combinedCheckFailure: `${stoppedCheck.name}: ${stoppedCheck.why ?? stoppedCheck.result} (${stoppedCheck.log})`,
+          ...(stoppedCheck.result === "fail" ? { failedCheck: stoppedCheck.name } : {}),
         }
       }
       /**
@@ -4551,7 +4545,6 @@ async function eventQueueRound(
         candidate,
         tip,
         evidence,
-        installInputsMoved,
         ...(checkReason === undefined ? {} : { reason: checkReason }),
       }
     } catch (error) {
@@ -4602,7 +4595,7 @@ async function eventQueueRound(
   // hh #43226 (@cto a7436d4a, 4063bd3a): a member after the first that must land alone is set aside, and the members
   // behind it go on composing on the last passing candidate. Nothing in it lands this round, so it leads the next
   // round, where it lands alone; it cannot starve behind a stream of trains.
-  const setAside = (slot: SelectedChange, reason: string): void => {
+  const setAside = (slot: SelectedChange, reason: string, movesTo = "next round"): void => {
     deferredChanges.push(slot.branch)
     log.write({
       kind: "observation",
@@ -4610,14 +4603,18 @@ async function eventQueueRound(
       branch: slot.branch,
       head: slot.commit,
       reason,
-      movesTo: "next round",
+      movesTo,
     })
   }
+  const culprits: PreparedChange[] = []
   const judgeSerialPrefix = async (
-    prefix: readonly PreparedChange[],
+    train: readonly PreparedChange[],
     submitChecks: ReadonlyMap<string, readonly EventCheck[]>,
+    from = target,
   ): Promise<QueueRunOutcome> => {
-    let landedTarget = target
+    let landedTarget = from
+    for (const { selectedChange } of culprits) deferredChanges.splice(deferredChanges.indexOf(selectedChange.branch), 1)
+    const prefix = [...train, ...culprits.splice(0)]
     const finishSerial = (outcome: QueueRunOutcome, index: number): QueueRunOutcome => {
       const suffix = prefix.slice(index + 1).map(({ selectedChange }) => selectedChange.branch)
       return {
@@ -4632,7 +4629,7 @@ async function eventQueueRound(
       const submitted = sameBase ? submitChecks.get(selectedChange.branch) : undefined
       const candidate = sameBase
         ? prepared
-        : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial-recheck")
+        : await prepareChange({ ...selectedChange, tip, status: "checking" }, landedTarget, "serial", "serial-recheck-")
       if (candidate === undefined) continue
       if ("exitCode" in candidate) return finishSerial(candidate, index)
       const judged = await judgePreparedChange(candidate, {
@@ -4700,16 +4697,39 @@ async function eventQueueRound(
       earlier.target,
     )
   }
-  if (slots.length > 1 && trainWidth !== undefined) {
-    const prepared: PreparedChange[] = []
-    const childChanges: PreparedChange[] = []
-    const submissions = new Map<string, EventCheck[]>()
-    let base = target
-    let installInputsMoved = false
+  const submissions = new Map<string, EventCheck[]>()
+  const firstToFail = async (
+    train: readonly PreparedChange[],
+    check: string,
+    logPrefix: string,
+  ): Promise<PreparedChange | undefined> => {
+    let passes = 0
+    let fails = train.length
+    while (fails - passes > 1) {
+      const middle = Math.floor((passes + fails) / 2)
+      const judged = await judgePreparedChange(train[middle - 1]!, {
+        phase: "merge",
+        mergeBase: target,
+        logPrefix,
+        combined: true,
+        only: check,
+      })
+      if (judged === undefined || "exitCode" in judged) return undefined
+      if (!("combinedCheckFailure" in judged)) passes = middle
+      else if (judged.failedCheck === check) fails = middle
+      else return undefined
+    }
+    return train[fails - 1]
+  }
+  const runTrain = async (
+    joining: readonly SelectedChange[],
+    prepared: PreparedChange[] = [],
+  ): Promise<QueueRunOutcome | undefined> => {
+    const logPrefix = culprits.length === 0 ? "" : `without-${culprits.length}-`
+    let base = prepared.at(-1)?.candidate ?? target
     // A member that ends in preparation (failed, gone, or not composing on its predecessor) leaves the train and the
     // members behind it go on (queue phase 0 (h)), so "first" means the first member still in the train.
-    let alone = false
-    for (const [index, slot] of slots.entries()) {
+    for (const [index, slot] of joining.entries()) {
       const { branch, commit: head } = slot
       const leading = prepared.length === 0
       const verdict = changes.get(branch)?.ctoVerdict
@@ -4726,28 +4746,30 @@ async function eventQueueRound(
         // hh #41357 (@cto a43ebe23): the reason names which of the two causes it is, so a measurement can count them.
         deferSuffix(
           branch,
-          slots.slice(leading ? index + 1 : index),
+          joining.slice(leading ? index + 1 : index),
           slot.status === "merging"
             ? "candidate is mid-merge and finishes alone"
             : "verdict-carrying change, target declares no verdict-paths",
         )
         if (leading) {
           slots = [slot]
-          alone = true
+          return undefined
         }
         break
       }
       if (base !== target && (await isAncestor(git, head, base))) {
-        deferSuffix(branch, slots.slice(index), "submitted head is contained by the unpublished predecessor")
+        deferSuffix(branch, joining.slice(index), "submitted head is contained by the unpublished predecessor")
         break
       }
-      const current = await judgeWithEarlierBatch(prepared.length > 0, () => prepareChange(slot, base, "batch"))
+      const current = await judgeWithEarlierBatch(prepared.length > 0, () =>
+        prepareChange(slot, base, "batch", logPrefix),
+      )
       if (current === undefined) {
         log.write({ kind: "observation", subject: "train-member-dropped", branch, head, base })
         continue
       }
       if ("exitCode" in current) {
-        deferSuffix(branch, slots.slice(index + 1), "candidate could not be prepared")
+        deferSuffix(branch, joining.slice(index + 1), "candidate could not be prepared")
         return finishBeforeBatchStop(prepared, submissions, current)
       }
       if (current.singletonReason !== undefined) {
@@ -4756,35 +4778,29 @@ async function eventQueueRound(
           setAside(slot, current.singletonReason)
           continue
         }
-        deferSuffix(branch, slots.slice(index + 1), current.singletonReason)
+        deferSuffix(branch, joining.slice(index + 1), current.singletonReason)
         return judgeSerialPrefix([current], new Map())
       }
       // Preparing the next slot writes its checking marker. Settle this submit phase first so a stop leaves the suffix untouched.
       const checked = await judgeWithEarlierBatch(prepared.length > 0, () =>
-        judgePreparedChange(current, { phase: "submit" }),
+        judgePreparedChange(current, { phase: "submit", logPrefix }),
       )
       if (checked === undefined || "exitCode" in checked) {
-        deferSuffix(branch, slots.slice(index + 1), "submit judgement ended the batch")
+        deferSuffix(branch, joining.slice(index + 1), "submit judgement ended the batch")
         return finishBeforeBatchStop(prepared, submissions, checked)
       }
       if ("combinedCheckFailure" in checked) throw new Error(checked.combinedCheckFailure)
       submissions.set(branch, checked.evidence.checks)
-      installInputsMoved ||= checked.installInputsMoved
       prepared.push(current)
-      if ((await gitlinkRows(git, base, current.candidate)).length > 0) childChanges.push(current)
       base = current.candidate
     }
-    // Every member left the train: none is judged again by the serial loop below this round.
-    if (prepared.length === 0 && !alone) return finishBeforeBatchStop(prepared, submissions, undefined)
     const first = prepared[0]
     const last = prepared.at(-1)
-    if (first !== undefined && last !== undefined) {
-      if (prepared.length === 1) return judgeSerialPrefix(prepared, submissions)
+    if (first !== undefined && last !== undefined && prepared.length > 1) {
       const combined = await judgePreparedChange(last, {
         phase: "merge",
         mergeBase: target,
-        installInputsMoved,
-        logPrefix: "combined-",
+        logPrefix: `${logPrefix}combined-`,
         combined: true,
       })
       if (combined === undefined || "exitCode" in combined) {
@@ -4809,7 +4825,21 @@ async function eventQueueRound(
           candidate: last.candidate,
           reason: combined.combinedCheckFailure,
         })
-        return judgeSerialPrefix(prepared, submissions)
+        const { failedCheck } = combined
+        const culprit =
+          failedCheck === undefined || prepared.length === 2
+            ? undefined
+            : await firstToFail(prepared, failedCheck, `${logPrefix}search-`)
+        if (culprit === undefined) return judgeSerialPrefix(prepared, submissions)
+        const behind = prepared.splice(prepared.indexOf(culprit)).slice(1)
+        setAside(culprit.selectedChange, `the train fails ${failedCheck} from this change on`, "behind the train")
+        culprits.push(culprit)
+        const again: SelectedChange[] = behind.map(({ selectedChange, tip }) => ({
+          ...selectedChange,
+          tip,
+          status: "checking",
+        }))
+        return runTrain(again, prepared)
       }
       // `verdict-paths` (41357, @cto 0948aa44): the one verdict read of the batch path, after every check and just
       // before anything is published, so a missing verdict and a NO-GO that arrived while the checks ran both stop
@@ -4826,7 +4856,8 @@ async function eventQueueRound(
           if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
         }
       }
-      for (const { selectedChange, candidate, verifyingTip, tip } of childChanges) {
+      for (const { selectedChange, candidate, verifyingTip, tip, base: parent } of prepared) {
+        if ((await gitlinkRows(git, parent, candidate)).length === 0) continue
         const { branch, commit: head } = selectedChange
         const ref = changesRef(queue, branch)
         let child: ChildPublication
@@ -5003,8 +5034,14 @@ async function eventQueueRound(
         observedMerged.push(branch)
       }
       // A member dropped earlier in the train as failed keeps the round's exit 1 (@cto 21284e14).
-      return result(failed.length > 0 ? 1 : 0, observedMerged, failed, [], [], undefined, last.candidate)
+      return judgeSerialPrefix([], submissions, last.candidate)
     }
+    // Every member left the train: none is judged again by the serial loop below this round.
+    return finishBeforeBatchStop(prepared, submissions, undefined)
+  }
+  if (slots.length > 1 && trainWidth !== undefined) {
+    const outcome = await runTrain(slots)
+    if (outcome !== undefined) return outcome
   }
   let terminal: QueueRunOutcome | undefined
   let composeBase = target
