@@ -16,7 +16,6 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
-  renameSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -79,7 +78,6 @@ import { fillStatusStore } from "./support/status-store.ts"
 import { capture } from "./support/capture.ts"
 import {
   queueCommand,
-  deferred,
   releaseFixtures,
   records,
   allCleanupRows,

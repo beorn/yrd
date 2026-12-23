@@ -65,7 +65,6 @@ import {
 import * as queueCore from "@yrd/queue-core"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
-import { coreQueueCommand } from "../src/queue-core-commands.ts"
 import { environmentInventory } from "../src/env-commands.ts"
 import {
   closeRequestFile,
@@ -97,7 +96,6 @@ import {
   identity,
   type World,
   world,
-  landed,
   undeclare,
   redeclare,
   type GitlinkWorld,
