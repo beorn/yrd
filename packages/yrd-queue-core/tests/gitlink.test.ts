@@ -343,7 +343,7 @@ it("provides the original root and component commit authors to publication revie
  * @level l3 @consumer queue operator and component author
  * Earlier races cover movement before compose or a root lease after the child push.
  */
-it.each(["forward", "divergent", "partial", "partial-then-failing", "unmoved"] as const)(
+it.each(["forward", "forward-unretained", "divergent", "partial", "partial-then-failing", "unmoved"] as const)(
   "handles a %s component main move at publication",
   async (movement) => {
     let w = await world()
@@ -371,6 +371,9 @@ it.each(["forward", "divergent", "partial", "partial-then-failing", "unmoved"] a
       async run(request) {
         if (!moved && isGitSuper(request.argv, "push")) {
           moved = true
+          if (movement === "forward-unretained") {
+            await gitIn(join(dirname(w.work), "submodule.git"))(["update-ref", "-d", `refs/git-super/pins/${ahead}`])
+          }
           if (movement === "unmoved") {
             const hook = join(dirname(w.work), "submodule.git", "hooks", "pre-receive")
             writeFileSync(
