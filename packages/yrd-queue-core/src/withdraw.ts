@@ -1,11 +1,9 @@
 /** End an open event change, then retire its remote branch without delaying the ending. */
 import { shellQuote } from "git-super/shell-command"
-import { deleteCandidateRefsForShas } from "./candidate-refs.ts"
 import { changeInput, changesRef, decide, isOpen, project, queueFormat, queueRef, readEventQueue } from "./events.ts"
 import { readEventChain } from "./event-read.ts"
 import {
   createEventStore,
-  gitIn,
   isAncestor,
   openEvents,
   readRemoteCommit,
@@ -148,7 +146,6 @@ export async function withdraw(git: Git, remote: string, request: WithdrawReques
       ...(request.trackingRepo === undefined ? {} : { trackingRepo: request.trackingRepo }),
     })
     remoteRemoved = true
-    await deleteCandidateRefsForShas(gitIn(root, undefined, selectionFor(git)), root, remote, [head])
   } catch (cause) {
     retirementError = `${root} at ${remote}#${queue}, ${branchRef}@${head}: withdrawal completed; retirement incomplete: ${String(cause)}`
   }

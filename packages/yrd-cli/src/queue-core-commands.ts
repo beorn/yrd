@@ -56,7 +56,6 @@ import {
   sweepRoundOutputInRound,
   verdictProblem,
 } from "./log-retention.ts"
-import { RETIRED_ROOT_CUTOVER, retiredRootBeside, retiredRootSweep } from "./retired-root.ts"
 import { runAdmission } from "./admission.ts"
 import { runPreSubmit } from "./pre-submit.ts"
 import {
@@ -193,7 +192,6 @@ import {
   NothingToWithdraw,
   WithdrawDeferred,
   DropRetireRefused,
-  sweepCandidateRefs,
   sweepCheckRefs,
   liftLine,
   OverrideRefused,
@@ -207,7 +205,6 @@ import {
   type OutboxNotice,
   type NotifyRecord,
   type OutsideRound,
-  type RetiredRootNotice,
   type QueueReadStore,
   type OverrideTable,
   type PinCarrierPin,
@@ -216,7 +213,6 @@ import {
   conflictPassLine,
   noticeConflicts,
   notifyOutsideRound,
-  notifyRetiredRoot,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
   notifyWorkflowPage,
@@ -384,11 +380,7 @@ const ISSUE_DISPLAY_READ_CAP = 4
 import { queueTempRoot, workdirOf } from "./workdir.ts"
 import { usableCloseRequests } from "./env-close-requests.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
-import {
-  formatDeclarationSkewCure,
-  formatUnknownNotifyEventWarning,
-  formatUnknownTopLevelKeyWarning,
-} from "./version.ts"
+import { formatDeclarationSkewCure, saysUnknownNames } from "./version.ts"
 import {
   launchIssueEvent,
   submittedIssueEvent,
@@ -712,12 +704,6 @@ export type CoreQueueCommand =
       limit?: number
     }>
   | Readonly<{
-      command: "sweep-candidates"
-      remote?: string
-      dryRun?: boolean
-      batchSize?: number
-    }>
-  | Readonly<{
       command: "merge"
       branch: string
       submitter: string
@@ -875,7 +861,6 @@ const NAMED: Readonly<Record<CoreQueueCommand["command"], string>> = {
   submit: "submit",
   unignore: "unignore",
   resume: "queue resume",
-  "sweep-candidates": "queue sweep-candidates",
   up: "queue up",
   withdraw: "queue withdraw",
 }
@@ -905,22 +890,6 @@ function submitCalls(
         io.stderr(`yrd: submit remote calls unknown: ${error instanceof Error ? error.message : String(error)}\n`)
       }
     },
-  }
-}
-
-/** Classify only the established index reader's result; remote errors remain failed reads. */
-async function readRunIndexPrecondition(
-  store: Parameters<typeof lookupRunIndex>[0],
-  queue: string,
-): Promise<Readonly<{ kind: "ready" }> | Readonly<{ kind: "missing" | "corrupt" | "failed-read"; message: string }>> {
-  try {
-    await lookupRunIndex(store, queue, 1)
-    return { kind: "ready" }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (message.startsWith(`${RUN_INDEX_CODES.missing}:`)) return { kind: "missing", message }
-    if (message.startsWith(`${RUN_INDEX_CODES.corrupt}:`)) return { kind: "corrupt", message }
-    return { kind: "failed-read", message }
   }
 }
 
@@ -1211,7 +1180,7 @@ export async function coreQueueCommand(
   // The commands that EXECUTE the target's declaration read it strictly: a key they
   // cannot read is a step they would skip. Every other command only addresses the
   // queue — submit, list, show, ls, stats, withdraw, drop, pause, resume, ignore,
-  // unignore, override, sweep-candidates — and tolerates a key newer than its own
+  // unignore, override — and tolerates a key newer than its own
   // parser, out loud (27187; the `derive:` landing of 2026-10-02 refused every
   // older environment's submit).
   const RUNS_THE_DECLARATION: ReadonlySet<CoreQueueCommand["command"]> = new Set<CoreQueueCommand["command"]>([
@@ -1246,15 +1215,7 @@ export async function coreQueueCommand(
         target,
         RUNS_THE_DECLARATION.has(request.command)
           ? { historicalKeys }
-          : {
-              historicalKeys,
-              newerKeys: (keys) => {
-                io.stderr(formatUnknownTopLevelKeyWarning(targetLabel, NAMED[request.command], keys))
-              },
-              unknownNotifyEvents: (unknown) => {
-                io.stderr(formatUnknownNotifyEventWarning(targetLabel, NAMED[request.command], unknown))
-              },
-            },
+          : { historicalKeys, ...saysUnknownNames(targetLabel, NAMED[request.command], io) },
       )
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -4211,48 +4172,6 @@ export async function coreQueueCommand(
       )
       return 0
     }
-    case "sweep-candidates": {
-      const remote = request.remote ?? config.target.remote
-      let activeShas: Set<string>
-      try {
-        activeShas = new Set<string>()
-        const events = await readEventQueueWithChanges(
-          createEventStore(repo, remote, selection, git.backend),
-          config.target.branch,
-        )
-        for (const [_, history] of events.histories) {
-          if (
-            history.state.status !== "merged" &&
-            history.state.status !== "failed" &&
-            history.state.status !== "cancelled"
-          ) {
-            if (history.state.commit !== undefined) activeShas.add(history.state.commit)
-            if (history.state.candidate !== undefined) activeShas.add(history.state.candidate)
-          }
-        }
-      } catch (error) {
-        io.stderr(
-          `yrd: sweep refused: could not inspect active queue changes: ${error instanceof Error ? error.message : String(error)}\n`,
-        )
-        return 1
-      }
-      const result = await sweepCandidateRefs(git, {
-        repo,
-        remote,
-        dryRun: request.dryRun,
-        batchSize: request.batchSize,
-        activeShas,
-      })
-      emit(
-        io,
-        options.json,
-        result,
-        request.dryRun
-          ? `scanned ${result.scanned} candidate refs (${result.live} active, ${result.reclaimable} reclaimable; dry run)`
-          : `scanned ${result.scanned} candidate refs: deleted ${result.deleted.length} (${result.live} active, ${result.failed.length} failed)`,
-      )
-      return result.failed.length > 0 ? 1 : 0
-    }
     case "submit": {
       if (request.prepare === true && request.dryRun === true) {
         throw new Error("--prepare writes permanent child refs and cannot be combined with --dry-run")
@@ -5962,9 +5881,6 @@ export async function coreQueueCommand(
         let lockWaitStated = false
         // hh #40878 (@cto 5e313b8c): read once per run; it addresses the declared event actor in every round.
         const queueHost = hostname()
-        const requiredRunIndex = runIndexRef(config.target.branch)
-        let runIndexReady = false
-        let runIndexWaitAnnounced = false
         let legacyOverrideHeld: string | undefined
         const waiting = {
           onWait: (wait: RoundLockWait): void => {
@@ -5979,91 +5895,12 @@ export async function coreQueueCommand(
             )
           },
         }
-        // One incident per retired root: dispatch when the root's observation
-        // changes, never on every tick, and retry a failed delivery rather than
-        // remember it as said (28481 layer 3, @cto 6eb10b57, @dev/2 review).
-        let retiredRootSaid: string | undefined
-        let retiredRootNamed: string | undefined
         for (;;) {
           // What the wake file said before this round: a request filed while the round runs wakes the next one at once.
           const wakeSeen = readWakeMark(workdir, io)
           const conflict = runnerConflictExit()
           if (conflict !== undefined) return conflict
-          // A carrier that needs a remote ref owns its own startup condition.
-          // Keep the process and heartbeat alive while an existing
-          // queue awaits run-index activation; no round may allocate a number before it exists.
-          if (!runIndexReady) {
-            const precondition = await readRunIndexPrecondition(eventStore, config.target.branch)
-            if (precondition.kind === "ready") {
-              runIndexReady = true
-              readFailure = undefined
-              if (runIndexWaitAnnounced) writeHealth(lineDocument(lastStop, 0))
-            } else {
-              if (precondition.kind === "corrupt") return stuck(precondition.message)
-              if (precondition.kind === "missing") {
-                readFailure = undefined
-                const why = `${requiredRunIndex} at ${config.target.remote} is absent for the existing queue; no round will run until its run index is activated after the code carrier lands`
-                if (!runIndexWaitAnnounced) {
-                  log?.warn?.(why, { ref: requiredRunIndex, remote: config.target.remote })
-                  let human = why
-                  if (options.json !== true) {
-                    const selected = parseQueueAddress(
-                      queueName(config.target, await remoteUrl(git, config.target.remote)),
-                    )
-                    human +=
-                      selected.kind === "remote"
-                        ? `\nActivate this queue: ${formatYrdCommand(io, ["runs", "activate", formatQueueAddress(selected)], io.cwd)}`
-                        : "\nThe selected repository has no portable remote address for activation; use its portable repository and queue identity after the carrier lands."
-                  }
-                  emit(
-                    io,
-                    options.json,
-                    { reason: "remote-precondition-missing", ref: requiredRunIndex, message: why },
-                    human,
-                  )
-                  runIndexWaitAnnounced = true
-                }
-                const alive = lineDocument(lastStop, 0)
-                const document = writeHealth({
-                  ...alive,
-                  state: "unhealthy",
-                  error: {
-                    code: "queue-remote-precondition-missing",
-                    cause: why,
-                    resolution: [
-                      "Activate the run index for this queue after its code carrier lands.",
-                      "No restart is needed. This service re-reads the remote ref and starts rounds when it appears.",
-                    ],
-                  },
-                  facts: {
-                    ...alive.facts,
-                    reasonKey: `remote-precondition:${requiredRunIndex}`,
-                    waitingForRef: requiredRunIndex,
-                  },
-                })
-                await request.afterHealth?.(document)
-              } else {
-                // The reader could not tell whether the ref exists. Carry this
-                // through the ordinary failed-read rail, never as "missing".
-                readFailure = {
-                  ref: requiredRunIndex,
-                  error: precondition.message,
-                  count: readFailure?.ref === requiredRunIndex ? readFailure.count + 1 : 1,
-                }
-                const document = writeHealth(lineDocument(lastStop, interval))
-                await request.afterHealth?.(document)
-              }
-              if (stopped()) return 0
-              await delay(Math.min(15_000, Math.max(1000, interval)), undefined, { signal: request.stop }).catch(
-                (delayError) => {
-                  if (!stopped()) throw delayError
-                },
-              )
-              if (stopped()) return 0
-              continue
-            }
-          }
-          // One fresh startup catch-up, after the existing run-index precondition.
+          // One fresh startup catch-up.
           // Provider position is its own; cleanup reads native Git facts and holds.
           if (startupCatchup) {
             const recovered = postMerge?.recover() ?? []
@@ -6420,49 +6257,6 @@ export async function coreQueueCommand(
           if (stopped()) return 0
 
           await request.afterRound?.(outcome)
-          // The retired-root sweep, once per tick (28481 layer 3, @cto 6eb10b57):
-          // the `%23` sibling of this queue root is never written by this code,
-          // so any live write there is a client still on the pre-27065 builder.
-          // One incident per root — a repeat inside a state is an upsert — and
-          // the clearing edge when the newest write ages past a day.
-          const retiredRoot = sweepRetiredRoot(workdir)
-          if (retiredRoot !== undefined && retiredRoot.unreadable.length > 0) {
-            // An incomplete census is a named instrument failure — it may not pass
-            // for quiet, and it may not withdraw a standing incident. Name it once
-            // per shape; the page below still goes when there is one to send
-            // (28481 layer 3, @dev/2 review).
-            const key = retiredRootUnreadableKey(
-              retiredRoot.kind === "page" ? retiredRoot.notice.root : retiredRoot.root,
-              retiredRoot.unreadable,
-            )
-            if (key !== retiredRootNamed) {
-              io.stderr(
-                `yrd: the retired root could not be fully read (${retiredRoot.unreadable.join(", ")});` +
-                  (retiredRoot.kind === "page"
-                    ? " the page names the newest READABLE write, which may not be the newest\n"
-                    : " withholding the clearing edge rather than clearing a standing incident on an incomplete census\n"),
-              )
-              retiredRootNamed = key
-            }
-          }
-          if (retiredRoot?.kind === "page") {
-            retiredRootSaid = await sayRetiredRoot(retiredRootSaid, retiredRoot, (reading) =>
-              tellRetiredRoot(
-                {
-                  config,
-                  git,
-                  repo,
-                  targetSha: outcome.target,
-                  workdir,
-                  tempRoot,
-                  ...(env === undefined ? {} : { env }),
-                  ...(options.populateReference === undefined ? {} : { populateReference: options.populateReference }),
-                },
-                reading,
-                io,
-              ),
-            )
-          }
           // The gitlink, at the target as this round left it: the round that merged
           // the change moving this yrd's own gitlink is the last one this code runs.
           const after = await reload(outcome.target, {
@@ -8128,10 +7922,9 @@ function outsideRoundOf(context: OutsideRoundTellContext): OutsideRound {
 }
 
 /**
- * Run one outside-round dispatch and say, on stderr, what each entry
- * answered — the one shape the override, retired-root and env-retired tells
- * share (29720 review). Never throws: a thrown dispatch is one failed
- * delivery named "notify", exactly as each caller spelled it before.
+ * Run one outside-round dispatch and say, on stderr, what each entry answered — the one shape the override and
+ * env-retired tells share (29720 review). Never throws: a thrown dispatch is one failed delivery named "notify",
+ * exactly as each caller spelled it before.
  */
 async function handToEntries(
   context: OutsideRoundTellContext,
@@ -8192,146 +7985,6 @@ async function tellOverride(
     )
   }
   return handed
-}
-
-/**
- * How long a retired root's newest write may stand before its incident clears
- * (@cto 6eb10b57): a write older than a day is no live writer, so the page is
- * the emitter's to withdraw. The root itself is never drained or removed.
- */
-const RETIRED_ROOT_CLEAR_MS = 24 * 60 * 60 * 1000
-
-/** A retired-root tick that has a page to send: the state, the record, and what it could not read. */
-export type RetiredRootReading = Readonly<{
-  kind: "page"
-  active: boolean
-  notice: RetiredRootNotice
-  /** Paths the census could not read; non-empty means `notice` names the newest READABLE write. */
-  unreadable: readonly string[]
-}>
-
-/**
- * A retired root the census could not fully read while finding nothing readable
- * to page. The walk cannot prove the root is quiet, so no clearing edge may be
- * sent and the standing incident stays (28481 layer 3, @dev/2 review of the
- * unreadable subtree).
- */
-export type RetiredRootReadingBlocked = Readonly<{ kind: "withheld"; root: string; unreadable: readonly string[] }>
-
-/** The key that names one unreadable census, so it is reported once per shape, not per tick. */
-export function retiredRootUnreadableKey(root: string, unreadable: readonly string[]): string {
-  return `unreadable\u0000${root}\u0000${[...unreadable].sort().join("\u0000")}`
-}
-
-/**
- * The observation identity of one retired-root tick: whether the page stands or
- * clears, and the newest write's instant. A repeat of the SAME observation is
- * not re-dispatched — the wire would upsert one row and not wake — while a
- * later write, or a later episode after a clear, is a new observation and does
- * dispatch (@dev/2 review, 28481 layer 3).
- */
-export function retiredRootObservation(reading: RetiredRootReading): string {
-  return `${reading.active ? "live" : "clear"}\u0000${reading.notice.writtenAt}`
-}
-
-/**
- * Carry one reading to the notify entries and answer what the caller should
- * remember as said: the observation key once it was delivered, or the previous
- * key when the delivery failed, so the next tick restates it instead of
- * suppressing the incident forever (@dev/2 review, 28481 layer 3).
- */
-export async function sayRetiredRoot(
-  said: string | undefined,
-  reading: RetiredRootReading,
-  tell: (reading: RetiredRootReading) => Promise<boolean>,
-): Promise<string | undefined> {
-  const observation = retiredRootObservation(reading)
-  if (observation === said) return said
-  return (await tell(reading)) ? observation : said
-}
-
-/**
- * The retired-root sweep (28481 layer 3, @cto 6eb10b57): once per tick the
- * service looks beside its OWN queue root for the pre-cutover `%23` sibling and
- * decides whether a client is still writing it. `workdir` is the queue root, so
- * the retired root is its own sibling with the tilde boundary re-escaped — the
- * address-based detector cannot be used here without re-deriving the host
- * workdir, and the sibling rule is exact.
- *
- * A post-cutover write within the clear window is `active`; one older than the
- * window is the clearing edge; a root with no post-cutover write is a leftover
- * and says nothing. One incident per root: the caller dispatches on a new
- * observation and a repeat of the same one is an upsert on the wire. A census
- * that could not read part of the root withholds (`RetiredRootReadingBlocked`):
- * it never sends the clearing edge, because the write it cannot see may be the
- * newest one.
- */
-export function sweepRetiredRoot(workdir: string): RetiredRootReading | RetiredRootReadingBlocked | undefined {
-  const root = retiredRootBeside(workdir)
-  if (root === undefined) return undefined
-  const sweep = retiredRootSweep(root)
-  const blocked = sweep.unreadable.length > 0
-  // Nothing readable would be a page: with a complete census that is a leftover
-  // (or an empty root) and says nothing. An incomplete one cannot prove quiet, so
-  // it withholds instead of reporting the clear.
-  if (sweep.newest === undefined || !sweep.live) {
-    return blocked ? { kind: "withheld", root, unreadable: sweep.unreadable } : undefined
-  }
-  const active = Date.now() - sweep.newest.mtimeMs < RETIRED_ROOT_CLEAR_MS
-  // The clearing edge is the one claim an incomplete census may not make: a fresh
-  // write in an unreadable subtree would be invisible here.
-  if (!active && blocked) return { kind: "withheld", root, unreadable: sweep.unreadable }
-  return {
-    kind: "page",
-    active,
-    unreadable: sweep.unreadable,
-    notice: {
-      record: "retired-root-written",
-      root: sweep.root,
-      address: root.slice(root.lastIndexOf("/") + 1),
-      path: sweep.newest.path,
-      writtenAt: new Date(sweep.newest.mtimeMs).toISOString(),
-      cutover: RETIRED_ROOT_CUTOVER,
-      branches: sweep.branches,
-      active,
-    },
-  }
-}
-
-/**
- * Hand one retired-root reading to the declaration's notify entries and say, on
- * stderr, what each answered. Never throws: a failed entry is a failed delivery,
- * and the next tick that changes observation restates the incident. Answers
- * whether every entry was carried — a failed entry leaves the observation
- * unremembered so the next tick retries it (@dev/2 review, 28481 layer 3).
- */
-async function tellRetiredRoot(
-  context: OutsideRoundTellContext,
-  reading: RetiredRootReading,
-  io: YrdCliIO,
-): Promise<boolean> {
-  const handed = await handToEntries(
-    context,
-    (outside) => notifyRetiredRoot(outside, reading.notice),
-    {
-      none: () =>
-        "yrd: no notify entry in .yrd.yml wants retired-root-written, so nobody was told;" +
-        ` the ${reading.active ? "live" : "cleared"} retired root ${reading.notice.address} is on the record\n`,
-      failed: (each) =>
-        `yrd: could not tell ${each.name} about the retired root ${reading.notice.address}: ${each.failure ?? "no reason given"}\n`,
-    },
-    io,
-  )
-  // Forward any structured JSONL alert observation emitted by the notifier entry onto yrd's stderr so Hab's stdio.log
-  // captures it without yrd duplicating the formatter (#31086, @cto 58deaf4e).
-  for (const each of handed) {
-    if (each.delivery !== "sent" || each.stderr === undefined) continue
-    for (const line of each.stderr.split("\n")) {
-      const trimmed = line.trim()
-      if (trimmed.startsWith("{") && trimmed.endsWith("}")) io.stderr(`${trimmed}\n`)
-    }
-  }
-  return handed.every((each) => each.delivery !== "failed")
 }
 
 /**
@@ -9722,8 +9375,18 @@ async function declarationFor(
     return { checks: config.checks, note: "the record names no base, so these are the checks the target declares now" }
   }
   try {
-    const at = await readConfig(git, base, config.target)
-    if (at !== undefined) return { checks: at.checks }
+    const unknown: string[] = []
+    const at = await readConfig(git, base, config.target, {
+      newerKeys: (keys) => unknown.push(...keys.map((key) => `${key}:`)),
+      unknownNotifyEvents: (events) => unknown.push(...events.map(({ entry, event }) => `${entry}: ${event}`)),
+    })
+    if (at !== undefined) {
+      if (unknown.length === 0) return { checks: at.checks }
+      return {
+        checks: at.checks,
+        note: `${base.slice(0, 12)} also declares ${unknown.join(", ")}, which this Yrd does not know`,
+      }
+    }
     return {
       checks: config.checks,
       note: `${base.slice(0, 12)} carries no .yrd.yml, so these are the checks the target declares now`,

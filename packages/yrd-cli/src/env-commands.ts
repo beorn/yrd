@@ -148,7 +148,7 @@ import {
   type EnvCloseRequestOptions,
 } from "./env-close-requests.ts"
 import type { ProcessCensus } from "removely"
-import { formatUnknownNotifyEventWarning, formatUnknownTopLevelKeyWarning } from "./version.ts"
+import { saysUnknownNames } from "./version.ts"
 import { prepareAuthorRelease } from "./branch-retirement.ts"
 
 export type EnvOpenOptions = Readonly<{
@@ -811,29 +811,6 @@ async function scopeEnvironmentsBranchTracking(gitAt: GitAt, root: string, io: Y
       )
     }
   }
-}
-
-/**
- * A top-level declaration key this checkout's Yrd postdates reads as a warning
- * for `env open` and `env close`, never a refusal (27796). Both run only the
- * `setup:`/`teardown:` they know, so a mechanism newer than this parser is one
- * the QUEUE owns; refusing it stranded every environment on a week-old slot
- * (27187 fixed only `submit`, and the documented cure — open through main's
- * runtime — left the environment's own declaration unreadable to `env close`).
- * The queue's own round (up/run/merge/check) still reads strictly, because
- * running a declaration it cannot read in full is the silent error.
- */
-function warnNewerDeclarationKeys(at: string, command: string, keys: readonly string[], io: YrdCliIO): void {
-  io.stderr(formatUnknownTopLevelKeyWarning(at, command, keys))
-}
-
-function warnUnknownNotifyEvents(
-  at: string,
-  command: string,
-  unknown: readonly Readonly<{ entry: string; event: string }>[],
-  io: YrdCliIO,
-): void {
-  io.stderr(formatUnknownNotifyEventWarning(at, command, unknown))
 }
 
 /**
@@ -1564,11 +1541,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
     git,
     base,
     { remote: "origin", branch: target },
-    {
-      newerKeys: (keys) => warnNewerDeclarationKeys(`${target} (${base.slice(0, 12)})`, "env open", keys, io),
-      unknownNotifyEvents: (unknown) =>
-        warnUnknownNotifyEvents(`${target} (${base.slice(0, 12)})`, "env open", unknown, io),
-    },
+    saysUnknownNames(`${target} (${base.slice(0, 12)})`, "env open", io),
   )
   // hh#39162: what the target leaves out of every environment's checkout, unless --full keeps it.
   const omitted = options.full === true ? [] : (config?.environments?.omitCheckoutDirectories ?? [])
@@ -3986,10 +3959,7 @@ export async function closeEnvironment(
     treeGit,
     commit,
     { branch: "HEAD", remote: "origin" },
-    {
-      newerKeys: (keys) => warnNewerDeclarationKeys(path, "env close", keys, io),
-      unknownNotifyEvents: (unknown) => warnUnknownNotifyEvents(path, "env close", unknown, io),
-    },
+    saysUnknownNames(path, "env close", io),
   )
   const derivable = options.derivable ?? config?.derivable
   if (options.dryRun === true) {

@@ -34,7 +34,6 @@ import { existsSync, realpathSync, statSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { drainOutput } from "loggily"
 import {
-  activateRunIndex,
   conflictingFiles,
   createEventStore,
   createLegacyBackend,
@@ -107,11 +106,10 @@ import {
   type WorkdirResolution,
 } from "./queue-location.ts"
 import { withHeavyGitSlot } from "./heavy-git-slots.ts"
-import { retireRetiredRoot } from "./retire-root.ts"
-import { formatQueueAddress, parseQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
+import { formatQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
 import { registerWorkflowCommands } from "./workflow-commands.ts"
-import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
+import { formatYrdRuntimeVersion, saysUnknownNames, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
 import {
   ISSUES_CLOSE_REASONS,
@@ -732,48 +730,6 @@ function buildProgram(
     setExit(code)
   }
 
-  type SweepCandidatesOptions = Readonly<{
-    json?: boolean
-    dryRun?: boolean
-    remote?: string
-    batchSize?: number
-    queue?: string
-  }>
-  const SWEEP_CANDIDATES_DESCRIPTION =
-    "sweep stranded candidate refs (refs/heads/yrd/candidates/* and refs/yrd/candidates/*) using leased push deletes"
-  const sweepCandidatesOptions = (command: CliCommand): CliCommand =>
-    command
-      .option("--dry-run", "list candidate refs without deleting")
-      .option("--remote <name>", "git remote to sweep (defaults to target remote)")
-      .option("--batch-size <count>", "number of refs to delete in each leased push batch (default: 50)", int)
-      .option("--queue <value>", QUEUE_HELP)
-      .option("--json", "emit stable JSON")
-
-  const queueSweepCandidates = async (options: SweepCandidatesOptions): Promise<void> => {
-    const location = await resolveQueueLocation(cwd(), options.queue, env)
-    setExit(
-      await coreQueueCommand(
-        location.repo,
-        io,
-        {
-          command: "sweep-candidates",
-          dryRun: options.dryRun,
-          remote: options.remote,
-          batchSize: options.batchSize,
-        },
-        {
-          json: options.json,
-          env,
-          log: log(),
-          selection: location.selection,
-          populateReference: location.owned,
-          queue: location.queue,
-          workdir: location.workdir,
-        },
-      ),
-    )
-  }
-
   const queueIgnore = async (branch: string, options: PauseOptions, ignored: boolean): Promise<void> => {
     let action: Parameters<typeof coreQueueCommand>[2]
     if (ignored) {
@@ -900,7 +856,12 @@ function buildProgram(
       if (options.pass !== undefined) await judgePass(io, git, options.pass, head)
       else io.stderr(`yrd: no local ${queue}, so whether this queue requires --pass was not read\n`)
     } else {
-      const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+      const declared = await readConfig(
+        git,
+        declaredAt,
+        { branch: queue, remote: "origin" },
+        saysUnknownNames(`${queue} (${declaredAt.slice(0, 12)})`, "submit", io),
+      )
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
       // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
       // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.
@@ -1042,7 +1003,7 @@ function buildProgram(
   }
   const queue = program.command("queue").description("the line of changes for the target branch")
   queue.helpCommand(false)
-  const runs = program.command("runs").description("lookup or activate durable numbers within one queue")
+  const runs = program.command("runs").description("look up durable numbers within one queue")
   runs.helpCommand(false)
   runs
     .command("show <run-address>")
@@ -1094,33 +1055,6 @@ function buildProgram(
                 ? detail.records.map((record) => JSON.stringify(record))
                 : [detail.reason]),
             ].join("\n") + "\n",
-      )
-    })
-  runs
-    .command("activate <queue-address>")
-    .description("create the run index once for an existing queue, after its CODE carrier lands")
-    .option("--json", "emit stable JSON")
-    .action(async (operand: string, options: { json?: boolean }) => {
-      const address = parseQueueAddress(operand)
-      if (address.kind !== "remote") {
-        throw new Error(`${operand}: activation needs a portable remote <repo>@<branch> address`)
-      }
-      const canonical = formatQueueAddress(address)
-      const location = await resolveQueueLocation(cwd(), canonical, env)
-      const oid = await activateRunIndex(
-        // #40878 (@cto post-merge review c49c746c): this command's env, never process.env.
-        createEventStore(
-          location.repo,
-          "origin",
-          location.selection,
-          createLegacyBackend(location.selection.executable, env),
-        ),
-        address.queue,
-        new Date(),
-      )
-      const product = { queue: canonical, ref: runIndexRef(address.queue), oid }
-      io.stdout(
-        options.json === true ? `${JSON.stringify(product)}\n` : `${canonical}: activated ${product.ref} at ${oid}\n`,
       )
     })
   queue
@@ -1368,35 +1302,9 @@ function buildProgram(
         ),
       )
     })
-  queue
-    .command("retire-root <queue-address>")
-    .description("archive a pre-cutover percent-escaped queue root and leave a tombstone file in its place (28601)")
-    .option("--dry-run", "print what would move and its byte counts, writing nothing")
-    .option("--json", "emit stable JSON")
-    .action(async (operand: string, options: { dryRun?: boolean; json?: boolean }) => {
-      const address = parseQueueAddress(operand)
-      const host = await hostWorkdirHere(cwd(), env, io.ownLocation)
-      const result = await retireRetiredRoot({ host, address, dryRun: options.dryRun === true })
-      if (options.json === true) {
-        io.stdout(`${JSON.stringify(result)}\n`)
-      } else {
-        const verb =
-          result.dryRun === true ? "would retire" : result.action === "skipped" ? "already retired" : "retired"
-        io.stdout(
-          `${verb} ${result.root}\n` +
-            `archive ${result.archive} (${String(result.archiveBytes)} bytes, sha256 ${result.sha256})\n` +
-            `${String(result.files)} files; net ${String(result.bytesFreed)} bytes freed\n` +
-            (result.dryRun === true ? "" : `tombstone: ${result.tombstone}`),
-        )
-      }
-      setExit(0)
-    })
   withdrawOptions(queue.command("withdraw <branch>").description(WITHDRAW_DESCRIPTION))
     .addHelpSection("On withdraw:", WITHDRAW_HELP)
     .action(async (branch, options) => queueEnd(branch as string, options as PauseOptions, "withdraw"))
-  sweepCandidatesOptions(queue.command("sweep-candidates").description(SWEEP_CANDIDATES_DESCRIPTION)).action(
-    async (options) => queueSweepCandidates(options as SweepCandidatesOptions),
-  )
   queue
     .command("resume")
     .description(
@@ -2123,12 +2031,6 @@ function buildProgram(
   )
     .addHelpSection("On withdraw:", WITHDRAW_HELP)
     .action(async (branch, options) => queueEnd(branch as string, options as PauseOptions, "withdraw"))
-
-  sweepCandidatesOptions(
-    program
-      .command("sweep-candidates")
-      .description(`${SWEEP_CANDIDATES_DESCRIPTION} (the same as ${name} queue sweep-candidates)`),
-  ).action(async (options) => queueSweepCandidates(options as SweepCandidatesOptions))
 
   // One option table with withdraw (24824 §1): the actor and the coordination
   // recipient are separate facts on BOTH endings, so drop must not carry its own

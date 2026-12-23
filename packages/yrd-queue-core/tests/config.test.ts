@@ -321,14 +321,6 @@ describe("the queue declaration grammar", () => {
     })
   })
 
-  it("reads the sweep's own retiring occasion, which is an ending an entry may name", () => {
-    const config = parseConfig(
-      "notify:\n  - sweeper:\n      on: [retired-root-written]\n      run: bun tools/yrd-notify.ts\n",
-      SOURCE,
-    )
-    expect(config.notify).toEqual([{ name: "sweeper", on: ["retired-root-written"], run: "bun tools/yrd-notify.ts" }])
-  })
-
   // #41244: an entry declares that it reads the target checkout; absent, it runs outside every repository.
   it("reads tree: true on a notify entry and refuses a non-boolean", () => {
     const config = parseConfig(
