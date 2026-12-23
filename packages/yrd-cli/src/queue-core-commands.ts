@@ -4836,7 +4836,7 @@ export async function coreQueueCommand(
             throw new Error(`line observation has invalid Candidates: ${String(record.waiting)}`)
           }
           if (record.waiting > 0) {
-            const candidates = Math.min(record.waiting, activeTrain, 4)
+            const candidates = Math.min(record.waiting, activeTrain)
             // A red combined check can still require the full serial allowance for every member.
             const checkAllowance = candidates + (candidates > 1 ? 1 : 0)
             roundPlan = {

@@ -5,7 +5,7 @@ The config is a file on the queue branch. Each round captures one commit of the 
 ## Every key
 
 ```yml
-train: 4 # maximum changes an automatic round can judge
+train: 4 # maximum changes an automatic round can judge; the default when the key is absent
 setup: bun install --frozen-lockfile # runs once in every fresh checkout the queue makes, before any check
 admission: # optional pre-submit command, run in a clean checkout of the queue branch
   run: bun tools/admission.ts
@@ -39,7 +39,7 @@ Rules about the file itself:
 - `target:` and `remote:` are refused: the queue is the branch that carries the file, chosen with `--queue`.
 - The machine's storage path is Git configuration (`yrd.workdir`), not part of this file. See [operations.md](operations.md#where-things-are).
 - `github-credential-helper` is an optional non-empty argv list of single-line strings, beginning with an absolute executable path. It is retained as `QueueConfig.githubCredentialHelper` for a host launcher to consume from its installed landing's committed declaration. The hh launcher checks executable/file operands and rejects mismatched environment overrides before loading the CLI; the generic queue parser does not execute the helper or change authentication by itself.
-- `train` is a positive integer and defaults to four. A round composes up to that many waiting changes in queue order, capped at four. It checks the combined tip once and falls back to individual checking if the combined check fails. Changes to migrations, queue or daemon code, guards and hooks, and changes submitted with a CTO verdict run alone. Set `train: 1` for one change per round. `yrd merge <change>` always selects one change.
+- `train` is a positive integer and defaults to four. A round composes up to that many waiting changes in queue order; the declared width is the whole cap, and no smaller ceiling is applied. It checks the combined tip once and falls back to individual checking if the combined check fails. Changes to migrations, queue or daemon code, guards and hooks, and changes submitted with a CTO verdict run alone. Set `train: 1` for one change per round. `yrd merge <change>` always selects one change.
   - Singleton selection includes the queue's declared publication-review paths. Built-in scope covers Yrd queue, bay, and process code, Hightea's `yrd-scope` check selector, `habd` and daemon source, and Git or agent hook files and registrations. The built-in guard match uses the file name.
 - `event-actor:` names the queue itself on the events its own work writes. Yrd writes them through `km`, which takes an event's actor from the git author of the writing process; a launcher that hands the queue its supervisor's identity (ahpd's process-compose hands `ahpd-codex-trial-services`) would otherwise make every merged event read "who wrote this" as the supervisor. Declared, the queue's own event children carry this name with the launcher's habitat domain kept, and submit-time events still name the seat that submitted.
 - `issuesProvider` (both `read` and `update`) was retired in #29630. A declaration that still carries it is read with the key ignored, so past declarations stay readable, and the declaration in force says so on stderr. Issue display reads `issues.yml`'s `view`, and Yrd's post-merge closer closes the issues a merge's `Closes:`/`Fixes:`/`Resolves:` trailers name through `issues.yml` at `--project-root`.

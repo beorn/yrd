@@ -33,9 +33,10 @@ describe("the queue declaration grammar", () => {
     },
   )
 
-  it("defaults a merge train to four places and accepts an explicit width of one", () => {
+  it("defaults a merge train to four places and accepts an explicit width of one or eight", () => {
     expect(parseConfig("{}\n", SOURCE).train).toBe(4)
     expect(parseConfig("train: 1\n", SOURCE).train).toBe(1)
+    expect(parseConfig("train: 8\n", SOURCE).train).toBe(8)
   })
 
   it.each(["0", "-1", "1.5", "9007199254740992", '"4"', "true", "null"])(

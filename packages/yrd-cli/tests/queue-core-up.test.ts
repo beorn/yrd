@@ -4154,6 +4154,63 @@ describe("yrd queue up, the service", () => {
     }
   }, 60_000)
 
+  it("plans the round for the whole declared train width", async () => {
+    const w = await world()
+    await redeclare(
+      w,
+      "train: 8\nchecks:\n  - hold:\n      on: [submit]\n      run: sleep 5\n      timeoutMs: 1800000\n",
+    )
+    await w.git(["fetch", "--quiet", "origin", "main"])
+    await w.git(["merge", "--quiet", "--ff-only", "origin/main"])
+    const names = ["five-a", "five-b", "five-c", "five-d", "five-e"]
+    for (const name of names) {
+      const branch = `task/${name}`
+      await w.git(["checkout", "--quiet", "-b", branch, "main"])
+      writeFileSync(join(w.work, `${name}.txt`), `${name}\n`)
+      await w.git(["add", `${name}.txt`])
+      await w.git(["commit", "--quiet", "-m", `queue fixture ${name}`])
+      await w.git(["checkout", "--quiet", "main"])
+      await submit(w.git, "origin", { branch, submitter: "@dev/5", target: { branch: "main", remote: "origin" } })
+    }
+
+    const stop = new AbortController()
+    const run = capture(w.work)
+    const service = queueCommand(
+      w.work,
+      run.io,
+      { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+      { json: true, workdir: w.workdir },
+    )
+    try {
+      const normalDue = roundBoundMs(
+        [{ name: "hold", run: "sleep 5", on: ["submit"], timeoutMs: 30 * 60_000 }],
+        undefined,
+        names.length + 1,
+        "normal",
+      )
+      await vi.waitFor(
+        async () => {
+          const round = (await readRunnerFacts(w.workdir)).latest
+          expect(round?.activeStep?.kind).toBe("check")
+          expect(round?.line?.waiting).toBe(names.length)
+          const claim = (await readQueueHealth(w.workdir, SERVICE)).facts?.runnerClaim as
+            | { state?: string; round?: string; due?: string; candidates?: number }
+            | undefined
+          expect(claim).toMatchObject({ state: "checking", candidates: names.length })
+          if (claim?.round === undefined || claim.due === undefined) {
+            throw new Error("checking claim has no round Due plan")
+          }
+          expect(Date.parse(claim.due) - Date.parse(claim.round)).toBe(normalDue)
+        },
+        { timeout: 40_000, interval: 200 },
+      )
+      expect(await service, run.stderr()).toBe(0)
+    } finally {
+      stop.abort()
+      await service
+    }
+  }, 60_000)
+
   /**
    * @failure A pre-cutover writer recreates the legacy override ref; the new runner exits instead of holding the line visibly.
    * @level l2 (real Git remote and service loop)

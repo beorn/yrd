@@ -4470,6 +4470,28 @@ it("checks the combined tip once and lands all four distinct merges atomically",
   expect(readFileSync(w.notifyLog, "utf8").trim().split("\n")).toHaveLength(branches.length)
 })
 
+it("lands six changes in one round when the queue declares train: 8", async () => {
+  const w = await world()
+  await createWorldEventQueue(w)
+  const branches = ["task/eight-a", "task/eight-b", "task/eight-c", "task/eight-d", "task/eight-e", "task/eight-f"]
+  for (const [index, branch] of branches.entries()) await submitCommit(w, branch, `eight-${index}.txt`)
+
+  const outcome = await queueRun({ ...(await w.options({})), train: 8 })
+
+  const warnings = logRecords(outcome).filter(
+    (row) => row.kind === "warning" || row.subject === "train-suffix-deferred",
+  )
+  expect(outcome, JSON.stringify(warnings, null, 2)).toMatchObject({
+    exitCode: 0,
+    merged: branches,
+    failed: [],
+    stuck: [],
+    deferred: [],
+  })
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n")).toHaveLength(1)
+  expect(pendingNotifies(w.workdir).map((row) => row.branch)).toEqual(branches)
+})
+
 it.each([0, 2])(
   "a red combined check falls back to serial and names the failure at slot %i",
   async (failedSlot) => {
