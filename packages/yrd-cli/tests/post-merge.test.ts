@@ -6,7 +6,6 @@
  * @testonly none
  */
 import {
-  appendFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -18,23 +17,20 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { createHash } from "node:crypto"
-import { join } from "node:path"
-import { tryAcquireFlock } from "@bearly/flock"
+import { dirname, join } from "node:path"
 import { afterEach, expect, it, vi } from "vitest"
 import {
   chargedBranches,
   heldBranches,
   createPostMerge,
-  heldIssueEvents,
   issueIdOfReference,
   mergedIssueEventId,
   readPostMergeIssueDiagnostics,
   settlePlanned,
 } from "../src/post-merge.ts"
 import { coreQueueCommand, readEventListing } from "../src/queue-core-commands.ts"
-import { launchIssueEvent, type IssueEventLaunch, type IssueEventLaunchInput } from "../src/issue-event-edge.ts"
+import { type IssueEventLaunch, type IssueEventLaunchInput } from "../src/issue-event-edge.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { YRD_ENTRY } from "./support/yrd-entry.ts"
 import { Conflict, openEvents } from "../../yrd-queue-core/src/git.ts"
 import { changeInput } from "../../yrd-queue-core/src/events.ts"
 import {
@@ -49,7 +45,6 @@ import {
   readConfig,
   readStatus,
   submit,
-  drop,
   trailer,
   type GitRunner,
   type OpenCloses,
@@ -102,7 +97,6 @@ it.each(["drain", "stop"] as const)(
     const runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       ...(ending === "stop" ? { stop: stop.signal } : {}),
       cleanup: async (c) => {
@@ -149,7 +143,6 @@ it("runs a round's cleanup ahead of a running startup catch-up, which yields and
   const runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c, yieldTo) => {
       const call = { target: c.target, yielded: false }
@@ -191,7 +184,6 @@ it("runs a startup catch-up that finished despite a queued round only once, and 
   const runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c, yieldTo) => {
       calls.push(c.target)
@@ -243,7 +235,6 @@ it.each(["drain", "stop", "close", "abort"] as const)(
     await using runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       // Only the first round reads Git: its merged-event write is the hold. Later rounds name no queueBranch.
       git: holdingGit(fixtureGit, context.target, ready, release.promise),
@@ -327,7 +318,6 @@ it.each([1, 2, 3, 4, 5, 6, 7, 8])(
     await using runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       git: holdingGit(fixtureGit, context.target, ready, release.promise),
       store: createEventStore(root, "origin", fixtureGit.selection),
@@ -369,7 +359,6 @@ it("labels interrupted evidence and starts a fresh catch-up without consulting o
     await using runner = createPostMerge({
       workdir: root,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       cwd: root,
       cleanup: async (c) => {
         cleaned.push(c.target)
@@ -389,7 +378,6 @@ it("labels interrupted evidence and starts a fresh catch-up without consulting o
   await using restarted = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -410,7 +398,6 @@ it("records every missing input for explicitly enabled automatic issue closing",
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -439,7 +426,6 @@ it("attempts the issue close and cleanup even when its derived artifact director
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async (c) => {
       cleaned.push(c.target)
@@ -896,7 +882,6 @@ it.each([
             workdir,
             json: true,
             launchEvent: testLauncher,
-            issueEventClock: NO_ATTEMPT_WINDOW,
             ...(reconcileAfterQueue ? {} : { projectRoot: repo }),
           },
         ),
@@ -917,7 +902,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -956,7 +940,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1007,7 +990,6 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
-          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git: retry === 0 ? faultGit : git,
           store: retry === 0 ? faultStore : store,
@@ -1055,7 +1037,6 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
-          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -1135,7 +1116,6 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
-          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -1166,7 +1146,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1202,7 +1181,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1244,7 +1222,6 @@ it.each([
         await using runner = createPostMerge({
           workdir,
           launchEvent: testLauncher,
-          issueEventClock: NO_ATTEMPT_WINDOW,
           cwd: repo,
           git,
           store,
@@ -1285,7 +1262,6 @@ it.each([
       await using restart = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1329,7 +1305,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1417,7 +1392,6 @@ it.each([
       await using first = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1427,7 +1401,6 @@ it.each([
       await using second = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1500,7 +1473,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store: faultStore,
@@ -1618,7 +1590,7 @@ it.each([
               retryStop.abort()
             },
           },
-          { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
+          { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
         ),
         diagnostics.join(" "),
       ).toBe(0)
@@ -1628,11 +1600,7 @@ it.each([
         .map((line) => line.split("\t"))
       expect(calls).toHaveLength(2)
       expect(calls.find(([key]) => key === "issue-first")?.[2]).toBe(failedAction!.providerId)
-      const diagnosticsAfterRetry = readPostMergeIssueDiagnostics(workdir)
-      for (const diagnostic of diagnosticsAfterRetry) {
-        expect(diagnostic.providerId).toMatch(/^yrd-(submitted|merged)-/)
-        expect(diagnostic.diagnostic).toContain("receipt is not declared")
-      }
+      expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
       const retriedListing = await readEventListing(git, config, repo, workdir, deliveredTarget, store, { all: true })
       expect(retriedListing.all.find((row) => row.branch === "task/first")?.diagnostic ?? "").not.toContain(
         "stopped: queue shutdown fixture",
@@ -1653,7 +1621,7 @@ it.each([
                 localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
               },
               { command: "list" },
-              { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW },
+              { workdir, json: true, launchEvent: testLauncher },
             ),
             unread.join(" "),
           ).toBe(0)
@@ -1672,7 +1640,7 @@ it.each([
               localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
             },
             { command: "merge", branch: "task/after-corrupt", submitter: "fixture" },
-            { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
+            { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
           ),
           unread.join(" "),
         ).toBe(0)
@@ -1852,7 +1820,7 @@ it.each([
             replayStop.abort()
           },
         },
-        { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
+        { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
       ),
       diagnostics.join(" "),
     ).toBe(0)
@@ -1905,7 +1873,6 @@ it.each([
       await using runner = createPostMerge({
         workdir,
         launchEvent: testLauncher,
-        issueEventClock: NO_ATTEMPT_WINDOW,
         cwd: repo,
         git,
         store,
@@ -1932,52 +1899,10 @@ it.each([
 
 /** Appends a provider call's five operands to its sixth, one line per call. */
 const EVENT_WRITE = 'printf "%s\\t%s\\t%s\\t%s\\t%s\\n" "$1" "$2" "$3" "$4" "$5" >> "$6"; '
-/** `event` declared through a provider that logs each call to `calls`, then answers `reply`. */
-/** These fixtures recover events seconds after writing them; the 60 s the service waits before asking is its own test. */
-const NO_ATTEMPT_WINDOW = { budgetMs: 0 } as const
 
 const eventDeclared = (calls: string, reply = "printf '{\"applied\":true}\\n'") => ({
   event: ["sh", "-c", EVENT_WRITE + reply, "event", "<raw>", "<kind>", "<source>", "<text>", "<id>", calls],
 })
-
-const recoverableEvents = (calls: string, status: "absent" | "applied" = "absent", reply?: string) => ({
-  ...eventDeclared(calls, reply),
-  receipt: [
-    process.execPath,
-    "-e",
-    'const [status,key]=process.argv.slice(-2); const at=new Date().toISOString(); console.log(JSON.stringify({status,key,...(status === "applied" ? {at} : {asOf: at})}))',
-    status,
-    "<key>",
-  ],
-})
-
-/**
- * hh #42881: `receipt-each` answers every line of <asks> applied and `receipt` answers one key applied; each call
- * appends a line to `<calls>.receipts` ("each <n>" or "receipt <key>"), so a test counts the provider children.
- */
-const batchedReceipts = (calls: string) => ({
-  ...recoverableEvents(calls, "applied"),
-  receipt: [
-    process.execPath,
-    "-e",
-    'const [file,key]=process.argv.slice(-2); require("fs").appendFileSync(file,"receipt "+key+"\\n"); console.log(JSON.stringify({status:"applied",key,at:new Date().toISOString()}))',
-    `${calls}.receipts`,
-    "<key>",
-  ],
-  "receipt-each": [
-    process.execPath,
-    "-e",
-    'const [file,asks]=process.argv.slice(-2); const keys=asks.split("\\n").filter(l=>l.trim()!=="").map(l=>l.trim().split(/\\s+/)[0]); require("fs").appendFileSync(file,"each "+keys.length+"\\n"); const at=new Date().toISOString(); console.log(JSON.stringify({entries:keys.map(key=>({status:"applied",key,at}))}))',
-    `${calls}.receipts`,
-    "<asks>",
-  ],
-})
-
-function recordStoppedEventWriter(workdir: string, opId: string): void {
-  const writer = tryAcquireFlock(join(workdir, "logs", "issue-events", `${opId}.lock`))
-  if (writer === null) throw new Error(`fixture writer ${opId} is already held`)
-  writer.release()
-}
 
 /**
  * A queue on a bare remote whose issues.yml is `issues(calls)` and whose .yrd.yml is `declaration`; every provider
@@ -2037,29 +1962,17 @@ const submitChange = async (
 }
 
 /** The id a merged branch's issue event is written under: its merge sha and its chain's merged event (hh #41167). */
-const mergedIdOf = async (store: Parameters<typeof readBranchHistory>[0], branch: string): Promise<string> => {
-  const history = (await readBranchHistory(store, "main", branch)).history
-  const event = history?.events.findLast(({ type }) => type === "merged")?.id
-  const merge = history?.state.merge
-  if (event === undefined || merge === undefined) throw new Error(`fixture has no merged event for ${branch}`)
-  return mergedIssueEventId(merge, event)
-}
-
 /**
  * The launcher every round in this file gets (hh #38766): production launches a detached CLI child, and a unit test
  * injects this so the round's decision is proven without spawning one. The child's own argv has its own test.
  */
-const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input) => ({
-  launched: true,
-  log: `${String(input.workdir)}/logs/issue-events/${input.opId}.log`,
-  exited: Promise.resolve(0),
-})
+const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input) => {
+  const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
+  mkdirSync(dirname(log), { recursive: true })
+  writeFileSync(log, "")
+  return { launched: true, log, exited: Promise.resolve(0) }
+}
 
-/**
- * @failure Startup misses retained issue events when the author environment is absent or a branch name is reused.
- * @level l2
- * @consumer Yrd queue service recovering issue events after downtime
- */
 /**
  * @failure Two branches settled as merged at ONE sha (a head main already held settles at main's tip) wrote their
  * issue events under one id, `yrd-merged-<sha>`: the provider refused the second as another request's id, and its
@@ -2068,7 +1981,7 @@ const testLauncher: (input: IssueEventLaunchInput) => IssueEventLaunch = (input)
  * Every other test here merges each branch at its own sha.
  */
 it("writes each branch's merged issue event under its own id when two settle at one merge sha", async () => {
-  const fixture = await eventQueue((calls) => recoverableEvents(calls))
+  const fixture = await eventQueue(eventDeclared)
   const { repo, workdir, store, git } = fixture
   const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
   const launched: IssueEventLaunchInput[] = []
@@ -2080,7 +1993,6 @@ it("writes each branch's merged issue event under its own id when two settle at 
       launched.push(input)
       return testLauncher(input)
     },
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   await submitChange(fixture, "task/first", "issue-shared", "first")
   // A second branch at the very same head: once the first lands, main already holds it.
@@ -2113,943 +2025,38 @@ it("writes each branch's merged issue event under its own id when two settle at 
   for (const event of merged) expect(event.opId).toMatch(new RegExp(`^yrd-merged-${first.merge}-[0-9a-f]{12}$`, "u"))
 })
 
-// hh 41249: the last mode gives one pass a 1 ms budget for receipt reads, so each pass asks one event and holds the
-// rest as "recovery budget spent"; later passes, none of them the startup pass, continue until every event is settled.
-// hh #42881: the batched mode declares `receipt-each` under the same 1 ms budget; one child answers every event in the
-// first pass, and none is held behind the budget. The modes without it keep the per-event reads.
-it.each(["absent", "applied", "refused", "active writer", "applied, one read a pass", "applied, batched"] as const)(
-  "recovers original submitted and merged issue events from retired and reopened branches (%s)",
-  async (mode) => {
-    const batched = mode === "applied, batched"
-    const onePerPass = mode === "applied, one read a pass"
-    const tight = onePerPass || batched
-    const fixture = await eventQueue((calls) =>
-      batched
-        ? batchedReceipts(calls)
-        : recoverableEvents(
-            calls,
-            mode === "applied" || onePerPass ? "applied" : "absent",
-            mode === "refused" ? 'printf "fixture event provider refused\\n" >&2; exit 17' : undefined,
-          ),
-    )
-    const { repo, workdir, store, git } = fixture
-    const diagnostics: string[] = []
-    const io = {
-      cwd: repo,
-      stdout: () => {},
-      stderr: (message: string) => diagnostics.push(message),
-      localBranchProtections: null,
-    }
-    const options = {
-      workdir,
-      json: true as const,
-      projectRoot: repo,
-      launchEvent: testLauncher,
-      issueEventClock: tight ? { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 } : NO_ATTEMPT_WINDOW,
-    }
-    const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
-    const expected: Array<Pick<IssueEventLaunchInput, "kind" | "opId" | "issue"> & Partial<IssueEventLaunchInput>> = []
-    const publish = store.backend.publish
-    if (publish === undefined) throw new Error("fixture cannot transfer event history to cold custody")
-
-    for (const { branch, label, archive } of [
-      { branch: "task/retired", label: "retired", archive: true },
-      { branch: "task/reopened", label: "original", archive: true },
-      { branch: "task/reopened", label: "reopened", archive: false },
-    ]) {
-      const issue = `issue-${label}`
-      await submitChange(fixture, branch, issue, label, submitter)
-      const head = (await git(["rev-parse", branch])).trim()
-      expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-      const { merge } = await readStatus(store, "main", branch)
-      if (merge === undefined) throw new Error(`fixture did not land ${label}`)
-      const mergedId = await mergedIdOf(store, branch)
-      recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
-      recordStoppedEventWriter(workdir, mergedId)
-      expected.push(
-        { kind: "submitted", opId: `yrd-submitted-${head}`, issue, text: `${branch} submitted at ${head}`, submitter },
-        { kind: "merged", opId: mergedId, issue },
-      )
-      if (archive) {
-        const reading = await readBranchHistory(store, "main", branch)
-        const tip = reading.history?.state.tip
-        if (tip === undefined) throw new Error(`fixture has no history for ${label}`)
-        const cold = `refs/yrd-archive/main/${branch}`
-        await publish(
-          store.repo,
-          [
-            { ref: cold, expect: "0".repeat(40), oid: tip },
-            { ref: reading.ref, expect: tip, oid: null },
-          ],
-          "origin",
-        )
-        expect((await readBranchHistory(store, "main", branch)).ref).toBe(cold)
-      }
-    }
-
-    const reopened = await readBranchHistory(store, "main", "task/reopened")
-    expect(reopened.history?.events.filter(({ type }) => type === "opened")).toHaveLength(2)
-    expect(existsSync(join(workdir, "environments"))).toBe(false)
-    const first = expected[0]
-    if (first === undefined) throw new Error("fixture has no retained submissions")
-    using active =
-      mode === "active writer" ? tryAcquireFlock(join(workdir, "logs", "issue-events", `${first.opId}.lock`)) : null
-    if (mode === "active writer" && active === null) throw new Error(`fixture could not hold ${first.opId}`)
-    const launches =
-      mode === "applied" || tight ? [] : expected.filter((event) => active === null || event.opId !== first.opId)
-    const recoveryRowsBefore = batched ? eventActionsIn(workdir).filter(({ recovery }) => recovery === true).length : 0
-    const diagnosticRowsBefore = batched ? readPostMergeIssueDiagnostics(workdir).length : 0
-    const replay: IssueEventLaunchInput[] = []
-    const stop = new AbortController()
-    expect(
-      await coreQueueCommand(
-        repo,
-        io,
-        {
-          command: "up",
-          intervalSeconds: 0,
-          stop: stop.signal,
-          afterRound: async (outcome) => {
-            try {
-              expect(outcome.merged).toEqual([])
-              await vi.waitFor(
-                () => {
-                  const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-                  const settled = tight ? actions.filter(({ status }) => status === "fulfilled") : actions
-                  expect(settled).toHaveLength(expected.length)
-                },
-                { timeout: onePerPass ? 45000 : 15000 },
-              )
-            } finally {
-              stop.abort()
-            }
-          },
-        },
-        {
-          ...options,
-          launchEvent: (input, writer) => {
-            replay.push(input)
-            if (mode === "refused") return launchIssueEvent({ ...input, self: [process.execPath, YRD_ENTRY] }, writer)
-            return testLauncher(input)
-          },
-        },
-      ),
-      diagnostics.join("\n"),
-    ).toBe(0)
-    expect(replay).toHaveLength(launches.length)
-    expect(replay).toEqual(expect.arrayContaining(launches.map((event) => expect.objectContaining(event))))
-    const held = readPostMergeIssueDiagnostics(workdir)
-    if (batched) {
-      const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-      // Collection temporarily answers held. Only the real receipt answers may leave recovery or diagnostic rows.
-      expect(actions).toHaveLength(recoveryRowsBefore + expected.length)
-      expect(diagnosticRowsBefore).toBe(0)
-      expect(held).toHaveLength(diagnosticRowsBefore)
-      expect(
-        diagnostics.filter((message) => message.includes("collected for the pass's batched receipt read")),
-      ).toEqual([])
-      expect(
-        actions
-          .filter(({ status }) => status === "fulfilled")
-          .map(({ providerId }) => providerId)
-          .sort(),
-      ).toEqual(expected.map(({ opId }) => opId).sort())
-      expect(actions.filter(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))).toEqual([])
-      // One child for all six events, and no per-event read.
-      expect(readFileSync(`${fixture.calls}.receipts`, "utf8").trim().split("\n")).toEqual([`each ${expected.length}`])
-    } else if (onePerPass) {
-      const actions = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-      // Every event was confirmed exactly once across the passes: a settled event is never asked again.
-      expect(
-        actions
-          .filter(({ status }) => status === "fulfilled")
-          .map(({ providerId }) => providerId)
-          .sort(),
-      ).toEqual(expected.map(({ opId }) => opId).sort())
-      // Six events, one read a pass: the passes held 5, 4, 3, 2 and 1 behind the budget.
-      const spent = actions.filter(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))
-      expect(spent).toHaveLength(15)
-      expect(heldIssueEvents(spent)?.causes).toEqual([
-        {
-          cause: "recovery budget spent; the next pass continues",
-          count: 15,
-          cure: expect.stringContaining("the next pass continues oldest first"),
-        },
-      ])
-    } else if (mode === "active writer") {
-      expect(held).toEqual([
-        expect.objectContaining({
-          providerId: first.opId,
-          diagnostic: expect.stringContaining("a writer still holds"),
-        }),
-      ])
-    } else if (mode === "refused") {
-      expect(held.map(({ providerId }) => providerId).sort()).toEqual(expected.map(({ opId }) => opId).sort())
-      for (const event of expected) {
-        const log = join(workdir, "logs", "issue-events", `${event.opId}.log`)
-        expect(held.find(({ providerId }) => providerId === event.opId)?.diagnostic).toContain(log)
-        const evidence = readFileSync(log, "utf8")
-        expect(evidence).toContain("fixture event provider refused")
-        if (event.kind === "merged") expect(evidence).toContain("could not write the maintenance fallback event")
-      }
-      const config = await readConfig(git, reopened.history!.state.merge!, { remote: "origin", branch: "main" })
-      if (config === undefined) throw new Error("fixture lost queue configuration")
-      const listing = await readEventListing(git, config, repo, workdir, reopened.history!.state.merge!, store, {
-        all: true,
-      })
-      for (const event of expected) {
-        expect(listing.all.some(({ diagnostic }) => diagnostic?.includes(event.opId))).toBe(true)
-      }
-    } else {
-      expect(held).toEqual([])
-    }
-  },
-  60000,
-)
-
-function issueRefusalLog(
-  kind: "merged" | "submitted",
-  issue: string,
-  opId: string,
-  pin: string,
-  reason: string,
-): string {
-  return [
-    `# yrd issues event ${kind} ${issue} ${opId} launched 2026-12-14T09:47:54.229Z`,
-    `yrd issues: event bound 180000 ms (Yrd's default; ${pin}:issues.yml declares no event-timeout-ms)`,
-    JSON.stringify({
-      kmOutcome: 1,
-      verb: "event add",
-      ref: issue,
-      operationId: opId,
-      status: "refused",
-      refusal: { kind: "refused", reason, retryable: false },
-    }),
-    "",
-  ].join("\n")
-}
-
-/** @failure hh 45477: KM's two-line permanent refusal left both startup issue events held. */
-it("ends both retained issue events when KM appends a directory diagnostic to the refusal", async () => {
-  const fixture = await eventQueue((calls) => recoverableEvents(calls))
-  const { repo, workdir, store, git } = fixture
-  const branch = "task/refused"
-  const issue = "hh-km/45159"
-  const reason =
-    "State rail target not found: hh-km/45159\nDirectory hh-km not found for number 45159; nearest candidate: none"
+/** @failure The queue ends between a merge and its follow-up, and the issue never hears of it. @level l2 @consumer the issue a merged branch names */
+it("writes at its next start the note of a merge whose follow-up never ran, and no other (#47720)", async () => {
+  const fixture = await eventQueue(eventDeclared)
+  const { repo, workdir } = fixture
   const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
-  const options = { workdir, json: true as const, projectRoot: repo, issueEventClock: NO_ATTEMPT_WINDOW }
-  const openingBase = (await git(["rev-parse", "origin/main"])).trim()
-  await submitChange(fixture, branch, issue, "refused")
-  const head = (await git(["rev-parse", branch])).trim()
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      { command: "merge", branch, submitter: "fixture" },
-      {
-        ...options,
-        launchEvent: testLauncher,
-      },
-    ),
-  ).toBe(0)
-  const operationIds = [`yrd-submitted-${head}`, await mergedIdOf(store, branch)]
-  const target = (await git(["rev-parse", "origin/main"])).trim()
-  const pins = [openingBase, target]
-  const writeRefusalLogs = (outputDir: string, declaredAt: readonly string[]) => {
-    for (const [index, operationId] of operationIds.entries()) {
-      const kind = index === 0 ? "submitted" : "merged"
-      writeFileSync(
-        join(outputDir, "logs", "issue-events", `${operationId}.log`),
-        issueRefusalLog(kind, issue, operationId, `${store.repo}@${declaredAt[index]}`, reason),
-      )
-    }
-  }
-  for (const operationId of operationIds) recordStoppedEventWriter(workdir, operationId)
-  writeRefusalLogs(workdir, pins)
-
-  const stop = new AbortController()
-  const recoveryRows = () => eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-  const initialDispatch: string[] = []
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      {
-        command: "up",
-        intervalSeconds: 0,
-        stop: stop.signal,
-        afterRound: async () => {
-          try {
-            await vi.waitFor(() => expect(recoveryRows()).toHaveLength(operationIds.length), { timeout: 15000 })
-          } finally {
-            stop.abort()
-          }
-        },
-      },
-      {
-        ...options,
-        launchEvent: (input) => {
-          initialDispatch.push(input.opId)
-          return testLauncher(input)
-        },
-      },
-    ),
-  ).toBe(0)
-  expect(initialDispatch).toEqual([])
-  expect(recoveryRows()).toMatchObject(
-    operationIds.map((providerId, index) => ({
-      providerId,
-      status: "ended",
-      outcome: "refused",
-      refusal: {
-        reason,
-        declarationCommit: pins[index],
-        log: join(workdir, "logs", "issue-events", `${providerId}.log`),
-      },
-    })),
-  )
-  const postMerge = join(workdir, "post-merge")
-  const refusalFile = readdirSync(postMerge).find(
-    (name) =>
-      name.endsWith(".json") && readFileSync(join(postMerge, name), "utf8").includes("Directory hh-km not found"),
-  )
-  if (refusalFile === undefined) throw new Error("fixture did not retain the refusal attempt")
-  const note = join(postMerge, refusalFile)
-  const show = async (outputDir: string) => {
-    let stdout = ""
-    expect(
-      await coreQueueCommand(
-        repo,
-        {
-          ...io,
-          stdout: (line) => {
-            stdout += line
-          },
-        },
-        { command: "show", branch },
-        { ...options, workdir: outputDir },
-      ),
-    ).toBe(0)
-    const shown = JSON.parse(stdout) as { published: { changes: Array<{ diagnostic?: string }> } }
-    return shown.published.changes.map((row) => row.diagnostic).join("\n")
-  }
-  const diagnostic = await show(workdir)
-  expect(diagnostic).toContain(`refusal note ${note}`)
-  for (const providerId of operationIds) expect(diagnostic).toContain(providerId)
-  for (const pin of pins) expect(diagnostic).toContain(`Declaration ${pin}`)
-  expect(diagnostic).toContain(reason)
-
-  const resumed: string[] = []
-  const restart = async (outputDir: string) => {
-    await using runner = createPostMerge({
-      workdir: outputDir,
-      git,
-      store,
-      cwd: repo,
-      cleanup: async () => {},
-      report: () => {},
-      issueEventClock: NO_ATTEMPT_WINDOW,
-      launchEvent: (input) => {
-        resumed.push(input.opId)
-        const declaration = input.declaration
-        if (declaration === undefined) throw new Error("fixture launch lost its original declaration")
-        const log = join(outputDir, "logs", "issue-events", `${input.opId}.log`)
-        appendFileSync(
-          log,
-          issueRefusalLog(
-            input.kind,
-            input.issue,
-            input.opId,
-            `${declaration.repository}@${declaration.commit}`,
-            reason,
-          ),
-        )
-        return { launched: true, log, exited: Promise.resolve(1) }
-      },
-    })
-    runner.recover()
-    runner.nudge({
-      code: "code-oid",
-      config: "config-oid",
-      repo,
-      queue: "main",
-      target,
-      base: target,
-      merged: [],
-      queueBranch: "main",
-      remote: "origin",
-      projectRoot: repo,
-      startupEvents: { target, observedAt: Date.now() },
-    })
-    await runner[Symbol.asyncDispose]()
-  }
-  await restart(workdir)
-  expect(resumed).toEqual([])
-  expect(await show(workdir)).toContain(`refusal note ${note}`)
-
-  // Seed another disposable queue directory with a refusal made under a different declaration.
-  const changed = join(fixture.root, "queue-changed-declaration")
-  mkdirSync(join(changed, "post-merge"), { recursive: true })
-  mkdirSync(join(changed, "logs", "issue-events"), { recursive: true })
-  for (const operationId of operationIds) recordStoppedEventWriter(changed, operationId)
-  const differentPin = head
-  const attempt = JSON.parse(readFileSync(note, "utf8")) as {
-    issueActions: Array<{ refusal?: { declarationCommit: string } }>
-  }
-  for (const row of attempt.issueActions) if (row.refusal !== undefined) row.refusal.declarationCommit = differentPin
-  const priorNote = join(changed, "post-merge", refusalFile)
-  const priorEvidence = JSON.stringify(attempt) + "\n"
-  writeFileSync(priorNote, priorEvidence)
-  writeRefusalLogs(changed, [differentPin, differentPin])
-  await restart(changed)
-  expect(resumed).toEqual(operationIds)
-  expect(readFileSync(priorNote, "utf8")).toBe(priorEvidence)
-  const changedRows = eventActionsIn(changed).filter(({ recovery }) => recovery === true)
-  expect(changedRows).toHaveLength(4)
-  for (const [index, providerId] of operationIds.entries()) {
-    expect(changedRows).toContainEqual(
-      expect.objectContaining({
-        providerId,
-        status: "ended",
-        outcome: "refused",
-        refusal: expect.objectContaining({ reason, declarationCommit: pins[index] }),
-      }),
-    )
-  }
-  const updatedNotes = readdirSync(join(changed, "post-merge")).filter((file) => file.endsWith(".json"))
-  expect(updatedNotes).toHaveLength(2)
-  const newNote = updatedNotes.find((file) => file !== refusalFile)
-  if (newNote === undefined) throw new Error("the new declaration has no separate refusal note")
-  const changedDiagnostic = await show(changed)
-  expect(changedDiagnostic).toContain(`refusal note ${priorNote}`)
-  expect(changedDiagnostic).toContain(`refusal note ${join(changed, "post-merge", newNote)}`)
-}, 30000)
-
-/**
- * @failure hh 41164 (@cto 34d0eb41): a submitted note whose opening recorded a prose Issue — "@chief f82bb483
- *   state-offhost-copy App token 2026-12-09" — is refused by the provider at every pass although the authored head
- *   itself says `Refs: 41017`, so the note never lands and the detached exit reads as an unowned fault.
- * @level l2 @consumer the issue a submitted branch's note names
- */
-const authoredNoteFixture = async (
-  trailers: string,
-  refusedRaw: (prose: string) => string,
-  ending: { status: string; outcome?: string },
-  refusedAuthored?: string,
-) => {
-  const PROSE = "@chief f82bb483 state-offhost-copy App token 2026-12-09"
-  const fixture = await eventQueue((calls) => recoverableEvents(calls, "absent"))
-  const { repo, workdir, store, git } = fixture
-  const branch = "task/note"
-  const said: string[] = []
-  const io = { cwd: repo, stdout: () => {}, stderr: (line: string) => said.push(line), localBranchProtections: null }
-  const options = { workdir, json: true as const, projectRoot: repo, issueEventClock: NO_ATTEMPT_WINDOW }
-  await submitChange(fixture, branch, "issue-note", "note")
-  await git(["push", "--quiet", "origin", branch])
-  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-  // The historical opening this reader exists for: the opening recorded prose while the head the opening names kept
-  // its own trailers. Current submit refuses that pair, so the record is written the way it was written then.
-  await git(["checkout", "--quiet", "--detach", "main"])
-  writeFileSync(join(repo, "authored.txt"), "authored")
-  await git(["add", "authored.txt"])
-  await git(["commit", "--quiet", "-m", `authored\n\n${trailers}`])
-  const authoredHead = (await git(["rev-parse", "HEAD"])).trim()
-  await git(["push", "--quiet", "origin", `HEAD:refs/heads/note-authored`])
-  await git(["checkout", "--quiet", "main"])
-  const queueTip = (await git(["rev-parse", "main"])).trim()
-  const changesTip = (await readBranchHistory(store, "main", branch)).history?.state.tip
-  if (changesTip === undefined) throw new Error(`fixture has no changes tip for ${branch}`)
-  await (
-    await openEvents({ ...store, ref: changesRef("main", branch) })
-  ).append(
-    [
-      changeInput("opened", {
-        queueTip,
-        at: new Date(),
-        commit: authoredHead,
-        by: "fixture",
-        base: queueTip,
-        issue: PROSE,
-      }),
-    ],
-    { expect: changesTip },
-  )
-  recordStoppedEventWriter(workdir, `yrd-submitted-${authoredHead}`)
   const launched: string[] = []
   const stop = new AbortController()
-  const expectedId = `yrd-submitted-${authoredHead}`
-  await coreQueueCommand(
-    repo,
-    io,
-    {
-      command: "up",
-      intervalSeconds: 0,
-      stop: stop.signal,
-      afterRound: async () => {
-        try {
-          await vi.waitFor(
-            () => {
-              const actions = eventActionsIn(workdir).filter(
-                ({ recovery, providerId }) => recovery === true && providerId === expectedId,
-              )
-              // hh 44544: the ending this test proves, and only it — a widened set lets the old code satisfy the wait.
-              expect(
-                actions.some(({ status, outcome }) =>
-                  refusedAuthored !== undefined
-                    ? status === "failed" || status === "ended"
-                    : status === ending.status && (ending.outcome === undefined || outcome === ending.outcome),
-                ),
-              ).toBe(true)
-            },
-            { timeout: 20000 },
-          )
-        } finally {
-          stop.abort()
-        }
-      },
-    },
-    {
-      ...options,
-      launchEvent: (input) => {
-        launched.push(input.issue)
-        const log = join(input.workdir, "logs", "issue-events", `${input.opId}.log`)
-        if (input.issue === PROSE || input.issue === refusedAuthored) {
-          const declaration = input.declaration
-          if (declaration === undefined) throw new Error("the submitted retry has no provider declaration")
-          appendFileSync(
-            log,
-            issueRefusalLog(
-              "submitted",
-              input.issue,
-              input.opId,
-              `${declaration.repository}@${declaration.commit}`,
-              `State rail target not found: ${input.issue === PROSE ? refusedRaw(PROSE) : input.issue}`,
-            ),
-          )
-          return { launched: true, log, exited: Promise.resolve(1) }
-        }
-        return testLauncher(input)
-      },
-    },
-  )
-  return { PROSE, launched, said, expectedId, fixture, queueTip, workdir }
-}
-
-it("retries a submitted note whose opening target answers to nothing, using the authored head's one Refs:", async () => {
-  const { PROSE, launched, said, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", (prose) => prose, {
-    status: "fulfilled",
-  })
-  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
-  const actions = eventActionsIn(workdir).filter(
-    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
-  )
-  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "fulfilled" })])
-  expect(said.join("\n")).toContain('the authored head\'s Refs: "41017" was tried')
-}, 60000)
-
-it("does not retry a submitted note when the authored head names more than one Refs: target", async () => {
-  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture(
-    "Refs: 41017\nRefs: 41018",
-    (prose) => prose,
-    { status: "ended", outcome: "refused" },
-  )
-  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
-  const actions = eventActionsIn(workdir).filter(
-    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
-  )
-  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "ended" })])
-}, 60000)
-
-it("ends a submitted note when both its opening and its authored Refs target are permanently refused", async () => {
-  const { PROSE, launched, expectedId, fixture, queueTip, workdir } = await authoredNoteFixture(
-    "Refs: 41017",
-    (prose) => prose,
-    { status: "ended", outcome: "refused" },
-    "41017",
-  )
-  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE, "41017"])
-  expect(
-    eventActionsIn(workdir).filter(({ recovery, providerId }) => recovery === true && providerId === expectedId),
-  ).toMatchObject([
-    {
-      status: "ended",
-      outcome: "refused",
-      refusal: {
-        reason: "State rail target not found: 41017",
-        declarationCommit: queueTip,
-      },
-    },
-  ])
-  const { repo, store, git } = fixture
-  const resumed: string[] = []
-  await using runner = createPostMerge({
-    workdir,
-    git,
-    store,
-    cwd: repo,
-    cleanup: async () => {},
-    report: () => {},
-    issueEventClock: NO_ATTEMPT_WINDOW,
-    launchEvent: (input) => {
-      resumed.push(input.opId)
-      return testLauncher(input)
-    },
-  })
-  runner.recover()
-  runner.nudge({
-    code: "code-oid",
-    config: "config-oid",
-    repo,
-    queue: "main",
-    target: queueTip,
-    base: queueTip,
-    merged: [],
-    queueBranch: "main",
-    remote: "origin",
-    projectRoot: repo,
-    startupEvents: { target: queueTip, observedAt: Date.now() },
-  })
-  await runner[Symbol.asyncDispose]()
-  expect(resumed).not.toContain(expectedId)
-}, 30000)
-
-it("does not retry a submitted note when the refusal names another reference", async () => {
-  const { PROSE, launched, expectedId, workdir } = await authoredNoteFixture("Refs: 41017", () => "someone-else", {
-    status: "failed",
-  })
-  expect(launched.filter((issue) => issue !== "issue-note")).toEqual([PROSE])
-  const actions = eventActionsIn(workdir).filter(
-    ({ recovery, providerId }) => recovery === true && providerId === expectedId,
-  )
-  expect(actions).toEqual([expect.objectContaining({ providerId: expectedId, status: "failed" })])
-}, 60000)
-
-// hh 42459: on the Hightea queue every receipt read timed out, so each pass asked 2 events, held ~816 as "recovery
-// budget spent" and queued the next pass at once: a pass every 2.5-3.5 min, 13,607 records. A pass that settled nothing
-// waits for the next live round instead of starting another; recovery stays open, so that round still carries it.
-it("a recovery pass that settles nothing waits for the next round instead of starting another", async () => {
-  const fixture = await eventQueue((calls) => ({ ...eventDeclared(calls), receipt: ["sh", "-c", "exit 9"] }))
-  const { repo, workdir, store, git } = fixture
-  const diagnostics: string[] = []
-  const io = {
-    cwd: repo,
-    stdout: () => {},
-    stderr: (message: string) => diagnostics.push(message),
-    localBranchProtections: null,
-  }
-  const options = {
+  const options = (writesLog: boolean) => ({
     workdir,
     json: true as const,
     projectRoot: repo,
-    launchEvent: testLauncher,
-    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
-  }
-  const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
-  for (const label of ["one", "two"]) {
+    launchEvent: (input: IssueEventLaunchInput): IssueEventLaunch => {
+      launched.push(input.opId)
+      return writesLog ? testLauncher(input) : { launched: false, why: "the queue ended here" }
+    },
+  })
+  for (const label of ["followed", "unfollowed"]) {
     const branch = `task/${label}`
-    await submitChange(fixture, branch, `issue-${label}`, label, submitter)
-    const head = (await git(["rev-parse", branch])).trim()
-    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-    recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
-    recordStoppedEventWriter(workdir, await mergedIdOf(store, branch))
+    await submitChange(fixture, branch, `issue-${label}`, label)
+    const merge = { command: "merge", branch, submitter: "fixture" } as const
+    expect(await coreQueueCommand(repo, io, merge, options(label === "followed"))).toBe(0)
   }
-  const records = (): number => readdirSync(join(workdir, "post-merge")).filter((name) => name.endsWith(".json")).length
-  const before = records()
-  let settled = 0
-  let quiet = 0
-  const stop = new AbortController()
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      {
-        command: "up",
-        intervalSeconds: 0,
-        stop: stop.signal,
-        afterRound: async () => {
-          try {
-            // Startup asks once or twice; a looping service then writes pass after pass, ~5 a second here.
-            await new Promise((resolve) => setTimeout(resolve, 1000))
-            settled = records() - before
-            await new Promise((resolve) => setTimeout(resolve, 2000))
-            quiet = records() - before - settled
-          } finally {
-            stop.abort()
-          }
-        },
-      },
-      options,
-    ),
-    diagnostics.join("\n"),
-  ).toBe(0)
-  expect(settled).toBeGreaterThan(0)
-  expect(quiet).toBe(0)
-  const recovery = eventActionsIn(workdir).filter(({ recovery }) => recovery === true)
-  expect(recovery.filter(({ status }) => status === "fulfilled")).toEqual([])
-  expect(recovery.some(({ diagnostic }) => String(diagnostic).startsWith("recovery budget spent: "))).toBe(true)
-}, 60000)
+  const [, owed] = launched.splice(0)
 
-/**
- * @failure `yrd drop` of a branch that was never submitted writes its own opening, naming the issue but with no
- *   provider `Base:`; startup recovery held it as "opening did not retain the provider's target pin", a cause the
- *   held table cannot name, so yrd-hightea read unhealthy after @design/builder3's five Dec 6 drops (hh 41999).
- * @level l2 @consumer the queue service health document's heldIssueEvents fact
- */
-it("owes no issue event for the opening yrd drop writes for a never-submitted branch (hh 41999)", async () => {
-  const fixture = await eventQueue(recoverableEvents)
-  const { repo, workdir, store, git } = fixture
-  const diagnostics: string[] = []
-  const io = {
-    cwd: repo,
-    stdout: () => {},
-    stderr: (message: string) => diagnostics.push(message),
-    localBranchProtections: null,
+  const afterRound = (): void => {
+    if (launched.length > 0) stop.abort()
   }
-  const options = {
-    workdir,
-    json: true as const,
-    projectRoot: repo,
-    launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
-  }
-  await git(["fetch", "--quiet", "origin"])
-  await git(["checkout", "--quiet", "-B", "task/unsubmitted", "origin/main"])
-  writeFileSync(join(repo, "draft.txt"), "draft")
-  await git(["add", "draft.txt"])
-  await git(["commit", "--quiet", "-m", "draft"])
-  await git(["push", "--quiet", "origin", "task/unsubmitted"])
-  await git(["checkout", "--quiet", "main"])
-  const head = (await git(["rev-parse", "task/unsubmitted"])).trim()
-  // Drop names the issue, and writes the branch's first chain itself: an opened with no provider Base, then its drop.
-  await drop(store, { queue: "main", branch: "task/unsubmitted", by: "fixture", issue: "issue-never-submitted" })
-  const history = (await readBranchHistory(store, "main", "task/unsubmitted")).history
-  if (history === undefined) throw new Error("fixture lost the dropped branch's chain")
-  const [opened, dropped] = history.events
-  expect(opened?.type).toBe("opened")
-  expect(opened === undefined ? undefined : trailer(opened, "Issue")).toBe("issue-never-submitted")
-  expect(opened === undefined ? undefined : trailer(opened, "Base")).toBeUndefined()
-  expect(dropped?.type).toBe("cancelled")
-  expect(dropped === undefined ? undefined : trailer(dropped, "Reason")).toBe("dropped")
-  expect(dropped === undefined ? undefined : trailer(dropped, "Commit")).toBe(head)
+  const up = { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound } as const
+  expect(await coreQueueCommand(repo, io, up, options(true))).toBe(0)
 
-  const stop = new AbortController()
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      {
-        command: "up",
-        intervalSeconds: 0,
-        stop: stop.signal,
-        afterRound: async () => {
-          try {
-            expect(eventActionsIn(workdir)).toEqual([])
-            expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
-          } finally {
-            stop.abort()
-          }
-        },
-      },
-      options,
-    ),
-    diagnostics.join("\n"),
-  ).toBe(0)
-})
-
-/** @failure Startup replay floods the issue writer, or waiting for one replay prevents a new merge. @level l2 @consumer Yrd queue service */
-it("waits for each startup issue event while a live merge goes through", async () => {
-  const fixture = await eventQueue(recoverableEvents)
-  const { repo, workdir, git, store } = fixture
-  const diagnostics: string[] = []
-  const io = {
-    cwd: repo,
-    stdout: () => {},
-    stderr: (message: string) => diagnostics.push(message),
-    localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
-  }
-  const options = {
-    workdir,
-    json: true as const,
-    projectRoot: repo,
-    launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
-  }
-  const startupCommits = new Map<string, string>()
-  const environments = join(workdir, "environments")
-  mkdirSync(environments, { recursive: true })
-  const startupNames = ["first", "second"]
-  for (const name of startupNames) {
-    const branch = `task/replay-${name}`
-    await submitChange(fixture, branch, `issue-${name}`, name)
-    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-    const { merge } = await readStatus(store, "main", branch)
-    if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
-    const mergedId = await mergedIdOf(store, branch)
-    recordStoppedEventWriter(workdir, mergedId)
-    startupCommits.set(mergedId, merge)
-  }
-  for (const name of startupNames) {
-    await git(["worktree", "add", "--quiet", join(environments, name), `task/replay-${name}`])
-  }
-  const liveBranch = "task/live"
-  await submitChange(fixture, liveBranch, "issue-live", "live")
-  const stop = new AbortController()
-  const firstExit = Promise.withResolvers<number>()
-  const replay: Array<Pick<IssueEventLaunchInput, "opId" | "declaration">> = []
-  const ordinary: string[] = []
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      {
-        command: "up",
-        intervalSeconds: 0,
-        stop: stop.signal,
-        afterRound: async (outcome) => {
-          try {
-            await vi.waitFor(() => expect(replay.length).toBeGreaterThan(0), { timeout: 10000 })
-            expect(outcome.merged).toContain(liveBranch)
-            const live = await readStatus(store, "main", liveBranch)
-            expect(live.status).toBe("merged")
-            expect(replay).toHaveLength(1)
-            firstExit.resolve(0)
-            await vi.waitFor(
-              () => {
-                expect(replay.map(({ opId }) => opId)).toHaveLength(2)
-                expect(ordinary.some((id) => id.startsWith(`yrd-merged-${String(live.merge)}-`))).toBe(true)
-              },
-              { timeout: 10000 },
-            )
-          } finally {
-            firstExit.resolve(0)
-            stop.abort()
-          }
-        },
-      },
-      {
-        ...options,
-        launchEvent: (input) => {
-          if (!startupCommits.has(input.opId)) {
-            ordinary.push(input.opId)
-            return testLauncher(input)
-          }
-          replay.push({ opId: input.opId, declaration: input.declaration })
-          const launched = testLauncher(input)
-          return launched.launched && replay.length === 1 ? { ...launched, exited: firstExit.promise } : launched
-        },
-      },
-    ),
-    diagnostics.join("\n"),
-  ).toBe(0)
-  expect(new Map(replay.map(({ opId, declaration }) => [opId, declaration?.commit]))).toEqual(startupCommits)
-}, 60000)
-
-/** @failure A restarted queue can dispatch the same replay while its prior writer is still in flight. @level l2 @consumer Yrd queue service */
-it("keeps a startup issue writer in custody through stop and restart", async () => {
-  // Only the merged event's stopped writer is under test. The submitted event has no recorded lock, and a certified
-  // absence without one is redelivered under a fresh lock (hh 41167), so its receipt answers applied here.
-  const fixture = await eventQueue((calls) => ({
-    ...recoverableEvents(calls),
-    receipt: [
-      process.execPath,
-      "-e",
-      'const key=process.argv.at(-1); const at=new Date().toISOString(); console.log(JSON.stringify(key.startsWith("yrd-submitted-")?{status:"applied",key,at}:{status:"absent",key,asOf:at}))',
-      "<key>",
-    ],
-  }))
-  const { repo, workdir, git, store } = fixture
-  const diagnostics: string[] = []
-  const io = {
-    cwd: repo,
-    stdout: () => {},
-    stderr: (message: string) => diagnostics.push(message),
-    localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
-  }
-  const options = {
-    workdir,
-    json: true as const,
-    projectRoot: repo,
-    launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
-  }
-  const branch = "task/replay-stopped"
-  await submitChange(fixture, branch, "issue-stopped", "stopped")
-  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-  const { merge } = await readStatus(store, "main", branch)
-  if (merge === undefined) throw new Error(`Fixture did not land ${branch}`)
-  const mergedId = await mergedIdOf(store, branch)
-  recordStoppedEventWriter(workdir, mergedId)
-  const environments = join(workdir, "environments")
-  mkdirSync(environments, { recursive: true })
-  await git(["worktree", "add", "--quiet", join(environments, "stopped"), branch])
-
-  const stop = new AbortController()
-  const restartedStop = new AbortController()
-  const firstWriter = Promise.withResolvers<number>()
-  const firstStarted = Promise.withResolvers<void>()
-  const firstRoundStopped = Promise.withResolvers<void>()
-  const replayed: Array<{ id: string; previousWriterAlive: boolean }> = []
-  let previousWriterAlive = true
-  const run = coreQueueCommand(
-    repo,
-    io,
-    {
-      command: "up",
-      intervalSeconds: 0,
-      stop: stop.signal,
-      afterRound: async () => {
-        await firstStarted.promise
-        stop.abort()
-        firstRoundStopped.resolve()
-      },
-    },
-    {
-      ...options,
-      launchEvent: (input) => {
-        const launched = testLauncher(input)
-        firstStarted.resolve()
-        return launched.launched ? { ...launched, exited: firstWriter.promise } : launched
-      },
-    },
-  )
-  const restart = run.then(() =>
-    coreQueueCommand(
-      repo,
-      io,
-      {
-        command: "up",
-        intervalSeconds: 0,
-        stop: restartedStop.signal,
-        afterRound: async () => {
-          try {
-            await vi.waitFor(() => expect(replayed).toHaveLength(1), { timeout: 10000 })
-          } finally {
-            restartedStop.abort()
-          }
-        },
-      },
-      {
-        ...options,
-        launchEvent: (input) => {
-          replayed.push({ id: input.opId, previousWriterAlive })
-          return testLauncher(input)
-        },
-      },
-    ),
-  )
-  try {
-    await firstRoundStopped.promise
-    const early = await Promise.race([run.then(() => true), Bun.sleep(500).then(() => false)])
-    if (early) await restart
-  } finally {
-    previousWriterAlive = false
-    firstWriter.resolve(0)
-  }
-  expect(await run, diagnostics.join("\n")).toBe(0)
-  expect(await restart, diagnostics.join("\n")).toBe(0)
-  expect(replayed).toEqual([{ id: mergedId, previousWriterAlive: false }])
-}, 60000)
+  expect(launched).toEqual([owed])
+}, 60_000)
 
 /** @failure A stale identity loses a close on restart, or replay makes a second close or merged event. @level l2 @consumer Yrd post-merge handoff to a live issues provider */
 it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
@@ -3120,7 +2127,6 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
         events.push(input.kind)
         return testLauncher(input)
       },
-      issueEventClock: NO_ATTEMPT_WINDOW,
     }
     expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
     const merged = await readStatus(store, "main", branch)
@@ -3204,52 +2210,7 @@ it.each(["pending", "applied", "orphaned", "neighbor"] as const)(
     ])
     expect(effects.filter(({ trailer }) => trailer !== undefined)).toHaveLength(ending === "neighbor" ? 0 : 1)
     expect(readFileSync(calls, "utf8")).toBe(closeRecord)
-    const diagnosticsAfterRestart = readPostMergeIssueDiagnostics(workdir)
-    const receiptsHeld = diagnosticsAfterRestart.filter(({ providerId }) =>
-      /^yrd-(submitted|merged)-/u.test(providerId),
-    )
-    expect(receiptsHeld).toContainEqual(
-      expect.objectContaining({
-        branch,
-        providerId: await mergedIdOf(store, branch),
-        diagnostic: expect.stringContaining("receipt is not declared"),
-      }),
-    )
-    // hh 41164: the held events are counted by cause on ONE line, and the health document carries the count.
-    const said = reports.join("")
-    const heldLines = said.split("\n").filter((line) => line.includes("issue-event recovery:"))
-    expect(heldLines, said).toHaveLength(1)
-    expect(heldLines[0]).toMatch(
-      /issue-event recovery: \d+ event\(s\) held, neither confirmed nor replayed: \d+ because the issues provider declares no receipt verb \(cure: hh 41167: /u,
-    )
-    expect(said).not.toMatch(/not recorded: [^\n]*receipt is not declared/u)
-    // hh 41193: the start-time declaration read names the missing receipt ONCE, as a holds-only gap that keeps health.
-    const missingLines = said.split("\n").filter((line) => line.includes("verb(s) Yrd calls are not declared:"))
-    expect(missingLines, said).toHaveLength(1)
-    expect(missingLines[0]).toContain("receipt in ")
-    expect(missingLines[0]).toContain("holds events only")
-    expect(missingLines[0]).not.toContain("event in ")
-    const health = JSON.parse(readFileSync(join(workdir, "service-health.json"), "utf8")) as {
-      state: string
-      facts: {
-        heldIssueEvents?: { count: number; causes: Array<{ cause: string; count: number; cure?: string }> }
-        missingIssueVerbs?: {
-          causes: Array<{ verb: string; repository: string; cure?: string; losesEvents: boolean }>
-        }
-      }
-    }
-    expect(health.state).toBe("healthy")
-    expect(health.facts.missingIssueVerbs?.causes).toEqual([
-      expect.objectContaining({ verb: "receipt", cure: expect.stringContaining("41167"), losesEvents: false }),
-    ])
-    expect(health.facts.heldIssueEvents?.count, JSON.stringify(health)).toBeGreaterThan(0)
-    expect(health.facts.heldIssueEvents?.causes).toEqual([
-      expect.objectContaining({
-        cause: "the issues provider declares no receipt verb",
-        cure: expect.stringContaining("41167"),
-      }),
-    ])
-    const remaining = diagnosticsAfterRestart.filter((diagnostic) => !receiptsHeld.includes(diagnostic))
+    const remaining = readPostMergeIssueDiagnostics(workdir)
     if (ending === "orphaned") {
       expect(remaining.map(({ branch, mergedEvent }) => [branch, mergedEvent])).toEqual([
         [branch, badEvent],
@@ -3338,7 +2299,6 @@ it("retries a merge close that the queue's own stop aborted, when the next runne
     json: true as const,
     projectRoot: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   const directory = join(workdir, "post-merge")
 
@@ -3447,7 +2407,6 @@ it("retries a merge close that failed outright, when the next runner starts", as
     json: true as const,
     projectRoot: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   const directory = join(workdir, "post-merge")
   const settledAttempt = (retired: ReadonlySet<string>) => () => {
@@ -3568,7 +2527,6 @@ const closeAcrossStarts = async (issue: string, declared: Record<string, unknown
     json: true as const,
     projectRoot: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   /** Attempts this start ended for the branch: the attempt's own status, never a row inside a running one. */
   const closeRecords = (retired: ReadonlySet<string>) =>
@@ -3796,7 +2754,6 @@ it.each([
       json: true as const,
       projectRoot: repo,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
     }
     const directory = join(workdir, "post-merge")
     const firstStop = new AbortController()
@@ -3895,94 +2852,8 @@ it.each([
 )
 
 /**
- * @failure A round's close ran only after the pass's held-event receipt reads (up to the 120 s budget, a cold read
- *   ~144 s), so a stop or restart in that window, normal several times a day, left the close not-attempted. #42867
- *   (ce2474c3) waited 41 min for two restarts and a catch-up over 258 branches (hh #43114, @cto 1eecb143).
- * @level l2 @consumer the issue a merged branch's Closes: trailer names
- */
-it("runs a round's close before the held-event receipt reads, so a stop during a slow read leaves it closed", async () => {
-  const root = world()
-  const started = join(root, "receipt-started")
-  const fixture = await eventQueue((providerCalls) => ({
-    ...eventDeclared(join(root, "event-calls")),
-    // The held event's receipt read is the cold walk: it starts, then never answers before the stop.
-    receipt: ["sh", "-c", 'touch "$1"; sleep 30', "receipt", started, "<key>"],
-    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
-    close: [
-      "sh",
-      "-c",
-      'printf "%s\\t%s\\n" "$1" "$3" >> "$4"; printf \'{"applied":true}\\n\'',
-      "close",
-      "<key>",
-      "<reason>",
-      "<id>",
-      providerCalls,
-    ],
-  }))
-  const { repo, workdir, calls, git, store } = fixture
-  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
-  // Merged without --project-root, so neither close runs here: the pass below is the one that owes them.
-  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
-  await submitChange(fixture, "task/held", undefined, "held")
-  expect(
-    await coreQueueCommand(repo, io, { command: "merge", branch: "task/held", submitter: "fixture" }, merging),
-  ).toBe(0)
-  recordStoppedEventWriter(workdir, await mergedIdOf(store, "task/held"))
-  const branch = "task/closer"
-  await git(["fetch", "--quiet", "origin"])
-  await git(["checkout", "--quiet", "-B", branch, "origin/main"])
-  writeFileSync(join(repo, "closer.txt"), "land this change")
-  await git(["add", "closer.txt"])
-  await git(["commit", "--quiet", "-m", "land closer\n\nCloses: issue-closed"])
-  await submit(git, "origin", { branch, submitter: "fixture", target: { remote: "origin", branch: "main" } })
-  await git(["checkout", "--quiet", "main"])
-  expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, merging)).toBe(0)
-  expect(existsSync(calls), "the merge itself closed nothing").toBe(false)
-
-  const target = (await readStatus(store, "main", branch)).merge!
-  const stop = new AbortController()
-  const reports: string[] = []
-  await using postMerge = createPostMerge({
-    workdir,
-    git,
-    store,
-    cwd: repo,
-    stop: stop.signal,
-    launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
-    report: (message: string) => reports.push(message),
-    cleanup: async () => {},
-  })
-  postMerge.nudge({
-    code: "code-oid",
-    config: "config-oid",
-    repo,
-    queue: "main",
-    target,
-    base: target,
-    merged: [branch],
-    queueBranch: "main",
-    remote: "origin",
-    projectRoot: repo,
-    startupEvents: { target, observedAt: Date.now() },
-  })
-  try {
-    await vi.waitFor(() => expect(existsSync(started), reports.join("\n")).toBe(true), {
-      timeout: 30000,
-    })
-  } finally {
-    stop.abort()
-  }
-  await postMerge[Symbol.asyncDispose]()
-  expect(existsSync(calls) ? readFileSync(calls, "utf8") : "", "the round's close ran before the slow read").toMatch(
-    /^issue-closed\t/u,
-  )
-}, 120000)
-
-/**
  * @failure A catch-up walked its 258+ branches in merge order, so a close an earlier stopped pass owed sat 178th
  *   and the next stop came first (#42867, hh #43114, @cto 1eecb143).
- *   Startup walked retained event history before any close and kept settled closes open during replay (#44043).
  * @level l2 @consumer the issue a merged branch's Closes: trailer names
  */
 it("a catch-up runs the close an earlier stopped pass owes before every other branch", async () => {
@@ -4003,7 +2874,7 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
   }))
   const { repo, workdir, calls, git, store } = fixture
   const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
-  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
+  const merging = { workdir, json: true as const, launchEvent: testLauncher }
   for (const label of ["first", "second", "reference", "owed"]) {
     const branch = `task/${label}`
     await git(["fetch", "--quiet", "origin"])
@@ -4024,7 +2895,6 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
     store,
     cwd: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     report: (message: string) => reports.push(message),
     cleanup: async () => {},
   }
@@ -4050,52 +2920,17 @@ it("a catch-up runs the close an earlier stopped pass owes before every other br
   await using postMerge = createPostMerge({ ...postMergeOptions, open: (open) => opens.push(open) })
   const staleCloses = postMerge.recover()
   expect(opens.at(-1)?.count).toBe(2)
-  const queueCore = await import("@yrd/queue-core")
-  const readRetainedHistory = queueCore.readEventQueueWithChanges
-  let closesBeforeRetainedHistory: string[] | undefined
-  let openDuringReplay: OpenCloses | undefined
-  let closeProgress: Array<Record<string, unknown>> | undefined
-  const attemptDirectory = join(workdir, "post-merge")
-  const retainedWalk = vi.spyOn(queueCore, "readEventQueueWithChanges").mockImplementationOnce((...args) => {
-    closesBeforeRetainedHistory = existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : []
-    openDuringReplay = opens.at(-1)
-    const attempts = readdirSync(attemptDirectory)
-      .filter((name) => name.endsWith(".json"))
-      .map(
-        (name) =>
-          JSON.parse(readFileSync(join(attemptDirectory, name), "utf8")) as {
-            status: string
-            issueActions?: Array<Record<string, unknown>>
-          },
-      )
-    closeProgress = attempts.find((attempt) => attempt.status === "running")?.issueActions
-    return readRetainedHistory(...args)
+  postMerge.nudge({
+    ...context,
+    merged: ["task/first", "task/second", "task/reference", "task/owed"],
+    catchup: true,
+    staleCloses,
   })
-  try {
-    postMerge.nudge({
-      ...context,
-      merged: ["task/first", "task/second", "task/reference", "task/owed"],
-      startupEvents: { target, observedAt: Date.now() },
-      catchup: true,
-      staleCloses,
-    })
-    await postMerge[Symbol.asyncDispose]()
-  } finally {
-    retainedWalk.mockRestore()
-  }
+  await postMerge[Symbol.asyncDispose]()
   const expectedCloses = ["issue-owed", "issue-first", "issue-second"]
   expect(existsSync(calls), reports.join("\n")).toBe(true)
   expect(readFileSync(calls, "utf8").trim().split("\n")).toEqual(expectedCloses)
-  expect(closesBeforeRetainedHistory, "startup closes run before reading the retained event history").toEqual(
-    expectedCloses,
-  )
-  expect(openDuringReplay, "settled branches leave the open-close health report before replay").toBeUndefined()
-  expect(closeProgress, "an interruption during replay can read the settled plans").toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({ branch: "task/owed", verb: "close", status: "fulfilled" }),
-      expect.objectContaining({ branch: "task/reference", verb: "close", status: "fulfilled" }),
-    ]),
-  )
+  expect(opens.at(-1), "settled branches leave the open-close health report").toBeUndefined()
 }, 120000)
 
 /**
@@ -4222,7 +3057,6 @@ it("resumes every merged segment of a reused branch, and answers the older close
     json: true as const,
     projectRoot: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   const closedEffects = async () =>
     Object.values((await readEventQueue(store, "main")).issueEffects).filter(
@@ -4439,7 +3273,6 @@ it("leaves a plan open as failed when a key refuses, and the retry re-sends only
     json: true as const,
     projectRoot: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
   }
   const directory = join(workdir, "post-merge")
   const closeEffects = async () =>
@@ -4596,7 +3429,7 @@ it("closes only the remaining issue after a stop between two closes, then recove
       repo,
       io,
       { command: "merge", branch, submitter: "fixture" },
-      { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW },
+      { workdir, json: true, launchEvent: testLauncher },
     ),
   ).toBe(0)
   const history = (await readBranchHistory(store, "main", branch)).history
@@ -4638,7 +3471,6 @@ it("closes only the remaining issue after a stop between two closes, then recove
     store: abortingStore,
     stop: stop.signal,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cleanup: async () => {},
     report: (message) => diagnostics.push(message),
   })
@@ -4681,7 +3513,6 @@ it("closes only the remaining issue after a stop between two closes, then recove
     git,
     store,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cleanup: async () => {},
     report: (message) => diagnostics.push(message),
   })
@@ -4739,14 +3570,9 @@ const eventActionsIn = (workdir: string): Array<Record<string, unknown>> =>
  */
 it("launches one merged item event per delivered change and returns without waiting for it", async () => {
   const queue = await eventQueue((calls) => eventDeclared(calls))
-  const launched: Array<{ issue: string; opId: string; text: string; fallback?: { kind: string; text: string } }> = []
+  const launched: Array<{ issue: string; opId: string; text: string }> = []
   const { merge, diagnostics } = await mergeOnce(queue, (input) => {
-    launched.push({
-      issue: input.issue,
-      opId: input.opId,
-      text: input.text,
-      ...(input.fallback === undefined ? {} : { fallback: { ...input.fallback } }),
-    })
+    launched.push({ issue: input.issue, opId: input.opId, text: input.text })
     return { launched: true, log: join(queue.workdir, "logs", "issue-events", `${input.opId}.log`) }
   })
   expect(merge).toBeTruthy()
@@ -4760,15 +3586,6 @@ it("launches one merged item event per delivered change and returns without wait
     status: "launched",
     issue: "@i/16-work-lifecycle/31194-item-events",
     log: expect.stringContaining("logs/issue-events/yrd-merged-"),
-  })
-  // The child carries the branch's own failure notify, so a write that does not land never reads as an abandoned branch.
-  // hh #40485 (@cto e51bd987): that note is the machine's own, so it is the reserved `maintenance` kind, which a
-  // reader of the issue's last change skips; its text is unchanged, and the real merged event keeps its own kind.
-  const mergeSha = launched[0]?.text.match(/ merged at ([0-9a-f]{40})$/)?.[1]
-  expect(mergeSha, launched[0]?.text).toBeDefined()
-  expect(launched[0]?.fallback).toEqual({
-    kind: "maintenance",
-    text: `${TWICE} merged event for ${mergeSha} did not land`,
   })
 }, 60000)
 
@@ -4807,16 +3624,8 @@ it("reads the launched status the closer writes, and still refuses a launched ro
   expect(() => readPostMergeIssueDiagnostics(workdir)).toThrow(/launched issue action lacks log/)
 })
 
-/**
- * @failure The issue-event edge records an event the provider settled as `ended` (hh 41283: a write that ended without
- *   landing, outcome `withdrawn`), but the decoder's status check did not know it: on 2026-12-08 `yrd ls` printed
- *   "post-merge attempt evidence malformed … unknown issue action status ended", and the post-merge start skipped that
- *   attempt as unavailable, so none of its rows (closes or their failure counts) were read. The reader must accept the
- *   ended row the writer emits as a settled ending, and still refuse one that names no outcome or note.
- * @level l2 @consumer Yrd post-merge evidence read back by `yrd ls` and the post-merge start (hh 41283 ended rows)
- *   @testonly none
- */
-it("reads the ended status the issue-event edge writes as a settled ending, and refuses one with no outcome", () => {
+/** @failure A record an older Yrd wrote is unreadable, so its closes are not carried. @level l1 @consumer the queue's start */
+it("reads past the rows an older Yrd's note recovery wrote (#47720)", () => {
   const workdir = world()
   const directory = join(workdir, "post-merge")
   mkdirSync(directory, { recursive: true })
@@ -4836,7 +3645,6 @@ it("reads the ended status the issue-event edge writes as a settled ending, and 
     join(directory, "attempt-1.json"),
     JSON.stringify({
       issueActions: [
-        // The row as the 2026-12-08T14:50:04Z attempt holds it, with the provider's own words.
         {
           ...ended,
           verb: "event",
@@ -4844,20 +3652,13 @@ it("reads the ended status the issue-event edge writes as a settled ending, and 
           recovery: true,
           status: "ended",
           outcome: "withdrawn",
-          receiptDeclaredAt: "d".repeat(40),
           note: "the merged event ended as withdrawn at the provider; nothing to close",
         },
         { ...failed, status: "failed", diagnostic: "provider ended with exit 1" },
       ],
     }),
   )
-  // The provider settled the ended event: only the failed row stays a diagnostic.
   expect(readPostMergeIssueDiagnostics(workdir)).toEqual([{ ...failed, diagnostic: "provider ended with exit 1" }])
-  writeFileSync(
-    join(directory, "attempt-2.json"),
-    JSON.stringify({ issueActions: [{ ...ended, status: "ended", note: "no outcome" }] }),
-  )
-  expect(() => readPostMergeIssueDiagnostics(workdir)).toThrow(/ended issue action lacks outcome or note/)
 })
 
 /**
@@ -4903,7 +3704,7 @@ it("never runs a retired issuesProvider.update on a merge, says so on stderr, an
         localBranchProtections: async () => ({ protections: ["fixture hold"], evidence: [] }),
       },
       { command: "merge", branch, submitter: "fixture" },
-      { workdir, json: true, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW, projectRoot: repo },
+      { workdir, json: true, launchEvent: testLauncher, projectRoot: repo },
     ),
     stderr.join(""),
   ).toBe(0)
@@ -4998,7 +3799,6 @@ it("carries a failed attempt's branches into the next attempt, and names them af
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async () => {},
     report: (message) => reports.push(message),
@@ -5060,7 +3860,6 @@ it("keeps a still-owed branch's earlier round base when it merges again, and sta
   await using runner = createPostMerge({
     workdir: root,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     cwd: root,
     cleanup: async () => {},
     report: () => {},
@@ -5180,137 +3979,6 @@ it("reads only post-merge attempts opened inside the listing's horizon, and neve
 })
 
 /**
- * @failure Startup recovery's settled mark lived only in the running service (hh 41249), so every restart re-asked
- *   the whole held backlog from its first event: ~650 held events on the dev queue needed ~409 budget passes, and a
- *   restart started that walk over (#42618).
- * @level l2 @consumer Yrd post-merge startup recovery across a restart @testonly none
- */
-it("a restart resumes the startup sweep from the mark it kept, never re-asking a settled event (hh 42618)", async () => {
-  const root = world()
-  const asked = join(root, "receipt-asks.tsv")
-  const receipt =
-    'const fs=require("node:fs");const [status,key,log]=process.argv.slice(-3);fs.appendFileSync(log,key+"\\n");' +
-    'const at=new Date().toISOString();console.log(JSON.stringify({status,key,...(status==="applied"?{at}:{asOf:at})}))'
-  const fixture = await eventQueue((calls) => ({
-    ...eventDeclared(calls),
-    receipt: [process.execPath, "-e", receipt, "applied", "<key>", asked],
-  }))
-  const { repo, workdir, git, store } = fixture
-  const diagnostics: string[] = []
-  const io = {
-    cwd: repo,
-    stdout: () => {},
-    stderr: (message: string) => diagnostics.push(message),
-    localBranchProtections: null,
-  }
-  const options = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
-  const submitter = { name: "fixture", source: "explicit", launchIdentity: "fixture-author" } as const
-  const expected: string[] = []
-  for (const label of ["one", "two", "three"]) {
-    const branch = `task/${label}`
-    await submitChange(fixture, branch, `issue-${label}`, label, submitter)
-    const head = (await git(["rev-parse", branch])).trim()
-    expect(await coreQueueCommand(repo, io, { command: "merge", branch, submitter: "fixture" }, options)).toBe(0)
-    recordStoppedEventWriter(workdir, `yrd-submitted-${head}`)
-    const merged = await mergedIdOf(store, branch)
-    recordStoppedEventWriter(workdir, merged)
-    expected.push(`yrd-submitted-${head}`, merged)
-  }
-  const target = (await git(["rev-parse", "origin/main"])).trim()
-  const context = {
-    code: "code-oid",
-    config: "config-oid",
-    repo,
-    queue: "main",
-    target,
-    base: target,
-    merged: [],
-    queueBranch: "main",
-    remote: "origin",
-    projectRoot: repo,
-    startupEvents: { target, observedAt: Date.now() },
-  }
-  const settledBefore = async (): Promise<Set<string>> =>
-    new Set(
-      eventActionsIn(workdir)
-        .filter((action) => action.recovery === true && action.status === "fulfilled")
-        .map((action) => String(action.providerId)),
-    )
-  // The mark a completed pass wrote is exactly what a restart resumes from.
-  const savedMark = (): Set<string> => {
-    const path = join(workdir, "post-merge", "recovery.progress")
-    if (!existsSync(path)) return new Set()
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as { settled?: unknown }
-    return new Set(Array.isArray(parsed.settled) ? parsed.settled.filter((key) => typeof key === "string") : [])
-  }
-  // One receipt read a pass, the way the dev queue's timed-out reads spent a pass: the sweep settles a few, then the
-  // service stops. A restart keeps those marks, so the next service resumes instead of walking the backlog again.
-  const stop = new AbortController()
-  await using first = createPostMerge({
-    workdir,
-    git,
-    store,
-    cwd: repo,
-    stop: stop.signal,
-    launchEvent: testLauncher,
-    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
-    report: (message) => diagnostics.push(message),
-    cleanup: async () => {},
-  })
-  first.nudge(context)
-  try {
-    await vi.waitFor(() => expect(existsSync(asked), diagnostics.join("\n")).toBe(true), { timeout: 30000 })
-    await vi.waitFor(() => expect(savedMark().size).toBeGreaterThan(0), { timeout: 30000 })
-  } finally {
-    stop.abort()
-  }
-  await first[Symbol.asyncDispose]()
-  const settled = [...savedMark()]
-  expect(settled.length).toBeGreaterThan(0)
-  expect(settled.length).toBeLessThan(expected.length)
-
-  const restartStop = new AbortController()
-  await using restarted = createPostMerge({
-    workdir,
-    git,
-    store,
-    cwd: repo,
-    stop: restartStop.signal,
-    launchEvent: testLauncher,
-    issueEventClock: { ...NO_ATTEMPT_WINDOW, passBudgetMs: 1 },
-    report: (message) => diagnostics.push(message),
-    cleanup: async () => {},
-  })
-  restarted.nudge({ ...context, startupEvents: { target, observedAt: Date.now() } })
-  try {
-    await vi.waitFor(async () => expect((await settledBefore()).size).toBe(expected.length), { timeout: 45000 })
-  } finally {
-    restartStop.abort()
-  }
-  await restarted[Symbol.asyncDispose]()
-
-  const counts = new Map<string, number>()
-  for (const key of readFileSync(asked, "utf8").trim().split("\n").filter(Boolean)) {
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-  }
-  // A saved mark key names the opening (`submitted:<branch>:<opening>`) or the merged event (`merged:<opId>`); the
-  // attempt rows it settled carry the provider op id the receipt log records.
-  const opIdOf = new Map<string, string>()
-  for (const action of eventActionsIn(workdir).filter((row) => row.recovery === true)) {
-    const submitted = action.submitted as { event?: string } | undefined
-    if (submitted?.event !== undefined) {
-      opIdOf.set(`submitted:${String(action.branch)}:${submitted.event}`, String(action.providerId))
-    }
-    opIdOf.set(`merged:${String(action.providerId)}`, String(action.providerId))
-  }
-  for (const key of settled) {
-    const opId = opIdOf.get(key)
-    expect(opId, `the settled mark ${key} names an op id the record kept`).toBeDefined()
-    expect(counts.get(opId!), `${key} settled before the restart`).toBe(1)
-  }
-}, 120000)
-
-/**
  * @failure `<workdir>/post-merge/` was never pruned: 13,607 attempt records × 3 files back to 2026-11-19 on the dev
  *   queue, and every start walked all of them (#42618). A record is evidence only while recovery still owes its
  *   branch, so records past a stated age whose branches recovery no longer carries must go, and the rule be said.
@@ -5351,7 +4019,6 @@ it("prunes post-merge records past the retention age, keeping only what recovery
     store,
     cwd: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     report: (message) => reports.push(message),
     cleanup: async () => {},
   })
@@ -5414,7 +4081,6 @@ it("keeps an abandoned marker older than the retention age while pruning the att
     store,
     cwd: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     report: (message) => reports.push(message),
     cleanup: async () => {},
   })
@@ -5464,7 +4130,6 @@ it("prunes nothing on a start where any record read failed, and says so (hh 4353
     store,
     cwd: repo,
     launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
     report: (message) => reports.push(message),
     cleanup: async () => {},
   })
@@ -5521,7 +4186,6 @@ it("records non-succeeded rows naming branch, reason, and retry route on not-yet
       store,
       cwd: repo,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       report: (message) => reports.push(message),
       cleanup: async () => {},
     })
@@ -5566,7 +4230,6 @@ it("records non-succeeded rows naming branch, reason, and retry route on not-yet
       cwd: repo,
       stop: aborted.signal,
       launchEvent: testLauncher,
-      issueEventClock: NO_ATTEMPT_WINDOW,
       report: () => {},
       cleanup: async () => {},
     })
@@ -5598,198 +4261,3 @@ it("records non-succeeded rows naming branch, reason, and retry route on not-yet
   expect(String(stoppedRow?.reason ?? "")).toContain("stop")
   expect(String(stoppedRow?.reason ?? "")).toMatch(/startup recovery retries/iu)
 }, 60000)
-
-/**
- * @failure hh 44099: Yrd startup recovery held duplicate same-head submissions as conflicting even after every
- *   conflicting opening had already ended (both cancelled, or withdrawn + merged), keeping a persistent withdraw/
- *   resubmit instruction in service health.
- * @level l2 (real Git event queue, real startup recovery via createPostMerge, synthetic provider scripts)
- * @consumer service-health heldIssueEvents and queue list post-merge diagnostics
- */
-it("hh 44099: startup recovery ends terminal duplicate submissions without holding them, while keeping replacement submissions, live conflicts, and merged events", async () => {
-  const root = world()
-  const eventCalls = join(root, "event-calls.tsv")
-  const fixture = await eventQueue((providerCalls) => ({
-    ...eventDeclared(eventCalls),
-    receipt: [
-      process.execPath,
-      "-e",
-      'const key=process.argv.at(-1); console.log(JSON.stringify({status:"absent",key,asOf:new Date().toISOString()}))',
-      "<key>",
-    ],
-    resolve: ["sh", "-c", 'printf \'{"keys":["%s"]}\\n\' "$1"', "resolve", "<raw>"],
-    close: [
-      "sh",
-      "-c",
-      'printf "%s\\n" "$1" >> "$4"; printf \'{"applied":true}\\n\'',
-      "close",
-      "<key>",
-      "<reason>",
-      "<id>",
-      providerCalls,
-    ],
-  }))
-  const { repo, workdir, git, store } = fixture
-  const io = { cwd: repo, stdout: () => {}, stderr: () => {}, localBranchProtections: null }
-  const merging = { workdir, json: true as const, launchEvent: testLauncher, issueEventClock: NO_ATTEMPT_WINDOW }
-
-  // 1) Both-cancelled duplicate pair on oldHead + live replacement on replacementHead (#44099 specimen).
-  await git(["fetch", "--quiet", "origin"])
-  await git(["checkout", "--quiet", "-B", "feat/43878-f6-seams", "origin/main"])
-  writeFileSync(join(repo, "f6-seams.txt"), "first cut")
-  await git(["add", "f6-seams.txt"])
-  await git(["commit", "--quiet", "-m", "feat: f6 seams\n\nRefs: issue-43878"])
-  const oldHead = (await git(["rev-parse", "HEAD"])).trim()
-  await submit(git, "origin", {
-    branch: "feat/43878-f6-seams",
-    submitter: "@dev/1",
-    target: { remote: "origin", branch: "main" },
-  })
-  expect(await coreQueueCommand(repo, io, { command: "withdraw", branch: "feat/43878-f6-seams", by: "@dev/1" })).toBe(0)
-
-  await git(["checkout", "--quiet", "-B", "feat/43878-f6-seams-2", oldHead])
-  await submit(git, "origin", {
-    branch: "feat/43878-f6-seams-2",
-    submitter: "@dev/1",
-    target: { remote: "origin", branch: "main" },
-  })
-  writeFileSync(join(repo, "f6-seams.txt"), "replacement cut")
-  await git(["add", "f6-seams.txt"])
-  await git(["commit", "--quiet", "-m", "feat: f6 seams replacement\n\nRefs: issue-43878"])
-  const replacementHead = (await git(["rev-parse", "HEAD"])).trim()
-  await submit(git, "origin", {
-    branch: "feat/43878-f6-seams-2",
-    submitter: "@dev/1",
-    target: { remote: "origin", branch: "main" },
-  })
-
-  // 2) Withdrawn + merged different-submitter pair on mergedPairHead (hightea fix/44658-undo-total specimen).
-  await git(["checkout", "--quiet", "-B", "fix/44658-undo-total", "origin/main"])
-  writeFileSync(join(repo, "undo-total.txt"), "total reader")
-  await git(["add", "undo-total.txt"])
-  await git(["commit", "--quiet", "-m", "fix: undo total\n\nRefs: issue-44658"])
-  const mergedPairHead = (await git(["rev-parse", "HEAD"])).trim()
-  await submit(git, "origin", {
-    branch: "fix/44658-undo-total",
-    submitter: "@dev/20",
-    target: { remote: "origin", branch: "main" },
-  })
-  expect(await coreQueueCommand(repo, io, { command: "withdraw", branch: "fix/44658-undo-total", by: "@dev/20" })).toBe(
-    0,
-  )
-  await submit(git, "origin", {
-    branch: "fix/44658-undo-total",
-    submitter: "@chief",
-    target: { remote: "origin", branch: "main" },
-  })
-  await git(["checkout", "--quiet", "main"])
-  expect(
-    await coreQueueCommand(
-      repo,
-      io,
-      { command: "merge", branch: "fix/44658-undo-total", submitter: "@chief" },
-      merging,
-    ),
-  ).toBe(0)
-
-  // 3) Genuine live conflict pair on liveConflictHead (both openings stay open).
-  await git(["fetch", "--quiet", "origin"])
-  await git(["checkout", "--quiet", "-B", "feat/live-conflict-a", "origin/main"])
-  writeFileSync(join(repo, "live-conflict.txt"), "shared head")
-  await git(["add", "live-conflict.txt"])
-  await git(["commit", "--quiet", "-m", "feat: live conflict\n\nRefs: issue-live"])
-  const liveConflictHead = (await git(["rev-parse", "HEAD"])).trim()
-  await submit(git, "origin", {
-    branch: "feat/live-conflict-a",
-    submitter: "@dev/1",
-    target: { remote: "origin", branch: "main" },
-  })
-  await git(["checkout", "--quiet", "-B", "feat/live-conflict-b", liveConflictHead])
-  await submit(git, "origin", {
-    branch: "feat/live-conflict-b",
-    submitter: "@dev/1",
-    target: { remote: "origin", branch: "main" },
-  })
-  await git(["checkout", "--quiet", "main"])
-
-  const target = (await readStatus(store, "main", "fix/44658-undo-total")).merge!
-  const reports: string[] = []
-  await using postMerge = createPostMerge({
-    workdir,
-    git,
-    store,
-    cwd: repo,
-    launchEvent: testLauncher,
-    issueEventClock: NO_ATTEMPT_WINDOW,
-    report: (message: string) => reports.push(message),
-    cleanup: async () => {},
-  })
-  postMerge.nudge({
-    code: "code-oid",
-    config: "config-oid",
-    repo,
-    queue: "main",
-    target,
-    base: target,
-    merged: [],
-    queueBranch: "main",
-    remote: "origin",
-    projectRoot: repo,
-    startupEvents: { target, observedAt: Date.now() },
-  })
-  await postMerge[Symbol.asyncDispose]()
-
-  const directory = join(workdir, "post-merge")
-  const attemptFile = readdirSync(directory)
-    .filter((name) => name.endsWith(".json"))
-    .sort()
-    .at(-1)
-  if (attemptFile === undefined) throw new Error("expected a post-merge attempt file")
-  const attempt = JSON.parse(readFileSync(join(directory, attemptFile), "utf8")) as {
-    issueActions?: Array<Record<string, unknown>>
-  }
-  const actions = attempt.issueActions ?? []
-
-  // Terminal duplicate pairs settle as `ended` with disposition and NO withdraw/resubmit instruction.
-  const oldPairRows = actions.filter((action) => action.providerId === `yrd-submitted-${oldHead}`)
-  expect(oldPairRows).toHaveLength(2)
-  for (const row of oldPairRows) {
-    expect(row.status).toBe("ended")
-    expect(row.outcome).toBe("conflict")
-    expect(String(row.note ?? "")).toContain("cancelled")
-    expect(String(row.note ?? "")).not.toMatch(/withdraw one and submit a new head/iu)
-  }
-
-  const mergedPairRows = actions.filter((action) => action.providerId === `yrd-submitted-${mergedPairHead}`)
-  expect(mergedPairRows).toHaveLength(2)
-  for (const row of mergedPairRows) {
-    expect(row.status).toBe("ended")
-    expect(row.outcome).toBe("conflict")
-    expect(String(row.note ?? "")).toContain("cancelled")
-    expect(String(row.note ?? "")).toContain("merged")
-  }
-
-  // Genuine live conflict stays held (2 rows); neither terminal pair counts as held.
-  const held = heldIssueEvents(actions)
-  expect(held.count).toBe(2)
-  expect(
-    actions.filter(
-      (action) => action.providerId === `yrd-submitted-${liveConflictHead}` && action.status === "unavailable",
-    ),
-  ).toHaveLength(2)
-
-  // Replacement head recorded its own submitted event, and fix/44658-undo-total's merged event still delivered.
-  expect(
-    actions.find((action) => action.providerId === `yrd-submitted-${replacementHead}`)?.status,
-    JSON.stringify(actions),
-  ).toBe("fulfilled")
-  expect(
-    actions.find(
-      (action) =>
-        action.branch === "fix/44658-undo-total" &&
-        typeof action.providerId === "string" &&
-        action.providerId.startsWith("yrd-merged-"),
-    )?.status,
-    JSON.stringify(actions),
-  ).toBe("fulfilled")
-}, 120000)

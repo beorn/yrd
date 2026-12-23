@@ -10,15 +10,12 @@ import {
   QUEUE_HEALTH_SCHEMA,
   queueHealthExitCode,
   DEFAULT_STALL_AFTER_MS,
-  HELD_ISSUE_EVENTS_CODE,
-  HELD_ISSUE_EVENTS_PENDING_MAX_MS,
   MISSING_ISSUE_VERBS_CODE,
   lineStall,
   roundHealthDocument,
   STALLED_LINE_CODE,
   STUCK_RECORD_CODE,
   unreadableHealthDocument,
-  withHeldIssueEvents,
   withMissingIssueVerbs,
   withOpenCloses,
   OPEN_CLOSE_CODE,
@@ -116,91 +113,11 @@ describe("the health document", () => {
     expect(queueHealthExitCode(doc.state)).toBe(2)
   })
 
-  // hh 41164: startup recovery held 214 issue events in a day on one queue and health said nothing.
-  test("held issue events are a fact; the line stays healthy while every cause names its cure", () => {
-    const held = {
-      count: 3,
-      at: NOW.toISOString(),
-      causes: [{ cause: "the issues provider declares no receipt verb", count: 3, cure: "hh 41167" }],
-    }
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), held)
-    expect(doc.state).toBe("healthy")
-    expect(doc.error).toBeUndefined()
-    expect(doc.facts?.heldIssueEvents).toEqual(held)
-  })
-
-  // hh 42551 (@dev/6 16:20 PST 12-08): both queues' documents had no heldIssueEvents while their startup recoveries
-  // held 490 and 858 events, and a reader of an absent field reads zero. The fact is stated in every state.
-  test("before recovery reports, the document says pending, never leaves the fact out", () => {
-    const since = new Date(NOW.getTime() - 30_000).toISOString()
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since }, NOW)
-    expect(doc.facts?.heldIssueEvents, "a just-restarted queue's first document").toEqual({ state: "pending", since })
-    expect(doc.state, "not yet reported is no fault").toBe("healthy")
-    expect(doc.error).toBeUndefined()
-  })
-
-  // @cto a7539bb6: a start that skipped its recovery, or a recovery that hung, would say pending forever and read healthy.
-  test("pending past its bound pages: recovery has not reported since then", () => {
-    const since = new Date(NOW.getTime() - HELD_ISSUE_EVENTS_PENDING_MAX_MS - 1_000).toISOString()
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), { state: "pending", since }, NOW)
-    expect(doc.state).toBe("unhealthy")
-    expect(doc.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
-    expect(doc.error?.cause).toBe(`startup recovery has not reported held issue events since ${since}`)
-    expect(doc.facts?.heldIssueEvents).toEqual({ state: "pending", since })
-    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), { state: "pending", since }, NOW)
-    expect(stuck.error?.code, "a line fault's page stays the line fault's").toBe("queue-round-stuck")
-  })
-
-  test("a recovery that holds nothing states count 0, never leaves the fact out", () => {
-    const none = { count: 0, at: NOW.toISOString(), causes: [] }
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), none)
-    expect(doc.facts?.heldIssueEvents).toEqual(none)
-    expect(doc.state).toBe("healthy")
-    expect(doc.error).toBeUndefined()
-  })
-
-  test("a held cause with no named cure pages, and never hides a line fault", () => {
-    const held = {
-      count: 5,
-      at: NOW.toISOString(),
-      causes: [
-        { cause: "the issues provider declares no receipt verb", count: 3, cure: "hh 41167" },
-        { cause: "provider answered nonsense", count: 2 },
-      ],
-    }
-    const doc = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), held)
-    expect(doc.state).toBe("unhealthy")
-    expect(doc.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
-    expect(doc.error?.cause).toContain("2 held because provider answered nonsense")
-    expect(doc.error?.cause).not.toContain("receipt verb")
-    expect(queueHealthExitCode(doc.state)).toBe(2)
-    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), held)
-    expect(stuck.error?.code).toBe("queue-round-stuck")
-    expect(stuck.facts?.heldIssueEvents).toEqual(held)
-  })
-
   // hh 41193 (@cto 6f03b379): a verb Yrd calls that issues.yml omits is one fact, one line, one cause.
-  test("a missing event degrades the line; a missing holds-only receipt stays healthy", () => {
-    const receiptOnly = {
-      at: NOW.toISOString(),
-      causes: [
-        {
-          verb: "receipt",
-          repository: "/hh/hightea",
-          cause:
-            "the issues provider declares no receipt verb, so startup recovery holds events it cannot confirm or replay",
-          cure: "hh 41167",
-          losesEvents: false,
-        },
-      ],
-    }
-    const healthy = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), receiptOnly)
+  test("a missing event degrades the line", () => {
+    const healthy = withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined)
     expect(healthy.state).toBe("healthy")
-    expect(healthy.error).toBeUndefined()
-    expect(healthy.facts?.missingIssueVerbs).toEqual(receiptOnly)
-    expect(
-      withMissingIssueVerbs(roundHealthDocument("yrd", undefined, INTERVAL, NOW), undefined).facts?.missingIssueVerbs,
-    ).toBeUndefined()
+    expect(healthy.facts?.missingIssueVerbs).toBeUndefined()
 
     const losing = {
       at: NOW.toISOString(),
@@ -210,7 +127,6 @@ describe("the health document", () => {
           repository: "/hh/hightea",
           cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
           cure: "declare event with the km event add argv",
-          losesEvents: true,
         },
       ],
     }
@@ -227,39 +143,10 @@ describe("the health document", () => {
 
   /**
    * @failure restateLineHealth restates the last document it wrote, which already carries these facts and their page.
-   *          A later recovery pass that holds nothing, or a declaration read that finds the verb now declared, reports
-   *          undefined, and the decorator returned the stale fact and page unchanged (hh 41900, child of 41733).
+   *          A declaration read that finds the verb now declared reports undefined, and the decorator returned the
+   *          stale fact and page unchanged (hh 41900, child of 41733).
    * @level l1 @consumer restateLineHealth in yrd-cli's up loop, between round ends.
    */
-  test("restating a document that already carries held events clears them once recovery holds none, page included", () => {
-    const unowned = {
-      count: 2,
-      at: NOW.toISOString(),
-      causes: [{ cause: "provider answered nonsense", count: 2 }],
-    }
-    const stated = withHeldIssueEvents(roundHealthDocument("yrd", undefined, INTERVAL, NOW), unowned)
-    expect(stated.error?.code).toBe(HELD_ISSUE_EVENTS_CODE)
-    const none = { count: 0, at: NOW.toISOString(), causes: [] }
-    const cleared = withHeldIssueEvents(stated, none)
-    expect(cleared.facts?.heldIssueEvents, "hh 42551: holding none is stated as count 0").toEqual(none)
-    expect(cleared.error).toBeUndefined()
-    expect(cleared.state).toBe("healthy")
-    const owned = {
-      count: 1,
-      at: NOW.toISOString(),
-      causes: [{ cause: "no receipt verb", count: 1, cure: "hh 41167" }],
-    }
-    const restated = withHeldIssueEvents(stated, owned)
-    expect(restated.facts?.heldIssueEvents).toEqual(owned)
-    expect(restated.error, "every cause now names its cure, so the page clears").toBeUndefined()
-    expect(restated.state).toBe("healthy")
-    const stuck = withHeldIssueEvents(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), unowned)
-    const stuckCleared = withHeldIssueEvents(stuck, none)
-    expect(stuckCleared.error?.code, "a line fault's page is never this decorator's to clear").toBe("queue-round-stuck")
-    expect(stuckCleared.state).toBe("unhealthy")
-    expect(stuckCleared.facts?.heldIssueEvents).toEqual(none)
-  })
-
   test("restating a document that already carries missing verbs clears them once the verb is declared, page included", () => {
     const losing = {
       at: NOW.toISOString(),
@@ -268,7 +155,6 @@ describe("the health document", () => {
           verb: "event",
           repository: "/hh/hightea",
           cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
-          losesEvents: true,
         },
       ],
     }
@@ -278,14 +164,6 @@ describe("the health document", () => {
     expect(cleared.facts?.missingIssueVerbs).toBeUndefined()
     expect(cleared.error).toBeUndefined()
     expect(cleared.state).toBe("healthy")
-    const receiptOnly = {
-      at: NOW.toISOString(),
-      causes: [{ verb: "receipt", repository: "/hh/hightea", cause: "holds only", losesEvents: false }],
-    }
-    const restated = withMissingIssueVerbs(stated, receiptOnly)
-    expect(restated.facts?.missingIssueVerbs).toEqual(receiptOnly)
-    expect(restated.error, "a holds-only gap never pages").toBeUndefined()
-    expect(restated.state).toBe("healthy")
     const stuck = withMissingIssueVerbs(roundHealthDocument("yrd", stuckStop, INTERVAL, NOW), losing)
     expect(withMissingIssueVerbs(stuck, undefined).error?.code).toBe("queue-round-stuck")
   })

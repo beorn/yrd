@@ -2456,8 +2456,6 @@ function buildProgram(
       "1 refused or failed with a named cause, 2 bad arguments.",
   )
   for (const verb of ISSUES_VERB_NAMES) {
-    // The queue reads a receipt as part of automatic recovery, using the pinned event provider declaration.
-    if (verb === "receipt" || verb === "receipt-each") continue
     const operands: readonly string[] = ISSUES_VERBS[verb]
     const write = ISSUES_WRITE_VERBS.has(verb)
     const command = issues
@@ -2505,15 +2503,7 @@ function buildProgram(
         .option("--requested-by <json>", "requester audit identity for the creation, when the provider declares it")
     }
     if (verb === "event") {
-      // hh #38766 (@cto 15f0394a): a caller that launches this write detached cannot see its outcome, so the failing
-      // child says so itself, on the issue, by name.
-      command
-        .option(
-          "--on-failure-kind <kind>",
-          `record this event kind, under the id's own -failed replay key, when the declared write fails (one of ${ISSUES_EVENT_KINDS.join(", ")})`,
-        )
-        .option("--on-failure-text <text>", "the fallback event's text; defaults to the failed write's own text")
-        .option("--submitter <json>", "submitter provenance for a submitted event")
+      command.option("--submitter <json>", "submitter provenance for a submitted event")
     }
     command.action(async (...received: unknown[]) => {
       const args = received.slice(0, operands.length) as string[]
@@ -2528,22 +2518,10 @@ function buildProgram(
         assignee?: string
         parent?: string
         submitter?: string
-        onFailureKind?: string
-        onFailureText?: string
         declarationRepository?: string
         declarationCommit?: string
         targetCommit?: string
       }>
-      if (
-        options.onFailureKind !== undefined &&
-        !(ISSUES_EVENT_KINDS as readonly string[]).includes(options.onFailureKind)
-      ) {
-        io.stderr(
-          `yrd issues: ${ISSUES_CODES.badArguments}: event: --on-failure-kind must be one of ${ISSUES_EVENT_KINDS.join(", ")}\n`,
-        )
-        setExit(2)
-        return
-      }
       if (options.projectRoot === undefined) unaddressedRepository(cwd())
       const { parseIssuesAssignmentAudit, runIssuesVerb } = await import("./issues/run.ts")
       // @cto e72bc1a0 nit: the bound a timeout message names is the one the edge declares, never a second literal.
@@ -2604,47 +2582,6 @@ function buildProgram(
         // call answers its one envelope, byte for byte.
         for (const envelope of outcome.stream ?? [outcome.envelope]) io.stdout(`${JSON.stringify(envelope)}\n`)
         return
-      }
-      if (verb === "event" && options.onFailureKind !== undefined) {
-        // hh #38766 (@cto 15f0394a): the caller may be a round that has already moved on, so a failed write must leave
-        // its mark where the issue's readers look. This child is the only one that still knows the write failed.
-        if (outcome.code === ISSUES_CODES.unsupported || outcome.code === ISSUES_CODES.declarationMissing) {
-          // @cto e72bc1a0 REVISE 1: nothing was asked of a provider, so nothing failed. In-process post-merge recorded
-          // this as "skipped", and a fallback written under the same missing declaration could only fail in turn.
-          io.stderr(
-            `yrd issues: ${outcome.code}: not yet declared at that merge: no provider was asked, so nothing failed; no ${options.onFailureKind} fallback written\n`,
-          )
-        } else {
-          // @cto e72bc1a0 REVISE 2: a timeout is not a refusal. The write may have landed, so the record says so and
-          // keeps the replay key: a later read settles it rather than a second, contradicting event.
-          const timedOut = outcome.code === ISSUES_CODES.providerTimedOut
-          // The bound the runner used (caller, declared or default) is the one its kill message names.
-          const killedAfterMs = Number(/killed after (\d+) ms/u.exec(outcome.message)?.[1] ?? Number.NaN)
-          const fallbackText = timedOut
-            ? `outcome unknown: timed out after ${Number.isNaN(killedAfterMs) ? "its bound" : `${Math.round(killedAfterMs / 1000)} s`}; replay key ${options.id ?? "unkeyed"}`
-            : (options.onFailureText ?? (args[3] as string))
-          const fallback = await runIssuesVerb({
-            serve: true,
-            verb: "event",
-            args: [args[0] as string, options.onFailureKind, args[2] as string, fallbackText],
-            cwd: cwd(),
-            env: providerEnv,
-            stderr: (text) => io.stderr(text),
-            id: `${options.id ?? "unkeyed"}-failed`,
-            ...(options.declarationRepository === undefined
-              ? {}
-              : { declarationRepository: options.declarationRepository }),
-            ...(options.declarationCommit === undefined ? {} : { declarationCommit: options.declarationCommit }),
-            ...(options.targetCommit === undefined ? {} : { targetCommit: options.targetCommit }),
-            ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
-            ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-          })
-          io.stderr(
-            `yrd issues: ${fallback.ok ? "wrote" : "could not write"} the ${options.onFailureKind} fallback event for ${String(args[0])}${
-              fallback.ok ? "" : `: ${fallback.message}`
-            }\n`,
-          )
-        }
       }
       io.stderr(`yrd issues: ${outcome.message}\n`)
       setExit(outcome.exitCode)

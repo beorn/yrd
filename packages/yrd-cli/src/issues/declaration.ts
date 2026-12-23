@@ -70,6 +70,8 @@ export const EVENT_TIMEOUT_KEY = "event-timeout-ms"
  */
 export const RETIRED_ISSUES_KEYS: Readonly<Record<string, string>> = {
   activity: "hh #42764: both in-progress routes read km journal frames, never a provider activity command",
+  receipt: "#47720: a note has landed when its own log says so",
+  "receipt-each": "#47720: a note has landed when its own log says so",
 }
 
 export type IssuesDeclaration = Readonly<
@@ -81,7 +83,7 @@ export type IssuesDeclaration = Readonly<
      * it (a closing one, say) is refused by name before any provider runs. Absent, the provider alone decides.
      */
     stateStates?: readonly string[]
-    /** The declared `event-timeout-ms`: the bound Yrd gives an event write and the window its receipt proves over. */
+    /** The declared `event-timeout-ms`: the bound Yrd gives an event write. */
     eventTimeoutMs?: number
   }
 >

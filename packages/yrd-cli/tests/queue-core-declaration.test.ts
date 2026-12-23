@@ -6556,14 +6556,21 @@ describe("a queue is the selected origin branch carrying config", () => {
     })
   })
 
-  it("writes the submitted event of a local submit the queue consumes under the declared event-actor", async () => {
+  it("writes one submitted event per issue of a consumed local submit, under the declared event-actor", async () => {
     const repo = await world('{"event-actor": "yrd"}\n')
     const git = gitIn(repo)
+    const commit = async (file: string, text: string, message: string): Promise<void> => {
+      writeFileSync(join(repo, file), text)
+      await git(["add", file])
+      await git(["commit", "--quiet", "-m", message])
+    }
+    await commit("issues.yml", 'event: ["true", "<raw>", "<kind>", "<source>", "<text>", "<id>"]\n', "issues")
+    await git(["push", "--quiet", "origin", "main"])
     await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date("2026-09-22T14:00:00.000Z"))
     await git(["checkout", "--quiet", "-b", "task/actor-submit"])
-    writeFileSync(join(repo, "work.txt"), "actor submit\n")
-    await git(["add", "work.txt"])
-    await git(["commit", "--quiet", "-m", "actor submit\n\nRefs: @example/42048-actor"])
+    await commit("work.txt", "one\n", "one\n\nRefs: @example/42048-actor")
+    await commit("work.txt", "two\n", "two\n\nRefs: 42049")
+    const head = (await git(["rev-parse", "HEAD"])).trim()
     const submitted = capture(repo)
     expect(
       await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
@@ -6579,7 +6586,11 @@ describe("a queue is the selected origin branch carrying config", () => {
       consumed.stderr(),
     ).toBe(0)
     const submittedEvents = launches.filter((launch) => launch.kind === "submitted")
-    expect(submittedEvents.map((launch) => launch.actor), consumed.stderr()).toEqual(["yrd"])
+    const written = submittedEvents.map(({ actor, issue, opId }) => [actor, issue, opId])
+    expect(written, consumed.stderr()).toEqual([
+      ["yrd", "@example/42048-actor", `yrd-submitted-${head}`],
+      ["yrd", "42049", `yrd-submitted-${head}-42049`],
+    ])
   })
 
   it("consumes a local submit once, then drops its open change and branch atomically", async () => {

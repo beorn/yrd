@@ -1,33 +1,27 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { atomicWriteFileSync } from "@bearly/durable-file"
-import { createProcess } from "@yrd/process"
 import {
   auditIssueReferencesOf,
   bodyLineClosingReferencesOf,
-  changesRef,
   closingReferencesOf,
   enumerateChangeSegments,
   gitlinkRows,
   isRepositoryAt,
   readBranchHistory,
   readEventQueue,
-  readEventQueueWithChanges,
-  READ_HORIZON_MS,
   readIssueEffect,
   issueProviderId,
   trailerEffectId,
   writeQueueEvent,
   isAncestor,
-  isOpen,
+  parseChangeName,
   remoteUrl,
   trailer,
   type AppliedIssueEffect,
-  type ChangeStatus,
   type EventQueue,
   type GitRunner,
-  type HeldIssueEvents,
   ISSUES_DECLARATION_GAP_VERB,
   type MissingIssueVerbs,
   type OpenClose,
@@ -35,33 +29,16 @@ import {
   type QueueLocation,
 } from "@yrd/queue-core"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
-import {
-  readIssueEventSubmitter,
-  readIssuesDeclaration,
-  runIssuesVerb,
-  type IssuesCommandOutcome,
-} from "./issues/run.ts"
+import { runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
 import {
   issueEventEvidencePath,
   issueEventOperationId,
   issueEventSource,
   launchIssueEvent,
-  recoverIssueEvent,
-  ISSUE_EVENT_EDGE_TIMEOUT_MS,
-  ISSUE_EVENT_RECOVERY_BUDGET_SPENT,
-  ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS,
-  submittedIssueEvent,
   type IssueEventLaunch,
   type IssueEventLaunchInput,
   type IssueEventLauncher,
-  type IssueEventReceipt,
-  type IssueEventReceiptAsk,
-  type IssueEventReceiptReader,
-  type IssueEventRecoveryClock,
-  issueEventReceiptAskKey,
-  readIssueEventReceipt,
   queueActorEnvironment,
-  readIssueEventReceipts,
 } from "./issue-event-edge.ts"
 
 // Real public Km CLI trial (2026-10-16, km-cli-trial.json): 1.246s for one
@@ -104,8 +81,6 @@ const POST_MERGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
  * A startup sweep's mark, beside the attempts so it survives a restart (hh #42618). Not `.json`: every attempt reader
  * lists `.json` files and would refuse this one as malformed, and not `.abandoned`, which names a give-up.
  */
-const RECOVERY_PROGRESS_FILE = "recovery.progress"
-
 const isAbandonedRecord = (value: unknown): value is AbandonedRecord =>
   typeof value === "object" &&
   value !== null &&
@@ -263,11 +238,9 @@ type Context = Readonly<{
   merged: readonly string[]
   /** Startup can recover closes for landings whose merged events belong to an earlier attempt. */
   mergedEvents?: readonly string[]
-  /** The startup target and its observation fence, independent of later live rounds and their author environments. */
-  startupEvents?: Readonly<{ target: string; observedAt: number }>
   /**
    * #42288: set only on the service's startup catch-up, whose cleanup walks every merged environment branch and yields
-   * to a round's cleanup. `startupEvents` cannot say this: a live round carries it too while startup recovery is open.
+   * to a round's cleanup.
    */
   catchup?: boolean
   staleCloses?: readonly StaleClose[]
@@ -290,12 +263,8 @@ type IssueDiagnostic = Readonly<{
   mergedEvent: string
   mergeSha: string
   providerId: string
-  submitted?: Readonly<{ event: string; head: string }>
   diagnostic: string
-  refused?: true
 }>
-
-type RefusedIssueTarget = Readonly<{ reason: string; declarationCommit: string; log: string }>
 
 type StaleClose = Pick<IssueDiagnostic, "branch" | "mergedEvent" | "providerId"> & {
   /**
@@ -324,11 +293,6 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
     | { status: "pending"; reason?: string }
     /** The queue's stop ended the pass before this branch's closes ran (hh 41228). */
     | { status: "not-attempted"; reason?: string }
-    /**
-     * The provider settled the event without it landing (hh 41283, issue-event-edge's ended receipt, e.g. `withdrawn`):
-     * recorded as information, never held, so it is a settled ending here.
-     */
-    | { status: "ended"; outcome: string; note: string; receiptDeclaredAt?: string; refusal?: RefusedIssueTarget }
     | { status: "failed" | "unavailable" | "record-failed"; diagnostic: string }
   )
 
@@ -383,10 +347,7 @@ export const settlePlanned = (
   })
 
 const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
-  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId, item.submitted])
-
-const refusedTargetIdentity = (item: Omit<IssueDiagnostic, "diagnostic">, declarationCommit: string): string =>
-  `${issueActionIdentity(item)}@${declarationCommit}`
+  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -402,10 +363,12 @@ function readPostMergeAttempt(
     throw new Error(`post-merge attempt evidence malformed at ${path}: attempt is not an object`)
   }
   const attempt = raw as Record<string, unknown>
-  const actions = attempt.issueActions === undefined ? [] : attempt.issueActions // legacy attempts predate issue actions
-  if (!Array.isArray(actions)) {
+  const written = attempt.issueActions === undefined ? [] : attempt.issueActions // legacy attempts predate issue actions
+  if (!Array.isArray(written)) {
     throw new Error(`post-merge attempt evidence malformed at ${path}: issueActions is not an array`)
   }
+  // Until #47720 a startup recovery wrote its own rows here; nothing owes them any more.
+  const actions = written.filter((action) => (action as { recovery?: unknown } | null)?.recovery !== true)
   for (const action of actions) {
     if (typeof action !== "object" || action === null || Array.isArray(action)) {
       throw new Error(`post-merge attempt evidence malformed at ${path}: issue action is not an object`)
@@ -422,14 +385,6 @@ function readPostMergeAttempt(
         `post-merge attempt evidence malformed at ${path}: issue action lacks status, branch, mergedEvent, mergeSha or providerId`,
       )
     }
-    if (item.submitted !== undefined) {
-      const submitted = item.submitted as Partial<NonNullable<IssueDiagnostic["submitted"]>> | null
-      if (submitted === null || typeof submitted.event !== "string" || typeof submitted.head !== "string") {
-        throw new Error(
-          `post-merge attempt evidence malformed at ${path}: submitted issue action lacks the opening or head`,
-        )
-      }
-    }
     // A planned close is written before the pass reads history (hh 41228), so it is a valid status even unsettled.
     if (item.status === "skipped" || item.status === "fulfilled") continue
     if (item.status === "pending" || item.status === "not-attempted") continue
@@ -438,27 +393,6 @@ function readPostMergeAttempt(
     if (item.status === "launched") {
       if (typeof item.log !== "string") {
         throw new Error(`post-merge attempt evidence malformed at ${path}: launched issue action lacks log`)
-      }
-      continue
-    }
-    // The issue-event edge's ended receipt (hh 41283) is written by the same pass that writes these rows; reading it as
-    // unknown made the whole attempt unavailable to `yrd ls` and to the next pass's recovery (2026-12-08).
-    if (item.status === "ended") {
-      if (typeof item.outcome !== "string" || typeof item.note !== "string") {
-        throw new Error(`post-merge attempt evidence malformed at ${path}: ended issue action lacks outcome or note`)
-      }
-      const refusal = item.refusal as Partial<RefusedIssueTarget> | null | undefined
-      if (
-        refusal !== undefined &&
-        (item.outcome !== "refused" ||
-          refusal === null ||
-          typeof refusal.reason !== "string" ||
-          typeof refusal.declarationCommit !== "string" ||
-          typeof refusal.log !== "string")
-      ) {
-        throw new Error(
-          `post-merge attempt evidence malformed at ${path}: refused issue action lacks reason, pin, or log`,
-        )
       }
       continue
     }
@@ -485,7 +419,7 @@ function postMergeAttemptOpenedAt(name: string): Date | undefined {
 export function readPostMergeIssueDiagnostics(
   workdir: string,
   reportUnavailable?: (message: string) => void,
-  options: Readonly<{ notBefore?: Date; includeRefusals?: boolean }> = {},
+  options: Readonly<{ notBefore?: Date }> = {},
 ): readonly IssueDiagnostic[] {
   const directory = join(workdir, "post-merge")
   if (!existsSync(directory)) return []
@@ -535,34 +469,13 @@ export function readPostMergeIssueDiagnostics(
         })
         continue
       }
-      // hh #42881 (@cto 071ffd35): a pass whose budget did not reach an event asked its provider nothing. It is the
-      // event's newest pass result, so an older pass's failure for it is no longer shown; it adds no failure of its own.
-      if (item.status === "unavailable" && item.diagnostic.startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT)) {
-        found.delete(identity)
-        continue
-      }
-      if (options.includeRefusals && item.status === "ended" && item.refusal !== undefined) {
-        const { reason, declarationCommit, log } = item.refusal
-        found.delete(identity)
-        found.set(refusedTargetIdentity(item, declarationCommit), {
-          branch: item.branch,
-          mergedEvent: item.mergedEvent,
-          mergeSha: item.mergeSha,
-          providerId: item.providerId,
-          ...(item.submitted === undefined ? {} : { submitted: item.submitted }),
-          refused: true,
-          diagnostic: `${reason}\nDeclaration ${declarationCommit}; refusal note ${path}; provider log ${log}`,
-        })
-        continue
-      }
       // A planned close is a placeholder, not a judgement about the issue (hh 41228): it settles before it is read.
       if (
         item.status === "skipped" ||
         item.status === "fulfilled" ||
         item.status === "launched" ||
         item.status === "pending" ||
-        item.status === "not-attempted" ||
-        item.status === "ended"
+        item.status === "not-attempted"
       ) {
         found.delete(identity)
         continue
@@ -572,7 +485,6 @@ export function readPostMergeIssueDiagnostics(
         mergedEvent: item.mergedEvent,
         mergeSha: item.mergeSha,
         providerId: item.providerId,
-        ...(item.submitted === undefined ? {} : { submitted: item.submitted }),
         diagnostic:
           providerOutput === undefined || item.diagnostic.includes(`full provider output: ${providerOutput}`)
             ? item.diagnostic
@@ -1035,7 +947,7 @@ async function closeMergedIssues(
               // project that declares no `event` verb is said plainly instead of failing inside the child.
               if (eventDeclared.get(mergeSha) === undefined) {
                 try {
-                  eventDeclared.set(mergeSha, await declaresEvent(input.git, mergeSha))
+                  eventDeclared.set(mergeSha, (await declaresEvent(input.git, mergeSha)) === true)
                 } catch (cause) {
                   eventDeclared.set(mergeSha, false)
                   input.report(
@@ -1439,56 +1351,15 @@ async function closeMergedIssues(
   return { outcomes, queue: completed }
 }
 
-/** Whether issues.yml at `commit` declares `event`, read with the interface's own parser. */
-async function declaresEvent(git: GitRunner, commit: string): Promise<boolean> {
-  const blob = (await git(["ls-tree", "--format=%(objectname)", commit, "--", ISSUES_DECLARATION_PATH])).trim()
-  if (blob === "") return false
-  const text = await git(["cat-file", "blob", blob])
-  return parseIssuesDeclaration(text, `${commit}:${ISSUES_DECLARATION_PATH}`).event !== undefined
-}
-
 /**
- * The verbs the `issues.yml` at `commit` declares; undefined when the repository declares none. A queue with no
- * declaration does not use the issues interface (hh 41193's ruling reads "each issues.yml"), so absence is no gap.
+ * Whether issues.yml at `commit` declares `event`, read with the interface's own parser. Undefined when the repository
+ * has no issues.yml: it does not use the issues interface (hh 41193's ruling reads "each issues.yml").
  */
-async function declaredIssueVerbs(git: GitRunner, commit: string): Promise<ReadonlySet<string> | undefined> {
+export async function declaresEvent(git: GitRunner, commit: string): Promise<boolean | undefined> {
   const blob = (await git(["ls-tree", "--format=%(objectname)", commit, "--", ISSUES_DECLARATION_PATH])).trim()
   if (blob === "") return undefined
   const text = await git(["cat-file", "blob", blob])
-  const declaration = parseIssuesDeclaration(text, `${commit}:${ISSUES_DECLARATION_PATH}`)
-  return new Set(Object.keys(declaration).filter((key) => key !== "createOptional"))
-}
-
-/**
- * The verbs Yrd's own queue calls on every change, and what a missing one costs (hh 41193, @cto 6f03b379). The
- * list is the ruling's: `event` loses merged and submitted events, `receipt` only holds startup recovery.
- */
-const CALLED_ISSUE_VERBS: ReadonlyArray<Readonly<{ verb: string; cause: string; cure: string; losesEvents: boolean }>> =
-  [
-    {
-      verb: "event",
-      cause: "the issues provider declares no event verb, so merged and submitted events are skipped",
-      cure: "declare event with the km event add argv; hh-dev's issues.yml is the reference shape",
-      losesEvents: true,
-    },
-    {
-      verb: "receipt",
-      cause:
-        "the issues provider declares no receipt verb, so startup recovery holds events it cannot confirm or replay",
-      cure: "hh 41167: km answers the receipt envelope and issues.yml declares receipt",
-      losesEvents: false,
-    },
-  ]
-
-/** Every verb Yrd calls that `declared` omits, one cause each. Undefined when the declaration carries them all. */
-export function missingIssueVerbs(
-  declared: ReadonlySet<string>,
-  repository: string,
-  now: Date = new Date(),
-): MissingIssueVerbs | undefined {
-  const causes = CALLED_ISSUE_VERBS.filter((row) => !declared.has(row.verb)).map((row) => ({ ...row, repository }))
-  if (causes.length === 0) return undefined
-  return { at: now.toISOString(), causes }
+  return parseIssuesDeclaration(text, `${commit}:${ISSUES_DECLARATION_PATH}`).event !== undefined
 }
 
 /** One line for the service log in place of a diagnostic per event: each missing verb, its repository, and its cure. */
@@ -1496,49 +1367,36 @@ export function missingIssueVerbsLine(missing: MissingIssueVerbs): string {
   const causes = missing.causes
     .map(
       (row) =>
-        `${row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository} because ${row.cause}`} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})${row.losesEvents ? "" : ", holds events only"}`,
+        `${row.verb === ISSUES_DECLARATION_GAP_VERB ? row.cause : `${row.verb} in ${row.repository} because ${row.cause}`} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})`,
     )
     .join("; ")
   return `issues declaration: ${String(missing.causes.length)} verb(s) Yrd calls are not declared: ${causes}`
 }
 
 /**
- * A declaration that exists and cannot be read or parsed, as a gap that loses events (hh 41193, @cto 50acc379):
- * nobody can tell whether `event` is declared, so assuming it is would be the silent case. It names the target and
- * the error, and its cure is the declaration itself.
+ * What a start finds wrong with the target's issues.yml, each a loss of merged and submitted events: `event` left out
+ * (hh 41193, @cto 6f03b379), or a file nobody can read (@cto 50acc379). Never throws.
  */
-export function unreadableIssueDeclaration(
-  target: string,
-  repository: string,
-  error: unknown,
-  now: Date = new Date(),
-): MissingIssueVerbs {
-  return {
-    at: now.toISOString(),
-    causes: [
-      {
-        verb: ISSUES_DECLARATION_GAP_VERB,
-        repository,
-        cause: `${ISSUES_DECLARATION_PATH} at ${target} is unreadable: ${String(error)}`,
-        cure: "fix the declaration",
-        losesEvents: true,
-      },
-    ],
-  }
-}
-
-/** The start-time declaration gap: the verbs it omits, or the unreadable declaration itself. Never throws. */
 export async function declarationGap(
   git: GitRunner,
   target: string,
   repository: string,
   now: Date = new Date(),
 ): Promise<MissingIssueVerbs | undefined> {
+  const gap = (verb: string, cause: string, cure: string): MissingIssueVerbs => ({
+    at: now.toISOString(),
+    causes: [{ verb, repository, cause, cure }],
+  })
   try {
-    const declared = await declaredIssueVerbs(git, target)
-    return declared === undefined ? undefined : missingIssueVerbs(declared, repository, now)
+    if ((await declaresEvent(git, target)) !== false) return undefined
+    return gap(
+      "event",
+      "the issues provider declares no event verb, so merged and submitted events are skipped",
+      "declare event with the km event add argv; hh-dev's issues.yml is the reference shape",
+    )
   } catch (error) {
-    return unreadableIssueDeclaration(target, repository, error, now)
+    const cause = `${ISSUES_DECLARATION_PATH} at ${target} is unreadable: ${String(error)}`
+    return gap(ISSUES_DECLARATION_GAP_VERB, cause, "fix the declaration")
   }
 }
 
@@ -1556,134 +1414,6 @@ export function mergedEventSource(url: string, mergeSha: string): string {
  * named after the id, one ref segment with no colon, so the ruled `yrd:<kind>:<sha>` (@cto 721b42d7 condition 2) is
  * spelled with dashes; #31194 acceptance row 4 holds the test that proves this id against km's rule.
  */
-/** A receipt read the provider's own process failed: km down, refusing reads, or crashed. */
-const PROVIDER_UNREACHABLE = /yrd-issues-provider-failed: receipt (\S+)/u
-
-/** How long one event may be held because the provider is unreachable before health pages (hh 41283). */
-export const ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS = 30 * 60_000
-
-/**
- * Stamp a recovery answer with the instant this service first saw the provider unreachable for that event, and
- * forget the instant on any other answer. The stamp is what lets health tell one failed pass from a long outage.
- */
-export function stampProviderOutage<A extends { status: string; diagnostic?: unknown }>(
-  since: Map<string, number>,
-  key: string,
-  action: A,
-  nowMs: number,
-): A & { heldSince?: string } {
-  if (action.status !== "unavailable" || !PROVIDER_UNREACHABLE.test(String(action.diagnostic))) {
-    since.delete(key)
-    return action
-  }
-  const first = since.get(key) ?? nowMs
-  since.set(key, first)
-  return { ...action, heldSince: new Date(first).toISOString() }
-}
-
-/**
- * Why startup recovery holds an event, and the cure in flight for it (hh 41164, @cto 64e0fb67). A cause that is
- * not in this table has no named cure, and the queue's health says so.
- */
-const HELD_CAUSES: ReadonlyArray<Readonly<{ match: RegExp; cause: string; cure: string }>> = [
-  // hh 41283 (@cto 5a234489): km being down for a pass is not a fault of the event. The next pass asks again, so
-  // health stays healthy; an event still held this way after ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS loses the cure.
-  {
-    match: PROVIDER_UNREACHABLE,
-    cause: "the issues provider was unreachable for the receipt read",
-    cure: "none needed: the next pass asks again; held this way for 30 minutes, it pages",
-  },
-  {
-    match: /yrd-issues-verb-unsupported: receipt\b/u,
-    cause: "the issues provider declares no receipt verb",
-    cure: "hh 41167: km answers the receipt envelope and issues.yml declares receipt",
-  },
-  // hh 41283 (@dev/5 05:21): a writer lock gone without recorded custody is a question for the receipt read, not a
-  // fault of the event. An applied answer settles it with no replay and no custody. Keep this match exact to the
-  // unrecorded-custody phrase: any other custody loss must keep its own words and stay loud.
-  {
-    match: /no local writer lock at .*; prior writer custody was not recorded here/u,
-    cause: "the event's writer lock is gone, so its prior writer custody cannot be proven",
-    cure: "hh 41167: a declared receipt read answers whether the dead writer delivered this event; an answer of applied settles it, and a certified absence redelivers it under a fresh lock",
-  },
-  {
-    match: /retained openings describe different requests for this original operation key/u,
-    cause: "one head was submitted twice for a different issue or by a different author",
-    cure: "hh 41168: the submitted key cannot tell the two requests apart; withdraw one and submit a new head",
-  },
-  // hh 41167 (@cto 3f599708): neither of these is a fault. The answer is not provable yet, and the next recovery asks.
-  {
-    match: /not yet provable: the original write's attempt window ends at /u,
-    cause: "the event's write could still be inside its attempt window",
-    cure: "none needed: the next recovery asks once the window has ended",
-  },
-  // hh 41249 (@cto 0837277b): a slow provider is not a fault of the event either; both are asked again next pass.
-  {
-    match: /receipt read timed out after /u,
-    cause: `receipt read timed out after ${ISSUE_EVENT_EDGE_TIMEOUT_MS / 1000} s (km slow)`,
-    cure: "none needed: the next pass asks again; hh 41212 owns km's read latency",
-  },
-  {
-    match: /recovery budget spent: /u,
-    cause: "recovery budget spent; the next pass continues",
-    cure: "none needed: a pass spends at most its budget on receipt reads, and the next pass continues oldest first",
-  },
-  {
-    match: /provider refused the receipt: /u,
-    cause: "the issues provider could not yet prove the event applied or absent",
-    cure: "none needed: the next recovery asks again; each diagnostic names the bound that was not proven",
-  },
-]
-
-/** The held causes a later pass of the same service can cure by asking again (hh 41249). */
-const ASKED_AGAIN_NEXT_PASS =
-  /recovery budget spent: |receipt read timed out after |provider refused the receipt: |not yet provable: the original write's attempt window ends at |yrd-issues-provider-failed: receipt /u
-
-/** Group the recovery actions that were held, by cause. Count 0 when recovery held nothing, never undefined (hh 42551). */
-export function heldIssueEvents(actions: readonly Record<string, unknown>[], now: Date = new Date()): HeldIssueEvents {
-  const rows = new Map<string, { cause: string; count: number; cure?: string }>()
-  let count = 0
-  for (const action of actions) {
-    if (action.recovery !== true || (action.status !== "unavailable" && action.status !== "failed")) continue
-    count++
-    const diagnostic = typeof action.diagnostic === "string" ? action.diagnostic : ""
-    let known = HELD_CAUSES.find((row) => row.match.test(diagnostic))
-    // A long outage is a fault someone must cure: it names the provider and keeps no cure, so health pages.
-    const heldSince = typeof action.heldSince === "string" ? Date.parse(action.heldSince) : Number.NaN
-    const outage =
-      known?.match === PROVIDER_UNREACHABLE && now.getTime() - heldSince >= ISSUE_PROVIDER_OUTAGE_PAGES_AFTER_MS
-        ? `the issues provider ${PROVIDER_UNREACHABLE.exec(diagnostic)?.[1] ?? ""} has been unreachable for over 30 minutes`
-        : undefined
-    if (outage !== undefined) known = undefined
-    // An unknown cause keeps its own words, without the one event's key, shas and evidence path.
-    const cause =
-      outage ??
-      known?.cause ??
-      (diagnostic
-        .replace(typeof action.providerId === "string" && action.providerId !== "" ? `${action.providerId}: ` : "", "")
-        .replace(/; (?:evidence|no local writer lock at) .*$/u, "")
-        .replace(/\b[0-9a-f]{40}\b/gu, "<commit>")
-        .slice(0, 200) ||
-        "no diagnostic was recorded")
-    const row = rows.get(cause) ?? { cause, count: 0, ...(known === undefined ? {} : { cure: known.cure }) }
-    row.count++
-    rows.set(cause, row)
-  }
-  if (count === 0) return { count: 0, at: now.toISOString(), causes: [] }
-  return { count, at: now.toISOString(), causes: [...rows.values()].sort((a, b) => b.count - a.count) }
-}
-
-/** One line for the service log in place of every held event's own diagnostic. */
-export function heldIssueEventsLine(held: HeldIssueEvents): string {
-  const causes = held.causes
-    .map(
-      (row) =>
-        `${String(row.count)} because ${row.cause} (${row.cure === undefined ? "NO CURE NAMED" : `cure: ${row.cure}`})`,
-    )
-    .join("; ")
-  return `issue-event recovery: ${String(held.count)} event(s) held, neither confirmed nor replayed: ${causes}; each one's diagnostic is in this startup's post-merge record`
-}
-
 export function mergedEventOperationId(mergeSha: string): string {
   return issueEventOperationId("merged", mergeSha)
 }
@@ -1693,9 +1423,7 @@ export function mergedEventOperationId(mergeSha: string): string {
  * @cto cc54b0ee). The sha alone is not one change: every head whose content main already holds settles as merged at
  * main's tip, so several branches carry one merge sha, and the provider refused each write after the first as "the
  * id belongs to another request", and its `-failed` fallback with it. The event id is unique per chain event, so two
- * branches at one head still differ. Events written before this carry the bare `yrd-merged-<sha>`; a recovery that
- * asks for a receipt will not find those under this id, which costs nothing while no provider declares a receipt
- * verb (#41167) and falls outside the read horizon before one does.
+ * branches at one head still differ.
  */
 export function mergedIssueEventId(mergeSha: string, mergedEvent: string): string {
   return `${mergedEventOperationId(mergeSha)}-${mergedEvent.slice(0, 12)}`
@@ -1718,6 +1446,24 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 }
 
 /**
+ * The branches among the target's last 50 merges that name an issue and left no note log: the queue ended between the
+ * merge and its follow-up, so the next start still owes them the note and the closes (#47720).
+ */
+export async function mergesWithoutFollowUp(git: GitRunner, target: string, workdir: string): Promise<string[]> {
+  if (!(await declaresEvent(git, target))) return []
+  const directory = dirname(issueEventEvidencePath({ workdir, opId: "" }, "log"))
+  const logs = existsSync(directory) ? readdirSync(directory) : []
+  const format = "--format=%H%x09%(trailers:key=Change,valueonly,separator=%x2C)%x09%(trailers:key=Issue,valueonly)"
+  const merges = await git(["log", "--first-parent", "--merges", "--max-count=50", format, target])
+  return merges.split("\n").flatMap((line) => {
+    const [merge = "", change = "", issue = ""] = line.split("\t")
+    const branch = parseChangeName(change)?.branch
+    if (branch === undefined || issue === "") return []
+    return logs.some((name) => name.startsWith(`${mergedEventOperationId(merge)}-`)) ? [] : [branch]
+  })
+}
+
+/**
  * One `merged` item event per delivered change, on the issue the change names (@cto 721b42d7, #31194). Yrd passes
  * the change's issue value as it holds it and the provider resolves it; the event's time is the provider's write
  * time. Replay-safe under {@link mergedIssueEventId}. A failed call is reported and kept as derived evidence: it
@@ -1733,7 +1479,6 @@ async function earliestBase(git: GitRunner, bases: readonly string[]): Promise<s
 async function recordMergedEvents(
   input: Readonly<{
     branches: readonly string[]
-    startupEvents?: Context["startupEvents"]
     queue: string
     store: QueueLocation
     git: GitRunner
@@ -1750,39 +1495,34 @@ async function recordMergedEvents(
     /** The queue's own event identity (hh #39506): the declaration's `event-actor`, when it names one. */
     eventActor?: string
     launchEvent: IssueEventLauncher
-    issueEventClock?: IssueEventRecoveryClock
-    /** What earlier passes of this service already settled or asked, so a later pass continues instead of repeating. */
-    recovery?: IssueEventRecoveryProgress
-    refusedTargets: ReadonlySet<string>
     report: (message: string) => void
     stop?: AbortSignal
   }>,
-): Promise<RecordedEvents> {
+): Promise<Array<Record<string, unknown>>> {
   const outcomes: Array<Record<string, unknown>> = []
   const unrecorded: string[] = []
   const record = (outcome: Record<string, unknown>, why?: string): void => {
     outcomes.push({ verb: "event", ...outcome })
     const at =
       outcome.mergeSha === "" ? String(outcome.branch) : `${String(outcome.branch)}@${String(outcome.mergeSha)}`
-    // A held recovery is counted by cause below; its own diagnostic stays in the post-merge record (41164).
-    if (why !== undefined && outcome.recovery !== true) unrecorded.push(`${at} (${why})`)
+    if (why !== undefined) unrecorded.push(`${at} (${why})`)
   }
   // A branch-level outcome keeps its own id, so the close path's branch rows (providerId "") never clear it.
   const branchLevel = { mergedEvent: "", mergeSha: "", providerId: "yrd-merged", status: "unavailable" } as const
   // A change history is read only for a write it can feed. The declaration at each merge still decides that merge.
-  let declared = false
+  let declared: boolean | undefined
   try {
-    if (input.branches.length > 0) declared = await declaresEvent(input.git, input.target)
+    declared = await declaresEvent(input.git, input.target)
   } catch (error) {
     const diagnostic = `merged events not recorded: issues.yml at target ${input.target} is unreadable: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return { outcomes, recover: nothingToRecover }
+    return outcomes
   }
-  if (!declared && input.startupEvents === undefined) {
+  if (!declared) {
     const reason = `issues.yml declares no event at target ${input.target}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, status: "skipped", reason })
-    return { outcomes, recover: nothingToRecover }
+    return outcomes
   }
   let url: string
   try {
@@ -1791,7 +1531,7 @@ async function recordMergedEvents(
     const diagnostic = `merged events not recorded: remote ${input.remote} has no readable URL: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return { outcomes, recover: nothingToRecover }
+    return outcomes
   }
   let base: string | undefined
   try {
@@ -1800,72 +1540,23 @@ async function recordMergedEvents(
     const diagnostic = `merged events not recorded: round bases ${input.bases.join(", ")} are unreadable: ${String(error)}`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return { outcomes, recover: nothingToRecover }
+    return outcomes
   }
   if (base === undefined) {
     // Coalesced rounds whose bases are unrelated: no earliest exists, and picking one could skip or rewrite an event.
     const diagnostic = `merged events not recorded: this attempt's round bases ${[...new Set(input.bases)].join(", ")} are unrelated; neither is an ancestor of the other`
     for (const branch of new Set(input.branches)) record({ ...branchLevel, branch, diagnostic })
     input.report(diagnostic)
-    return { outcomes, recover: nothingToRecover }
+    return outcomes
   }
-  const liveBranches = new Set(input.branches)
-  const retained = new Map<string, ReturnType<typeof enumerateChangeSegments>>()
-  const startup = input.startupEvents
-  /** Whether this walk read the retained history at all: a walk that could not never prunes or clears the mark. */
-  let retainedRead = startup === undefined
-  if (startup !== undefined) {
-    try {
-      await using metadataProcess = createProcess({ cwd: input.store.repo, env: input.env })
-      const reading = await readEventQueueWithChanges(input.store, input.queue, {
-        process: metadataProcess,
-        selection: input.git.selection,
-        env: input.env ?? process.env,
-        since: startup.observedAt - READ_HORIZON_MS,
-        maxBytes: 64 * 1024 * 1024,
-        timeoutMs: 30_000,
-      })
-      for (const [branch, defect] of reading.invalid) {
-        input.report(`startup issue events held for ${branch}: ${defect.ref}@${defect.tip}: ${defect.error}`)
-      }
-      for (const [branch, history] of reading.histories) {
-        retained.set(branch, enumerateChangeSegments(history.events, changesRef(input.queue, branch), input.store.repo))
-      }
-      retainedRead = true
-    } catch (error) {
-      retainedRead = false
-      input.report(`startup issue events held: cannot read retained history for ${input.queue}: ${String(error)}`)
-    }
-  }
-  const submittedConflicts = classifyConflictingSubmittedHeads(retained)
   let recorded = 0
-  // hh 41249: recoveries are collected here and run after the walk, under one budget, least-asked and oldest first.
-  const recoveries: Array<
-    Readonly<{
-      key: string
-      at: number
-      branch: string
-      merged: boolean
-      /** The event's own row identity, so a pass that does not ask it still supersedes its older rows (hh #42881). */
-      identity?: Omit<IssueDiagnostic, "diagnostic">
-      run: (
-        clock: IssueEventRecoveryClock | undefined,
-      ) => Promise<(Record<string, unknown> & { status: string; diagnostic?: unknown }) | undefined>
-    }>
-  > = []
-  for (const branch of new Set([...retained.keys(), ...liveBranches])) {
+  for (const branch of new Set(input.branches)) {
     if (input.stop?.aborted) break
-    const retainedSegments = retained.get(branch)
-    const retainedOpenings = new Set(retainedSegments?.map(({ opened }) => opened))
     let segments: ReturnType<typeof enumerateChangeSegments>
     try {
-      if (retainedSegments === undefined || liveBranches.has(branch)) {
-        const reading = await readBranchHistory(input.store, input.queue, branch)
-        if (reading.history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
-        segments = enumerateChangeSegments(reading.history.events, reading.ref, input.store.repo)
-      } else {
-        segments = retainedSegments
-      }
+      const reading = await readBranchHistory(input.store, input.queue, branch)
+      if (reading.history === undefined) throw new Error(`post-merge named branch ${branch} has no event history`)
+      segments = enumerateChangeSegments(reading.history.events, reading.ref, input.store.repo)
     } catch (error) {
       record({ ...branchLevel, branch, diagnostic: String(error) }, "history unavailable")
       continue
@@ -1873,35 +1564,6 @@ async function recordMergedEvents(
     const latest = segments.findLast(({ state }) => state.status === "merged" && state.ending?.kind === "merged")
     for (const segment of segments) {
       if (input.stop?.aborted) break
-      if (startup !== undefined && retainedOpenings.has(segment.opened)) {
-        const opening = segment.events.find((event) => event.id === segment.opened)
-        const head = (opening === undefined ? undefined : trailer(opening, "Commit")) ?? segment.head
-        const identity =
-          opening?.type === "opened"
-            ? {
-                branch,
-                mergedEvent: "",
-                mergeSha: "",
-                providerId: issueEventOperationId("submitted", head),
-                submitted: { event: opening.id, head },
-              }
-            : undefined
-        const pin = opening === undefined ? undefined : trailer(opening, "Base")
-        if (
-          identity === undefined ||
-          pin === undefined ||
-          !input.refusedTargets.has(refusedTargetIdentity(identity, pin))
-        ) {
-          recoveries.push({
-            key: `submitted:${branch}:${segment.opened}`,
-            at: Date.parse((opening === undefined ? undefined : trailer(opening, "Time")) ?? "") || 0,
-            branch,
-            merged: false,
-            ...(identity === undefined ? {} : { identity }),
-            run: (clock) => recoverSubmittedEvent(input, startup, branch, segment, url, submittedConflicts, clock),
-          })
-        }
-      }
       if (segment.state.status !== "merged" || segment.state.ending?.kind !== "merged") continue
       const mergedEvent = segment.events.findLast((event) => event.type === "merged")
       const mergeSha = segment.state.merge
@@ -1912,24 +1574,7 @@ async function recordMergedEvents(
       }
       const providerId = mergedIssueEventId(mergeSha, mergedEvent.id)
       const identity = { branch, mergedEvent: mergedEvent.id, mergeSha, providerId }
-      const observedAt = new Date(trailer(mergedEvent, "Time") ?? "")
-      const recovering =
-        startup !== undefined &&
-        retainedOpenings.has(segment.opened) &&
-        observedAt.getTime() >= startup.observedAt - READ_HORIZON_MS &&
-        observedAt.getTime() <= startup.observedAt
-      if (!recovering && (!liveBranches.has(branch) || !declared)) continue
-      if (recovering && input.refusedTargets.has(refusedTargetIdentity(identity, mergeSha))) continue
-      if (recovering) {
-        try {
-          if (!(await declaresEvent(input.git, mergeSha))) continue
-        } catch (error) {
-          const diagnostic = `${providerId}: cannot read the original provider declaration at ${mergeSha}: ${String(error)}`
-          record({ ...identity, status: "unavailable", recovery: true, diagnostic }, diagnostic)
-          continue
-        }
-      }
-      if (!recovering && segment !== latest) {
+      if (segment !== latest) {
         let before: boolean
         try {
           before = await isAncestor(input.git, mergeSha, base)
@@ -1950,7 +1595,7 @@ async function recordMergedEvents(
       const issue = segment.state.issue
       if (issue === undefined || issue === "") {
         // Named only once the event is live at that merge; before then no change is counted.
-        let live: boolean
+        let live: boolean | undefined
         try {
           live = await declaresEvent(input.git, mergeSha)
         } catch (error) {
@@ -1961,12 +1606,7 @@ async function recordMergedEvents(
         else record({ ...identity, status: "skipped", reason: "issues.yml declares no event at the merge" })
         continue
       }
-      // hh #38766 (@cto 15f0394a, e72bc1a0): the write is launched, never awaited. One provider write costs ~35 s
-      // against a healthy km and is unbounded while km holds its write lane; a merge round is serial, so waiting on it
-      // slowed every merge. The child owns the outcome and says so itself: on failure it writes this branch's note,
-      // by name, under `<id>-failed`, so the abandoned-issue rail hears it without the round holding still. hh #40485
-      // (@cto e51bd987): that note is the machine's own, so it carries the reserved `maintenance` kind, which an
-      // issue's last-change reader skips; the merged event itself keeps its kind.
+      // hh #38766 (@cto 15f0394a, e72bc1a0): the write is launched, never awaited: a merge round is serial.
       const event: IssueEventLaunchInput = {
         kind: "merged",
         issue,
@@ -1977,29 +1617,12 @@ async function recordMergedEvents(
         declaration: {
           repository: input.store.repo,
           commit: mergeSha,
-          target: recovering ? startup.target : input.target,
+          target: input.target,
         },
         cwd: input.cwd,
         workdir: input.workdir,
         env: input.env ?? process.env,
         ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
-        fallback: { kind: "maintenance", text: `${branch} merged event for ${mergeSha} did not land` },
-      }
-      if (recovering) {
-        recoveries.push({
-          key: `merged:${providerId}`,
-          at: observedAt.getTime(),
-          branch,
-          merged: true,
-          identity,
-          run: async (clock) => ({
-            ...identity,
-            issue,
-            recovery: true,
-            ...(await recoverPinnedIssueEvent(event, observedAt, input.launchEvent, input.stop, clock)),
-          }),
-        })
-        continue
       }
       const launched = input.launchEvent(event)
       if (launched.launched) {
@@ -2013,264 +1636,7 @@ async function recordMergedEvents(
   if (unrecorded.length > 0) {
     input.report(`merged events: ${recorded} recorded, ${unrecorded.length} not recorded: ${unrecorded.join("; ")}`)
   }
-  // hh #43114 (@cto 1eecb143): the receipt reads below are slow (a cold read is ~144 s) and a stop or restart mid-pass
-  // is normal, so the caller runs this round's closes first and only then asks for these.
-  const walked = outcomes.length
-  return { outcomes: outcomes.slice(), recover: async () => (await recoverHeld(), outcomes.slice(walked)) }
-  async function recoverHeld(): Promise<void> {
-    const progress = input.recovery ?? emptyRecoveryProgress()
-    const asked = (key: string): number => progress.asked.get(key) ?? 0
-    const passBudgetMs = input.issueEventClock?.passBudgetMs ?? ISSUE_EVENT_RECOVERY_PASS_BUDGET_MS
-    const tick = input.issueEventClock?.now ?? Date.now
-    let spentMs = 0
-    const pending = recoveries
-      .filter(({ key }) => !progress.settled.has(key))
-      .sort((a, b) => asked(a.key) - asked(b.key) || a.at - b.at)
-    // Batch reads and the fallback reads are bounded separately. Apply the batched answers even when fallback time is spent.
-    const batched = await batchIssueEventReceipts(pending, input, passBudgetMs, async () => {
-      if (startup === undefined) return false
-      const read = await readIssuesDeclaration({
-        cwd: input.cwd,
-        projectRoot: input.projectRoot ?? input.cwd,
-        ...(input.env === undefined ? {} : { env: input.env }),
-        declarationRepository: input.store.repo,
-        declarationCommit: startup.target,
-        targetCommit: startup.target,
-      })
-      return read.ok && read.declaration["receipt-each"] !== undefined
-    })
-    for (const item of pending) {
-      if (input.stop?.aborted) break
-      if (spentMs >= passBudgetMs && !batched.answered.has(item.key)) {
-        const diagnostic = `${ISSUE_EVENT_RECOVERY_BUDGET_SPENT}${Math.round(passBudgetMs / 1000)} s of receipt reads in this pass; the next pass continues`
-        const row = item.identity ?? { ...branchLevel, branch: item.branch, providerId: item.key }
-        record({ ...row, status: "unavailable", recovery: true, diagnostic }, diagnostic)
-        continue
-      }
-      const started = tick()
-      const answered = await item.run(batched.clock)
-      spentMs += tick() - started
-      const action =
-        answered === undefined ? undefined : stampProviderOutage(progress.unreachableSince, item.key, answered, tick())
-      progress.asked.set(item.key, asked(item.key) + 1)
-      // Held is the only answer a later pass asks again; anything else is this service's last word on the event.
-      if (action?.status !== "unavailable") progress.settled.add(item.key)
-      // Only a provider answer is durable: a launch's outcome is its child's, and a stop may have killed it (hh #42618).
-      if (action?.status === "fulfilled" || (action?.status === "ended" && action.refusal === undefined)) {
-        progress.answered.add(item.key)
-      }
-      if (action === undefined) continue
-      if (action.status === "fulfilled") {
-        if (item.merged) recorded++
-        record(action)
-      } else if (action.status === "ended") {
-        // The provider settled it (hh 41283): recorded as information, never held.
-        record(action)
-      } else {
-        record(action, typeof action.diagnostic === "string" ? action.diagnostic : undefined)
-      }
-    }
-    const held = heldIssueEvents(outcomes)
-    if (held.count > 0) input.report(heldIssueEventsLine(held))
-    // hh #42618: the mark outlives this service. Only a walk that read the retained history owns the durable copy: a
-    // live round's set is that round's own events, and pruning the startup mark to them would re-ask every settled
-    // event after the next restart. A stop or restart mid-pass is normal, so a walk it cut short keeps every key —
-    // it never saw the branches it did not reach.
-    if (startup !== undefined) {
-      if (input.stop?.aborted === true) {
-        // A stopped pass proves nothing the next service can rely on — its in-flight read may have been killed, and a
-        // launch's custody is not ours to assume — so it leaves the last saved mark alone (hh #42618).
-      } else if (!retainedRead) {
-        // The walk could not read the history it resumes from: leave the mark exactly as the last good walk left it.
-      } else if (recoveries.every(({ key }) => progress.answered.has(key))) {
-        clearRecoveryProgress(input.workdir, input.report)
-      } else {
-        writeRecoveryProgress({
-          workdir: input.workdir,
-          queue: input.queue,
-          progress,
-          keys: new Set(recoveries.map(({ key }) => key)),
-          report: input.report,
-        })
-      }
-    }
-  }
-}
-
-/**
- * A walk's merged events, and its held recoveries left to ask (hh #43114): `recover` runs their receipt reads and
- * returns only the rows they wrote.
- */
-type RecordedEvents = Readonly<{
-  outcomes: Array<Record<string, unknown>>
-  recover: () => Promise<Array<Record<string, unknown>>>
-}>
-
-const nothingToRecover: RecordedEvents["recover"] = () => Promise.resolve([])
-
-/**
- * hh #42881 (@cto 071ffd35): read a pass's receipts through one `receipt-each` child instead of one child per event.
- * First every pending recovery runs with a reader that only collects its ask (event key and window) and holds it,
- * which writes nothing: a held receipt launches no write. Then one batched read answers them all, and the pass runs
- * each recovery for real with a reader that answers from the batch, and reads one by one only what the batch did not
- * answer. A project that declares no `receipt-each` keeps the per-event reads; a batch that fails says so.
- */
-async function batchIssueEventReceipts(
-  pending: ReadonlyArray<
-    Readonly<{ key: string; run: (clock: IssueEventRecoveryClock | undefined) => Promise<unknown> }>
-  >,
-  input: Pick<Parameters<typeof recordMergedEvents>[0], "issueEventClock" | "stop" | "report">,
-  passBudgetMs: number,
-  declaresBatch: () => Promise<boolean>,
-): Promise<Readonly<{ clock: IssueEventRecoveryClock | undefined; answered: ReadonlySet<string> }>> {
-  const unbatched = { clock: input.issueEventClock, answered: new Set<string>() }
-  if (
-    input.stop?.aborted ||
-    pending.length < 2 ||
-    input.issueEventClock?.readReceipt !== undefined ||
-    !(await declaresBatch())
-  ) {
-    return unbatched
-  }
-  const asks: Array<IssueEventReceiptAsk & { item: string }> = []
-  let collecting = ""
-  const collect: IssueEventReceiptReader = (asked, window) => {
-    asks.push({ input: asked, window, item: collecting })
-    return Promise.resolve({ status: "held", reason: `${asked.opId}: collected for the pass's batched receipt read` })
-  }
-  for (const item of pending) {
-    if (input.stop?.aborted) return unbatched
-    collecting = item.key
-    try {
-      await item.run({ ...input.issueEventClock, readReceipt: collect })
-    } catch (error) {
-      input.report(
-        `issue-event recovery: could not collect ${item.key} for the batch: ${String(error)}; it will be asked separately`,
-      )
-    }
-  }
-  if (asks.length < 2) return unbatched
-  // One child, so at least the bound one receipt read has; at most the pass budget when that is larger.
-  const read = await readIssueEventReceipts(asks, input.stop, Math.max(passBudgetMs, ISSUE_EVENT_EDGE_TIMEOUT_MS))
-  if (read.unsupported === true) return unbatched
-  if (read.failure !== undefined) {
-    input.report(
-      `issue-event recovery: one batched receipt read of ${asks.length} events failed (${read.failure}); ` +
-        `${read.receipts.size} answered, the rest are asked one by one`,
-    )
-  }
-  const answers: ReadonlyMap<string, IssueEventReceipt> = read.receipts
-  const answered = new Set(
-    asks.filter((ask) => answers.has(issueEventReceiptAskKey(ask.input.opId, ask.window))).map((ask) => ask.item),
-  )
-  const readReceipt: IssueEventReceiptReader = (asked, window, signal) =>
-    Promise.resolve(answers.get(issueEventReceiptAskKey(asked.opId, window))).then(
-      (answer) => answer ?? readIssueEventReceipt(asked, window, signal),
-    )
-  return { clock: { ...input.issueEventClock, readReceipt }, answered }
-}
-
-/**
- * A recovery sweep's progress across post-merge passes (hh 41249). The startup walk keeps it across restarts
- * (hh #42618): a settled event is never asked again, so a restart resumes from that mark instead of re-reading the
- * whole held backlog.
- */
-export type IssueEventRecoveryProgress = {
-  settled: Set<string>
-  asked: Map<string, number>
-  /** When this service first saw the provider unreachable for an event that is still held for it (hh 41283). */
-  unreachableSince: Map<string, number>
-  /**
-   * Keys the provider itself answered (`fulfilled` or `ended`). Only these may outlive the service (hh #42618): a
-   * `launched` write belongs to its detached child, and a stop mid-write leaves its outcome unknown, so a restart
-   * must ask it again rather than read the launch as the service's last word.
-   */
-  answered: Set<string>
-}
-
-type RecoveryProgressFile = Readonly<{
-  version: 1
-  queue: string
-  sweptAt: string
-  settled: readonly string[]
-  asked: Readonly<Record<string, number>>
-  unreachableSince: Readonly<Record<string, number>>
-}>
-
-const emptyRecoveryProgress = (): IssueEventRecoveryProgress => ({
-  settled: new Set(),
-  asked: new Map(),
-  unreachableSince: new Map(),
-  answered: new Set(),
-})
-
-const numberEntries = (value: unknown): Map<string, number> =>
-  new Map(
-    Object.entries(value !== null && typeof value === "object" ? (value as Record<string, unknown>) : {}).filter(
-      (entry): entry is [string, number] => typeof entry[1] === "number",
-    ),
-  )
-
-/** The mark an earlier service left, or an empty one when none was written. An unreadable mark is said, never guessed. */
-function readRecoveryProgress(workdir: string, report: (message: string) => void): IssueEventRecoveryProgress {
-  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
-  if (!existsSync(path)) return emptyRecoveryProgress()
-  try {
-    const raw = JSON.parse(readFileSync(path, "utf8")) as Partial<RecoveryProgressFile> | null
-    if (raw === null || typeof raw !== "object" || raw.version !== 1) return emptyRecoveryProgress()
-    const answered = new Set((Array.isArray(raw.settled) ? raw.settled : []).filter((key) => typeof key === "string"))
-    return {
-      settled: new Set(answered),
-      asked: numberEntries(raw.asked),
-      unreachableSince: numberEntries(raw.unreachableSince),
-      answered,
-    }
-  } catch (error) {
-    report(`post-merge recovery progress unreadable at ${path}: ${String(error)}; the sweep starts over`)
-    return emptyRecoveryProgress()
-  }
-}
-
-/**
- * Keep the mark a restart resumes from. `keys` is what the walk that just ran still owes: anything else is pruned, so
- * the file holds only what recovery needs. Undefined keeps every key — a walk a stop cut short did not see them all.
- */
-function writeRecoveryProgress(
-  input: Readonly<{
-    workdir: string
-    queue: string
-    progress: IssueEventRecoveryProgress
-    keys?: ReadonlySet<string>
-    report: (message: string) => void
-  }>,
-): void {
-  const { workdir, queue, progress, keys, report } = input
-  const keep = (key: string): boolean => keys === undefined || keys.has(key)
-  const record: RecoveryProgressFile = {
-    version: 1,
-    queue,
-    sweptAt: new Date().toISOString(),
-    settled: [...progress.answered].filter(keep),
-    asked: Object.fromEntries([...progress.asked].filter(([key]) => keep(key))),
-    unreachableSince: Object.fromEntries([...progress.unreachableSince].filter(([key]) => keep(key))),
-  }
-  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
-  try {
-    mkdirSync(join(workdir, "post-merge"), { recursive: true })
-    atomicWriteFileSync(path, JSON.stringify(record) + "\n")
-  } catch (error) {
-    report(`post-merge recovery progress unwritable at ${path}: ${String(error)}; a restart asks these events again`)
-  }
-}
-
-/** Nothing is owed any more: drop the mark, so the next start does not read a stale one. */
-function clearRecoveryProgress(workdir: string, report: (message: string) => void): void {
-  const path = join(workdir, "post-merge", RECOVERY_PROGRESS_FILE)
-  try {
-    if (existsSync(path)) unlinkSync(path)
-  } catch (error) {
-    report(`post-merge recovery progress not removed at ${path}: ${String(error)}`)
-  }
+  return outcomes
 }
 
 /**
@@ -2310,366 +1676,6 @@ function prunePostMergeEvidence(
   }
 }
 
-/** What a retained segment must show to be compared: its head, optional folded status, and its events' types and properties. */
-type RetainedOpening = Readonly<{
-  head: string
-  state?: Readonly<{ status: ChangeStatus }>
-  events: ReadonlyArray<Parameters<typeof trailer>[0] & Readonly<{ type: string }>>
-}>
-
-type TerminalOpeningStatus = "cancelled" | "merged" | "failed"
-
-function retainedOpeningTerminalStatus(segment: RetainedOpening): TerminalOpeningStatus | undefined {
-  if (segment.state !== undefined) {
-    if (isOpen(segment.state.status)) return undefined
-    if (
-      segment.state.status === "cancelled" ||
-      segment.state.status === "merged" ||
-      segment.state.status === "failed"
-    ) {
-      return segment.state.status
-    }
-    return undefined
-  }
-  const ending = segment.events.findLast(
-    (event) => event.type === "cancelled" || event.type === "merged" || event.type === "failed",
-  )
-  return ending === undefined ? undefined : (ending.type as TerminalOpeningStatus)
-}
-
-type SubmittedHeadConflicts = Readonly<{
-  /** Heads with conflicting retained openings where at least one opening is still open: held with withdraw/resubmit cure. */
-  live: ReadonlySet<string>
-  /**
-   * hh 44099: heads with conflicting retained openings where every retained opening already ended (cancelled, failed, or
-   * merged). Recovery records their terminal disposition as an ended row with no withdraw/resubmit instruction.
-   */
-  terminal: ReadonlyMap<string, readonly string[]>
-}>
-
-function classifyConflictingSubmittedHeads(
-  retained: ReadonlyMap<string, readonly RetainedOpening[]>,
-): SubmittedHeadConflicts {
-  const groups = new Map<string, { signatures: Set<string>; openCount: number; dispositions: string[] }>()
-  for (const [branch, segments] of retained) {
-    for (const segment of segments) {
-      const opening = segment.events.find((event) => event.type === "opened")
-      if (opening === undefined || trailer(opening, "Issue") === undefined) continue
-      const head = trailer(opening, "Commit") ?? segment.head
-      const signature = JSON.stringify([
-        branch,
-        ...["Issue", "By", "Submitter-Provenance"].map((field) => trailer(opening, field)),
-      ])
-      const terminalStatus = retainedOpeningTerminalStatus(segment)
-      const group = groups.get(head) ?? { signatures: new Set<string>(), openCount: 0, dispositions: [] }
-      group.signatures.add(signature)
-      if (terminalStatus === undefined) group.openCount++
-      else group.dispositions.push(`${branch} (${terminalStatus})`)
-      groups.set(head, group)
-    }
-  }
-  const live = new Set<string>()
-  const terminal = new Map<string, readonly string[]>()
-  for (const [head, group] of groups) {
-    if (group.signatures.size <= 1) continue
-    if (group.openCount > 0) live.add(head)
-    else terminal.set(head, group.dispositions)
-  }
-  return { live, terminal }
-}
-
-/**
- * The per-head key cannot distinguish two retained openings of one head that carry different requests.
- *
- * A request is the head, its branch, Issue, By and provenance. Base is where the target stood at that submit: a
- * fact about the moment, recorded on the opening and never compared, so a head submitted again after the target
- * moved is the same request (hh 41168, @cto 036481e5). When every conflicting opening for a head has already ended
- * (cancelled, failed, or merged), no withdraw or resubmit action remains (hh 44099), so only live conflicts stay here.
- */
-export function conflictingSubmittedHeads(retained: ReadonlyMap<string, readonly RetainedOpening[]>): Set<string> {
-  return new Set(classifyConflictingSubmittedHeads(retained).live)
-}
-
-/** An event the way a change segment hands it back: its Type, its identity, and the properties recovery reads. */
-type SegmentEvent = Parameters<typeof trailer>[0] & Readonly<{ type: string; id?: string }>
-
-/**
- * A segment whose opening `yrd drop` wrote for a branch it had to give a chain (hh 41999). Nothing was ever
- * submitted, so the opening names the change's issue but carries no `Base:`: no provider submit pinned a target.
- * Drop appends its `cancelled`/`Reason: dropped` event in the same write, immediately after the opening and keeping
- * its commit. Submit has written Base since cb7b1c755, so inside the read horizon an opening without Base is drop's
- * alone; startup recovery owes no submitted event for it and holds nothing.
- */
-export function openingWrittenByDrop(segment: Readonly<{ opened: string; events: readonly SegmentEvent[] }>): boolean {
-  const opening = segment.events.find((event) => event.id === segment.opened && event.type === "opened")
-  if (opening === undefined || trailer(opening, "Base") !== undefined) return false
-  const commit = trailer(opening, "Commit")
-  const next = segment.events[segment.events.indexOf(opening) + 1]
-  return (
-    commit !== undefined &&
-    next !== undefined &&
-    next.type === "cancelled" &&
-    trailer(next, "Reason") === "dropped" &&
-    trailer(next, "Commit") === commit
-  )
-}
-
-async function recoverSubmittedEvent(
-  input: Parameters<typeof recordMergedEvents>[0],
-  startup: NonNullable<Context["startupEvents"]>,
-  branch: string,
-  segment: ReturnType<typeof enumerateChangeSegments>[number],
-  url: string,
-  conflicts: SubmittedHeadConflicts,
-  clock: IssueEventRecoveryClock | undefined = input.issueEventClock,
-): Promise<
-  (Omit<IssueDiagnostic, "diagnostic"> & { recovery: true } & Awaited<ReturnType<typeof recoverIssueEvent>>) | undefined
-> {
-  const opening = segment.events.find((event) => event.id === segment.opened && event.type === "opened")
-  if (opening === undefined) return undefined
-  const observedAt = new Date(trailer(opening, "Time") ?? "")
-  if (observedAt.getTime() < startup.observedAt - READ_HORIZON_MS || observedAt.getTime() > startup.observedAt) {
-    return undefined
-  }
-  const issue = trailer(opening, "Issue")
-  if (issue === undefined) return undefined
-  const head = trailer(opening, "Commit") ?? segment.head
-  const payload = submittedIssueEvent(branch, head, issue, url)
-  const identity = {
-    branch,
-    mergedEvent: "",
-    mergeSha: "",
-    providerId: payload.opId,
-    submitted: { event: opening.id, head },
-    recovery: true as const,
-  }
-  const held = (diagnostic: string) => ({
-    ...identity,
-    status: "unavailable" as const,
-    diagnostic: `${payload.opId}: ${diagnostic}`,
-  })
-  if (conflicts.live.has(head)) {
-    return held("retained openings describe different requests for this original operation key")
-  }
-  const terminalDispositions = conflicts.terminal.get(head)
-  if (terminalDispositions !== undefined) {
-    return {
-      ...identity,
-      status: "ended" as const,
-      outcome: "conflict" as const,
-      note:
-        `the submitted event ${payload.opId} ended without replay: conflicting retained openings for ${head} are all ` +
-        `terminal (${terminalDispositions.join(", ")}); nothing is held`,
-    }
-  }
-  const base = trailer(opening, "Base")
-  if (base === undefined) {
-    // hh 41999: `yrd drop` gives a never-submitted branch its first chain by writing this opening itself; no
-    // submit ever pinned a target, so no submitted event is owed and nothing is held.
-    if (openingWrittenByDrop(segment)) return undefined
-    return held("opening did not retain the provider's target pin")
-  }
-  try {
-    if (!(await declaresEvent(input.git, base))) return undefined
-  } catch (error) {
-    return held(`cannot read the original provider declaration at ${base}: ${String(error)}`)
-  }
-  const rawSubmitter = trailer(opening, "Submitter-Provenance")
-  const parsed = rawSubmitter === undefined ? undefined : readIssueEventSubmitter(rawSubmitter)
-  if (parsed?.ok === false) return held(`opening's submitter provenance is invalid: ${parsed.problem}`)
-  const submitter = parsed?.value
-  if (submitter !== undefined && submitter.name !== trailer(opening, "By")) {
-    return held("opening's submitter provenance does not match its author")
-  }
-  const launchInput = (destination: string) => ({
-    ...submittedIssueEvent(branch, head, destination, url),
-    projectRoot: input.projectRoot ?? input.cwd,
-    declaration: { repository: input.store.repo, commit: base, target: startup.target },
-    cwd: input.cwd,
-    workdir: input.workdir,
-    env: input.env ?? process.env,
-    ...(submitter === undefined ? {} : { submitter }),
-    ...(input.eventActor === undefined ? {} : { actor: input.eventActor }),
-  })
-  const recover = (destination: string) =>
-    recoverPinnedIssueEvent(launchInput(destination), observedAt, input.launchEvent, input.stop, clock)
-  return {
-    ...identity,
-    ...(await retrySubmittedNoteOnAuthoredTarget(input, branch, head, issue, await recover(issue), recover)),
-  }
-}
-
-/** The provider's own words when the raw it was handed answers to nothing (hh 41164, @cto 34d0eb41). */
-const NOTE_TARGET_NOT_FOUND = "State rail target not found: "
-
-type IssueRefusalTarget = Readonly<{
-  kind: "submitted" | "merged"
-  opId: string
-  issue: string
-  workdir: string
-  declarationCommit: string
-  declarationRepository: string
-}>
-
-/** The recovery launcher runs under writer custody. Capture the result before its lease is released. */
-async function recoverPinnedIssueEvent(
-  event: IssueEventLaunchInput,
-  observedAt: Date,
-  launch: IssueEventLauncher,
-  stop: AbortSignal | undefined,
-  clock: IssueEventRecoveryClock | undefined,
-) {
-  const declaration = event.declaration
-  if (declaration === undefined) return recoverIssueEvent(event, observedAt, launch, stop, clock)
-  const target = { ...event, declarationCommit: declaration.commit, declarationRepository: declaration.repository }
-  let reason: string | undefined
-  const outcome = await recoverIssueEvent(
-    event,
-    observedAt,
-    (input, writer) => {
-      reason = noteTargetRefusal(target)
-      if (reason !== undefined) {
-        return { launched: false, why: `the existing writer log proves ${target.issue} was permanently refused` }
-      }
-      const result = launch(input, writer)
-      if (!result.launched || result.exited === undefined) return result
-      const exited = result.exited.then((exitCode) => {
-        if (exitCode !== 0) reason = noteTargetRefusal(target)
-        return exitCode
-      })
-      return { ...result, exited }
-    },
-    stop,
-    clock,
-  )
-  return endRefusedIssueTarget(outcome, target, { reason })
-}
-
-/**
- * hh 44544: a target the provider proved names nothing (retryable:false) can never land, and holding it asks again on
- * every pass, forever. End it, named: the provider refused this event's own target, so there is nothing to replay.
- * The row is information and never counts as held, in this service or after a restart (hh 41283's ended path).
- */
-export function endRefusedIssueTarget(
-  outcome: Awaited<ReturnType<typeof recoverIssueEvent>>,
-  input: IssueRefusalTarget,
-  captured?: Readonly<{ reason: string | undefined }>,
-) {
-  if (outcome.status !== "failed") return outcome
-  const reason = captured === undefined ? noteTargetRefusal(input) : captured.reason
-  if (reason === undefined) return outcome
-  return {
-    status: "ended" as const,
-    outcome: "refused" as const,
-    refusal: { reason, declarationCommit: input.declarationCommit, log: issueEventEvidencePath(input, "log") },
-    note:
-      `the ${input.kind} event ${input.opId} ended as refused: its target ${JSON.stringify(input.issue)} names ` +
-      `nothing at the provider (the write was refused as not retryable), so nothing is replayed and nothing is held; ` +
-      `a change that needs this note must name a real issue in its Refs or Closes trailer`,
-  }
-}
-
-/** The complete reason when the child's own log proves the provider permanently refused this exact target. */
-function noteTargetRefusal(input: IssueRefusalTarget): string | undefined {
-  let log: string
-  try {
-    log = readFileSync(issueEventEvidencePath(input, "log"), "utf8")
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.warn(
-        `issue-event refusal evidence unreadable at ${issueEventEvidencePath(input, "log")}: ${String(error)}`,
-      )
-    }
-    // silent-fallback-allow: an absent child log keeps the existing failed disposition, which names its evidence path.
-    return undefined
-  }
-  const lines = log.split(/\r?\n/u)
-  const launch = lines.findLastIndex((line) => line.startsWith("# yrd issues event "))
-  const header = `# yrd issues event ${input.kind} ${input.issue} ${input.opId} launched `
-  if (launch === -1 || !lines[launch]?.startsWith(header)) return undefined
-  const pin = `${input.declarationRepository}@${input.declarationCommit}:issues.yml`
-  const latest = lines.slice(launch + 1)
-  if (
-    !latest.some(
-      (line) =>
-        line.startsWith("yrd issues: event bound ") &&
-        (line.endsWith(`(declared event-timeout-ms in ${pin})`) ||
-          line.endsWith(`(Yrd's default; ${pin} declares no event-timeout-ms)`)),
-    )
-  ) {
-    return undefined
-  }
-  for (const line of latest) {
-    if (!line.startsWith("{")) continue
-    let record: unknown
-    try {
-      record = JSON.parse(line)
-    } catch {
-      // catch-cause-allow: a half-written line is not a refusal; the next one may be.
-      continue
-    }
-    const event = record as {
-      operationId?: unknown
-      ref?: unknown
-      status?: unknown
-      refusal?: { reason?: unknown; retryable?: unknown }
-    } | null
-    if (event?.operationId !== input.opId || event.ref !== input.issue || event.status !== "refused") continue
-    const { refusal } = event
-    if (refusal?.retryable !== false || typeof refusal.reason !== "string") continue
-    const target = `${NOTE_TARGET_NOT_FOUND}${input.issue}`
-    if (
-      refusal.reason === target ||
-      refusal.reason.startsWith(`${target}\n`) ||
-      refusal.reason.startsWith(`${target}\r\n`)
-    ) {
-      return refusal.reason
-    }
-  }
-  return undefined
-}
-
-/** The one issue the authored head names in its explicit `Refs:` trailer, never a number lifted out of prose. */
-async function singleAuthoredRefs(git: GitRunner, head: string, branch: string): Promise<string | undefined> {
-  const values = new Set<string>()
-  for await (const reference of auditIssueReferencesOf(git, ["-1", head], branch)) {
-    if (reference.source !== "trailer" || reference.trailer.toLowerCase() !== "refs") continue
-    const pieces = reference.value.split(",").map((piece) => piece.trim())
-    if (pieces.some((piece) => piece === "" || /\s/u.test(piece))) return undefined
-    for (const piece of pieces) values.add(piece)
-  }
-  if (values.size !== 1) return undefined
-  return [...values][0]
-}
-
-/**
- * A submitted note whose opening target the provider refused as unknown is retried once against the identity the
- * authored head itself declares (hh 41164, @cto 34d0eb41): its explicit `Refs:`, and only when that names exactly
- * one issue. The retry reuses the operation id, the writer custody and the certified-absence check, so at most one
- * write lands. A merged event and every close are out of this slice: a note never carries closing authority.
- */
-async function retrySubmittedNoteOnAuthoredTarget(
-  input: Parameters<typeof recordMergedEvents>[0],
-  branch: string,
-  head: string,
-  issue: string,
-  outcome: Awaited<ReturnType<typeof recoverPinnedIssueEvent>>,
-  recover: (issue: string) => ReturnType<typeof recoverPinnedIssueEvent>,
-): ReturnType<typeof recoverPinnedIssueEvent> {
-  if (!("refusal" in outcome)) return outcome
-  const authored = await singleAuthoredRefs(input.git, head, branch)
-  if (authored === undefined || authored === issue) return outcome
-  const retried = await recover(authored)
-  const evidence =
-    `the opening target ${JSON.stringify(issue)} did not resolve, ` +
-    `so the authored head's Refs: ${JSON.stringify(authored)} was tried`
-  if (retried.status === "failed" || retried.status === "unavailable") {
-    return { ...retried, diagnostic: `${retried.diagnostic}; ${evidence}` }
-  }
-  input.report(`${branch}: ${retried.status === "ended" ? retried.note : "the note settled"}; ${evidence}`)
-  return retried
-}
-
 /**
  * A provider call the queue's own stop signal aborted mid-flight, as runIssuesVerb writes it: the service was
  * reloading, and `settle()` leaves such an attempt to the next service's startup catch-up (hh #41156, 41096).
@@ -2701,10 +1707,6 @@ export function createPostMerge<C extends Context>(
      * recorder so a unit test proves the launch without spawning one.
      */
     launchEvent?: IssueEventLauncher
-    /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
-    issueEventClock?: IssueEventRecoveryClock
-    /** Told what the startup recovery holds, undefined when it holds nothing, once that pass has read its events. */
-    held?: (held: HeldIssueEvents) => void
     /**
      * Told what the start-time declaration read found missing, undefined when issues.yml declares every verb Yrd
      * calls (hh 41193, @cto 6f03b379). Reported once at start, never per event.
@@ -2717,7 +1719,6 @@ export function createPostMerge<C extends Context>(
   }>,
 ) {
   const directory = join(options.workdir, "post-merge")
-  const refusedTargets = new Set<string>()
   const evidenceFailures = new Set<string>()
   const evidence = (path: string, write: () => void): void => {
     try {
@@ -2782,9 +1783,6 @@ export function createPostMerge<C extends Context>(
         }
         for (const action of actions) {
           const identity = issueActionIdentity(action)
-          if (action.status === "ended" && action.refusal !== undefined) {
-            refusedTargets.add(refusedTargetIdentity(action, action.refusal.declarationCommit))
-          }
           // hh 41228: a close planned for a branch the pass never reached names no event yet, so the next start resumes
           // every merged segment of its branch, exactly as 41156's aborted resolve does. One row per branch, stable
           // across attempts, so a later attempt's fulfilled plan row retires it.
@@ -2899,11 +1897,6 @@ export function createPostMerge<C extends Context>(
    * skipping an earlier delivery of a branch merged again (@dev/4).
    */
   const baseOf = new Map<string, string | undefined>()
-  // hh #42618: a restart resumes from the mark the last startup walk kept, instead of asking every settled event again.
-  const recoveryProgress: IssueEventRecoveryProgress = readRecoveryProgress(options.workdir, options.report)
-  /** The startup recovery still owed: set while a pass held any retained event, cleared by the pass that holds none. */
-  let recoveryOpen: C["startupEvents"]
-  let recoveryContinues = false
   let active: Promise<void> | undefined
   // #42288 (@cto 5a0b784d): two queues, so a round's cleanup never starves behind an unbounded startup catch-up. A
   // round goes first; a running catch-up yields to it at its next boundary and resumes after it, from its own durable
@@ -2932,7 +1925,6 @@ export function createPostMerge<C extends Context>(
           ...context,
           merged: [...new Set([...previous.merged, ...context.merged])],
           mergedEvents: [...new Set([...eventBranches(previous), ...eventBranches(context)])],
-          startupEvents: previous.startupEvents ?? context.startupEvents,
           staleCloses: [
             ...(previous.staleCloses ?? []).filter(({ branch }) => previous.merged.includes(branch)),
             ...(context.staleCloses ?? []).filter(({ branch }) => context.merged.includes(branch)),
@@ -3026,14 +2018,10 @@ export function createPostMerge<C extends Context>(
     Readonly<{
       actions: Array<Record<string, unknown>>
       failed: boolean
-      /** The held recoveries' receipt reads, run only after this round's closes (hh #43114); never throws. */
-      recover: () => Promise<Array<Record<string, unknown>>>
     }>
   > => {
     const branches = eventBranches(context)
-    if (branches.length === 0 && context.startupEvents === undefined) {
-      return { actions: [], failed: false, recover: nothingToRecover }
-    }
+    if (branches.length === 0) return { actions: [], failed: false }
     const { git, store } = options
     const { queueBranch, remote } = context
     const bases = rounds.filter((base): base is string => base !== undefined)
@@ -3056,65 +2044,31 @@ export function createPostMerge<C extends Context>(
       // with git and store, and its context type requires queueBranch, remote and base; only the unit tests of the
       // update, close and cleanup lifetimes omit them.
       options.report(`merged events not recorded: missing input(s) ${missing.join(", ")}`)
-      return { actions: [], failed: false, recover: nothingToRecover }
+      return { actions: [], failed: false }
     }
     try {
       const eventActor = actorOf(context)
-      const record = (
-        live: readonly string[],
-        startupEvents: C["startupEvents"],
-      ): ReturnType<typeof recordMergedEvents> =>
-        recordMergedEvents({
-          branches: live,
-          startupEvents,
-          queue: queueBranch,
-          store,
-          git,
-          remote,
-          target: context.target,
-          bases,
-          ...(context.projectRoot === undefined ? {} : { projectRoot: context.projectRoot }),
-          cwd: options.cwd,
-          workdir: options.workdir,
-          env: options.env,
-          ...(eventActor === undefined ? {} : { eventActor }),
-          launchEvent: options.launchEvent ?? launchIssueEvent,
-          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
-          recovery: recoveryProgress,
-          refusedTargets,
-          report: options.report,
-          stop: options.stop,
-        })
-      // Keep the retained-history walk behind current issue work (#41249, #43114). Startup catch-up also owes closes
-      // even when it has no new merged events, so defer its retained walk too (#44043).
-      const recoverAfterCloses =
-        context.startupEvents !== undefined &&
-        ((isCatchup(context) && context.merged.length > 0) ||
-          (branches.length > 0 && context.startupEvents === recoveryOpen))
-      const live = await record(branches, recoverAfterCloses ? undefined : context.startupEvents)
-      const recover = async (): Promise<Array<Record<string, unknown>>> => {
-        try {
-          const own = await live.recover()
-          if (!recoverAfterCloses || options.stop?.aborted) return own
-          const retained = await record([], context.startupEvents)
-          return [...own, ...retained.outcomes, ...(await retained.recover())]
-        } catch (error) {
-          // silent-fallback-allow: the failure is reported first through options.report, naming the error; the round
-          // carries on with no recovered events, and the held events stay owed for the next round.
-          options.report("held issue events not recovered: " + String(error))
-          return []
-        }
-      }
-      return {
-        actions: live.outcomes,
-        failed: live.outcomes.some(
-          ({ recovery, status }) => recovery !== true && (status === "failed" || status === "unavailable"),
-        ),
-        recover,
-      }
+      const actions = await recordMergedEvents({
+        branches,
+        queue: queueBranch,
+        store,
+        git,
+        remote,
+        target: context.target,
+        bases,
+        ...(context.projectRoot === undefined ? {} : { projectRoot: context.projectRoot }),
+        cwd: options.cwd,
+        workdir: options.workdir,
+        env: options.env,
+        ...(eventActor === undefined ? {} : { eventActor }),
+        launchEvent: options.launchEvent ?? launchIssueEvent,
+        report: options.report,
+        stop: options.stop,
+      })
+      return { actions, failed: actions.some(({ status }) => failingStatus(status)) }
     } catch (error) {
       options.report("merged events not recorded: " + String(error))
-      return { actions: [], failed: true, recover: nothingToRecover }
+      return { actions: [], failed: true }
     }
   }
   const attempt = async (context: C, bases: ReadonlyArray<string | undefined>): Promise<AttemptOutcome> => {
@@ -3161,12 +2115,8 @@ export function createPostMerge<C extends Context>(
     /** Set when the failure names no branch: the attempt as a whole (37513). */
     let failedWhole = false
     try {
-      if (context.startupEvents !== undefined && options.git !== undefined) {
-        const missing = await declarationGap(
-          options.git,
-          context.startupEvents.target,
-          context.projectRoot ?? options.cwd,
-        )
+      if (isCatchup(context) && options.git !== undefined) {
+        const missing = await declarationGap(options.git, context.target, context.projectRoot ?? options.cwd)
         options.missing?.(missing)
         if (missing !== undefined) options.report(missingIssueVerbsLine(missing))
       }
@@ -3177,9 +2127,7 @@ export function createPostMerge<C extends Context>(
       // An event write that failed without a branch row names nobody, so it is charged to every branch (@dev/4).
       if (
         events.failed &&
-        !events.actions.some(
-          ({ recovery, status, branch }) => recovery !== true && failingStatus(status) && typeof branch === "string",
-        )
+        !events.actions.some(({ status, branch }) => failingStatus(status) && typeof branch === "string")
       ) {
         failedWhole = true
       }
@@ -3202,36 +2150,13 @@ export function createPostMerge<C extends Context>(
           knownQueue: completedQueue?.branch === context.queueBranch ? completedQueue.value : undefined,
           ...(context.remote === undefined ? {} : { remote: context.remote }),
           launchEvent: options.launchEvent ?? launchIssueEvent,
-          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
         })
         closedOutcomes = [...closed.outcomes]
         issueActions = [...issueActions, ...closed.outcomes]
-        if (issueActions.some(({ recovery, status }) => recovery !== true && failingStatus(status))) {
+        if (issueActions.some(({ status }) => failingStatus(status))) {
           settled = { ...settled, status: "failed" }
         }
         if (closed.queue !== undefined) completedQueue = { branch: context.queueBranch, value: closed.queue }
-        if (isCatchup(context) && context.startupEvents !== undefined) {
-          // A stop during retained replay must leave the close results available to the next startup (#44043).
-          const progress = settlePlanned(planned, closedOutcomes, options.stop?.aborted === true)
-          evidence(path, () => {
-            atomicWriteFileSync(
-              path,
-              JSON.stringify({
-                ...provenance,
-                status: "running",
-                issueActions: [...progress, ...issueActions.slice(planned.length)],
-              }) + "\n",
-            )
-            for (const { branch, status, diagnostic } of progress) {
-              if (typeof branch !== "string") continue
-              if (status === "fulfilled") open.delete(branch)
-              if (status === "failed" && typeof diagnostic === "string") {
-                openClose(branch, open.get(branch)?.merge ?? context.target, diagnostic, startedAt)
-              }
-            }
-            tellOpen()
-          })
-        }
       } else if (context.merged.length > 0 && context.projectRoot === undefined) {
         options.report(
           "automatic issue close skipped: pass --project-root <path> to opt in; issues.yml must be committed at the delivered merge in that repository",
@@ -3245,31 +2170,6 @@ export function createPostMerge<C extends Context>(
         const reason = `automatic issue close unavailable: explicit projectRoot ${context.projectRoot} has missing input(s): ${missing.join(", ")}`
         settled = { status: "unavailable", reason }
         options.report(reason)
-      }
-      // hh #43114 (@cto 1eecb143): the held recoveries' receipt reads run only now, after this round's closes, so a
-      // slow read or a stop mid-read never leaves a live close unrun.
-      const recovered = await events.recover()
-      issueActions = [...issueActions, ...recovered]
-      if (context.startupEvents !== undefined) {
-        const eventRows = [...events.actions, ...recovered]
-        options.held?.(heldIssueEvents(eventRows))
-        // hh 41249: recovery stays open while an event is held for a cause the next pass can cure, so every later
-        // pass asks again; it continues on its own only while the pass budget left events unasked. A cause no pass
-        // cures (an undeclared verb, a conflicting request) waits for the next startup, and costs later passes nothing.
-        const heldRows = eventRows.filter(
-          ({ recovery, status, diagnostic }) =>
-            recovery === true && status === "unavailable" && ASKED_AGAIN_NEXT_PASS.test(String(diagnostic)),
-        )
-        recoveryOpen = heldRows.length > 0 ? context.startupEvents : undefined
-        // hh 42459: only a pass that settled something starts the next one at once. A pass whose every read was held
-        // (a provider timing out every read) would otherwise loop back to back; it waits for the next round instead.
-        const settledAny = eventRows.some(
-          ({ recovery, status }) =>
-            recovery === true && (status === "fulfilled" || status === "ended" || status === "launched"),
-        )
-        recoveryContinues =
-          settledAny &&
-          heldRows.some(({ diagnostic }) => String(diagnostic).startsWith(ISSUE_EVENT_RECOVERY_BUDGET_SPENT))
       }
       if (eventsFailed) settled = { ...settled, status: "failed" }
     } catch (error) {
@@ -3285,7 +2185,7 @@ export function createPostMerge<C extends Context>(
       const settledPlanned = settlePlanned(planned, closedOutcomes, stopped)
       issueActions = [...settledPlanned, ...attempted]
       const leftOpen = settledPlanned.some(({ status }) => status === "pending" || status === "not-attempted")
-      const failing = issueActions.filter(({ recovery, status }) => recovery !== true && failingStatus(status))
+      const failing = issueActions.filter(({ status }) => failingStatus(status))
       const onlyCutOff =
         stopped &&
         !failedWhole &&
@@ -3309,8 +2209,7 @@ export function createPostMerge<C extends Context>(
     if (settled.status !== "failed" && settled.status !== "unavailable") {
       return { failed: [], reason: "", evidence: path }
     }
-    const roundActions = issueActions.filter(({ recovery }) => recovery !== true)
-    const diagnostic = roundActions.find((action) => failingStatus(action.status) && "diagnostic" in action)
+    const diagnostic = issueActions.find((action) => failingStatus(action.status) && "diagnostic" in action)
     const reason = [
       String(settled.status),
       ...(typeof settled.exitCode === "number" ? ["exit " + String(settled.exitCode)] : []),
@@ -3319,8 +2218,8 @@ export function createPostMerge<C extends Context>(
       ...(typeof settled.reason === "string" ? [settled.reason] : []),
       ...(diagnostic !== undefined && "diagnostic" in diagnostic ? [String(diagnostic.diagnostic)] : []),
     ].join(", ")
-    const failed = chargedBranches(context.merged, roundActions, failedWhole)
-    return { failed, held: heldBranches(failed, roundActions, failedWhole), reason, evidence: path }
+    const failed = chargedBranches(context.merged, issueActions, failedWhole)
+    return { failed, held: heldBranches(failed, issueActions, failedWhole), reason, evidence: path }
   }
   /** Fold the carried branches into `pending`, whose newer context wins every field but `merged`. */
   const foldCarried = (): void => {
@@ -3361,7 +2260,7 @@ export function createPostMerge<C extends Context>(
     tellOpen()
     if (again.length > 0) {
       const bases = [...new Set(again.map((branch) => baseOf.get(branch)))]
-      const owed = { context: { ...next.context, merged: again, startupEvents: undefined }, bases }
+      const owed = { context: { ...next.context, merged: again }, bases }
       carried =
         carried === undefined
           ? owed
@@ -3403,7 +2302,6 @@ export function createPostMerge<C extends Context>(
       )
     }
   }
-  const waiting = (): typeof pending => pending
   // The pump loop's own admission: under a stop only a round that merged branches gets its evidence-only attempt.
   const admits = (round: typeof pending): round is NonNullable<typeof pending> =>
     round !== undefined && (!options.stop?.aborted || round.context.merged.length > 0)
@@ -3415,22 +2313,6 @@ export function createPostMerge<C extends Context>(
       const next = pending
       pending = undefined
       await settle(next, await attempt(next.context, next.bases))
-      // Under a stop, no recovery pass follows; the loop condition admits only a round that merged branches, so a
-      // round nudged in during the attempt above gets its own evidence-only attempt too (hh 42685; 41228).
-      if (options.stop?.aborted) continue
-      if (recoveryOpen === undefined) continue
-      // A nudge during the attempt may have queued a round; the compiler cannot see that write through the await.
-      const queued = waiting()
-      if (queued !== undefined) {
-        const context = { ...queued.context, startupEvents: queued.context.startupEvents ?? recoveryOpen }
-        pending = { ...queued, context }
-      } else if (recoveryContinues) {
-        // No round is waiting: one more pass, for recovery alone, on the bases this pass already proved.
-        pending = {
-          context: { ...next.context, merged: [], staleCloses: [], startupEvents: recoveryOpen },
-          bases: next.bases,
-        }
-      }
     }
     if (options.stop?.aborted) dropPending()
   }
@@ -3469,12 +2351,8 @@ export function createPostMerge<C extends Context>(
       if (!context.staleCloses?.some((row) => row.branch === branch)) failures.delete(branch)
     }
     foldCarried()
-    const round =
-      recoveryOpen === undefined || context.startupEvents !== undefined
-        ? context
-        : { ...context, startupEvents: recoveryOpen }
     // Coalescing keeps the newest round's context; its bases keep every round's, so no delivery is skipped (#31194).
-    pending = { context: coalesce(pending?.context, round), bases: [...(pending?.bases ?? []), context.base] }
+    pending = { context: coalesce(pending?.context, context), bases: [...(pending?.bases ?? []), context.base] }
     if (active !== undefined) return
     start()
   }

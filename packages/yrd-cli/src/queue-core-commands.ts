@@ -24,6 +24,8 @@ import { formatYrdCommand } from "./command-format.ts"
 import {
   type AbandonedPostMerge,
   createPostMerge,
+  declaresEvent,
+  mergesWithoutFollowUp,
   type PostMergeCleanupEnd,
   readPostMergeIssueDiagnostics,
 } from "./post-merge.ts"
@@ -237,7 +239,6 @@ import {
   ROUND_LOCK,
   relaunchStalledHealthDocument,
   roundHealthDocument,
-  withHeldIssueEvents,
   withOpenCloses,
   withMissingIssueVerbs,
   withLineFlow,
@@ -278,7 +279,6 @@ import {
   type HealthWriter,
   type LogRecord,
   type QueueConfig,
-  type HeldIssueEventsFact,
   type OpenCloses,
   type MissingIssueVerbs,
   type QueueHealthDocument,
@@ -374,9 +374,9 @@ import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
 import { formatDeclarationSkewCure, saysUnknownNames } from "./version.ts"
 import {
   launchIssueEvent,
+  resumeIssueEvents,
   submittedIssueEvent,
   type IssueEventLauncher,
-  type IssueEventRecoveryClock,
   type IssueEventSubmitter,
 } from "./issue-event-edge.ts"
 
@@ -428,6 +428,7 @@ async function launchSubmitEvent(input: {
   let declarationCommit = submitted.targetHead
   let url: string
   try {
+    if (!(await declaresEvent(input.git, submitted.targetHead))) return
     url = await remoteUrl(input.git, input.targetRemote)
     if (submitted.retry) {
       const store = createEventStore(input.repo, input.targetRemote, input.git.selection, input.git.backend)
@@ -451,9 +452,11 @@ async function launchSubmitEvent(input: {
     )
     return
   }
-  for (const issue of issues) {
+  for (const [index, issue] of issues.entries()) {
+    const event = submittedIssueEvent(submitted.branch, submitted.head, issue, url)
     const outcome = (input.launch ?? launchIssueEvent)({
-      ...submittedIssueEvent(submitted.branch, submitted.head, issue, url),
+      ...event,
+      ...(index === 0 ? {} : { opId: [event.opId, ...(issue.match(/[\w.-]+/gu) ?? [])].join("-") }),
       ...(submitted.submitterProvenance === undefined ? {} : { submitter: submitted.submitterProvenance }),
       ...(input.actor === undefined ? {} : { actor: input.actor }),
       projectRoot: input.repo,
@@ -924,8 +927,6 @@ export async function coreQueueCommand(
      * A test names its own launcher so a merge round is proven without spawning a CLI.
      */
     launchEvent?: IssueEventLauncher
-    /** hh 41167: a test shortens the write's attempt budget that startup recovery waits out before it asks. */
-    issueEventClock?: IssueEventRecoveryClock
     /**
      * Whether `repo` is the queue's own clone (`QueueLocation.owned`). Only
      * then may a compose populate the submodule stores it borrows from;
@@ -1962,11 +1963,6 @@ export async function coreQueueCommand(
   }
   // The binding IS the disposal slot; the object holds no state of its own.
   void housekeepingJournal
-  /**
-   * What this process's startup recovery holds; every line health document it writes states it (hh 41164): pending
-   * from this start until recovery reports, then its count, 0 included, never left out (hh 42551).
-   */
-  let heldIssueEvents: HeldIssueEventsFact = { state: "pending", since: new Date().toISOString() }
   /** Verbs the start-time declaration read found missing; every line health document it writes states them (hh 41193). */
   let missingIssueVerbs: MissingIssueVerbs | undefined
   /** Closes the post-merge runner still carries after a failure; every line document states them (hh 41733). */
@@ -1979,10 +1975,6 @@ export async function coreQueueCommand(
   await using postMerge =
     request.command === "up" || request.command === "run" || request.command === "merge"
       ? createPostMerge({
-          held: (held) => {
-            heldIssueEvents = held
-            restateLineHealth?.()
-          },
           missing: (missing) => {
             missingIssueVerbs = missing
             restateLineHealth?.()
@@ -2000,7 +1992,6 @@ export async function coreQueueCommand(
           store: eventStore,
           // hh #38766: production launches the detached child; a caller may name its own launcher, as the fixtures do.
           ...(options.launchEvent === undefined ? {} : { launchEvent: options.launchEvent }),
-          ...(options.issueEventClock === undefined ? {} : { issueEventClock: options.issueEventClock }),
           report: (message) => io.stderr("yrd: " + message + "\n"),
           // A branch whose issue update failed every carried attempt reaches a reader over the notify rail
           // (37513, @cto 68bee3e1): the declaration's post-merge-abandoned entry decides who.
@@ -2030,7 +2021,6 @@ export async function coreQueueCommand(
               base: string
               merged: readonly string[]
               mergedEvents?: readonly string[]
-              startupEvents?: Readonly<{ target: string; observedAt: number }>
               catchup?: boolean
               staleCloses?: ReturnType<ReturnType<typeof createPostMerge>["recover"]>
               projectRoot?: string
@@ -5002,10 +4992,7 @@ export async function coreQueueCommand(
       const lineDocument = (stop: PauseRecord | undefined, sleepMs: number): QueueHealthDocument => {
         const base = withOpenCloses(
           withMissingIssueVerbs(
-            withHeldIssueEvents(
-              roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
-              heldIssueEvents,
-            ),
+            roundHealthDocument(SERVICE, stop, sleepMs, new Date(), flowReading(), readFailure, lastStuck),
             missingIssueVerbs,
           ),
           openCloses,
@@ -5026,12 +5013,7 @@ export async function coreQueueCommand(
       // ("absent") is never overwritten by a line one.
       restateLineHealth = () => {
         if (stated === undefined || stated.state === "absent" || stopped()) return
-        writeHealth(
-          withOpenCloses(
-            withMissingIssueVerbs(withHeldIssueEvents(stated, heldIssueEvents), missingIssueVerbs),
-            openCloses,
-          ),
-        )
+        writeHealth(withOpenCloses(withMissingIssueVerbs(stated, missingIssueVerbs), openCloses))
       }
       /**
        * The last stop the loop knows: read at start, then derived by every round.
@@ -5864,6 +5846,10 @@ export async function coreQueueCommand(
                 // delete-fallback-allow: merged only loses unproved terminal candidates; worktrees is independently allocated and claimed in the exclusive check case, unreachable from this up loop.
                 recoveryWarning(undefined, cause)
               }
+              const unfollowed = await mergesWithoutFollowUp(git, declared.oid, workdir).catch((cause: unknown) => {
+                recoveryWarning(undefined, cause)
+                return []
+              })
               postMerge?.nudge({
                 code: codeIdentity,
                 config: declared.config.blob,
@@ -5871,9 +5857,8 @@ export async function coreQueueCommand(
                 queue: targetLabel,
                 target: declared.oid,
                 base: declared.oid,
-                merged: [...new Set([...merged, ...retry.map(({ branch }) => branch)])],
-                mergedEvents: [],
-                startupEvents: { target: declared.oid, observedAt: Date.now() },
+                merged: [...new Set([...merged, ...retry.map(({ branch }) => branch), ...unfollowed])],
+                mergedEvents: unfollowed,
                 catchup: true,
                 staleCloses: retry,
                 eventActor: declared.config.eventActor ?? null,
@@ -5900,6 +5885,10 @@ export async function coreQueueCommand(
                   return { yielded }
                 },
               })
+              const report = (message: string): void => io.stderr(`yrd: ${message}\n`)
+              void resumeIssueEvents({ workdir, env: env ?? process.env, report, stop: postMergeSignal }).catch(
+                (cause: unknown) => report(`unfinished issue notes not started again: ${String(cause)}`),
+              )
               startupCatchup = false
             }
           }
@@ -10099,27 +10088,17 @@ function withPostMergeIssueDiagnostics<Run extends JournalSummary>(
   reportUnavailable?: (message: string) => void,
   diagnosticsNotBefore?: Date,
 ): EventListingResult<Run> {
-  const failures = readPostMergeIssueDiagnostics(workdir, reportUnavailable, {
-    includeRefusals: true,
-    ...(diagnosticsNotBefore === undefined ? {} : { notBefore: diagnosticsNotBefore }),
-  })
+  const failures = readPostMergeIssueDiagnostics(
+    workdir,
+    reportUnavailable,
+    diagnosticsNotBefore === undefined ? {} : { notBefore: diagnosticsNotBefore },
+  )
   if (failures.length === 0) return reading
   type Failure = (typeof failures)[number]
-  const matches = (failure: Failure, row: Row, events: readonly { id: string }[]) => {
-    const fact = failure.submitted
-    return fact === undefined
-      ? row.merge === failure.mergeSha && events.some((event) => event.id === failure.mergedEvent)
-      : row.head === fact.head && events.some((event) => event.id === fact.event)
-  }
-  const issueDiagnostic = (failure: Failure, historical = "") => {
-    const fact = failure.submitted
-    const event =
-      fact === undefined
-        ? `merged event ${failure.mergedEvent} at ${failure.mergeSha}`
-        : `submitted event ${fact.event} at ${fact.head}`
-    const outcome = failure.refused === true ? "refused" : "failed"
-    return `issuesProvider call ${outcome} for ${historical}${event} (${failure.providerId}): ${failure.diagnostic}`
-  }
+  const matches = (failure: Failure, row: Row, events: readonly { id: string }[]) =>
+    row.merge === failure.mergeSha && events.some((event) => event.id === failure.mergedEvent)
+  const issueDiagnostic = (failure: Failure, historical = "") =>
+    `issuesProvider call failed for ${historical}merged event ${failure.mergedEvent} at ${failure.mergeSha} (${failure.providerId}): ${failure.diagnostic}`
   const byBranch = new Map<string, typeof failures>()
   for (const failure of failures) byBranch.set(failure.branch, [...(byBranch.get(failure.branch) ?? []), failure])
   const history = new Map(
