@@ -3,8 +3,8 @@
  *          2026-11-22, 1 of 147 on 2026-12-18 (`/hh/var/wt/ci-cand-4c985347-5e3717a7b91b2d5a694cffc4`, held by
  *          a dead `pid:` lock). `yrd env list` is read as live, so such a row is residue that misinforms every
  *          custody reader (the nightly software-update check HOLDed a night on one). An absent checkout has
- *          nothing left to close, so the sweep now drops its registration: unlock a dead hold, then git's own
- *          prune, which only removes entries whose `gitdir` backlink is unreachable. Nothing on disk is deleted.
+ *          nothing left to close, so the sweep drops that one registration and keeps its submodule stores. Git's
+ *          own prune would drop every missing folder's registration, with the submodule stores inside each.
  * @level   l2 (a real bare remote, a real clone, real worktree registrations, a real open record)
  * @consumer the queue round's post-judgment environment cleanup
  * @reach   fs-walk <fixture-only: the registry, environment and close-request trees this fixture makes under the OS temp root>
@@ -68,7 +68,7 @@ function cleanupRows(root: string, depth = 0): readonly Record<string, unknown>[
 }
 
 /** A real bare remote, a clone of it, and one environment cut under `.bays/<name>` on branch `task/<name>`. */
-async function world(): Promise<
+async function world(submodule = false): Promise<
   Readonly<{
     branch: string
     env: string
@@ -94,6 +94,11 @@ async function world(): Promise<
   await git(["commit", "--quiet", "-m", "root"])
   await git(["push", "--quiet", "origin", "main"])
   await git(["remote", "set-head", "origin", "--auto"])
+  if (submodule) {
+    await git(["submodule", "--quiet", "add", bare, "part"])
+    await git(["commit", "--quiet", "-m", "add part"])
+    await git(["push", "--quiet", "origin", "main"])
+  }
 
   const branch = "task/env-gone"
   const env = join(repo, ".bays", "env-gone")
@@ -161,4 +166,32 @@ it.each([
   expect(after).not.toContain(`worktree ${w.env}\n`)
   // Dropped the row, not the branch: the change's real branch survives for its queue record.
   expect(await w.git(["branch", "--list", w.branch])).toContain(w.branch)
+})
+
+/** @failure 24504 @level l2 @consumer Yrd environment cleanup @testonly none */
+it("keeps the unpushed submodule commits of the environment it drops, and of every other missing worktree", async () => {
+  const w = await world(true)
+  const elsewhere = join(w.repo, "..", "elsewhere")
+  await w.git(["worktree", "add", "--quiet", "--detach", elsewhere, "HEAD"])
+  const identity = ["-c", "user.name=yrd", "-c", "user.email=cleanup@yrd.test"]
+  for (const tree of [w.env, elsewhere]) {
+    await w.git(["-C", tree, "submodule", "--quiet", "update", "--init"])
+    await w.git(["-C", join(tree, "part"), "switch", "--quiet", "-c", "work"])
+    await w.git(["-C", join(tree, "part"), ...identity, "commit", "--quiet", "--allow-empty", "-m", `only in ${tree}`])
+    renameSync(tree, `${tree}-moved-aside`)
+  }
+
+  const rows = await runRound(w, "absent-with-submodule")
+
+  expect(rows.find((row) => row.path === w.env)?.result, JSON.stringify(rows)).toBe("already-removed")
+  const registered = await w.git(["worktree", "list", "--porcelain"])
+  expect(registered).not.toContain(`worktree ${w.env}\n`)
+  expect(registered).toContain(`worktree ${realpathSync(join(w.repo, ".."))}/elsewhere\n`)
+  renameSync(`${elsewhere}-moved-aside`, elsewhere)
+  expect(await w.git(["-C", join(elsewhere, "part"), "log", "-1", "--format=%s"])).toBe(`only in ${elsewhere}\n`)
+  const [copy] = readdirSync(join(w.workdir, "retained-modules"))
+  const store = join(w.workdir, "retained-modules", copy ?? "", "modules", "part")
+  expect(await w.git([`--git-dir=${store}`, `--work-tree=${store}`, "log", "-1", "--format=%s", "work"])).toBe(
+    `only in ${w.env}\n`,
+  )
 })

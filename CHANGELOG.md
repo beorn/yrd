@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- An environment whose folder is gone loses only its own registration (hh #24504). The queue's cleanup used to run
+  `git worktree prune`, which drops every registration in the repository whose folder is missing, also of one that was
+  only moved, and deletes the submodule stores inside them with commits that were never pushed. It now copies the one
+  environment's stores to `retained-modules` first and touches nothing else. `yrd env close` on such a path does the
+  same instead of refusing with the advice to run that command.
+
 - A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
   component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
   or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close
