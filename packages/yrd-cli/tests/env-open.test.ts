@@ -205,7 +205,7 @@ describe("yrd env open prepares the retained environment", () => {
     expect(run.stderr()).toContain("futurekey:")
     expect(run.stderr()).toMatch(/this environment's Yrd does not know/iu)
     expect(run.stderr()).toContain(formatYrdRuntimeVersion())
-    expect(run.stderr()).toContain("Run with a current build of Yrd to apply it")
+    expect(run.stderr()).toContain("env open goes on without it")
     expect(run.stderr().match(/futurekey:/gu)).toHaveLength(1)
     expect(existsSync(join(w.work, ".bays", "newer-key"))).toBe(true)
   })
@@ -214,7 +214,7 @@ describe("yrd env open prepares the retained environment", () => {
    * @failure 28619: `yrd env open` read the target's declaration strictly on `notify:`, so a notify
    *          event the target added refused every bay opened before that Yrd learned the event
    *          (28601's retired-root-written; the Oct 10 `@dev/6` bay). The entry must warn — naming
-   *          the entry, the event, and the cure — and the rest of the declaration must load.
+   *          the entry and the event — and the rest of the declaration must load.
    * @level   l2 (real bare remote, declaration at the target, real retained worktree)
    * @consumer every seat opening an environment from a checkout older than the target's declaration
    * @testonly none
@@ -238,7 +238,7 @@ describe("yrd env open prepares the retained environment", () => {
     expect(run.stderr()).toContain("submitter: future-ending")
     expect(run.stderr()).toMatch(/this environment's Yrd does not know/iu)
     expect(run.stderr()).toContain(formatYrdRuntimeVersion())
-    expect(run.stderr()).toContain("Run with a current build of Yrd to apply it")
+    expect(run.stderr()).toContain("env open goes on without it")
     expect(run.stderr().match(/future-ending/gu)).toHaveLength(1)
     expect(existsSync(join(w.work, ".bays", "newer-notify"))).toBe(true)
   })

@@ -109,7 +109,7 @@ import { withHeavyGitSlot } from "./heavy-git-slots.ts"
 import { formatQueueAddress, parseRunAddress, queueRoot } from "./address.ts"
 import { registerUriCommands } from "./uri-commands.ts"
 import { registerWorkflowCommands } from "./workflow-commands.ts"
-import { formatYrdRuntimeVersion, YRD_VERSION } from "./version.ts"
+import { formatYrdRuntimeVersion, saysUnknownNames, YRD_VERSION } from "./version.ts"
 import { legendLines } from "./watch-words.ts"
 import {
   ISSUES_CLOSE_REASONS,
@@ -856,7 +856,12 @@ function buildProgram(
       if (options.pass !== undefined) await judgePass(io, git, options.pass, head)
       else io.stderr(`yrd: no local ${queue}, so whether this queue requires --pass was not read\n`)
     } else {
-      const declared = await readConfig(git, declaredAt, { branch: queue, remote: "origin" })
+      const declared = await readConfig(
+        git,
+        declaredAt,
+        { branch: queue, remote: "origin" },
+        saysUnknownNames(`${queue} (${declaredAt.slice(0, 12)})`, "submit", io),
+      )
       const paths = declared === undefined ? undefined : verdictGatedPaths(declared)
       // hh 42525 (@cto f3060f89): an author's local target can predate a merge minutes old; this host's queue clone
       // saw it. Asked read-only, never origin: a parent already landed is the base, not the stale local one.

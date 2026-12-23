@@ -5,8 +5,8 @@
 - An environment keeps no refs of its own any more (hh #47649, @cto 2026-12-22). `yrd env open` used to write one ref per
   commit it stands on into every component store (`refs/yrd/env/*`), and a close moved them to
   `refs/yrd/retained-custody/*`; every open and close walked all of them. They guarded only against Git pruning, so
-  `env open` now switches that off instead: it sets `gc.pruneExpire=never` in each store it borrows from, once, and says
-  so. Whoever turns pruning on there must first count who borrows from the store. Gone with the refs: the sweep, a close
+  `env open` now switches that off instead: it sets `gc.pruneExpire=never` in the Git config of each store it borrows
+  from, once and for good, and says so. Whoever turns pruning on there must first count who borrows from the store. Gone with the refs: the sweep, a close
   that stopped with `custody-not-moved`, the ORPHAN lines of `env retained`, the package export
   `@yrd/cli/env-custody-ref`, and the automatic repair of a half-removed environment. The sweep caused the ones we saw;
   Git stopping partway could still leave one, and `env close` then says what is left and how to finish. When `env open`

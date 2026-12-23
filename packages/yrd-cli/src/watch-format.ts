@@ -9,7 +9,7 @@
  */
 
 import { homedir } from "node:os"
-import { clocks, type CheckView, type JournalSummary, type Row } from "@yrd/queue-core"
+import { clocks, runStartedAt, type CheckView, type JournalSummary, type Row } from "@yrd/queue-core"
 import { STATE_WORDS, type DisplayState } from "./watch-words.ts"
 
 export {
@@ -374,14 +374,20 @@ export function durationText(row: Row, now: Date): string {
 
 /**
  * AGE / RUN for the table (item 5, 24196): every row has an AGE from its commit
- * or submission instant; rows in the runner or after it have a RUN time.
+ * or submission instant; rows in the runner or after it have a RUN time, which an
+ * ended row counts from the start its run's id names.
  */
 export function ageRunText(row: Row, now: Date): string {
   const measured = clocks(row, now)
   const isEnded =
     row.state === "merged" || row.state === "failed" || row.state === "cancelled" || row.state === "direct"
   const age = measured.ageMs === undefined ? "—" : mediaDuration(measured.ageMs)
-  const runtime = measured.runtimeMs ?? measured.checkingMs ?? (isEnded ? measured.tookMs : undefined)
+  const began = isEnded && row.run !== undefined ? runStartedAt(row.run) : undefined
+  const ran =
+    began === undefined || measured.clockAt === undefined
+      ? undefined
+      : Math.max(0, measured.clockAt.getTime() - began.getTime())
+  const runtime = measured.runtimeMs ?? measured.checkingMs ?? ran
   const run = runtime === undefined ? "—" : runTime(runtime)
   return `${age} / ${run}`
 }
@@ -390,9 +396,6 @@ export function ageRunText(row: Row, now: Date): string {
 export function runTime(milliseconds: number): string {
   return mediaDuration(milliseconds)
 }
-
-/** The AGE / RUN cell's least width: an mm:ss age and an mm:ss run time, so a run time appearing never widens the column (25421). */
-export const AGE_RUN_MIN_WIDTH = "00:00 / 00:00".length
 
 /** Bare numeric attempt / timestamp identifier without label prefix: `#seq`, `0badf00d` or `—`. */
 export function runIdentifier(id: string | undefined, number?: number): string {

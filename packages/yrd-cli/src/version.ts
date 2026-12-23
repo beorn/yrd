@@ -1,7 +1,9 @@
 import { cleanGitEnvironment, gitFailure } from "@yrd/process"
+import type { ReadConfigOptions } from "@yrd/queue-core"
 import { accessSync, constants, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import pkg from "../package.json" with { type: "json" }
+import type { YrdCliIO } from "./types.ts"
 
 const GIT_TIMEOUT_MS = 5_000
 const DISTRIBUTION_PACKAGE_NAME = "git-yrd"
@@ -101,47 +103,39 @@ export function formatYrdRuntimeVersion(git: typeof sourceGit = sourceGit): stri
 }
 
 /**
- * Submit / env open / env close: an unknown top-level key is a loud warning, not a
- * refusal (26121). Name the key, this reader's version, and the cure.
+ * A command that needs only part of a declaration goes on without a top-level key or a notify event this Yrd does
+ * not know, and says each such name: it is newer than this Yrd, or gone from it since (26121, 27796, 28619, 47630).
+ * A round and `check` pass nothing here, so they refuse: running a declaration they cannot read in full is the
+ * silent error.
  */
-export function formatUnknownTopLevelKeyWarning(at: string, command: string, keys: readonly string[]): string {
-  const one = keys.length === 1
-  return (
-    `yrd: the declaration at ${at} has ${one ? "a key" : "keys"} this environment's Yrd does not know: ` +
-    `${keys.map((key) => `${key}:`).join(", ")} (${formatYrdRuntimeVersion()}). ` +
-    `The queue runs ${one ? "it" : "them"}; ${command} does not, so it proceeds without ${one ? "it" : "them"}. ` +
-    `Run with a current build of Yrd to apply it.\n`
-  )
-}
-
-/**
- * Submit / env open / env close: a `notify:` entry naming an event this Yrd does
- * not know is a loud warning, not a refusal (28619). The entry still fires for the
- * events this reader knows; an entry whose events are ALL unknown is skipped. Name
- * each (entry, event), this reader's version, and the cure — the queue runs the
- * event, this older command cannot.
- */
-export function formatUnknownNotifyEventWarning(
-  at: string,
-  command: string,
-  unknown: readonly Readonly<{ entry: string; event: string }>[],
-): string {
-  const one = unknown.length === 1
-  const named = unknown.map((entry) => `${entry.entry}: ${entry.event}`).join(", ")
-  return (
-    `yrd: the declaration at ${at} has ${one ? "a notify event" : "notify events"} this environment's Yrd does not know: ` +
-    `${named} (${formatYrdRuntimeVersion()}). ` +
-    `The queue runs ${one ? "it" : "them"}; ${command} does not, so it fires each entry for the events it knows ` +
-    `and skips an entry whose events are all unknown. Run with a current build of Yrd to apply ${one ? "it" : "them"}.\n`
-  )
+export function saysUnknownNames(at: string, command: string, io: Pick<YrdCliIO, "stderr">): ReadConfigOptions {
+  const sayNames = (what: string, names: readonly string[]): void => {
+    const one = names.length === 1
+    io.stderr(
+      `yrd: the declaration at ${at} has ${one ? `a ${what}` : `${what}s`} this environment's Yrd does not know: ` +
+        `${names.join(", ")} (${formatYrdRuntimeVersion()}). ${command} goes on without ${one ? "it" : "them"}; ` +
+        "the queue applies the names its own Yrd knows.\n",
+    )
+  }
+  return {
+    newerKeys: (keys) =>
+      sayNames(
+        "key",
+        keys.map((key) => `${key}:`),
+      ),
+    unknownNotifyEvents: (unknown) =>
+      sayNames(
+        "notify event",
+        unknown.map(({ entry, event }) => `${entry}: ${event}`),
+      ),
+  }
 }
 
 /**
  * A read that only ADDRESSES the queue — `submit` and the other queue-addressing
  * verbs — downgrades an unknown TOP-level declaration key to a warning (27187,
- * 27796). A newer value inside a key this Yrd DOES know (an unknown `notify[].on`,
- * say) still refuses, because it cannot be skipped without changing what the
- * command means. The SAME refusal fires for a declaration that is simply
+ * 27796). A newer value inside a key this Yrd DOES know still refuses, because it
+ * cannot be skipped without changing what the command means. The SAME refusal fires for a declaration that is simply
  * malformed, so this names the MECHANISM, never a guessed cause: the reader's own
  * identity, the skew cure to try first, and how to tell skew from a bad
  * declaration (a current build refuses it too).

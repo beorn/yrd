@@ -78,9 +78,13 @@ async function fixture(yrdYml: string | undefined) {
 }
 
 it("a queue that declares pass-required refuses a head without --pass, and admits one with a colleague's PASS", async () => {
-  const { run, head, author, asked } = await fixture("pass-required: true\n")
+  // 47630: the declaration also names an event this Yrd no longer has. It is said once, and the rest still counts.
+  const { run, head, author, asked } = await fixture(
+    "pass-required: true\nnotify:\n  - gone: {on: [retired-root-written], run: 'true'}\n",
+  )
   const missing = await run()
   expect(missing.exitCode, missing.out).not.toBe(0)
+  expect(missing.out.match(/gone: retired-root-written/gu), missing.out).toHaveLength(1)
   expect(missing.out).toContain(`this queue requires --pass <message id>: a colleague’s PASS verdict naming head ${head}`)
   expect(missing.stdout).not.toContain("submit requested locally")
   const own = await run("--pass", AUTHOR_PASS_ID)

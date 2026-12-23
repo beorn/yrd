@@ -324,7 +324,13 @@ import {
   wakeQueue,
   registeredWorktrees,
 } from "@yrd/queue-core"
-import { formatQueueAddress, formatStoredQueueAddress, parseQueueAddress, parseRunAddress } from "./address.ts"
+import {
+  formatQueueAddress,
+  formatStoredQueueAddress,
+  parseQueueAddress,
+  parseRunAddress,
+  shownQueueAddress,
+} from "./address.ts"
 import { readUnitIntent } from "./unit-intent.ts"
 import { noticeLine } from "./watch-notice.ts"
 import { FILTER_FIELDS, eventNoticeLines, filterRows, rowLine, watchRows, type WatchRow } from "./watch-rows.ts"
@@ -374,11 +380,7 @@ const ISSUE_DISPLAY_READ_CAP = 4
 import { queueTempRoot, workdirOf } from "./workdir.ts"
 import { usableCloseRequests } from "./env-close-requests.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
-import {
-  formatDeclarationSkewCure,
-  formatUnknownNotifyEventWarning,
-  formatUnknownTopLevelKeyWarning,
-} from "./version.ts"
+import { formatDeclarationSkewCure, saysUnknownNames } from "./version.ts"
 import {
   launchIssueEvent,
   submittedIssueEvent,
@@ -1146,6 +1148,17 @@ export async function coreQueueCommand(
     const ageMs = Date.now() - Date.parse(asOf)
     return `Source: ${statusSource}; as of ${asOf}${ageMs < 120_000 ? "" : ` (${Math.floor(ageMs / 1000)}s old)`}.`
   }
+  /** The same instant as a page says it: the hour, its day once that is not today, its age once over two minutes. */
+  const pageAsOf = (): string => {
+    if (statusSource === "local" && statusAsOf === undefined) {
+      return "As of an unknown time (this machine's copy has no refresh time)"
+    }
+    const now = new Date()
+    const at = statusAsOf === undefined ? now : new Date(statusAsOf)
+    const day = at.toDateString() === now.toDateString() ? "" : `${at.toDateString().slice(4, 10)} `
+    const ageMs = now.getTime() - at.getTime()
+    return `As of ${day}${clock(at)}${ageMs < 120_000 ? "" : ` (${mediaDuration(ageMs)} old)`}`
+  }
   const statusEventStore = (eventRemote: string): QueueReadStore =>
     localStatus === undefined
       ? createEventStore(repo, eventRemote, selection, git.backend)
@@ -1202,15 +1215,7 @@ export async function coreQueueCommand(
         target,
         RUNS_THE_DECLARATION.has(request.command)
           ? { historicalKeys }
-          : {
-              historicalKeys,
-              newerKeys: (keys) => {
-                io.stderr(formatUnknownTopLevelKeyWarning(targetLabel, NAMED[request.command], keys))
-              },
-              unknownNotifyEvents: (unknown) => {
-                io.stderr(formatUnknownNotifyEventWarning(targetLabel, NAMED[request.command], unknown))
-              },
-            },
+          : { historicalKeys, ...saysUnknownNames(targetLabel, NAMED[request.command], io) },
       )
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
@@ -6454,10 +6459,18 @@ export async function coreQueueCommand(
           config.ignore.length === 0
             ? undefined
             : `Excluded draft heads matching .yrd.yml ignore: ${config.ignore.map((pattern) => JSON.stringify(pattern)).join(", ")}.`
-        // The filter result must be visible on the one-line page even when
-        // the local source and event-store scope are long.
-        const scopeParts = [filteredScope, statusLine(), baseScope, ignoreScope].filter((part) => part !== undefined)
-        const scope = scopeParts.length === 0 ? undefined : scopeParts.join(" ")
+        const scope = [filteredScope, statusLine(), baseScope, ignoreScope]
+          .filter((part) => part !== undefined)
+          .join(" ")
+        const pageScope = [
+          filteredScope,
+          pageAsOf(),
+          ...(reading.acquisition === undefined
+            ? ["every change, draft branch and direct commit", ignoreScope]
+            : ["open changes and the last 24 hours", "--all shows everything"]),
+        ]
+          .filter((part) => part !== undefined)
+          .join(" · ")
         // The journal read's own coverage notes ride inside execution: they are
         // observations of this read, not facts about any change.
         const journal = journalFact(diagnostics)
@@ -6508,7 +6521,7 @@ export async function coreQueueCommand(
               ...(projectionFallback === undefined ? {} : { projectionFallbackReport: projectionFallback }),
             }),
             observation,
-            ...(scope === undefined ? {} : { scope }),
+            scope,
           },
           eventChanges: reading.changes,
           eventInvalid: reading.invalid,
@@ -6524,7 +6537,7 @@ export async function coreQueueCommand(
           ...(request.all === true ? {} : { readSince: new Date(Date.now() - READ_HORIZON_MS) }),
           ...(pause === undefined ? {} : { pause: pauseLine(pause) }),
           ...(diagnostics.facts.absent === undefined ? {} : { journalAbsent: diagnostics.facts.absent }),
-          ...(scope === undefined ? {} : { scope }),
+          scope: pageScope,
           rows,
           unfiltered,
           changes,
@@ -6904,7 +6917,7 @@ export async function coreQueueCommand(
         // queue's name, where the live pane shows the RUNNER timer instead.
         if (io.color === true) io.stdout("\u001b[H\u001b[2J")
         if (options.json === true) emit(io, true, one.data, "")
-        else io.stdout(`${stampRound(await page(one), one.queue, new Date())}\n`)
+        else io.stdout(`${stampRound(await page(one), shownQueueAddress(one.queue), new Date())}\n`)
         if (one.observation.contract === "root-v1" && one.observation.outcome === "invalid") return 2
         if (selected) {
           const ending = endingCode(one.changes.map((row) => row.row.state))
@@ -9362,8 +9375,18 @@ async function declarationFor(
     return { checks: config.checks, note: "the record names no base, so these are the checks the target declares now" }
   }
   try {
-    const at = await readConfig(git, base, config.target)
-    if (at !== undefined) return { checks: at.checks }
+    const unknown: string[] = []
+    const at = await readConfig(git, base, config.target, {
+      newerKeys: (keys) => unknown.push(...keys.map((key) => `${key}:`)),
+      unknownNotifyEvents: (events) => unknown.push(...events.map(({ entry, event }) => `${entry}: ${event}`)),
+    })
+    if (at !== undefined) {
+      if (unknown.length === 0) return { checks: at.checks }
+      return {
+        checks: at.checks,
+        note: `${base.slice(0, 12)} also declares ${unknown.join(", ")}, which this Yrd does not know`,
+      }
+    }
     return {
       checks: config.checks,
       note: `${base.slice(0, 12)} carries no .yrd.yml, so these are the checks the target declares now`,

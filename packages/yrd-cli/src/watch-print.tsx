@@ -16,15 +16,23 @@
 
 import React from "react"
 import { Box, Text, renderString } from "silvery"
-import { BandBreakRows, ListStack, LoudPause, QueueLine, bandPlan, bandedRows, runnerOf } from "./watch-frame.tsx"
+import { BandBreakRows, ListStack, LoudPause, QueueLine, bandPlan, bandedRows } from "./watch-frame.tsx"
 import { TimeText } from "./watch-primitives.tsx"
 import { NowProvider } from "./watch-clock.ts"
-import { ListHeader, ListRow, TopLine, listLayout, separatorBefore, type LineStatus } from "./watch-list.tsx"
+import {
+  ListHeader,
+  ListRow,
+  TopLine,
+  changesWidth,
+  listLayout,
+  separatorBefore,
+  type LineStatus,
+} from "./watch-list.tsx"
 import { queueLineStatus, type WatchSnapshot } from "./watch-pane.tsx"
-import { formatStoredQueueAddress } from "./address.ts"
+import { shownQueueAddress } from "./address.ts"
 
 export type ListingPrintOptions = Readonly<{
-  /** The terminal's width; the page lays out to it and truncates long cells as the pane does. */
+  /** The terminal's width: the page is as wide as most of its rows need, and never wider than this. */
   columns: number
   /** Colour on a terminal; a pipe or a test gets the same page without ANSI. */
   color: boolean
@@ -36,18 +44,21 @@ export type ListingPrintOptions = Readonly<{
   formatCommand?: (argv: readonly string[]) => string
 }>
 
+/** The page's least width where the terminal has it: room for the queue line and the RUNNER box over short rows. */
+const PAGE_MIN_WIDTH = 120
+
 function listingPlan(snapshot: WatchSnapshot, options: ListingPrintOptions) {
-  const columns = Math.max(40, options.columns)
+  const terminal = Math.max(40, options.columns)
   // The bands, their order and their rules all come from watch-frame.tsx: a
   // page that spelled them here is how the pane drifted last time.
-  const runner = runnerOf(snapshot, snapshot.at, options.formatCommand)
   const rows = bandedRows(snapshot.rows, false)
-  const queue = { digit: 1, label: formatStoredQueueAddress(snapshot.queue) }
-  const layout = listLayout(rows, columns, snapshot.at, runner, queue, {
-    singleQueue: false,
-    separateColumns: true,
-    fullQueueRefs: true,
-  })
+  const queue = { digit: 1, label: shownQueueAddress(snapshot.queue) }
+  const roomy = listLayout(rows, terminal, snapshot.at, undefined, queue, { separateColumns: true })
+  const otherCells = terminal - (roomy.taskWidth ?? 0)
+  const widths = rows.map((item) => changesWidth(item.row)).sort((left, right) => left - right)
+  const nineInTenNeed = widths[Math.ceil((widths.length * 9) / 10) - 1] ?? 0
+  const columns = Math.min(terminal, Math.max(PAGE_MIN_WIDTH, otherCells + nineInTenNeed))
+  const layout = { ...roomy, taskWidth: columns - otherCells }
   const plan = bandPlan(rows, columns - 2, "bare")
   return { rows, columns, queue, layout, plan }
 }

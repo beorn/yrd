@@ -1268,7 +1268,8 @@ it.each(["snapshot", "shared", "advanced", "unsealed", "unreadable"] as const)(
 )
 
 /** @failure An external native release cannot retry merged refs without leaking private context,
- * or reuses a stale/disposed handle and retires a newly bound checkout.
+ * or reuses a stale/disposed handle and retires a newly bound checkout; or it needs the checkout's declaration, which
+ * may name an event this Yrd no longer has, and keeps the branch (47630).
  * @level l3 @consumer hosts composing successful native reset/remove with @yrd/cli
  * Native close alone cannot prove the public handle's release identity, named result or single-use contract.
  */
@@ -1288,7 +1289,8 @@ it.each(["released", "unreleased", "rebound", "reused", "disposed", "unreadable"
     const author = (JSON.parse(opened.stdout()) as { path: string }).path
     const authorGit = gitIn(author)
     const branch = `task/public-release-${mode}`
-    await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/29340-public-release"])
+    if (mode === "none") writeFileSync(join(author, ".yrd.yml"), "goneKey: an older declaration\n")
+    await authorGit(["commit", "--quiet", "--allow-empty", "-am", "author work\n\nRefs: @example/29340-public-release"])
     const head = (await authorGit(["rev-parse", "HEAD"])).trim()
     if (mode !== "none") {
       const submitted = capture(author)
