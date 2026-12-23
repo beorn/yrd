@@ -2945,16 +2945,13 @@ export async function checkEnvironmentPreserve(
 /**
  * #43135: a close whose goal is already true. An operand directly inside an environment root, gone from disk AND
  * from git's worktree list has nothing left to close, so `env close` reports it instead of failing the caller
- * (host-store-cleanup exited 1 on fixer-ar-g4 and fixer-hua, 2026-12-09). A path git still registers is refused
- * by name: its admin entry is not ours to drop silently. Anything outside the roots, or present on disk, returns
- * undefined and takes the normal resolution and its refusals.
  */
 async function goneEnvironment(
   operand: string,
   io: YrdCliIO,
   git: Git,
   roots: readonly string[],
-): Promise<string | undefined> {
+): Promise<Readonly<{ path: string; registered: boolean }> | undefined> {
   const requested = resolve(io.cwd, operand)
   if (existsSync(requested)) return undefined
   // The leaf is gone, so canonicalize through its parent when that still exists (a symlinked tmp, a bay root).
@@ -2969,16 +2966,44 @@ async function goneEnvironment(
     })
   })
   if (!inside) return undefined
-  const listed = (await registeredWorktrees(git)).some((entry) => {
+  const listed = (await registeredWorktrees(git)).find((entry) => {
     const at = resolve(entry.path)
     return at === requested || at === canonical
   })
-  if (listed) {
+  return { path: listed?.path ?? requested, registered: listed !== undefined }
+}
+
+/**
+ * Drops the registration of one environment whose folder is gone, and first copies its submodule stores below `retain`
+ * (the queue's `retained-modules` when absent). Returns where the copy is, or undefined when there was no store.
+ * `git worktree prune` is no way to do this: it drops every registration in the repository whose folder is missing, with
+ * the submodule stores inside them.
+ */
+export async function dropGoneEnvironment(
+  repo: string,
+  path: string,
+  workdir: string,
+  env: NodeJS.ProcessEnv,
+  retain?: string,
+): Promise<string | undefined> {
+  const root = retain ?? join(workdir, "retained-modules")
+  if (retain === undefined) mkdirSync(root, { recursive: true })
+  let retained: string | undefined
+  const report = (proof: WorktreeRemovalProof): void => {
+    retained = proof.retained ?? undefined
+  }
+  try {
+    const store = createLocalGitWorktreeStore({ repo, env: gitTransportEnvironment(env) })
+    await store.recoverDestroyed(path, `yrd env close ${path}`, { root, report })
+  } catch (cause) {
     throw new Error(
-      `environment ${requested} is gone from disk but git still registers it; run git worktree prune, then retry`,
+      `environment ${path} is gone, but its submodule stores could not be copied, so its registration stays: ` +
+        `${cause instanceof Error ? cause.message : String(cause)}; cure that and run yrd env close ${shellQuote(path)} again. ` +
+        `Only when nothing in those stores is needed: git worktree remove --force ${shellQuote(path)} deletes them without a copy`,
+      { cause },
     )
   }
-  return requested
+  return retained
 }
 
 /**
@@ -3201,11 +3226,28 @@ export async function closeEnvironment(
     )
   }
   const gone = await goneEnvironment(operand, io, git, roots)
-  if (gone !== undefined) {
+  if (gone?.registered === false) {
     io.stdout(
       options.json === true
-        ? `${JSON.stringify({ closed: gone, already: "gone" })}\n`
-        : `environment ${gone} is already gone and unregistered; nothing to close\n`,
+        ? `${JSON.stringify({ closed: gone.path, already: "gone" })}\n`
+        : `environment ${gone.path} is already gone and unregistered; nothing to close\n`,
+    )
+    return 0
+  }
+  if (gone !== undefined && options.dryRun === true) {
+    io.stdout(
+      options.json === true
+        ? `${JSON.stringify({ dryRun: true, path: gone.path, already: "gone", registered: true })}\n`
+        : `dry-run: ${gone.path} is gone from disk; a real close keeps its submodule stores and drops its registration\n`,
+    )
+    return 0
+  }
+  if (gone !== undefined) {
+    const retained = await dropGoneEnvironment(root, gone.path, workdir, env, options.retain)
+    io.stdout(
+      options.json === true
+        ? `${JSON.stringify({ closed: gone.path, already: "gone", ...(retained === undefined ? {} : { retained }) })}\n`
+        : `environment ${gone.path} was gone from disk; registration dropped${retained === undefined ? "" : `, submodule stores kept in ${retained}`}\n`,
     )
     return 0
   }
@@ -3219,8 +3261,9 @@ export async function closeEnvironment(
   if (!existsSync(join(admin, "HEAD"))) {
     throw new Error(
       `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more. ` +
-        `Whether the folder still holds changes can't be read from here: compare it with its branch, move it out of the way, ` +
-        `then run git worktree prune in ${root}`,
+        `Whether the folder, or the submodule stores in ${admin}/modules, still hold changes can't be read from here: ` +
+        `compare the folder with its branch, save what only those stores hold, move the folder out of the way, ` +
+        `then run git worktree remove --force ${shellQuote(path)} in ${root}, which deletes the stores`,
     )
   }
   const treeGit = git.at(path)

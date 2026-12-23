@@ -1857,11 +1857,14 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     const admin = (await gitIn(path)(["rev-parse", "--absolute-git-dir"])).trim()
     rmSync(join(admin, "HEAD"))
     await expect(closeEnvironment(path, { json: true }, capture(w.work).io)).rejects.toThrow(
-      `environment ${path} is half-removed: Git stopped partway through deleting it, and ${admin} has no HEAD any more`,
+      `${admin} has no HEAD any more. Whether the folder, or the submodule stores in ${admin}/modules, still hold changes`,
     )
     expect(existsSync(join(path, "unpublished-work.txt"))).toBe(true)
     renameSync(path, `${path}-moved-away`)
-    await w.git(["worktree", "prune"])
+    await expect(closeEnvironment(path, { json: true }, capture(w.work).io)).rejects.toThrow(
+      /is gone, but its submodule stores could not be copied, .* run yrd env close \S+ again\. .*git worktree remove --force/su,
+    )
+    await w.git(["worktree", "remove", "--force", path])
     expect(await w.git(["worktree", "list", "--porcelain"])).not.toContain(path)
     expect(existsSync(admin)).toBe(false)
   })
@@ -5281,7 +5284,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
    * @level   l1 (operand resolution at the existing close admission, real git worktree list)
    * @consumer host-store-cleanup's env-close arm, and any seat closing an environment a peer already removed
    */
-  it("reports an environment already gone and unregistered as closed, and still refuses one git still registers", async () => {
+  it("reports an environment already gone as closed, and drops the registration git still holds", async () => {
     const w = await world(":")
     const { path: gone } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
     await w.git(["worktree", "remove", "--force", gone])
@@ -5302,10 +5305,15 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     // The fixture keeps environments under its own state dir, not under TMPDIR: name that root explicitly (#43594).
     removely.safeRemoveSync(registered, { within: dirname(registered), allowedRoots: [dirname(registered)] })
     expect(existsSync(registered)).toBe(false)
-    const refused = capture(w.work)
-    await expect(closeEnvironment(registered, { json: true }, refused.io)).rejects.toThrow(
-      `environment ${registered} is gone from disk but git still registers it; run git worktree prune, then retry`,
-    )
+    const listing = async (): Promise<string> => w.git(["worktree", "list", "--porcelain"])
+    const preview = capture(w.work)
+    expect(await closeEnvironment(registered, { json: true, dryRun: true }, preview.io), preview.stderr()).toBe(0)
+    expect(JSON.parse(preview.stdout())).toEqual({ dryRun: true, path: registered, already: "gone", registered: true })
+    expect(await listing()).toContain(`worktree ${registered}\n`)
+    const dropped = capture(w.work)
+    expect(await closeEnvironment(registered, { json: true }, dropped.io), dropped.stderr()).toBe(0)
+    expect(JSON.parse(dropped.stdout())).toEqual({ closed: registered, already: "gone" })
+    expect(await listing()).not.toContain(`worktree ${registered}\n`)
   })
 
   /**

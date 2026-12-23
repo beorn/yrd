@@ -46,6 +46,7 @@ import {
   IncompleteCensusError,
   PrivateCheckoutRefusalError,
   closeEnvironment,
+  dropGoneEnvironment,
   environmentInventory,
   privateStoreVerifyCommand,
 } from "./env-commands.ts"
@@ -2012,19 +2013,17 @@ async function cleanupEnvironments(
         continue
       }
       if (!existsSync(row.path)) {
-        // 37934: the checkout is gone, so the environment is already removed and only its registration
-        // outlived it. The hold goes first — an absent checkout is held by nobody, since a holder would
-        // have to stand in it — and git's own prune then drops the registration, which only removes
-        // entries whose `gitdir` backlink is unreachable. Neither verb deletes anything on disk, and a
-        // row git re-reads as still registered is kept loudly rather than reported dropped.
-        if (row.hold !== null) await registryGit(["super", "worktree", "unlock", row.path])
-        await registryGit(["super", "worktree", "prune"])
-        if ((await registeredWorktrees(registryGit)).some((entry) => entry.path === row.path)) {
-          throw new Error(`${row.path} is gone but git kept its registration; row preserved`)
+        if (sweepAttempted >= CLOSE_ATTEMPTS_PER_ROUTE) {
+          preserve(row.path, "gone; yielding to the next queue round before its registration is dropped")
+          stoppedAt = index
+          break
         }
+        sweepAttempted++
+        const retained = await dropGoneEnvironment(registry, row.path, workdir, input.env ?? globalThis.process.env)
         progress.custodyRefusals.delete(row.path)
         closed++
-        record(row.path, "already-removed", `${row.path} is gone; registration dropped`)
+        const kept = retained === undefined ? "" : `, submodule stores kept in ${retained}`
+        record(row.path, "already-removed", `${row.path} is gone; registration dropped${kept}`)
         continue
       }
       const holder = busy(row.path, snapshot)

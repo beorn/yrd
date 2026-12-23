@@ -286,6 +286,7 @@ export {
   submit,
   // oxlint-disable-next-line typescript/no-deprecated -- #41245 keeps this alias for env-commands and branch-retirement until they move to issuesOf; the index is its one export route
   issueOf,
+  admissibleIssueOf,
   issueCandidatesOf,
   issueBindingsOf,
   auditIssueReferencesOf,
@@ -389,6 +390,7 @@ export {
   missingVerdictReason,
   proveCommitEquivalence,
   reviewPublication,
+  submitReviewBase,
   submittedPublicationPath,
   LANDED_WALK_CAP,
   type LandedProbe,

@@ -91,7 +91,8 @@ A failed check's log is on the machine running the queue.
 A change can name an issue, from `--issue` or from a trailer in the branch's commits.
 
 - Submit scans the branch's own history back to its merge base with the queue branch. The first `Closes:`, `Fixes:`, `Resolves:` or `Refs:` trailer wins.
-- The binding survives later commits and branch renames. Two different bindings refuse and name both. `--issue` must match an existing binding.
+- The binding survives later commits and branch renames. Two different bindings in one commit refuse and name both; each commit may name its own issue. `--issue` must match an existing binding.
+- Submit and its `--dry-run` ask this in your own checkout before a request is written, with the queue's own words: two issues in one commit, more than one id in a trailer, an `--issue` that no commit names. Without a local queue branch they say that they did not check, and the queue still does. Where the queue may know better, they print the refusal as a warning and go on: this host has no queue clone, one of the commits they judged has already landed, or the issue store gives no answer.
 - `yrd queue show <branch> --project-root <root>` shows up to four of the newest issues through the project's `issues.yml` `view` command, after the queue result. Each read has a 10-second limit, and a failed read names its issue without hiding the others. Issue keys are opaque, and these reads never decide anything. `show --all` makes no issue reads.
 
 ## Withdraw
@@ -131,7 +132,7 @@ An environment is a separate Git worktree for one branch or commit.
 - `--bay <name>` opens or adopts exactly `task/<name>`. `--issue <ref>` uses `task/<last segment of the ref>`, or an existing `task/<full ref>` if there is one. Two issues with the same last segment cannot share a branch; the refusal suggests `--bay <name> --issue <ref>`.
 - With `--issue`, a first commit with a `Refs:` trailer records the binding before setup. A matching binding adds nothing; a conflicting one refuses.
 - `--hold [reason]` locks the worktree before setup, so a later failure leaves it locked. The reason defaults to `manual`. `env list --json` reports it as `hold` (`null` when unlocked). It is free text, not proof of ownership. `git worktree unlock <path>` clears it.
-- `yrd env close` runs teardown from the environment's current commit, then removes it. It refuses a held, dirty, locked, unregistered or out-of-root path, and keeps the environment if teardown fails. Submodule stores are kept.
+- `yrd env close` runs teardown from the environment's current commit, then removes it. It refuses a held, dirty, locked, unregistered or out-of-root path, and keeps the environment if teardown fails. Submodule stores are kept. When the folder is already gone, it drops only that environment's registration.
 - After close, one line counts retained directories and names `yrd env retained` for the full census. The census reads manifests without a size walk and reports live, expired, legacy, missing-`notCompared`, malformed and manifest-less stores. It names missing fields and absent roots explicitly.
 - `retained --retire-expired` defaults to a dry run of at most 20 selected expired entries. Supply every managed estate root with repeated `--namespace`, and an external evidence directory with `--artifact-dir`. Legacy, missing-`notCompared`, malformed and manifest-less stores stay outside automatic selection; other entries still need every git-super retirement gate.
 - Repeat `--borrower-namespace <path>` with `--retire-expired` to include additional borrower roots in both proofs. `.retired` ageing stays within the managed `--namespace` roots.

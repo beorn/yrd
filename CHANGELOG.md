@@ -7,6 +7,19 @@
   never looks. Only when another operation held the writer lock for the whole wait do they say to run the same command
   again. `gitSuperRefusal` reads that reason for this message and for `yrd env close`.
 
+- `yrd submit` and its `--dry-run` refuse an issue line that the queue would refuse (hh #47868, @cto 2026-12-23): two
+  issues in one commit, more than one id in a trailer, or an `--issue` that no commit names. They used to say
+  "requested", and the queue refused seconds later, 46 times in 17 days; each cost a new head and with it a new review.
+  The check is the queue's own function, so the words are the same. Without a local queue branch submit says that it did
+  not check. Where the queue may know better, submit prints the refusal as a warning and goes on: this host has no queue
+  clone, one of the commits it judged has already landed, or the issue store gives no answer.
+
+- An environment whose folder is gone loses only its own registration (hh #24504). The queue's cleanup used to run
+  `git worktree prune`, which drops every registration in the repository whose folder is missing, also of one that was
+  only moved, and deletes the submodule stores inside them with commits that were never pushed. It now copies the one
+  environment's stores to `retained-modules` first and touches nothing else. `yrd env close` on such a path does the
+  same instead of refusing with the advice to run that command.
+
 - A submit no longer saves its trial merge (hh #47650, @cto 2026-12-22). It used to keep the merge it tried, and every
   component merge inside it, under `refs/yrd/preview/*` in the author's and the components' stores until a later submit
   or `yrd env close` swept them; no command read them again. The trial merge now leaves no ref and an environment's close

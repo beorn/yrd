@@ -6,7 +6,9 @@ import { outermostRepository } from "./queue-location.ts"
 
 export const ISSUE_BATCH_TIMEOUT_MS = 180_000
 
-type Resolution = Readonly<{ key: string } | { why: string; absent?: true; relatedKeys?: readonly string[] }>
+type Resolution = Readonly<
+  { key: string } | { why: string; absent?: true; unanswered?: true; relatedKeys?: readonly string[] }
+>
 
 const ISSUE_NOT_FOUND = "issue not found in saved state"
 /** km's answer when it read a raw as one term and found no such item: the whole raw, or its project word. */
@@ -51,10 +53,15 @@ export type IssueComparerInput = Readonly<{
  * still not one issue, but the listed raw is not a conflicting binding either, so a retirement may stand a present
  * issue in for it and record the rebinding. Only that exact answer counts. A provider that never answered, or one
  * whose raw had a `/` leaf that did resolve, is silence or a stale path and contributes nothing to `absent`.
+ *
+ * `unanswered` says whether the store left any question of this invocation open: it was away, slow or broken, so the
+ * same question may get an answer a moment later. "No item matches" is an answer (hh 47868).
  */
-export function issueComparer(
-  input: IssueComparerInput,
-): SameIssue & { forBranchOpen: SameIssue; prime: (raws: readonly string[]) => Promise<void> } {
+export function issueComparer(input: IssueComparerInput): SameIssue & {
+  forBranchOpen: SameIssue
+  prime: (raws: readonly string[]) => Promise<void>
+  unanswered: () => Promise<boolean>
+} {
   const resolutions = new Map<string, Promise<Resolution>>()
   function resolveOnce(raw: string): Promise<Resolution> {
     const existing = resolutions.get(raw)
@@ -148,7 +155,11 @@ export function issueComparer(
     }
   }
   const sameIssue: SameIssue = (a, b) => compare(a, b, false)
-  return Object.assign(sameIssue, { forBranchOpen: (a: string, b: string) => compare(a, b, true), prime })
+  return Object.assign(sameIssue, {
+    forBranchOpen: (a: string, b: string) => compare(a, b, true),
+    prime,
+    unanswered: async () => (await Promise.all(resolutions.values())).some((each) => "unanswered" in each),
+  })
 }
 
 /** The last non-empty `/` segment of a raw: the one more key a stale path is asked as (31060). */
@@ -301,6 +312,7 @@ async function resolveRaw(
     } catch (error) {
       return {
         why: `resolve ${raw}: cannot find the superproject for ${input.projectRoot}: ${error instanceof Error ? error.message : String(error)}`,
+        unanswered: true,
       }
     }
     if (outer !== input.projectRoot) {
@@ -344,6 +356,7 @@ async function resolveRaw(
           if (stale) return { why: `${raw} no longer resolves; the provider said: ${line}`, absent: true }
           return {
             why: `resolve ${raw}: ${line ?? bare.message}; ${qualified.key} could not be checked: ${bare.message}`,
+            unanswered: true,
           }
         }
       }
@@ -359,7 +372,10 @@ async function resolveRaw(
     if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
       return notFoundResolution(raw, line, resolveOnce)
     }
-    return { why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}` }
+    return {
+      why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}`,
+      ...(line?.startsWith(NO_ITEM_MATCHES) ? {} : { unanswered: true as const }),
+    }
   }
   return keysResolution(raw, (outcome.envelope.result as { keys: readonly string[] }).keys)
 }
