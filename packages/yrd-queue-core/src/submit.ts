@@ -13,10 +13,10 @@
  *
  * Operator and stuck stops still take work (the andon, operator 2026-09-16):
  * they stop checking and merging while submits wait in line. A maintenance
- * stop fences intake during migration. Submit runs no check (`on: submit`
- * checks run in the queue run's judge step). The stop comes from the same
- * derivation every reader uses. An atomic lease of the pause ref (legacy) or
- * queue event tip (event format) prevents a stop racing with publication.
+ * stop fences intake during migration. Submit runs no check but the target's
+ * `key-check:`, on import (`on: submit` checks run in the queue run's judge
+ * step). The stop comes from the same derivation every reader uses. An atomic
+ * lease of the pause ref or queue event tip prevents a stop racing with a push.
  */
 
 import { existsSync, mkdirSync, mkdtempSync } from "node:fs"
@@ -72,6 +72,7 @@ import {
 import { archivedChangesPrefix, assertBranch, classifyQueueRef, pauseRef, queueRefPrefix } from "./refs.ts"
 import { verifyCandidate, type Verification, type SettledGitlink } from "./verifying.ts"
 import { revertedPathsFinding } from "./revert-guard.ts"
+import { refuseKeys, type KeyCheck } from "./key-check.ts"
 import { gitlinksAt, holdsCommit, populateReferenceStores, unmovedGitlinks, type UnmovedGitlinks } from "./reference.ts"
 import { withRemoteSeam } from "./remote-calls.ts"
 import { beadNumberFromPath } from "./bead-number.ts"
@@ -1142,7 +1143,11 @@ export async function importSubmitIntent(
   repo: string,
   intent: SubmitIntent,
   targetHead: string,
-  options: Readonly<{ env?: NodeJS.ProcessEnv; reportGitAuthCure?: (event: GitAuthCure) => void }> = {},
+  options: Readonly<{
+    env?: NodeJS.ProcessEnv
+    keyCheck?: KeyCheck
+    reportGitAuthCure?: (event: GitAuthCure) => void
+  }> = {},
 ): Promise<readonly PublishedGitlink[]> {
   assertBranch(intent.branch)
   refuseTarget(intent.branch, intent.queue)
@@ -1207,6 +1212,9 @@ export async function importSubmitIntent(
     }
     const remoteGit = runnerFor(git).at(join(repo, pin.path))
     observed.push({ path: pin.path, sha: pin.sha, ...(await componentAuthor(pin, remoteGit, "origin")) })
+  }
+  if (options.keyCheck !== undefined) {
+    await refuseKeys(repo, { base, branch: intent.branch, head: intent.head }, options.keyCheck, env)
   }
   // Uses the same retention publication as ordinary submit. A later admission refusal
   // leaves permanent object receipts, exactly as the former --prepare operation did.

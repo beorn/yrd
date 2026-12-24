@@ -142,7 +142,8 @@ it("consumes a staged local submit before picking and archives a named source re
     `  - ${name}:\n      on: [${on}]\n      run: cat >> "$YRD_TEST_NOTICES.${name}"\n`
   const w = await world(
     true,
-    `notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}`,
+    `key-check: echo "$YRD_BASE_SHA $YRD_CANDIDATE_SHA" >> "$YRD_REPO/../looked.txt"
+notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}`,
   )
   const notices = join(dirname(w.work), "notifications.jsonl")
   const authorPath = join(dirname(w.work), "author")
@@ -186,6 +187,8 @@ it("consumes a staged local submit before picking and archives a named source re
     intent: "submit",
     outcome: { kind: "refused", reason: expect.stringContaining("not found at") },
   })
+  const base = (await author(["rev-parse", "origin/main"])).trim()
+  expect(readFileSync(join(dirname(w.work), "looked.txt"), "utf8")).toBe(`${base} ${head}\n`)
   expect(run.stderr()).toContain("task/gone")
   const heard = (name: string) =>
     (existsSync(`${notices}.${name}`) ? readFileSync(`${notices}.${name}`, "utf8").trim().split("\n") : [])

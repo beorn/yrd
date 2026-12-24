@@ -120,7 +120,7 @@ Every round walks the queue branch since the queue's first record and reports ea
 - `refs/yrd/<queue>/queue`: the queue's own record. `refs/yrd/<queue>/pause`: its pause.
 - `<queue>` is encoded, so `release/stable` becomes `release%2Fstable`.
 
-The submitter writes a local request into the queue's request directory, naming its author checkout and exact branch head. The queue must be able to read that checkout and its component stores. Under its round lock it imports those exact objects, runs admission, and publishes the change and child commits. It then works in fresh checkouts and pushes merges back.
+The submitter writes a local request into the queue's request directory, naming its author checkout and exact branch head. The queue must be able to read that checkout and its component stores. Under its round lock it imports those exact objects, runs the declaration's [`key-check:`](config.md) if there is one, publishes the child commits, runs admission, and publishes the change. It then works in fresh checkouts and pushes merges back.
 
 `yrd submit <branch>` says `submit requested locally (request <id>)`; this is not an admission receipt. Keep the author checkout and its heads until the queue consumes the request. Missing objects, deleted paths and changed heads are refused by name. Requests and their outcomes use the existing `state/yrd/withdraw-requests` lifecycle beside withdrawal requests. A refused request emits `submit-refused` to the target's `notify:` entries on `failed` or `submit-refused` (each hears it once; with neither, only the queue's stderr names it), with its submitter, request identity, reason and durable receipt path; it never emits an admitted change's `failed` ending. A standing withdrawal takes precedence.
 
@@ -136,7 +136,7 @@ Submit refuses a repository whose queue has never run a round: when the queue di
 ~/.local/state/yrd/github.com/example/app~main/
   repo/                                          the queue's own clone; .yrd.yml is read from the queue branch
   worktrees/<run id>/[compose/]<phase>/<sha>/    temporary checkouts for composing and checking
-  checks/<change>/<run id>/<phase>/<name>.log    check logs (run id: the round's start time; phase: submit or merge)
+  checks/<change>/<run id>/<phase>/<name>.log    check logs (run id: the round's start time; phase: submit or merge, or intake for a key-check, which has an id of its own)
   logs/<run id>.jsonl                            the round's journal: one line when each check starts and one when it ends
   round.lock                                     the round lock; its body names the holder
   tmp/                                           TMPDIR for checks

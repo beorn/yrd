@@ -150,6 +150,7 @@ import {
   onceEachHistoricalKey,
   readConfig,
   readRunLog,
+  runId,
   runStartedAt,
   readRetainedFile,
   readStatus,
@@ -2348,9 +2349,19 @@ export async function coreQueueCommand(
         if (options.populateReference !== true) {
           throw new Error(`submit request ${file} needs the queue-owned clone; ${repo} is not declared as that clone`)
         }
+        const { keyCheck } = declared.config
         const imported = await importSubmitIntent(git, repo, intent, declared.oid, {
           env: env ?? process.env,
           reportGitAuthCure: io.reportGitAuthCure,
+          ...(keyCheck === undefined
+            ? {}
+            : {
+                keyCheck: {
+                  run: keyCheck,
+                  logDir: join(workdir, "checks", changeName(intent), runId(), "intake"),
+                  tmpdir: tempRoot,
+                },
+              }),
         })
         const submitted = await submitWithInspection(
           git,

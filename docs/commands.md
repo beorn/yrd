@@ -70,7 +70,7 @@ A failed check's log is on the machine running the queue.
 1. Refuses the queue branch, reads your branch head, then fetches the queue branch's current commit (without merging it into your branch). Operator and stuck stops accept the submit; a maintenance stop refuses it.
 2. Checks shared history, and refuses a head the queue branch already contains.
 3. Resolves the issue, if any.
-4. Publishes each moved submodule commit to its remote under `refs/git-super/pins/<sha>`. A pin ref already at that commit is a retry; one at another commit refuses and never moves. `--prepare` stops here.
+4. Runs the declaration's `key-check:`, if it has one: anything but exit 0 within a minute refuses, and nothing was pushed. Then publishes each moved submodule commit to its remote under `refs/git-super/pins/<sha>`. A pin ref already at that commit is a retry; one at another commit refuses and never moves. `--prepare` stops here.
 5. Composes your commit onto the queue branch and settles gitlinks. A conflict refuses before any change opens. Your commit is never changed.
 6. Pushes the branch head and the change's first record in one atomic push, with leases against the values just read. A concurrent maintenance stop refuses the whole push.
 7. Returns the change. The queue checks and merges it later, against the queue branch as it is then. A successful submit means queued, not merged.

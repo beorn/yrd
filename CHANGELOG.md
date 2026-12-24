@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A declaration can name a `key-check:`, one command that looks for keys in every submit before the queue pushes anything
+  of it (hh #48128). `pre-submit:` can't promise that: it runs with the author and is skipped when the submit is typed
+  somewhere else or files are open. An older queue refuses the new word, so a queue switches first and the declaration
+  follows.
+
+- A component store the queue doesn't have yet is always cloned from the component's own remote (hh #48128). It used to be
+  cloned from the author's checkout when that had the commit, and then the author's own main stood in the store as the
+  remote's.
+
 - When a component's own queue merges while a round publishes, the change goes back and is judged again, also when the
   component's commit has no retention ref on its remote yet (hh #48045). The line used to stop there until a person
   resumed it, because git-super sends that ref in the branch's atomic push and Yrd took its refusal for a second fault.

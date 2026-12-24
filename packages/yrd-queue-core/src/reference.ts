@@ -67,7 +67,10 @@ export type PopulateReference = Readonly<{
    * else, so anchoring on HEAD would leave exactly that change unborrowable.
    */
   commit?: string
-  /** Local root whose matching gitlink stores can serve exact pins before origin is asked. */
+  /**
+   * Local root whose matching gitlink stores can serve exact pins before origin is asked. A missing store is still
+   * cloned from its origin, so that its origin/main is the remote's and never the source's own main (48128).
+   */
   source?: string
   /**
    * Root-relative submodule paths the composed tree leaves out (27147: declared
@@ -278,7 +281,6 @@ export async function populateReferenceStores(options: PopulateReference): Promi
       const local = !present && localSource !== undefined && miss === undefined
       if (!existing) {
         const started = Date.now()
-        const cloneFrom = local ? localSource : url
         try {
           await git([
             // Local paths are how every test fixture and every file-transport
@@ -289,23 +291,21 @@ export async function populateReferenceStores(options: PopulateReference): Promi
             "protocol.file.allow=always",
             "clone",
             "--quiet",
-            ...(local ? ["--no-local"] : []),
             "--no-checkout",
             "--origin",
             "origin",
-            cloneFrom,
+            url,
             store,
           ])
           await preflightQueueGitConfig(store, env, options.reportGitAuthCure)
-          if (local) await options.gitIn(store)(["remote", "set-url", "origin", url])
         } catch (error) {
           const why = error instanceof Error ? error.message : String(error)
           const fault = transportFaultIn(why)
           throw new ReferenceUnpopulated(
             root,
             named,
-            `cloning ${cloneFrom} into ${store} failed: ${why}`,
-            fault === undefined ? undefined : `cloning ${cloneFrom} could not reach it (${fault.signature})`,
+            `cloning ${url} into ${store} failed: ${why}`,
+            fault === undefined ? undefined : `cloning ${url} could not reach it (${fault.signature})`,
           )
         }
         const populated: ReferenceStore = { ms: Date.now() - started, path: named, sha, url }

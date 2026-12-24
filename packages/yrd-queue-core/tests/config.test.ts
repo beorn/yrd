@@ -177,6 +177,7 @@ describe("the queue declaration grammar", () => {
       [
         "setup: bun install --frozen-lockfile",
         "derive: bun tools/derive.ts",
+        "key-check: bun /opt/keys.ts",
         "checks:",
         "  - verify:",
         "      run: bun run verify",
@@ -235,6 +236,7 @@ describe("the queue declaration grammar", () => {
       ],
       setup: "bun install --frozen-lockfile",
       derive: "bun tools/derive.ts",
+      keyCheck: "bun /opt/keys.ts",
       target: TARGET,
       train: 4,
     })
@@ -388,6 +390,7 @@ describe("the queue declaration grammar", () => {
     ["an empty event-actor", "event-actor: ''\n", /event-actor: must be one identity name/u],
     ["a number event-actor", "event-actor: 7\n", /event-actor: must be one identity name/u],
     ["empty setup", "setup: ''\n", /setup: must be a non-empty string/u],
+    ["empty key-check", "key-check: ''\n", /key-check: must be a non-empty string/u],
     ["retired workdir", "workdir: /var/tmp/yrd\n", /unknown key workdir .*git config yrd\.workdir/u],
     ["retired scratch", "scratch: /var/tmp/yrd\n", /unknown key scratch .*git config yrd\.workdir/u],
     ["retired owner", "owner: '@cto'\n", /unknown key owner .*the queue addresses nobody.*notify:/u],

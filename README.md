@@ -126,7 +126,7 @@ Running the queue refuses a key it does not know. A check gets a clean environme
 
 ## How a change moves
 
-1. **Submit.** `yrd submit` checks that the branch merges cleanly with the queue branch, then pushes the branch and the change's first record in one atomic push. No check runs yet.
+1. **Submit.** `yrd submit` checks that the branch merges cleanly with the queue branch, then pushes the branch and the change's first record in one atomic push. No check runs yet, except a declared `key-check:` before the push.
 2. **Check.** Each round takes the oldest change in line into a fresh checkout. Built-in checks run first: the change shares history with the queue branch, and every gitlink it moves points at a commit on that submodule's `main` or ahead of it. Then the `on: submit` checks run.
 3. **Merge.** The first change that passes is merged with the queue branch in another fresh checkout. A built-in check confirms the merged `.yrd.yml` still parses, then the `on: merge` checks run. A pass moves the queue branch to that exact merge commit, made with `--no-ff` and marked `Change: <branch>@<sha>`. One change merges per round, and every check runs again on the new base.
 4. **Fail or stuck.** A check that exits non-zero fails the change, and it goes back to its submitter. A change the queue cannot judge is stuck and stops the line until it is withdrawn or merged. `yrd merge` merges a repair past it.

@@ -174,6 +174,11 @@ export type QueueConfig = Readonly<{
    * early copy of it, never a replacement. Absent, submit runs no check, as it always has.
    */
   preSubmit?: readonly string[]
+  /**
+   * `key-check:` one command that looks for keys in every submit, run in the queue's own clone before anything of it is
+   * pushed (key-check.ts). The clone has no checked-out files, so `dev-env:` doesn't wrap it.
+   */
+  keyCheck?: string
   /** Root-relative Bun glob patterns protected by a review at publication. */
   publicationReviewPaths?: readonly string[]
   /** Root-relative Bun glob patterns that need the same review but may land in a batch. */
@@ -314,6 +319,7 @@ export function parseConfig(
   const notify = readNotify(declared.notify, unknownNotifyEvents)
   const setup = optionalString(declared, "setup")
   const derive = optionalString(declared, "derive")
+  const keyCheck = optionalString(declared, "key-check")
   const deriveRootPaths = readDeriveRootPaths(declared["derive-root-paths"])
   const publicationReviewPaths = readReviewPaths("publication-review-paths", declared["publication-review-paths"])
   const verdictPaths = readReviewPaths("verdict-paths", declared["verdict-paths"])
@@ -341,6 +347,7 @@ export function parseConfig(
     ...(devEnv === undefined ? {} : { devEnv }),
     health: readHealth(declared.health),
     ...(preSubmit === undefined ? {} : { preSubmit }),
+    ...(keyCheck === undefined ? {} : { keyCheck }),
     ...(publicationReviewPaths === undefined ? {} : { publicationReviewPaths }),
     ...(verdictPaths === undefined ? {} : { verdictPaths }),
     ...(githubCredentialHelper === undefined ? {} : { githubCredentialHelper }),
@@ -578,6 +585,7 @@ const TOP_KEYS = [
   "event-actor",
   "github-credential-helper",
   "health",
+  "key-check",
   "setup",
   "notify",
   "retention",

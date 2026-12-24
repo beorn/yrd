@@ -292,7 +292,7 @@ async function authorPins(w: World, branch: string, pins: World["components"] = 
 /** @failure Removing seat-side --prepare must not strand a locally authored component pin.
  * @level l2 @consumer queue import of ordinary local root carriers; prior tests start with remote-held child refs.
  */
-it.each(["present", "missing", "reparked"] as const)(
+it.each(["present", "missing", "reparked", "with a key", "not judged"] as const)(
   "imports an unpublished child from the local carrier author (%s)",
   async (source) => {
     const w = await world()
@@ -333,6 +333,20 @@ it.each(["present", "missing", "reparked"] as const)(
     if (source === "missing") {
       await expect(importSubmitIntent(queue, queuePath, intent, w.base)).rejects.toThrow(
         `${component.path}: head ${component.unheld} not found at ${authorChild}`,
+      )
+      expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toBe("")
+      return
+    }
+    if (source === "with a key" || source === "not judged") {
+      const [exit, verdict] = source === "with a key" ? [1, "refused"] : [2, "could not judge"]
+      const readable = `git log -1 "$YRD_BASE_SHA" && git log -1 "$YRD_CANDIDATE_SHA" && git -C ${component.path} log -1 ${component.unheld}`
+      const keyCheck = {
+        run: `${readable} && echo "a.ts:2 holds a key"; exit ${String(exit)}`,
+        logDir: join(w.root, "looked"),
+        tmpdir: join(w.root, "tmp"),
+      }
+      await expect(importSubmitIntent(queue, queuePath, intent, w.base, { keyCheck })).rejects.toThrow(
+        new RegExp(`key-check ${verdict}.*this submit pushed nothing[^]*a.ts:2 holds a key`, "u"),
       )
       expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toBe("")
       return

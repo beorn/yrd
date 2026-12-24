@@ -293,6 +293,33 @@ describe("populateReferenceStores", () => {
     expect(await storeGit(["for-each-ref", "--format=%(refname)", "refs/yrd/pins"])).toContain(candidate)
   }, 60_000)
 
+  it("gives a new store the remote's main when the author's checkout serves the pin", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yrd-reference-author-main-"))
+    roots.push(root)
+    const { product, vendor } = await superproject(root)
+    const repo = await queueClone(root, product)
+    const published = await gitIn(vendor)(["rev-parse", "main"])
+    const component = gitIn(join(product, "vendor/dep"))
+    await component([...author, "commit", "--quiet", "--allow-empty", "--message", "never pushed"])
+    const pin = await component(["rev-parse", "main"])
+    await gitIn(product)([
+      ...author,
+      "commit",
+      "--quiet",
+      "--all",
+      "--message",
+      "raise vendor/dep on the author's main",
+    ])
+    await gitIn(repo)(["fetch", "--quiet", "origin", "main"])
+    const commit = (await gitIn(repo)(["rev-parse", "FETCH_HEAD"])).trim()
+
+    await populateReferenceStores({ commit, gitIn: (cwd) => gitIn(cwd), repo, source: product })
+
+    const store = gitIn(join(repo, "vendor/dep"))
+    expect(await store(["rev-parse", "refs/remotes/origin/main"])).toBe(published)
+    expect(await store(["cat-file", "-t", pin.trim()])).toContain("commit")
+  }, 60_000)
+
   it("falls back to the component origin when the optional local source is absent", async () => {
     const root = mkdtempSync(join(tmpdir(), "yrd-reference-missing-source-"))
     roots.push(root)
