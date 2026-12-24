@@ -8,6 +8,8 @@ import {
   createEventStore,
   gitIn,
   isAncestor,
+  isOpen,
+  issuesOf,
   normalizedRemote,
   preflightQueueGitConfig,
   preflightGitProcess,
@@ -1194,16 +1196,8 @@ async function fileTerminalCloseRequests(
         input.record(row.path, "kept", lifetimeKeep)
         continue
       }
-      // env open ties task/<name> to this path. A later checkout must not
-      // turn a personal bay into the merged change's disposable environment.
-      const openedForBranch = input.branchRoots.some(
-        (root) =>
-          row.branch ===
-          `task/${relative(existsSync(root) ? realpathSync(root) : resolve(root), row.path)
-            .split(sep)
-            .join("/")}`,
-      )
-      if (!openedForBranch) {
+      // A later checkout must not turn a personal bay into the merged change's disposable environment.
+      if (!onOpenedBranch(row, input.branchRoots)) {
         input.record(row.path, "kept", `terminal ${row.branch}; environment was not opened for that branch`)
         continue
       }
@@ -1416,38 +1410,69 @@ async function environmentBytes(path: string): Promise<number | "unknown"> {
   }
 }
 
+/** Whether an environment is still on the branch it was opened with: `env open` ties `task/<name>` to `<root>/<name>`. */
+function onOpenedBranch(
+  row: Readonly<{ path: string; branch?: string | undefined }>,
+  roots: readonly string[],
+): boolean {
+  return roots.some((root) => {
+    const name = relative(existsSync(root) ? realpathSync(root) : resolve(root), row.path)
+    return row.branch === `task/${name.split(sep).join("/")}`
+  })
+}
+
+/** Whether each commit past `target` keeps the files of its one parent, as the one `env open --issue` makes does. */
+async function addsNothing(git: GitRunner, target: string, commit: string): Promise<boolean> {
+  const range = `${target}..${commit}`
+  const past = (await git(["rev-list", "--topo-order", "--no-commit-header", "--format=%T %P", range])).trim()
+  if (past === "") return true
+  const commits = past.split("\n").map((line) => line.trim().split(" "))
+  if (commits.some((each) => each.length !== 2)) return false
+  const before = (await git(["rev-parse", `${commits.at(-1)?.[1]}^{tree}`])).trim()
+  return commits.every(([tree]) => tree === before)
+}
+
 /**
  * 33170 @cto 1a7a3153 condition 2: an off-target head is removable only when the root commit at HEAD and the tip of
  * its local branch are each contained in what `origin` publishes now — its target branch or the same-named branch —
- * read from the remote, never from a remote-tracking ref that may be stale. Removing the environment never deletes
- * the branch (closeEnvironment removes the worktree only), so a reopened issue finds `task/<name>` on the remote
- * and `yrd env open --issue <ref> --bay <name>` adopts it into a new environment.
+ * read from the remote, never from a remote-tracking ref that may be stale. On a branch, a tip that adds nothing needs
+ * no publication. The removal leaves the branch (closeEnvironment removes the worktree only), so a reopened issue
+ * finds `task/<name>` on the remote and `yrd env open --issue <ref> --bay <name>` adopts it into a new environment.
  */
 async function proveRootPublished(
   git: ReturnType<typeof gitIn>,
   input: Readonly<{
     head: string
     branch: string | undefined
+    target: string
     targetBranch: string
     repo: string
     env?: NodeJS.ProcessEnv
     reportGitAuthCure?: (event: GitAuthCure) => void
   }>,
 ): Promise<void> {
+  const onBranch = input.branch !== undefined && input.branch !== ""
+  const tips = [{ name: "HEAD", commit: input.head }]
+  if (onBranch) {
+    const local = await refAt(git, `refs/heads/${input.branch}`)
+    if (local !== undefined) tips.push({ name: `local ${input.branch}`, commit: local })
+  }
+  const work: typeof tips = []
+  for (const tip of tips) {
+    // Without a branch the removal leaves no name for the commit, so there even an empty one keeps.
+    if (onBranch && (await addsNothing(git, input.target, tip.commit))) continue
+    work.push(tip)
+  }
+  if (work.length === 0) return
   const refs = [`refs/heads/${input.targetBranch}`]
-  if (input.branch !== undefined && input.branch !== "") refs.push(`refs/heads/${input.branch}`)
+  if (onBranch) refs.push(`refs/heads/${input.branch}`)
   const published: string[] = []
   for (const ref of refs) {
     await preflightQueueGitConfig(input.repo, input.env ?? globalThis.process.env, input.reportGitAuthCure, "author")
     const commit = await readRemoteCommit(git, "origin", ref)
     if (commit !== undefined) published.push(commit)
   }
-  const tips = [{ name: "HEAD", commit: input.head }]
-  if (input.branch !== undefined && input.branch !== "") {
-    const local = await refAt(git, `refs/heads/${input.branch}`)
-    if (local !== undefined) tips.push({ name: `local ${input.branch}`, commit: local })
-  }
-  for (const tip of tips) {
+  for (const tip of work) {
     let contained = false
     for (const commit of published) {
       if (await isAncestor(git, tip.commit, commit)) {
@@ -1833,14 +1858,15 @@ async function cleanupEnvironments(
   }
   // for the next consume.
   const startupSuppressed = new Set<string>()
+  // The third inventory root holds detached exact-commit environments.
+  const branchRoots = inventory.roots.slice(0, 2)
   let resolvedPrimaryRoot: string | undefined
   await fileTerminalCloseRequests({
     workdir,
     io,
     rows: own ? inventory.rows : [],
     terminal: [...outcome.merged, ...(input.withdrawn ?? [])],
-    // The third inventory root holds detached exact-commit environments.
-    branchRoots: inventory.roots.slice(0, 2),
+    branchRoots,
     selection: input.selection,
     env: input.env,
     custodyRefusals: progress.custodyRefusals,
@@ -2068,6 +2094,21 @@ async function cleanupEnvironments(
           if (recordedIssue === undefined || recordedIssue === "") {
             throw new Error(`${reasonText(offTarget)}; its open record names no issue, so no issue close releases it`)
           }
+          // The environment may be in use for a later issue by now: every issue its commits name must be finished.
+          const named =
+            row.branch === undefined || row.branch === ""
+              ? []
+              : (await issuesOf(treeGit.at(row.path), row.branch, head, outcome.target))?.issues
+          if (named === undefined && !onOpenedBranch(row, branchRoots)) {
+            throw new Error(`${reasonText(offTarget)}; opened for ${recordedIssue}, now in use for ${row.branch}`)
+          }
+          if (admitted !== undefined && isOpen(admitted.status)) {
+            throw new Error(`${reasonText(offTarget)}; the change on ${row.branch} is still open (${admitted.status})`)
+          }
+          for (const issue of named ?? []) {
+            const other = await issueStateOf(issue)
+            if (other.kind === "keep") throw new Error(`${reasonText(offTarget)}; ${other.reason}`)
+          }
           const state = await issueStateOf(recordedIssue)
           if (state.kind === "keep") throw new Error(`${reasonText(offTarget)}; ${state.reason}`)
           await proveRootPublished(treeGit.at(row.path), {
@@ -2076,6 +2117,7 @@ async function cleanupEnvironments(
             reportGitAuthCure,
             head,
             branch: row.branch,
+            target: outcome.target,
             targetBranch: config.target.branch,
           })
           released = { issue: recordedIssue, state: state.kind }
@@ -2096,8 +2138,8 @@ async function cleanupEnvironments(
       const current = (await environmentInventory(registry, registryGit, workdir)).rows.find(
         (entry) => entry.path === row.path,
       )
-      if (current === undefined || current.hold !== null || current.head !== head) {
-        throw new Error("registration, hold or HEAD changed before close")
+      if (current === undefined || current.hold !== null || current.head !== head || current.branch !== row.branch) {
+        throw new Error("registration, hold, branch or HEAD changed before close")
       }
       const finalOpening = readEnvOpenRecord(openingDir)
       throwIfStandingLifetime(finalOpening)

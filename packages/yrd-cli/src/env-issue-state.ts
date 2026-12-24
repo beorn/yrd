@@ -2,8 +2,9 @@ import { runIssuesVerb } from "./issues/run.ts"
 
 /**
  * What an environment's recorded issue says about releasing it (33170, disk rule 3). Only a provider answer of
- * exactly `closed` or `dropped` releases; every other outcome — a provider error, an unknown id, a missing or
- * different status — is a keep with its reason named, never a guess (@cto 1a7a3153 condition 1).
+ * exactly `closed`, `done` or `dropped` releases; every other outcome — a provider error, an unknown id, a missing or
+ * different status — is a keep with its reason named, never a guess (@cto 1a7a3153 condition 1). `done` is km's word
+ * for what a forge calls `closed` (@cto 145ef4dd); while it kept, no finished km issue released anything.
  */
 export type EnvIssueState =
   | Readonly<{ kind: "closed" | "dropped"; issue: string }>
@@ -35,7 +36,8 @@ export async function readEnvIssueState(
       typeof result === "object" && result !== null && "status" in result
         ? (result as { status: unknown }).status
         : undefined
-    if (status === "closed" || status === "dropped") return { kind: status, issue: input.issue }
+    if (status === "closed" || status === "done") return { kind: "closed", issue: input.issue }
+    if (status === "dropped") return { kind: "dropped", issue: input.issue }
     if (typeof status !== "string") {
       return { kind: "keep", reason: `issue ${named} has no status in its provider answer`, unreadable: true }
     }
