@@ -370,7 +370,9 @@ function readVerdictSeat(value: unknown): string | undefined {
 
 function readPassRequired(value: unknown): boolean | undefined {
   if (value === undefined) return undefined
-  if (typeof value !== "boolean") throw new Error(`.yrd.yml pass-required: expected true or false, received ${JSON.stringify(value)}`)
+  if (typeof value !== "boolean") {
+    throw new Error(`.yrd.yml pass-required: expected true or false, received ${JSON.stringify(value)}`)
+  }
   return value
 }
 
@@ -684,7 +686,11 @@ function readDerivable(value: unknown): QueueConfig["derivable"] {
             ? typeof entry === "string" && /^[^/\0]+$/u.test(entry) && entry !== "." && entry !== ".."
             : isLiteralCheckoutDirectory(entry),
       )
-    if (!valid) throw new Error(`.yrd.yml derivable.${key}: ${key === "segments" ? "must be a non-empty list of single directory names" : key === "suffixes" ? "must be a non-empty list of non-empty strings" : "must be a non-empty list of literal normalized repository-relative paths"}`)
+    if (!valid) {
+      throw new Error(
+        `.yrd.yml derivable.${key}: ${key === "segments" ? "must be a non-empty list of single directory names" : key === "suffixes" ? "must be a non-empty list of non-empty strings" : "must be a non-empty list of literal normalized repository-relative paths"}`,
+      )
+    }
     derivable[key] = [...new Set(list as string[])].sort()
   }
   return derivable

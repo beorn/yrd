@@ -2585,8 +2585,7 @@ export async function coreQueueCommand(
         throw error
       }
     }
-    const invalidatesStatus =
-      request.command === "up" || request.command === "run" || request.command === "merge"
+    const invalidatesStatus = request.command === "up" || request.command === "run" || request.command === "merge"
     let needsInvalidation = false
     let intakeError: unknown
     try {
@@ -2719,10 +2718,7 @@ export async function coreQueueCommand(
         }
       } catch (finalizer) {
         if (intakeError !== undefined) {
-          throw new AggregateError(
-            [intakeError, finalizer],
-            "round intake failed and status invalidation also failed",
-          )
+          throw new AggregateError([intakeError, finalizer], "round intake failed and status invalidation also failed")
         }
         throw finalizer
       } finally {
@@ -3748,7 +3744,9 @@ export async function coreQueueCommand(
         new Date().toISOString(),
       )
       if (waiting !== undefined) {
-        io.stderr(`yrd: settled waiting submit request ${waiting} for ${request.branch}: withdrawn before the queue read it\n`)
+        io.stderr(
+          `yrd: settled waiting submit request ${waiting} for ${request.branch}: withdrawn before the queue read it\n`,
+        )
       }
       try {
         const taken = await withdraw(git, config.target.remote, {
@@ -3857,7 +3855,12 @@ export async function coreQueueCommand(
           emit(
             io,
             options.json,
-            { branch: request.branch, queue: config.target.branch, withdrawn: [], settledRequests: [{ branch: request.branch, request: waiting }] },
+            {
+              branch: request.branch,
+              queue: config.target.branch,
+              withdrawn: [],
+              settledRequests: [{ branch: request.branch, request: waiting }],
+            },
             `settled submit request ${waiting} for ${request.branch}; no queued change`,
           )
           return 0

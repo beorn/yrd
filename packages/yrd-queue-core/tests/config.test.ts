@@ -81,10 +81,15 @@ describe("the queue declaration grammar", () => {
     expect(parseConfig("checks:\n  - lint-ratchet:\n      run: 'true'\n", SOURCE).preSubmit).toBeUndefined()
   })
   it("refuses a pre-submit name no checks: entry answers, a repeat, a non-list and a declaration with no checks", () => {
-    expect(() => parseConfig("pre-submit: [lint-ratchet]\nchecks:\n  - typecheck:\n      run: 'true'\n", SOURCE))
-      .toThrow(/names no checks: entry; this declaration lists typecheck/u)
-    expect(() => parseConfig("pre-submit: [lint, lint]\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(/named twice/u)
-    expect(() => parseConfig("pre-submit: lint\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(/must be a list/u)
+    expect(() =>
+      parseConfig("pre-submit: [lint-ratchet]\nchecks:\n  - typecheck:\n      run: 'true'\n", SOURCE),
+    ).toThrow(/names no checks: entry; this declaration lists typecheck/u)
+    expect(() => parseConfig("pre-submit: [lint, lint]\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(
+      /named twice/u,
+    )
+    expect(() => parseConfig("pre-submit: lint\nchecks:\n  - lint:\n      run: 'true'\n", SOURCE)).toThrow(
+      /must be a list/u,
+    )
     expect(() => parseConfig("pre-submit: [lint]\n", SOURCE)).toThrow(/lists no checks/u)
   })
   // 29630 (@cto 5a66fb46 Q1, b59e0e09): issuesProvider left the parser but never refuses, because live paths read past
@@ -158,7 +163,9 @@ describe("the queue declaration grammar", () => {
   })
 
   it("reads derivable: and refuses a malformed one", () => {
-    expect(parseConfig("derivable:\n  segments: [node_modules]\n", SOURCE).derivable).toEqual({ segments: ["node_modules"] })
+    expect(parseConfig("derivable:\n  segments: [node_modules]\n", SOURCE).derivable).toEqual({
+      segments: ["node_modules"],
+    })
     expect(parseConfig("{}\n", SOURCE).derivable).toBeUndefined()
     for (const value of ["{}", "{ paths: [/abs] }", "{ segments: [a/b] }"]) {
       expect(() => parseConfig(`derivable: ${value}\n`, SOURCE)).toThrow(/derivable/u)
