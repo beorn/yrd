@@ -2416,6 +2416,7 @@ function buildProgram(
       // hh #43347 (@cto 435ad658): a move is refused when the issue left the state its caller saw.
       command
         .option("--expected-state <json>", "state observed before the move, as a JSON string")
+        .option("--reason <text>", "why the issue ends, for a closing state the declaration names an ending for")
         .option("--requested-by <json>", "requester audit identity as a JSON object with authority and subject")
     }
     if (verb === "create") {
@@ -2436,6 +2437,7 @@ function buildProgram(
         timeoutMs?: number
         expectedOwner?: string
         expectedState?: string
+        reason?: string
         requestedBy?: string
         status?: string
         assignee?: string
@@ -2488,6 +2490,7 @@ function buildProgram(
         ...(options.declarationCommit === undefined ? {} : { declarationCommit: options.declarationCommit }),
         ...(options.targetCommit === undefined ? {} : { targetCommit: options.targetCommit }),
         ...(options.id === undefined ? {} : { id: options.id }),
+        ...(options.reason === undefined ? {} : { reason: options.reason }),
         ...(options.submitter === undefined ? {} : { eventSubmitter: options.submitter }),
         ...(options.projectRoot === undefined ? {} : { projectRoot: options.projectRoot }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),

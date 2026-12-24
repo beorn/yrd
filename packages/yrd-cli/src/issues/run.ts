@@ -96,6 +96,8 @@ export type RunIssuesVerbOptions = Readonly<{
   expectedOwner?: IssuesAssignmentAudit["expectedOwner"]
   /** The state the `state` caller saw (hh #43347): the provider refuses the move when the issue holds another. */
   expectedState?: IssuesAssignmentAudit["expectedState"]
+  /** Why the issue ends (hh #45602): `state` then runs the ending its declaration names for that state, never a move. */
+  reason?: string
   /** Provider-neutral requester audit data. The provider validates its own authority policy. */
   requestedBy?: IssuesAssignmentAudit["requestedBy"]
   /** Optional submitter provenance for event declarations using <submitter>. */
@@ -414,7 +416,7 @@ function checkRequest(
     }
     values.submitter = submitter ?? "null"
   }
-  const { expectedOwner, expectedState, requestedBy } = options
+  const { expectedOwner, expectedState, requestedBy, reason } = options
   if (expectedOwner !== undefined && verb !== "assign" && verb !== "unassign") {
     return fail(2, ISSUES_CODES.badArguments, verb, "--expected-owner applies only to assign and unassign")
   }
@@ -429,6 +431,12 @@ function checkRequest(
       return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_STATE_JSON)
     }
     values["expected-state"] = expectedState
+  }
+  if (reason !== undefined) {
+    if (verb !== "state") return fail(2, ISSUES_CODES.badArguments, verb, "--reason applies only to state")
+    if (reason.trim() === "") return fail(2, ISSUES_CODES.badArguments, verb, "--reason requires a text")
+    if (reason.includes("\0")) return fail(2, ISSUES_CODES.badArguments, verb, "--reason cannot hold a zero byte")
+    values.reason = reason
   }
   if (expectedOwner !== undefined) {
     if (!isExpectedOwner(expectedOwner)) return fail(2, ISSUES_CODES.badArguments, verb, EXPECTED_OWNER_JSON)
@@ -1103,7 +1111,7 @@ export async function runIssuesVerb(
           ? { ms: options.defaultEventTimeoutMs, source: `Yrd's default; ${where} declares no ${EVENT_TIMEOUT_KEY}` }
           : undefined
   if (verb === "event" && bound !== undefined) writeStderr(`yrd issues: event bound ${bound.ms} ms (${bound.source})\n`)
-  const declared = declaration[verb]
+  let declared = declaration[verb]
   if (declared === undefined) {
     return fail(1, ISSUES_CODES.unsupported, verb, `${verb} is not declared in ${where} (unsupported)`)
   }
@@ -1146,15 +1154,23 @@ export async function runIssuesVerb(
   }
 
   // hh #43347 (@cto 435ad658): the declaration's move policy, before any provider runs; done and dropped are not moves.
-  if (verb === "state" && declaration.stateStates !== undefined) {
+  if (verb === "state") {
     const state = request.values.state as string
-    if (!declaration.stateStates.includes(state)) {
+    const reasoned = request.values.reason !== undefined
+    const ending = reasoned ? declaration.stateEndings?.get(state) : undefined
+    if (ending !== undefined) declared = ending
+    else if (declaration.stateStates !== undefined && !declaration.stateStates.includes(state)) {
+      const endings = [...(declaration.stateEndings?.keys() ?? [])]
       return fail(
         1,
         ISSUES_CODES.unsupported,
         verb,
-        `${where} does not let a move set state ${JSON.stringify(state)}; it declares ${declaration.stateStates.join(", ")}`,
+        `${where} does not let a move set state ${JSON.stringify(state)}; it declares ${declaration.stateStates.join(", ")}${
+          endings.length === 0 ? "" : `, and with --reason=<text> ${endings.join(", ")}`
+        }`,
       )
+    } else if (reasoned) {
+      return fail(1, ISSUES_CODES.unsupported, verb, `${where} takes no --reason for state ${JSON.stringify(state)}`)
     }
   }
   if (verb === "assign" || verb === "unassign" || verb === "state") {
