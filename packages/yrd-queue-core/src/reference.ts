@@ -279,40 +279,47 @@ export async function populateReferenceStores(options: PopulateReference): Promi
       const miss =
         present || localSource === undefined ? undefined : await localSourceMiss(options.gitIn, localSource, sha)
       const local = !present && localSource !== undefined && miss === undefined
-      if (!existing) {
+      const storeGit = options.gitIn(store)
+      const branchless =
+        existing && (await storeGit(["for-each-ref", "--count=1", "refs/remotes/origin"])).trim() === ""
+      if (!existing || branchless) {
         const started = Date.now()
+        const act = branchless ? "fetching" : "cloning"
         try {
-          await git([
-            // Local paths are how every test fixture and every file-transport
-            // remote reaches its dependency; git refuses file:// submodule
-            // transports by default, and git-super allows it the same way for
-            // the borrow it performs from these very stores.
-            "-c",
-            "protocol.file.allow=always",
-            "clone",
-            "--quiet",
-            "--no-checkout",
-            "--origin",
-            "origin",
-            url,
-            store,
-          ])
-          await preflightQueueGitConfig(store, env, options.reportGitAuthCure)
+          if (branchless) {
+            await storeGit(["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*"])
+          } else {
+            await git([
+              // Local paths are how every test fixture and every file-transport
+              // remote reaches its dependency; git refuses file:// submodule
+              // transports by default, and git-super allows it the same way for
+              // the borrow it performs from these very stores.
+              "-c",
+              "protocol.file.allow=always",
+              "clone",
+              "--quiet",
+              "--no-checkout",
+              "--origin",
+              "origin",
+              url,
+              store,
+            ])
+            await preflightQueueGitConfig(store, env, options.reportGitAuthCure)
+          }
         } catch (error) {
           const why = error instanceof Error ? error.message : String(error)
           const fault = transportFaultIn(why)
           throw new ReferenceUnpopulated(
             root,
             named,
-            `cloning ${url} into ${store} failed: ${why}`,
-            fault === undefined ? undefined : `cloning ${url} could not reach it (${fault.signature})`,
+            `${act} ${url} into ${store} failed: ${why}`,
+            fault === undefined ? undefined : `${act} ${url} could not reach it (${fault.signature})`,
           )
         }
         const populated: ReferenceStore = { ms: Date.now() - started, path: named, sha, url }
         created.push(populated)
         options.populated?.(populated)
       }
-      const storeGit = options.gitIn(store)
       if (local) {
         // Copy through the existing exact-object primitive, never alternates:
         // the owner must retain the closure after this source is removed.

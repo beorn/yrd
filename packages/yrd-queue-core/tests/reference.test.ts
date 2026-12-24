@@ -112,6 +112,12 @@ async function queueClone(root: string, product: string): Promise<string> {
   return repo
 }
 
+async function branchlessStore(repo: string, vendor: string): Promise<void> {
+  const store = join(repo, "vendor/dep")
+  await gitIn(repo)(["init", "--quiet", store])
+  await gitIn(store)(["remote", "add", "origin", vendor])
+}
+
 describe("populateReferenceStores", () => {
   /** @failure A credential-bearing .gitmodules URL is sent to clone before the new store can be cured.
    * @level l2 @consumer queue-owned reference-store creation
@@ -451,18 +457,37 @@ describe("populateReferenceStores", () => {
     60_000,
   )
 
-  it("refuses a gitlink whose remote cannot be cloned, naming the store it could not make", async () => {
-    const root = mkdtempSync(join(tmpdir(), "yrd-reference-unreachable-"))
+  it("fetches the branches into a store that a killed clone or an empty remote left without any", async () => {
+    const root = mkdtempSync(join(tmpdir(), "yrd-reference-branchless-"))
     roots.push(root)
     const { product, vendor } = await superproject(root)
     const repo = await queueClone(root, product)
-    // The remote the declaration names is gone, so no store can be made for it.
-    // Reporting an empty result here would hand a caller a reference it has
-    // been told is self-contained and is not.
-    safeRemoveSync(vendor, { within: realpathSync(tmpdir()) })
+    await branchlessStore(repo, vendor)
 
-    await expect(populateReferenceStores({ gitIn: (cwd) => gitIn(cwd), repo })).rejects.toThrow(/vendor\/dep/u)
+    const filled = await populateReferenceStores({ gitIn: (cwd) => gitIn(cwd), repo })
+
+    expect(filled.map(({ path }) => path)).toEqual(["vendor/dep", "vendor/dep/apps/nested"])
+    const main = await gitIn(vendor)(["rev-parse", "main"])
+    expect(await gitIn(join(repo, "vendor/dep"))(["rev-parse", "refs/remotes/origin/main"])).toBe(main)
   }, 60_000)
+
+  it.each(["cloned", "fetched"])(
+    "refuses a gitlink whose remote cannot be %s, naming its store",
+    async (how) => {
+      const root = mkdtempSync(join(tmpdir(), "yrd-reference-unreachable-"))
+      roots.push(root)
+      const { product, vendor } = await superproject(root)
+      const repo = await queueClone(root, product)
+      // The remote the declaration names is gone, so no store can be made for it.
+      // Reporting an empty result here would hand a caller a reference it has
+      // been told is self-contained and is not.
+      if (how === "fetched") await branchlessStore(repo, vendor)
+      safeRemoveSync(vendor, { within: realpathSync(tmpdir()) })
+
+      await expect(populateReferenceStores({ gitIn: (cwd) => gitIn(cwd), repo })).rejects.toThrow(/vendor\/dep/u)
+    },
+    60_000,
+  )
 })
 
 /**

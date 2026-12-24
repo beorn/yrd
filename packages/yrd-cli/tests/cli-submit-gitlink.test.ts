@@ -292,7 +292,7 @@ async function authorPins(w: World, branch: string, pins: World["components"] = 
 /** @failure Removing seat-side --prepare must not strand a locally authored component pin.
  * @level l2 @consumer queue import of ordinary local root carriers; prior tests start with remote-held child refs.
  */
-it.each(["present", "missing", "reparked", "with a key", "not judged"] as const)(
+it.each(["present", "beside a branchless store", "missing", "reparked", "with a key", "not judged"] as const)(
   "imports an unpublished child from the local carrier author (%s)",
   async (source) => {
     const w = await world()
@@ -320,6 +320,11 @@ it.each(["present", "missing", "reparked", "with a key", "not judged"] as const)
       submitter: "@dev/2",
       uid: process.getuid!(),
       at: new Date().toISOString(),
+    }
+    if (source === "beside a branchless store") {
+      const other = w.components[1]!
+      await queue(["init", "--quiet", join(queuePath, other.path)])
+      await gitIn(join(queuePath, other.path))(["remote", "add", "origin", other.remote])
     }
     if (source === "missing") {
       // Remove only the fixture's source checkout; its objects remain elsewhere but are not the requested source.
