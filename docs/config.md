@@ -40,6 +40,17 @@ Rules about the file itself:
 
 An `event` entry in `issues.yml` can include `<submitter>` as one argv element. The value is JSON. On submit it carries the selected `name` and a `source` of `explicit` or `default`. When an explicit name differs from the configured default, `launchIdentity` carries the default name. An event without submitter provenance supplies `null`. The tracker controls what its declared command does with that data.
 
+A `state` entry in `issues.yml` lists the states a move may set. Under `endings` it can also name the command that ends an issue in each closing state. That command must hold `<reason>`, and it runs only when the caller gives `--reason=<text>`; the text reaches the tracker as written. A state can be in one of the two lists, never in both. Without `endings`, `yrd issues state` can't end an issue.
+
+```yaml
+state:
+  argv: [tracker, issue, update, <key>, --status, <state>, --expect-status, <expected-state>, --once, <id>]
+  states: [todo, wip, blocked]
+  endings:
+    done: [tracker, issue, close, <key>, --message, <reason>, --expect-status, <expected-state>, --once, <id>]
+    dropped: [tracker, issue, drop, <key>, --message, <reason>, --expect-status, <expected-state>, --once, <id>]
+```
+
 ## The check environment
 
 A check's environment is built, not inherited. It gets:

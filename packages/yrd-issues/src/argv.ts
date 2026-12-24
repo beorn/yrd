@@ -19,9 +19,14 @@ export interface IssuesArgvRefusal {
 /**
  * Check one verb's argv. Returns null when the argv is usable, else the refusal to throw or answer with. The messages are
  * the interface's own contract: callers prefix them with their code and location rather than rewording them.
+ * `more` names placeholders this one argv may also carry: an ending of `state` carries `<reason>`, a move never does.
  */
-export function checkIssuesArgv(verb: IssuesVerb, argv: readonly string[]): IssuesArgvRefusal | null {
-  const allowed = allowedPlaceholders(verb)
+export function checkIssuesArgv(
+  verb: IssuesVerb,
+  argv: readonly string[],
+  more: readonly string[] = [],
+): IssuesArgvRefusal | null {
+  const allowed = [...allowedPlaceholders(verb), ...more]
   for (const word of argv) {
     const whole = WHOLE_PLACEHOLDER.exec(word)
     if (whole !== null) {

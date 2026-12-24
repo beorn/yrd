@@ -11,6 +11,10 @@
   cloned from the author's checkout when that had the commit, and then the author's own main stood in the store as the
   remote's.
 
+- `yrd issues state` can end an issue, only with `--reason=<text>` (hh #45602). `issues.yml` names, under
+  `state.endings`, the command that ends an issue in each closing state; it must take `<reason>`. Without `endings`
+  nothing changes.
+
 - When a component's own queue merges while a round publishes, the change goes back and is judged again, also when the
   component's commit has no retention ref on its remote yet (hh #48045). The line used to stop there until a person
   resumed it, because git-super sends that ref in the branch's atomic push and Yrd took its refusal for a second fault.

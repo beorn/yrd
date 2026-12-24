@@ -83,6 +83,7 @@ export type IssuesDeclaration = Readonly<
      * it (a closing one, say) is refused by name before any provider runs. Absent, the provider alone decides.
      */
     stateStates?: readonly string[]
+    stateEndings?: ReadonlyMap<string, readonly string[]>
     /** The declared `event-timeout-ms`: the bound Yrd gives an event write. */
     eventTimeoutMs?: number
   }
@@ -90,6 +91,10 @@ export type IssuesDeclaration = Readonly<
 
 function isMapping(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function isArgv(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length > 0 && value.every((word) => typeof word === "string")
 }
 
 /** A declaration that cannot be used, with the message naming what is wrong. */
@@ -118,6 +123,7 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
     createOptional?: CreateField[]
     createRequester?: true
     stateStates?: string[]
+    stateEndings?: ReadonlyMap<string, readonly string[]>
     eventTimeoutMs?: number
   } = {}
   for (const [key, value] of Object.entries(raw)) {
@@ -157,8 +163,8 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
       args = value.argv
     }
     if (key === "state" && isMapping(value)) {
-      if (Object.keys(value).some((name) => name !== "argv" && name !== "states")) {
-        throw refuse("state must declare argv and the states a move may set")
+      if (Object.keys(value).some((name) => name !== "argv" && name !== "states" && name !== "endings")) {
+        throw refuse("state must declare argv and the states a move may set, and may declare endings")
       }
       const states = value.states
       if (
@@ -170,12 +176,24 @@ export function parseIssuesDeclaration(text: string, where: string): IssuesDecla
         throw refuse("state.states must be a non-empty list of distinct state names")
       }
       declaration.stateStates = states as string[]
+      if (value.endings !== undefined) {
+        if (!isMapping(value.endings)) throw refuse("state.endings must map each closing state to its argv")
+        for (const [state, ending] of Object.entries(value.endings)) {
+          const name = `state.endings.${state}`
+          if (states.includes(state)) throw refuse(`${name} is a state a move may set; an ending is never a move`)
+          if (!isArgv(ending)) throw refuse(`${name} must be a non-empty list of strings (an argv)`)
+          const wrong = checkIssuesArgv("state", ending, ["reason"])
+          if (wrong !== null) throw refuse(`${name}: ${wrong.message}`)
+          if (!ending.includes("<reason>")) {
+            throw refuse(`${name} lacks <reason>; add <reason> where the provider takes why the issue ends`)
+          }
+        }
+        declaration.stateEndings = new Map(Object.entries(value.endings as Record<string, string[]>))
+      }
       args = value.argv
     }
-    if (!Array.isArray(args) || args.length === 0 || !args.every((word) => typeof word === "string")) {
-      throw refuse(`${key} must be a non-empty list of strings (an argv)`)
-    }
-    const argv = args as string[]
+    if (!isArgv(args)) throw refuse(`${key} must be a non-empty list of strings (an argv)`)
+    const argv = args
     const refusal = checkIssuesArgv(key, argv)
     if (refusal !== null) throw refuse(refusal.message)
     if (key === "create" && (declaration.createOptional?.length || declaration.createRequester === true)) {

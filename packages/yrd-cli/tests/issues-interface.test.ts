@@ -348,6 +348,92 @@ describe("yrd issues", () => {
     expect(refused.stderr).toContain("state.states must be a non-empty list of distinct state names")
   })
 
+  it("ends an issue through its declared ending, only with a reason, and never as a move", async () => {
+    const guarded = ["<key>", "<state>", "<expected-state>", "<requester>", "<id>"]
+    const ending = (word: string) =>
+      provider("json", word, "<key>", "-m", "<reason>", "<expected-state>", "<requester>", "<id>")
+    const state = {
+      argv: provider("json", ...guarded),
+      states: ["todo", "wip"],
+      endings: { done: ending("close"), dropped: ending("drop") },
+    }
+    const root = project({ "issues.yml": declare({ state }) })
+    const requester = JSON.stringify({ authority: "hightea:workspace-a", subject: "member-a" })
+    const ask = (to: string, ...extra: string[]) =>
+      yrd(
+        root,
+        "issues",
+        "state",
+        "key",
+        to,
+        "--id",
+        "intent",
+        "--expected-state",
+        '"wip"',
+        "--requested-by",
+        requester,
+        ...extra,
+      )
+    const words = "- merged as 1a2b3c\n- seen on the page"
+    for (const [to, word] of [
+      ["done", "close"],
+      ["dropped", "drop"],
+    ] as const) {
+      const ran = await ask(to, `--reason=${words}`)
+      expect(ran.exitCode, ran.stderr).toBe(0)
+      expect(envelopeOf(ran).result).toEqual({ argv: [word, "key", "-m", words, "wip", requester, "intent"] })
+    }
+    for (const [to, extra, exitCode, said] of [
+      ["done", [], 1, 'does not let a move set state "done"; it declares todo, wip, and with --reason=<text> done, dropped'],
+      ["done", ["--reason", " "], 2, "--reason requires a text"],
+      ["todo", ["--reason", "why"], 1, 'takes no --reason for state "todo"'],
+      ["constructor", ["--reason", "why"], 1, 'does not let a move set state "constructor"'],
+    ] as const) {
+      const ran = await ask(to, ...extra)
+      expect(ran, `${to} ${extra.join(" ")}`).toMatchObject({
+        exitCode,
+        stdout: "",
+        stderr: expect.stringContaining(said),
+      })
+    }
+    const elsewhere = await runIssuesVerb({ verb: "view", args: ["key"], cwd: root, reason: "why", stderr: () => {} })
+    expect(elsewhere).toMatchObject({ ok: false, message: expect.stringContaining("--reason applies only to state") })
+    const failing = { ...state, endings: { done: provider("exit3", "<reason>", "<id>") } }
+    const failed = project({ "issues.yml": declare({ state: failing }) })
+    for (const [reason, said] of [
+      ["private words", "<reason>"],
+      ["private words\0", "--reason cannot hold a zero byte"],
+    ] as const) {
+      const ran = await runIssuesVerb({ verb: "state", args: ["key", "done"], cwd: failed, id: "intent", reason, stderr: () => {} })
+      expect(ran).toMatchObject({ ok: false, message: expect.stringContaining(said) })
+      expect(JSON.stringify(ran), "a failure never repeats the words").not.toContain("private words")
+    }
+    for (const [broken, said] of [
+      [{ ...state, endings: { done: provider("json", "<key>", "<id>") } }, "state.endings.done lacks <reason>"],
+      [
+        { ...state, endings: { done: provider("json", "<key>", "<reason>") } },
+        "state.endings.done: write verb state lacks <id>",
+      ],
+      [{ ...state, endings: { wip: ending("close") } }, "state.endings.wip is a state a move may set"],
+      [{ ...state, endings: { done: "close" } }, "state.endings.done must be a non-empty list of strings"],
+      [
+        { ...state, argv: [...state.argv, "<reason>"] },
+        "state carries placeholder <reason>, which state does not take",
+      ],
+    ] as const) {
+      const ran = await yrd(
+        project({ "issues.yml": declare({ state: broken }) }),
+        "issues",
+        "state",
+        "key",
+        "todo",
+        "--id",
+        "intent",
+      )
+      expect(ran, said).toMatchObject({ exitCode: 1, stdout: "", stderr: expect.stringContaining(said) })
+    }
+  })
+
   // CTO 6ef56c77: the provider owns key grammar; both input and returned identities stay opaque here.
   it("resolve preserves the raw operand and opaque provider keys without a replay id", async () => {
     const raw = " -one.md, two / 三\nnext "
