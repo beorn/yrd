@@ -301,7 +301,7 @@ export const PRE_SUBMIT_SKIPPED = "yrd: pre-submit skipped: "
  * `why` says what it returned.
  *
  * `absent` on that variant is a different answer from silence: it lists each raw key, trimmed, that the provider
- * said names no issue at all (km: "issue not found in saved state"). A recorded binding in that list is not a
+ * said names no issue at all (km: "no item matches"). A recorded binding in that list is not a
  * conflicting binding, so a retirement may stand in a present issue and record the rebinding (38941); a provider
  * that is merely slow, down or undeclared never lists a key, so a real mismatch can never be waved through. A key
  * the provider resolved — even to an issue other than the requested one — is never listed.

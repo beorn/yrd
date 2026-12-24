@@ -1956,26 +1956,20 @@ describe("yrd env open --issue asks the project's issues interface before it wri
     expect(partial.stderr()).toContain("yrd-issues-verb-unsupported")
   })
 
-  // 41563: three task branches carried `Refs: @cto 019ac528`, a ruling and not an issue. km answers that raw by its
-  // last word ("019ac528": issue not found) and then prints its freshness notice, and every `env open --issue` refused.
+  // 41563: three task branches carried `Refs: @cto 019ac528`, a ruling and not an issue. km answers that raw with the
+  // one word that names nothing, and every `env open --issue` refused.
   it("opens a new issue's environment while another branch records a key the store says names no issue", async () => {
     const w = await world(":")
     const provider = join(w.work, "ruling.ts")
-    const freshnessNotice =
-      "km: answered from store revision 42d5e778cc5b004b2c53c96bc93d909756c3f204, 5 commits behind " +
-      "refs/km/retained/heads/main (at 2186189c9d7be116ec30bebedb606b932235a30d), so this answer may predate it."
     writeFileSync(
       provider,
       `const raw = process.argv[2]
 if (raw === "@cto 019ac528") {
-  console.error('km bd resolve "@cto 019ac528" in /hh/pm (saved index only; files and Git history not searched):')
-  console.error('"019ac528": issue not found in saved state')
-  console.error(${JSON.stringify(freshnessNotice)})
+  console.error('no item matches "019ac528"')
   process.exit(1)
 }
 if (raw === "unanswered") {
   console.error("km: the store is busy")
-  console.error(${JSON.stringify(freshnessNotice)})
   process.exit(1)
 }
 console.log(JSON.stringify({keys: [raw]}))\n`,
@@ -2025,11 +2019,11 @@ if (raw === "33632-timeout") {
   process.exit(1)
 }
 if (raw === "@hh/tooling/41938") {
-  console.error('"@hh/tooling/41938": No numbered file 41938 among direct children of directory @hh/tooling; nearest candidate: @hh/tooling/41946-typecheck-names-say-bun-check.md')
+  console.error('no item matches path "@hh/tooling/41938"; #41938 is @hh/inbox/41938-typecheck-names-say-bun-check.md')
   process.exit(1)
 }
 if (raw === "@cto 019ac528") {
-  console.error('"019ac528": issue not found in saved state')
+  console.error('no item matches "019ac528"')
   process.exit(1)
 }
 console.log(JSON.stringify({keys: [raw]}))\n`,
@@ -2076,29 +2070,19 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
     expect(named.stderr()).toContain("but it names issue 41938; refusing")
   })
 
-  it.each(["alias", "split", "fresh", "vault-path", "ambiguous-leaf"] as const)(
+  it.each(["alias", "split", "fresh", "ambiguous"] as const)(
     "compares opaque branch aliases before provisioning (%s)",
     async (mode) => {
       const w = await world(":")
       const provider = join(w.work, "aliases.ts")
-      const movedLeaf = "31743-app-mode-sgr-reset-setup"
-      const movedPath = `@si/terminfo/30211-terminfo-273/${movedLeaf}`
-      const recordedPath = mode === "vault-path" ? `pm/${movedPath}.md` : movedPath
-      // Replay the provider's two decisive stderr lines from the failed open (40872).
-      const freshnessNotice =
-        "km: answered from store revision a829849c4ba697fa8620953eae9e0d608d9c8f51, 1 commit behind " +
-        "refs/km/retained/heads/main (at 78115072c143ccb29abc3d6b13f1f12421cddb9a), so this answer may predate it."
+      const recordedPath = "@si/terminfo/30211-terminfo-273/31743-app-mode-sgr-reset-setup"
       writeFileSync(
         provider,
         `const raw = process.argv[2]
 if (raw === ${JSON.stringify(recordedPath)}) {
-  console.error(JSON.stringify(${JSON.stringify(movedPath)}) + ": issue not found in saved state")
-  console.error(${JSON.stringify(freshnessNotice)})
-  process.exit(1)
-}
-if (${mode === "ambiguous-leaf"} && raw === ${JSON.stringify(movedLeaf)}) {
-  console.log(JSON.stringify({keys: ["new-issue", "different-issue"]}))
-  process.exit(0)
+  if (${mode === "ambiguous"}) console.log(JSON.stringify({keys: ["new-issue", "different-issue"]}))
+  else console.error("no item matches path " + JSON.stringify(raw))
+  process.exit(${mode === "ambiguous" ? 0 : 1})
 }
 const aliases = ${JSON.stringify(["original-key", "requested-alias", ...(mode === "split" ? ["another-issue"] : [])])}
 const keys = raw === "bundled" ? ["unrelated-one", "unrelated-two"] : [aliases.includes(raw) ? "same-issue" : raw]
@@ -2119,18 +2103,18 @@ console.log(JSON.stringify({keys}))\n`,
       await w.git(["switch", "--quiet", "main"])
       const before = await w.git(["worktree", "list", "--porcelain"])
       const run = capture(w.work)
-      const createNewBranch = mode === "fresh" || mode === "vault-path" || mode === "ambiguous-leaf"
+      const createNewBranch = mode === "fresh" || mode === "ambiguous"
       const key = createNewBranch ? "new-issue" : "requested-alias"
       const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
       if (mode === "split") {
         expect(code, run.stderr()).toBe(2)
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
-      } else if (mode === "ambiguous-leaf") {
+      } else if (mode === "ambiguous") {
         // #42029 (@cto 029f8059): when the answer's own keys name the requested issue the record may BE this
         // issue's, so it blocks this issue's opens only — refuse by name; skip only an answer that names it nowhere.
         expect(code, run.stderr()).toBe(2)
-        expect(run.stderr()).toContain(`resolve ${movedLeaf} returned 2 keys`)
+        expect(run.stderr()).toContain(`resolve ${recordedPath} returned 2 keys`)
         expect(run.stderr()).toContain("could not be resolved")
         expect(run.stderr()).toContain("but it names issue new-issue; refusing")
         expect(await w.git(["branch", "--list", "task/new-issue"])).toBe("")

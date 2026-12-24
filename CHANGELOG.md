@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The issue store finds an issue whose file has moved, so Yrd asks it once (hh #47990). A comparison, a batch and a
+  merge's closing trailer no longer ask again for the last part of a path. The store has to answer the path an issue
+  left, as km does. A raw counts as naming no issue only when the store says `no item matches` for every word of it that
+  can be an issue's name. With the new export `@yrd/cli/issue-sameness` a project can hold its own issue tool's words
+  against this.
+
 - A finished issue gives its environment back (hh #33167, @cto 2026-12-23). The cleanup waited for the word `closed`, and
   km says `done`, so no finished km issue ever released one. On a branch, a commit that keeps its parent's files needs no
   publication any more: `yrd env open --issue` makes such a commit itself, and nobody pushes it. Without a branch

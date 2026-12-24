@@ -10,11 +10,10 @@ type Resolution = Readonly<
   { key: string } | { why: string; absent?: true; unanswered?: true; relatedKeys?: readonly string[] }
 >
 
-const ISSUE_NOT_FOUND = "issue not found in saved state"
-/** km's answer when it read a raw as one term and found no such item: the whole raw, or its project word. */
+/** km's answer when a name fits no item: one line for each word of the raw that names nothing. */
 const NO_ITEM_MATCHES = "no item matches"
-const KM_STORE_REVISION_NOTICE =
-  /^km: answered from store revision [0-9a-f]{7,64}(?:, [1-9]\d* commits? behind refs\/\S+ \(at [0-9a-f]{7,64}\)|; refs\/\S+ is at [0-9a-f]{7,64}), so this answer may predate it\.$/u
+/** A word that names nothing at all. A longer line also says where the word's number stands, so it is no plain miss. */
+const PLAIN_MISS = /^no item matches (?:path )?"((?:[^"\\]|\\.)*)"$/u
 
 export type IssueComparerInput = Readonly<{
   /** The project whose `issues.yml` declares `resolve`. */
@@ -32,10 +31,8 @@ export type IssueComparerInput = Readonly<{
  * One command's issue comparer (31060). Byte-equal keys are one issue with no provider call. Differing keys ask
  * the project's declared `resolve` verb once per distinct raw key, memoized for this invocation only. Two keys
  * are one issue only when each resolves to exactly one key and those keys are equal. Any other outcome is no
- * answer: the caller compares exactly and names what resolve returned. A raw key stays opaque: `/` is not issue
- * structure. When the provider says that raw is missing from saved state, the comparer asks once more for the
- * text after the last `/`, as its own opaque raw key, through this same memo. It names that one key, or the
- * lookup's own failure. That ask never makes the two spellings one issue.
+ * answer: the caller compares exactly and names what resolve returned. A raw key stays opaque: finding the issue
+ * whose file has moved is the provider's work, never a second ask here.
  *
  * One leading `#` is how a reference is written, never what it names (38903): `34127` and `#34127` are one issue
  * before the provider is asked, so a provider that is down, silent or absent cannot split one issue into two
@@ -45,14 +42,14 @@ export type IssueComparerInput = Readonly<{
  * A component checkout that declares no issues.yml of its own answers from its superproject's declaration,
  * because the recorded binding names the root (hh) store, not the component's. The project word is spelling only
  * on positive evidence: the store's provider rejected the qualified spelling (`no item matches`), and the bare key
- * then resolves into that same project's own scope (@hh/…). An explicit "issue not found in saved state" stands at
- * root and component (#44749), as do another project's word and an unavailable or malformed provider (#44742):
- * each refuses with its cause and never retries the bare number, so a qualifier can never alias the local store.
+ * then resolves into that same project's own scope (@hh/…). Another project's word and an unavailable or malformed
+ * provider (#44742) refuse with their cause, so a qualifier can never alias the local store.
  *
  * When the provider answers that a raw names no issue at all, that raw is listed in `absent` (38941): the pair is
  * still not one issue, but the listed raw is not a conflicting binding either, so a retirement may stand a present
- * issue in for it and record the rebinding. Only that exact answer counts. A provider that never answered, or one
- * whose raw had a `/` leaf that did resolve, is silence or a stale path and contributes nothing to `absent`.
+ * issue in for it and record the rebinding. Only that exact answer counts. A provider that never answered, one that
+ * knows the raw's number under another name, and one that missed only a word beside an issue's name add nothing to
+ * `absent`.
  *
  * `unanswered` says whether the store left any question of this invocation open: it was away, slow or broken, so the
  * same question may get an answer a moment later. "No item matches" is an answer (hh 47868).
@@ -66,7 +63,7 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
   function resolveOnce(raw: string): Promise<Resolution> {
     const existing = resolutions.get(raw)
     if (existing !== undefined) return existing
-    const reading = resolveRaw(input, raw, resolveOnce)
+    const reading = resolveRaw(input, raw)
     resolutions.set(raw, reading)
     return reading
   }
@@ -76,7 +73,7 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
     if ("key" in left && "key" in right) {
       return left.key === right.key ? { same: true } : { same: false, resolved: true }
     }
-    // A stale path or a multi-key reference does not bind a branch. It can still rule out this request when
+    // A reference to several issues does not bind a branch. It can still rule out this request when
     // the provider supplied concrete keys and none is the requested issue. Never use this as a positive match.
     if (forBranchOpen && "key" in left && "why" in right && right.relatedKeys?.includes(left.key) === false) {
       return { same: false, resolved: true }
@@ -97,8 +94,8 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
   /**
    * #42729 (@cto e72713ca): read many raws through ONE `resolve-each` child and keep each answer in this invocation's
    * memo, so the comparisons that follow ask no provider at all. Each answer means exactly what a single `resolve` of
-   * that raw means, the not-found leaf read included (one more batch for the leaves). A project that does not declare
-   * `resolve-each` keeps the per-raw reads; a batch that fails says so on stderr and leaves the per-raw reads to run.
+   * that raw means. A project that does not declare `resolve-each` keeps the per-raw reads; a batch that fails says so
+   * on stderr and leaves the per-raw reads to run.
    */
   async function prime(raws: readonly string[]): Promise<void> {
     // #44529: a project-qualified raw is asked as its key by the per-raw read, which also owns the superproject
@@ -129,29 +126,11 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
         entries: readonly ({ raw: string; keys: readonly string[] } | { raw: string; error: string })[]
       }
     ).entries
-    const leaves = entries.flatMap((entry) => {
-      if (!("error" in entry) || !entry.error.includes(ISSUE_NOT_FOUND)) return []
-      const leaf = leafOf(entry.raw)
-      return leaf === undefined || leaf === entry.raw ? [] : [leaf]
-    })
-    await prime(leaves.filter((leaf) => !todo.includes(leaf)))
     for (const entry of entries) {
       if (resolutions.has(entry.raw)) continue
-      if ("keys" in entry) {
-        resolutions.set(entry.raw, Promise.resolve(keysResolution(entry.raw, entry.keys)))
-        continue
-      }
-      const line = entry.error
-        .split(/\r?\n/u)
-        .map((text) => text.trim())
-        .filter((text) => text !== "")
-        .at(-1)
-      resolutions.set(
-        entry.raw,
-        line?.includes(ISSUE_NOT_FOUND)
-          ? notFoundResolution(entry.raw, line, resolveOnce)
-          : Promise.resolve({ why: `resolve ${entry.raw}: the provider said: ${line ?? entry.error}` }),
-      )
+      const resolution =
+        "keys" in entry ? keysResolution(entry.raw, entry.keys) : missResolution(entry.raw, linesOf(entry.error))
+      resolutions.set(entry.raw, Promise.resolve(resolution))
     }
   }
   const sameIssue: SameIssue = (a, b) => compare(a, b, false)
@@ -162,12 +141,12 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
   })
 }
 
-/** The last non-empty `/` segment of a raw: the one more key a stale path is asked as (31060). */
-function leafOf(raw: string): string | undefined {
-  return raw
-    .split("/")
-    .filter((part) => part !== "")
-    .at(-1)
+/** The lines of a provider's answer that say something. */
+function linesOf(text: string): string[] {
+  return text
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
 }
 
 /**
@@ -200,24 +179,17 @@ function keysResolution(raw: string, keys: readonly string[]): Resolution {
   return { key }
 }
 
-/** The provider said this raw is missing: ask once for its leaf, and name what that leaf is (31060, 38941, #42029). */
-async function notFoundResolution(
-  raw: string,
-  line: string,
-  resolveOnce: (raw: string) => Promise<Resolution>,
-): Promise<Resolution> {
-  const leaf = leafOf(raw)
-  const found = leaf !== undefined && leaf !== raw ? await resolveOnce(leaf) : undefined
-  const hint = found === undefined ? "" : "key" in found ? `; the current issue is ${found.key}` : `; ${found.why}`
-  // The raw itself names no issue: it is not a stale path whose leaf still resolves.
-  const absent = found === undefined || "absent" in found
-  // Whatever the leaf's own answer named stays named here: an answer of several concrete keys is the
-  // difference between "this record may be the requested issue" and silence (#42029).
-  const relatedKeys = found === undefined ? undefined : "key" in found ? [found.key] : found.relatedKeys
+/**
+ * The provider's answer without a key. It says "no issue at all" only when it plainly missed every word that can be an
+ * issue's name: one with a digit, a slash or a hyphen.
+ */
+function missResolution(raw: string, lines: readonly string[]): Resolution {
+  const missing = lines.map((line) => PLAIN_MISS.exec(line)?.[1])
+  const names = raw.split(/[\s,]+/u).filter((word) => /[\d/-]/u.test(word))
+  const absent = lines.length > 0 && !missing.includes(undefined) && names.every((word) => missing.includes(word))
   return {
-    why: `${raw} no longer resolves${hint}; the provider said: ${line}`,
+    why: `${raw} does not resolve; the provider said: ${lines.join("; ")}`,
     ...(absent ? { absent: true as const } : {}),
-    ...(relatedKeys === undefined ? {} : { relatedKeys }),
   }
 }
 
@@ -252,21 +224,16 @@ export function samenessDetail(a: string, b: string, judged: Awaited<ReturnType<
 
 /**
  * 38941: the provider answered that this raw names no issue at all. Never true for silence, for a provider that was
- * not declared, or for a stale path whose leaf still resolves, so it can never stand in for a real binding.
+ * not declared, or for a raw whose number the provider still knows, so it can never stand in for a real binding.
  */
 export function namesNoBead(judged: Awaited<ReturnType<SameIssue>>, raw: string): boolean {
   return judged.same === false && "absent" in judged && judged.absent?.includes(raw.trim()) === true
 }
 
-async function resolveRaw(
-  input: IssueComparerInput,
-  raw: string,
-  resolveOnce: (raw: string) => Promise<Resolution>,
-): Promise<Resolution> {
+async function resolveRaw(input: IssueComparerInput, raw: string): Promise<Resolution> {
   // #44737: the raw is asked AS WRITTEN. A project word (`hh #42797`) is spelling only when a
   // component's binding recorded for its superproject cannot be read with it; a provider that
-  // answers the qualified raw, or that answers its issue is missing, keeps that answer, so
-  // another project's `#42797` never aliases the local store.
+  // answers the qualified raw keeps that answer, so another project's `#42797` never aliases the local store.
   let asked = raw
   let said = ""
   const run = (projectRoot: string) =>
@@ -282,27 +249,10 @@ async function resolveRaw(
         input.stderr?.(text)
       },
     })
-  // The provider's answer line for the last ask: KM's freshness footer is skipped, and only then.
-  const answerLine = (): string | undefined => {
-    const lines = said
-      .split(/\r?\n/u)
-      .map((text) => text.trim())
-      .filter((text) => text !== "")
-    const last = lines.at(-1)
-    const preceding = lines.at(-2)
-    // The saved-index diagnostic omits KM's vault prefix and file extension.
-    const locator = asked.replace(/^pm\//u, "").replace(/\.md$/u, "")
-    // 41563: KM answers a raw of several words by its last word, so "@cto 019ac528" comes back as
-    // "019ac528": issue not found. That is still KM's answer about this raw. Without the footer the same line was
-    // already read as not found; behind the footer it was dropped, and one such trailer refused every open.
-    const lastWord = locator.split(/\s+/u).at(-1)
-    const notFound = (name: string): string => `${JSON.stringify(name)}: ${ISSUE_NOT_FOUND}`
-    return last !== undefined &&
-      KM_STORE_REVISION_NOTICE.test(last) &&
-      (preceding === notFound(locator) || (lastWord !== undefined && preceding === notFound(lastWord)))
-      ? preceding
-      : last
-  }
+  const missed = (answer: Awaited<ReturnType<typeof run>>): boolean =>
+    !answer.ok &&
+    answer.code === ISSUES_CODES.providerFailed &&
+    linesOf(said).some((line) => line.startsWith(NO_ITEM_MATCHES))
   let declaredAt = input.projectRoot
   let outcome = await run(declaredAt)
   if (!outcome.ok && outcome.code === ISSUES_CODES.declarationMissing) {
@@ -318,20 +268,14 @@ async function resolveRaw(
     if (outer !== input.projectRoot) {
       declaredAt = outer
       said = ""
-      const outerOutcome = await run(outer)
-      outcome = outerOutcome
+      outcome = await run(outer)
       // A component declares no issues.yml of its own; its recorded binding names the superproject store
       // (`Refs: hh #42797`). Ask the bare key only after the provider rejected the qualified spelling
-      // (`no item matches`), and keep it only when it resolves into that word's own project scope. An explicit
-      // saved-state absence stands here too, as does every other failure: each refuses with its cause and no
-      // qualifier may alias the local store (#44742, #44749).
+      // (`no item matches`), and keep it only when it resolves into that word's own project scope. Every other
+      // failure refuses with its cause, and no qualifier may alias the local store (#44742).
       const qualified = qualifiedIssue(raw)
-      const line = answerLine()
-      const notFoundAnswer =
-        !outerOutcome.ok &&
-        outerOutcome.code === ISSUES_CODES.providerFailed &&
-        line?.startsWith(NO_ITEM_MATCHES) === true
-      if (notFoundAnswer && qualified !== undefined) {
+      if (missed(outcome) && qualified !== undefined) {
+        const line = linesOf(said).join("; ")
         asked = qualified.key
         said = ""
         const bare = await run(outer)
@@ -349,13 +293,9 @@ async function resolveRaw(
             return resolution
           }
         } else {
-          const bareLine = answerLine()
-          const stale =
-            bare.code === ISSUES_CODES.providerFailed &&
-            (bareLine?.includes(ISSUE_NOT_FOUND) === true || bareLine?.startsWith(NO_ITEM_MATCHES) === true)
-          if (stale) return { why: `${raw} no longer resolves; the provider said: ${line}`, absent: true }
+          if (missed(bare)) return { why: `${raw} does not resolve; the provider said: ${line}`, absent: true }
           return {
-            why: `resolve ${raw}: ${line ?? bare.message}; ${qualified.key} could not be checked: ${bare.message}`,
+            why: `resolve ${raw}: ${line}; ${qualified.key} could not be checked: ${bare.message}`,
             unanswered: true,
           }
         }
@@ -368,13 +308,11 @@ async function resolveRaw(
         why: `${raw} was not checked against an issues store, because ${declaredAt} declares none for it: ${outcome.message}`,
       }
     }
-    const line = answerLine()
-    if (outcome.code === ISSUES_CODES.providerFailed && line?.includes(ISSUE_NOT_FOUND)) {
-      return notFoundResolution(raw, line, resolveOnce)
-    }
+    if (missed(outcome)) return missResolution(raw, linesOf(said))
+    const line = linesOf(said).at(-1)
     return {
       why: `resolve ${raw}: ${outcome.message}${line === undefined ? "" : `; the provider said: ${line}`}`,
-      ...(line?.startsWith(NO_ITEM_MATCHES) ? {} : { unanswered: true as const }),
+      unanswered: true,
     }
   }
   return keysResolution(raw, (outcome.envelope.result as { keys: readonly string[] }).keys)

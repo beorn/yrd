@@ -37,13 +37,15 @@ function git(cwd: string, ...args: string[]): void {
 
 /**
  * One provider for both verbs. `26585`, `#26585` and `@hh/tooling/26585-proof` are one issue; any raw containing `gone`
- * is missing from saved state, as km says it; everything else is another issue. Each child logs its verb and raws.
+ * fits no item, as km says it; `twice` fits two; everything else is another issue. Each child logs its verb and raws.
  */
 const PROVIDER = `
 const [verb, operand] = process.argv.slice(2)
 const log = process.env.CALLS
 const answer = (raw) => {
-  if (raw.includes("gone")) return { raw, error: JSON.stringify(raw) + ": issue not found in saved state" }
+  if (raw.includes("gone")) return { raw, error: "no item matches path " + JSON.stringify(raw) }
+  if (raw === "@hh/inbox/no-number by-hand") return { raw, error: 'no item matches "by-hand"' }
+  if (raw === "twice") return { raw, error: 'ambiguous item locator "twice" (2 matches: @a/twice.md, @b/twice.md)' }
   if (raw === "26585" || raw === "#26585" || raw === "@hh/tooling/26585-proof") return { raw, keys: ["k-26585"] }
   return { raw, keys: ["k-" + raw.replace(/[^0-9a-z]/giu, "")] }
 }
@@ -91,11 +93,16 @@ function project(declareEach: boolean, eachDelayMs = 0): string {
 const calls = (root: string): string[] =>
   existsSync(join(root, ".calls")) ? readFileSync(join(root, ".calls"), "utf8").split("\n").filter(Boolean) : []
 
-/** 136 unrelated recorded keys, one alias spelling of the issue, one stale path whose leaf is missing too. */
+/**
+ * 136 unrelated recorded keys, one alias spelling of the issue, one path that names nothing, one name of two pages,
+ * one page without a number beside a word that fits nothing.
+ */
 const RECORDED = [
   ...Array.from({ length: 136 }, (_, i) => `@hh/x/${40001 + i}-other`),
   "@hh/tooling/26585-proof",
   "@hh/old/gone-path",
+  "twice",
+  "@hh/inbox/no-number by-hand",
 ]
 
 /**
@@ -120,8 +127,8 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
     const answers = await scan(root)
     const verbs = calls(root).map((line) => line.split("\t")[0])
     expect(verbs.filter((verb) => verb === "resolve")).toEqual([])
-    // One batch for the issue and every key, one more for the stale path's leaf.
-    expect(calls(root)).toEqual(["each\t139", "each\t1"])
+    // One batch for the issue and every key.
+    expect(calls(root)).toEqual(["each\t141"])
 
     const perKey = await scan(project(false), SAMPLE)
     for (const key of SAMPLE) expect(answers.get(key), key).toEqual(perKey.get(key))
@@ -130,6 +137,8 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
     const gone = answers.get("@hh/old/gone-path")
     expect(gone?.same).toBe(false)
     expect(gone !== undefined && namesNoBead(gone, "@hh/old/gone-path")).toBe(true)
+    expect(answers.get("twice")).not.toHaveProperty("absent")
+    expect(answers.get("@hh/inbox/no-number by-hand")).not.toHaveProperty("absent")
   })
 
   it("#47765: a batch slower than the single-read limit is still read once, within its own budget", async () => {
@@ -151,7 +160,7 @@ describe("#42729: resolve-each reads the recorded keys in one child", () => {
   it("a project that declares only resolve keeps the per-key reads", async () => {
     const root = project(false)
     await scan(root, SAMPLE)
-    // Each sampled key plus the issue, plus the stale path's leaf: each once, through the memo.
-    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toHaveLength(SAMPLE.length + 2)
+    // Each sampled key plus the issue: each once, through the memo.
+    expect(calls(root).filter((line) => line.startsWith("resolve\t"))).toHaveLength(SAMPLE.length + 1)
   })
 })

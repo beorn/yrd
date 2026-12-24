@@ -3804,13 +3804,13 @@ describe("a queue is the selected origin branch carrying config", () => {
         'if (row[0] === "--each") {',
         '  const entries = row[1].split("\\n").map((raw) => {',
         "    const found = key(raw.trim())",
-        "    return found === undefined ? { raw, error: `${JSON.stringify(raw)}: issue not found in saved state` } : { raw, keys: [found] }",
+        "    return found === undefined ? { raw, error: `no item matches ${JSON.stringify(raw.split(' ')[0])}` } : { raw, keys: [found] }",
         "  })",
         "  process.stdout.write(JSON.stringify({ entries }))",
         "} else {",
         "  const found = key(row[0])",
         "  if (found === undefined) {",
-        "    process.stderr.write(`${JSON.stringify(row[0])}: issue not found in saved state\\n`)",
+        "    process.stderr.write(`no item matches ${JSON.stringify(row[0].split(' ')[0])}\\n`)",
         "    process.exit(1)",
         "  }",
         "  process.stdout.write(JSON.stringify({ keys: [found] }))",
@@ -3828,9 +3828,14 @@ describe("a queue is the selected origin branch carrying config", () => {
     await compare.prime(["hh #42797", "external #42797", "42797"])
     expect(await compare("hh #42797", "42797")).toEqual({ same: true })
     expect(await compare("external #42797", "42797")).toEqual({ same: false, resolved: true })
-    expect(await compare("other #42797", "42797")).toEqual(
-      expect.objectContaining({ same: false, absent: ["other #42797"] }),
-    )
+    // The store missed only the word beside a number it knows, so the raw may still name that issue: never "no issue".
+    const other = await compare("other #42797", "42797")
+    expect(other).toMatchObject({
+      same: false,
+      resolved: false,
+      why: expect.stringContaining('no item matches "other"'),
+    })
+    expect(other).not.toHaveProperty("absent")
     // The batch is never taught the spelling: a qualified raw is asked one at a time.
     const batched = readFileSync(calls, "utf8")
       .split("\n")
@@ -3855,13 +3860,13 @@ describe("a queue is the selected origin branch carrying config", () => {
         'if (process.argv[2] === "--each") {',
         '  const entries = process.argv[3].split("\\n").map((line) => {',
         "    const found = key(line.trim())",
-        "    return found === undefined ? { raw: line, error: `${JSON.stringify(line)}: issue not found in saved state` } : { raw: line, keys: [found] }",
+        "    return found === undefined ? { raw: line, error: `no item matches ${JSON.stringify(line)}` } : { raw: line, keys: [found] }",
         "  })",
         "  process.stdout.write(JSON.stringify({ entries }))",
         "} else {",
         "  const found = key(raw)",
         "  if (found === undefined) {",
-        "    process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`)",
+        "    process.stderr.write(`no item matches ${JSON.stringify(raw)}\\n`)",
         "    process.exit(1)",
         "  }",
         "  process.stdout.write(JSON.stringify({ keys: [found] }))",
@@ -3964,8 +3969,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     )
   })
 
-  /** @failure #44742: a component store's qualified ask fails (provider unavailable, malformed JSON, or a
-   *          whole-raw not-found), and the resolver retried the bare number and reported a false match.
+  /** @failure #44742: a component store's qualified ask fails (provider unavailable or malformed JSON), and the
+   *          resolver retried the bare number and reported a false match.
    * @level l2 @consumer `yrd drop`'s recorded-binding check and every comparer caller
    */
   it("refuses a component's issue-lookup faults instead of matching the local number (#44742)", async () => {
@@ -3981,10 +3986,9 @@ describe("a queue is the selected origin branch carrying config", () => {
         'const key = (value) => value === "hh #42797" || value === "42797" || value === "#42797" ? "@hh/42797-example" : value === "external #42797" ? "@external/42797-example" : undefined',
         "const found = key(raw)",
         "if (found !== undefined) process.stdout.write(JSON.stringify({ keys: [found] }))",
-        'else if (raw === "missing #42797") { process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`); process.exit(1) }',
         'else if (raw === "offline #42797") { process.stderr.write("issue provider unavailable\\n"); process.exit(1) }',
         'else if (raw === "malformed #42797") { process.stdout.write("oops\\n"); process.exit(0) }',
-        "else { process.stderr.write(`no item matches ${JSON.stringify(raw)}\\n`); process.exit(1) }",
+        "else { process.stderr.write(`no item matches ${JSON.stringify(raw.split(' ')[0])}\\n`); process.exit(1) }",
       ].join("\n"),
     )
     const resolve = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
@@ -4023,9 +4027,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await componentAt("legacy #42797", "42797")).toEqual(
       expect.objectContaining({ same: false, absent: ["legacy #42797"] }),
     )
-    expect(await componentAt("missing #42797", "42797")).toEqual(
-      expect.objectContaining({ same: false, absent: ["missing #42797"] }),
-    )
     // A fault refuses with its cause and never asks the bare number again.
     const offline = await callsOf(component, "offline #42797")
     expect(offline.judged).toEqual(expect.objectContaining({ same: false }))
@@ -4040,60 +4041,6 @@ describe("a queue is the selected origin branch carrying config", () => {
     // Root controls: the same refusal, without a component fallback.
     for (const raw of ["legacy #42797", "offline #42797", "malformed #42797"]) {
       expect(await at(root)(raw, "42797")).toEqual(expect.objectContaining({ same: false }))
-    }
-  }, 60_000)
-
-  /** @failure #44749: a component retried the bare number after the provider explicitly said the qualified raw
-   *          is not in saved state, so an absence in the same project became a false match.
-   * @level l2 @consumer `yrd drop`'s recorded-binding check and every comparer caller
-   */
-  it("keeps an explicit saved-state absence for a qualified raw at root and component (#44749)", async () => {
-    const root = await world("checks: []\n")
-    const calls = join(root, "calls.log")
-    const script = join(root, "resolve-absence.mjs")
-    writeFileSync(
-      script,
-      [
-        'import { appendFileSync } from "node:fs"',
-        'const raw = process.argv[2] ?? ""',
-        `appendFileSync(${JSON.stringify(calls)}, JSON.stringify([raw]) + "\\n")`,
-        'if (raw === "hh #42797") { process.stderr.write(`${JSON.stringify(raw)}: issue not found in saved state\\n`); process.exit(1) }',
-        'if (raw === "42797" || raw === "#42797") { process.stdout.write(JSON.stringify({ keys: ["@hh/42797-example"] })); process.exit(0) }',
-        'process.stderr.write("issue provider unavailable\\n"); process.exit(1)',
-      ].join("\n"),
-    )
-    const resolve = [process.execPath, script, "<raw>"].map((word) => JSON.stringify(word)).join(", ")
-    writeFileSync(join(root, "issues.yml"), `resolve: [${resolve}]\n`)
-    const rootGit = gitIn(root)
-    await rootGit(["add", "issues.yml"])
-    await rootGit(["commit", "--quiet", "-m", "declare the issue store"])
-    await rootGit(["push", "--quiet", "origin", "main"])
-    const seed = await world(undefined, "component")
-    await rootGit([
-      "-c",
-      "protocol.file.allow=always",
-      "submodule",
-      "add",
-      "--quiet",
-      join(dirname(seed), "remote.git"),
-      "vendor/child",
-    ])
-    await rootGit(["add", "."])
-    await rootGit(["commit", "--quiet", "-m", "add one component"])
-    await rootGit(["push", "--quiet", "origin", "main"])
-    const component = join(root, "vendor/child")
-    for (const projectRoot of [root, component]) {
-      writeFileSync(calls, "")
-      const judged = await issueComparer({ projectRoot, cwd: projectRoot, stderr: () => {} })("hh #42797", "42797")
-      expect(judged).toEqual(expect.objectContaining({ same: false, absent: ["hh #42797"] }))
-      expect("why" in judged ? judged.why : "").toContain("issue not found in saved state")
-      const asked = readFileSync(calls, "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => (JSON.parse(line) as string[])[0])
-      expect(asked).toContain("hh #42797")
-      // The explicit absence stands: the bare number is never asked.
-      expect(asked).not.toContain("#42797")
     }
   }, 60_000)
 
@@ -10389,7 +10336,7 @@ describe("drop --local --release-checkout", () => {
         resolve: [
           "sh",
           "-c",
-          `case "$1" in ${present}|32907|${other}) printf '{"keys":["%s"]}\\n' "$1";; *) printf '"%s": issue not found in saved state\\n' "$1" >&2; exit 1;; esac`,
+          `case "$1" in ${present}|32907|${other}) printf '{"keys":["%s"]}\\n' "$1";; *) printf 'no item matches "%s"\\n' "$1" >&2; exit 1;; esac`,
           "resolve",
           "<raw>",
         ],

@@ -132,18 +132,6 @@ const STATE_WRITER_STOPPED = /provider ended with exit \d+: (?:error: [^:\n]*: )
 /** The gates after the first answer: a replaced daemon answers again in seconds, and a real fault still fails. */
 const PROVIDER_READ_GATE_MS = [400, 1_200] as const
 
-/**
- * The issue id a path-form closing reference names: `@tent/@yrd/39292-yrd-run-logs-and-check-dirs` →
- * `39292-yrd-run-logs-and-check-dirs`. A closing trailer keeps the path the issue was filed at, and `km mv` retires
- * that path, so the recorded raw stops resolving while the issue still exists under its id (#39332).
- */
-export function issueIdOfReference(value: string): string | undefined {
-  const segments = value.split("/").filter((segment) => segment !== "")
-  const last = segments.at(-1)
-  if (last === undefined || segments.length === 1) return undefined
-  return /^\d+(?:-|$)/u.test(last) ? last : undefined
-}
-
 /** A provider refusal saying the issue already ended: the replay's intent already holds, so it is a no-op success. */
 const ISSUE_ALREADY_ENDED = /is already (?:closed|done)\b/iu
 
@@ -1025,56 +1013,37 @@ async function closeMergedIssues(
               })
               continue
             }
-            const resolveCall = {
-              verb: "resolve",
-              stderr: reportedProviderStderr(input.report),
-              projectRoot: input.projectRoot,
-              // The queue's own clone holds the delivered merge; the project root may not have fetched it yet (38780).
-              declarationRepository: input.store.repo,
-              declarationCommit: mergeSha,
-              targetCommit: input.target,
-              cwd: input.cwd,
-              env: input.env,
-              timeoutMs: UPDATE_TIMEOUT_MS,
-              signal: input.stop,
-              noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
-            } as const
             const resolved = await readProviderWithGate(input.stop, () =>
-              runIssuesVerb({ ...resolveCall, args: [reference.value] }),
+              runIssuesVerb({
+                verb: "resolve",
+                args: [reference.value],
+                stderr: reportedProviderStderr(input.report),
+                projectRoot: input.projectRoot,
+                // The queue's own clone holds the delivered merge; the project root may not have fetched it yet (38780).
+                declarationRepository: input.store.repo,
+                declarationCommit: mergeSha,
+                targetCommit: input.target,
+                cwd: input.cwd,
+                env: input.env,
+                timeoutMs: UPDATE_TIMEOUT_MS,
+                signal: input.stop,
+                noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
+              }),
             )
-            // #39332: a closing trailer keeps the path its issue was filed at, and `km mv` retires that path. The
-            // issue still exists under its id, so the id from the recorded raw is resolved before this round fails.
-            const movedId = resolved.ok ? undefined : issueIdOfReference(reference.value)
-            const moved =
-              movedId === undefined
-                ? undefined
-                : await readProviderWithGate(input.stop, () => runIssuesVerb({ ...resolveCall, args: [movedId] }))
-            const answer = resolved.ok ? resolved : moved?.ok === true ? moved : undefined
-            if (answer === undefined) {
-              const providerId = issueProviderId(mergeSha, "resolve", undefined, reference.value)
-              const recorded = resolved.ok ? "" : resolved.message
-              const diagnostic =
-                moved === undefined || moved.ok || movedId === undefined
-                  ? recorded
-                  : `${recorded}; by issue id ${movedId}: ${moved.message}`
+            if (!resolved.ok) {
               outcomes.push({
                 branch,
                 mergedEvent: mergedEvent.id,
                 mergeSha,
-                providerId,
+                providerId: issueProviderId(mergeSha, "resolve", undefined, reference.value),
                 status: "failed",
-                diagnostic,
+                diagnostic: resolved.message,
                 raw: reference.value,
               })
-              input.report(`issuesProvider.resolve failed for ${branch}@${mergeSha}: ${diagnostic}`)
+              input.report(`issuesProvider.resolve failed for ${branch}@${mergeSha}: ${resolved.message}`)
               continue
             }
-            if (!resolved.ok && movedId !== undefined) {
-              input.report(
-                `${branch}@${mergeSha}: ${reference.value} no longer resolves; the trailer's issue id ${movedId} was resolved instead`,
-              )
-            }
-            const keys = (answer.envelope.result as { keys: string[] }).keys
+            const keys = (resolved.envelope.result as { keys: string[] }).keys
             // Resolving this same raw reference again clears its earlier derived failure,
             // independently of the opaque keys it now names. No applied effect is granted.
             outcomes.push({

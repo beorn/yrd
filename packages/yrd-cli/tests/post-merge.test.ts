@@ -23,7 +23,6 @@ import {
   chargedBranches,
   heldBranches,
   createPostMerge,
-  issueIdOfReference,
   mergedIssueEventId,
   mergesWithoutFollowUp,
   readPostMergeIssueDiagnostics,
@@ -505,7 +504,6 @@ it.each([
   { mode: "close-id-moved-settled-unverifiable" },
   { mode: "resolve-retry" },
   { mode: "walk-retry" },
-  { mode: "resolve-moved" },
   { mode: "close-already-ended" },
   { mode: "provider-restart" },
 ] as const)(
@@ -567,34 +565,26 @@ it.each([
                 "<raw>",
                 join(root, "resolve-failed"),
               ]
-            : mode === "resolve-moved"
+            : mode === "provider-restart"
               ? [
                   "sh",
                   "-c",
-                  'case "$1" in */*) printf "issue not found in saved state\\n" >&2; exit 1;; esac; printf \'{"keys":["resolved-%s"]}\\n\' "$1"',
+                  'printf "%s\\n" "$1" >> "$2"; if ! test -f "$3"; then touch "$3"; printf "ECONNREFUSED 127.0.0.1:49210\\n" >&2; exit 1; fi; printf \'{"keys":["resolved-%s"]}\\n\' "$1"',
                   "resolve",
                   "<raw>",
+                  resolveAttempts,
+                  join(root, "resolve-restarted"),
                 ]
-              : mode === "provider-restart"
+              : mode === "blob-mismatch" || mode === "observed-legacy"
                 ? [
                     "sh",
                     "-c",
-                    'printf "%s\\n" "$1" >> "$2"; if ! test -f "$3"; then touch "$3"; printf "ECONNREFUSED 127.0.0.1:49210\\n" >&2; exit 1; fi; printf \'{"keys":["resolved-%s"]}\\n\' "$1"',
+                    'printf "%s\\n" "$1" >> "$2"; printf \'{"keys":["%s"]}\\n\' "$1"',
                     "resolve",
                     "<raw>",
-                    resolveAttempts,
-                    join(root, "resolve-restarted"),
+                    resolveCalls,
                   ]
-                : mode === "blob-mismatch" || mode === "observed-legacy"
-                  ? [
-                      "sh",
-                      "-c",
-                      'printf "%s\\n" "$1" >> "$2"; printf \'{"keys":["%s"]}\\n\' "$1"',
-                      "resolve",
-                      "<raw>",
-                      resolveCalls,
-                    ]
-                  : [process.execPath, fakeProvider, "resolve", "<raw>"],
+                : [process.execPath, fakeProvider, "resolve", "<raw>"],
         close:
           mode === "close-id-moved" ||
           mode === "close-id-moved-behind-telemetry" ||
@@ -706,10 +696,7 @@ it.each([
       await git(["checkout", "--quiet", "main"])
       return submitted
     }
-    // 39332: the trailer keeps the path an issue was filed at; `km mv` retires that path while the issue lives on
-    // under its id, so one mode carries a retired path as its closing reference.
-    const firstCloses = mode === "resolve-moved" ? "@tent/@yrd/39292-issue-first" : "issue-first"
-    await queue("task/first", `first\n\nCloses: ${firstCloses}`)
+    await queue("task/first", "first\n\nCloses: issue-first")
     const firstSubmittedHead = (await git(["rev-parse", "task/first"])).trim()
     let firstObservedMerge = firstSubmittedHead
     if (mode === "observed-stacked" || mode === "observed-stacked-merge") {
@@ -1071,18 +1058,6 @@ it.each([
         { all: true },
       )
       expect(listing.all.find((row) => row.branch === "task/first")?.diagnostic ?? "").not.toContain("exit 7")
-      return
-    }
-    if (mode === "resolve-moved") {
-      // 39332: the retired path refuses to resolve, the issue id parsed from it does, so the replay closes the issue
-      // it names instead of failing the landing round on a path `km mv` took away.
-      expect(diagnostics.join(" ")).toContain(
-        "@tent/@yrd/39292-issue-first no longer resolves; the trailer's issue id 39292-issue-first was resolved instead",
-      )
-      const calls = readFileSync(closeCalls, "utf8").trim().split("\n")
-      expect(calls).toHaveLength(expectedCloses)
-      expect(calls[0]).toMatch(/^resolved-39292-issue-first\tcompleted\t/u)
-      expect(readPostMergeIssueDiagnostics(workdir)).toEqual([])
       return
     }
     if (mode === "close-already-ended") {
@@ -3945,20 +3920,6 @@ it("holds only the branches whose own failing closes km refused as state-writer-
   expect(heldBranches(["task/held"], [{ branch: "task/held", status: "failed", diagnostic: quoted }], false)).toEqual(
     [],
   )
-})
-
-/** @failure A retired path is resolved as a whole and fails the round; or an id-form raw is re-resolved into something
- *   else (#39332). @level l1 @consumer Yrd post-merge close replay */
-it("reads the issue id out of a path-form closing reference, and only out of one", () => {
-  expect(issueIdOfReference("@tent/@yrd/39292-yrd-run-logs-and-check-dirs")).toBe("39292-yrd-run-logs-and-check-dirs")
-  expect(issueIdOfReference("@i/10-yrd/39471-component-store-no-proof-names.md")).toBe(
-    "39471-component-store-no-proof-names.md",
-  )
-  // Already an id, a bare number, or a path segment that starts with no number: nothing to retry with.
-  expect(issueIdOfReference("issue-first")).toBeUndefined()
-  expect(issueIdOfReference("39292")).toBeUndefined()
-  expect(issueIdOfReference("@tent/@yrd/untracked")).toBeUndefined()
-  expect(issueIdOfReference("")).toBeUndefined()
 })
 
 /** @failure A status listing opened every post-merge attempt ever written — 38 MB on a queue holding 13,917 (#38870).
