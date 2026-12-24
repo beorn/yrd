@@ -1144,6 +1144,8 @@ describe("compression work is bounded per round and later rounds progress (34923
       // A check round under checks that no run journal names (live: 143).
       const unnamed = round(new Date(ago(1.5).getTime() + 180_000))
       output(join(checks, "task", `unnamed@${"a".repeat(40)}`, unnamed, "git", "1.stdout.bin"), body(unnamed, 300))
+      const looked = round(new Date(ago(1.5).getTime() + 240_000))
+      output(join(checks, "task", `looked@${"b".repeat(40)}`, looked, "intake", "key-check.log"), body(looked, 300))
       // A journal already gzipped with no projection: its header cannot be read.
       const zipped = unfinishedRound(logs, new Date(ago(1.5).getTime() + 120_000))
       writeFileSync(`${zipped.path}.gz`, gzipSync(readFileSync(zipped.path)))

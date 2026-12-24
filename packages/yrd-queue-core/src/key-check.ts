@@ -32,9 +32,8 @@ export async function refuseKeys(
   const late = result.durationMs >= BOUND_MS
   if (result.result === "pass" && !late) return
   const why = result.why ?? (late ? "it ran past its minute" : `exit ${String(result.exit)}`)
-  const verdict = result.result === "fail" ? "refused" : `could not judge (${why})`
   const said = readFileSync(result.log, "utf8").trimEnd().split("\n").slice(-TAIL_LINES).join("\n").slice(-TAIL_CHARS)
   throw new Error(
-    `${KEY_CHECK} ${verdict} ${change.branch}@${change.head}; this submit pushed nothing (log ${result.log}):\n${said}`,
+    `${KEY_CHECK} did not pass ${change.branch}@${change.head} (${why}); this submit pushed nothing (log ${result.log}):\n${said}`,
   )
 }

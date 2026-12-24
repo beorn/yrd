@@ -338,7 +338,7 @@ it.each(["present", "missing", "reparked", "with a key", "not judged"] as const)
       return
     }
     if (source === "with a key" || source === "not judged") {
-      const [exit, verdict] = source === "with a key" ? [1, "refused"] : [2, "could not judge"]
+      const [exit, why] = source === "with a key" ? [1, "exit 1"] : [2, "could not judge"]
       const readable = `git log -1 "$YRD_BASE_SHA" && git log -1 "$YRD_CANDIDATE_SHA" && git -C ${component.path} log -1 ${component.unheld}`
       const keyCheck = {
         run: `${readable} && echo "a.ts:2 holds a key"; exit ${String(exit)}`,
@@ -346,7 +346,7 @@ it.each(["present", "missing", "reparked", "with a key", "not judged"] as const)
         tmpdir: join(w.root, "tmp"),
       }
       await expect(importSubmitIntent(queue, queuePath, intent, w.base, { keyCheck })).rejects.toThrow(
-        new RegExp(`key-check ${verdict}.*this submit pushed nothing[^]*a.ts:2 holds a key`, "u"),
+        new RegExp(`key-check did not pass .*${why}\\); this submit pushed nothing[^]*a.ts:2 holds a key`, "u"),
       )
       expect(await refs(join(w.root, "one.git"), [`refs/git-super/pins/${component.unheld}`])).toBe("")
       return

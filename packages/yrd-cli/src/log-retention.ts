@@ -1071,6 +1071,8 @@ function roundJournalDir(
     if (parts.length === 2 && parts[0] === "check") return { dir: join(logs, "check") }
     return undefined
   }
+  const lookForKeysBeforeAnyRound = lstatOrUndefined(join(candidate.path, "intake")) !== undefined
+  if (lookForKeysBeforeAnyRound) return undefined
   for (const dir of [logs, join(logs, "check")]) {
     const held = [`${candidate.run}.jsonl`, `${candidate.run}.jsonl.gz`].some(
       (name) => lstatOrUndefined(join(dir, name)) !== undefined,
