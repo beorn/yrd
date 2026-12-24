@@ -26,7 +26,7 @@ import { afterAll, beforeEach, expect, it, vi } from "vitest"
 import type { GitAuthCure, QueueConfig } from "@yrd/queue-core"
 import { createEnvironmentCleanup } from "../src/env-cleanup.ts"
 import { closeEnvironment } from "../src/env-commands.ts"
-import { readEnvIssueState } from "../src/env-issue-state.ts"
+import { readEnvIssueState, type EnvIssueState } from "../src/env-issue-state.ts"
 import { writeEnvOpenRecord } from "../src/env-open-record.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
@@ -124,7 +124,7 @@ function cleanupRows(root: string, run: string): readonly Record<string, unknown
  * A real bare remote and one environment `.bays/env-closed` on `task/env-closed`, one commit past `main` (so its
  * head is NOT on the target), opened two days ago (past the fresh grace) with `issue` recorded when given.
  */
-async function world(options: Readonly<{ issue?: string; pushBranch: boolean }>) {
+async function world(options: Readonly<{ issue?: string; pushBranch: boolean; work?: boolean }>) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "yrd-cleanup-closed-issue-")))
   roots.push(root)
   const seed = gitIn(root)
@@ -148,9 +148,19 @@ async function world(options: Readonly<{ issue?: string; pushBranch: boolean }>)
   mkdirSync(join(repo, ".bays"), { recursive: true })
   await git(["worktree", "add", "--quiet", "-b", branch, env, "HEAD"])
   const envGit = gitIn(env)
-  writeFileSync(join(env, "work.txt"), "unlanded work\n")
-  await envGit(["add", "work.txt"])
-  await envGit(["commit", "--quiet", "-m", "unlanded work"])
+  if (options.work === false) {
+    await envGit([
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      `Bind work to ${options.issue}\n\nRefs: ${options.issue}`,
+    ])
+  } else {
+    writeFileSync(join(env, "work.txt"), "unlanded work\n")
+    await envGit(["add", "work.txt"])
+    await envGit(["commit", "--quiet", "-m", "unlanded work"])
+  }
   if (options.pushBranch) await envGit(["push", "--quiet", "origin", branch])
   const head = (await envGit(["rev-parse", "HEAD"])).trim()
   const envGitDir = (await envGit(["rev-parse", "--absolute-git-dir"])).trim()
@@ -158,6 +168,7 @@ async function world(options: Readonly<{ issue?: string; pushBranch: boolean }>)
     version: 1,
     lifetime: "job",
     at: OPENED,
+    bay: "env-closed",
     ...(options.issue === undefined ? {} : { issue: options.issue }),
   })
   const workdir = join(root, "queue")
@@ -365,6 +376,148 @@ it("an unlanded environment whose issue closed, with its branch published, is re
   expect(vi.mocked(readEnvIssueState)).toHaveBeenCalledTimes(1)
   // The branch outlives the environment: a reopened issue adopts task/env-closed from the remote.
   expect((await w.git(["ls-remote", "--heads", "origin", w.branch])).trim()).toContain(w.head)
+})
+
+it("a closed issue's environment that holds only the commit its opening made is removed, though nobody pushed it", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: false, work: false })
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "closed-no-work")
+  expect(closes, JSON.stringify(rows)).toHaveLength(1)
+  expect(String(rows.find((row) => row.result === "closed")?.why)).toContain(`released by issue ${ISSUE} closed`)
+})
+
+it("without a branch even a commit that changes nothing is kept", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: false, work: false })
+  await w.envGit(["switch", "--quiet", "--detach"])
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "no-work-detached")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain(`HEAD ${w.head} is on no remote`)
+})
+
+type World = Awaited<ReturnType<typeof world>>
+const emptyCommit = (w: World, message: string) => w.envGit(["commit", "--quiet", "--allow-empty", "-m", message])
+const component = (w: World) =>
+  w.envGit(["update-index", "--add", "--cacheinfo", `160000,${w.target},component`]).then(() => {
+    mkdirSync(join(w.env, "component"))
+  })
+
+it.each<[string, (w: World) => Promise<unknown>]>([
+  [
+    "a merge, even of nothing",
+    async (w) => {
+      await w.envGit(["switch", "--quiet", "-c", "side", w.target])
+      await emptyCommit(w, "nothing")
+      await w.envGit(["switch", "--quiet", w.branch])
+      await w.envGit(["merge", "--quiet", "--no-ff", "-m", "merge side", "side"])
+    },
+  ],
+  [
+    "a moved component",
+    async (w) => {
+      await component(w)
+      await w.envGit(["commit", "--quiet", "-m", "move it"])
+    },
+  ],
+  [
+    "a start without a parent",
+    async (w) => {
+      const tree = (await w.envGit(["rev-parse", "HEAD^{tree}"])).trim()
+      const start = (await w.envGit(["commit-tree", tree, "-m", `start over\n\nRefs: ${ISSUE}`])).trim()
+      await w.envGit(["reset", "--quiet", "--soft", start])
+    },
+  ],
+  [
+    "a change that the next commit takes back",
+    async (w) => {
+      await component(w)
+      await w.envGit(["commit", "--quiet", "-m", "move it"])
+      await w.envGit(["update-index", "--force-remove", "component"])
+      await w.envGit(["commit", "--quiet", "-m", "move it back"])
+    },
+  ],
+])("%s is work that nobody published, and keeps a closed issue's environment", async (_what, make) => {
+  const w = await world({ issue: ISSUE, pushBranch: false, work: false })
+  await make(w)
+  for (const [name, value] of [
+    ["diff.ignoreSubmodules", "all"],
+    ["log.showRoot", "false"],
+    ["log.diffMerges", "off"],
+  ]) {
+    await w.git(["config", String(name), String(value)])
+  }
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "work")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(rows.find((row) => row.result === "kept")?.why, JSON.stringify(rows)).toBeDefined()
+})
+
+it("a history that cannot be read keeps the environment", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: false, work: false })
+  await emptyCommit(w, "a second one")
+  rmSync(join(w.repo, ".git", "objects", w.head.slice(0, 2), w.head.slice(2)))
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "unreadable")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain(w.head)
+})
+
+it("a branch bound to another issue since keeps the environment until that one is finished too", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: false, work: false })
+  await emptyCommit(w, "Bind work to 48021\n\nRefs: 48021")
+  const states: Record<string, EnvIssueState> = {
+    [ISSUE]: { kind: "closed", issue: ISSUE },
+    "48021": { kind: "keep", reason: 'issue "48021" is wip, not closed or dropped' },
+  }
+  vi.mocked(readEnvIssueState).mockImplementation(async ({ issue }) => states[issue] ?? { kind: "keep", reason: issue })
+  const open = await sweep(w, "rebound-open")
+  expect(open.closes, JSON.stringify(open.rows)).toEqual([])
+  expect(String(open.rows.find((row) => row.result === "kept")?.why)).toContain('issue "48021" is wip')
+  states["48021"] = { kind: "closed", issue: "48021" }
+  const done = await sweep(w, "rebound-done")
+  expect(done.closes, JSON.stringify(done.rows)).toHaveLength(1)
+})
+
+it("commits that name no issue keep an environment that left the branch it was opened with", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  await w.envGit(["switch", "--quiet", "-c", "fix/33170-or-something-else"])
+  await w.envGit(["push", "--quiet", "origin", "HEAD"])
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const unnamed = await sweep(w, "unnamed")
+  expect(unnamed.closes, JSON.stringify(unnamed.rows)).toEqual([])
+  expect(String(unnamed.rows.find((row) => row.result === "kept")?.why)).toContain(
+    "now in use for fix/33170-or-something-else",
+  )
+  expect(vi.mocked(readEnvIssueState)).not.toHaveBeenCalled()
+  await emptyCommit(w, `second try\n\nRefs: ${ISSUE}`)
+  await w.envGit(["push", "--quiet", "origin", "HEAD"])
+  const named = await sweep(w, "named")
+  expect(named.closes, JSON.stringify(named.rows)).toHaveLength(1)
+})
+
+it("a branch switched while its issue is read keeps the environment", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  vi.mocked(readEnvIssueState).mockImplementation(async () => {
+    await w.envGit(["switch", "--quiet", "-c", "fix/48021-next"])
+    return { kind: "closed", issue: ISSUE }
+  })
+  const { rows, closes } = await sweep(w, "switched")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain("branch or HEAD changed before close")
+})
+
+it("a closed issue never releases an environment whose change is still in the queue", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  readBranchHistory.mockResolvedValue({
+    ref: "refs/yrd/main/changes/task/env-closed",
+    history: { state: { status: "queued", commit: w.head, submitter: "@dev/7" } },
+  })
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep(w, "still-queued")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain(
+    "the change on task/env-closed is still open (queued)",
+  )
 })
 
 it("a dropped issue releases the same way", async () => {

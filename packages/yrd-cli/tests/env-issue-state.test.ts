@@ -1,7 +1,7 @@
 /**
  * @failure 33170 @cto 1a7a3153 condition 1: the issue read that may release an off-target environment must fail
- *   closed. Only a provider answer of exactly `closed` or `dropped` releases; a provider error, an unknown id, a
- *   thrown reader, a missing status or any other status keeps the environment with the reason named.
+ *   closed. Only a provider answer of exactly `closed`, `done` or `dropped` releases; a provider error, an unknown id,
+ *   a thrown reader, a missing status or any other status keeps the environment with the reason named.
  * @level   l1 (the issues interface is a module mock; the subject is the mapping)
  * @consumer the queue round's environment cleanup (env-cleanup.ts closed-issue route)
  * @reach   none
@@ -28,9 +28,13 @@ it("reads through the issues interface's view, inside the given time budget", as
   )
 })
 
-it.each(["closed", "dropped"] as const)("%s releases", async (status) => {
+it.each([
+  ["closed", "closed"],
+  ["done", "closed"],
+  ["dropped", "dropped"],
+])("%s releases as %s", async (status, kind) => {
   answer({ status })
-  expect(await read()).toEqual({ kind: status, issue: ISSUE })
+  expect(await read()).toEqual({ kind, issue: ISSUE })
 })
 
 it.each(["open", "wip", "blocked", "draft"])("%s keeps, naming the status", async (status) => {

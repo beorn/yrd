@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A finished issue gives its environment back (hh #33167, @cto 2026-12-23). The cleanup waited for the word `closed`, and
+  km says `done`, so no finished km issue ever released one. On a branch, a commit that keeps its parent's files needs no
+  publication any more: `yrd env open --issue` makes such a commit itself, and nobody pushes it. Without a branch
+  everything stays as it was. Three new reasons keep an environment: its commits name another issue that isn't finished,
+  they name none and the branch isn't the one it was opened with, or its change is still open in the queue. With the new
+  export `@yrd/cli/env-issue-state` a project can hold its own issue tool's words against this.
+
 - A declaration can name a `key-check:`, one command that looks for keys in every submit before the queue pushes anything
   of it (hh #48128). `pre-submit:` can't promise that: it runs with the author and is skipped when the submit is typed
   somewhere else or files are open. An older queue refuses the new word, so a queue switches first and the declaration
