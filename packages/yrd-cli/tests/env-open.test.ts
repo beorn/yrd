@@ -82,7 +82,10 @@ function isolateHome(work: string): string {
   return home
 }
 
-async function world(setup: string, options: Readonly<{ declareSetup?: boolean }> = {}): Promise<World> {
+async function world(
+  setup: string,
+  options: Readonly<{ declareSetup?: boolean; noDeclaration?: boolean }> = {},
+): Promise<World> {
   // Diagnostic assertions must distinguish reuse messages from a pathname containing "reus".
   const root = mkdtempSync(join(tmpdir(), "yrd-cli-env-open-reus-"))
   roots.push(root)
@@ -96,9 +99,15 @@ async function world(setup: string, options: Readonly<{ declareSetup?: boolean }
   await git(["config", "user.name", "yrd"])
   await git(["checkout", "--quiet", "-b", "main"])
   const declaresSetup = options.declareSetup !== false
-  writeFileSync(join(work, ".yrd.yml"), declaresSetup ? `setup: ${JSON.stringify(setup)}\n` : "{}\n")
-  await git(["add", ".yrd.yml"])
-  await git(["commit", "--quiet", "-m", declaresSetup ? "declare environment setup" : "declare the queue"])
+  if (options.noDeclaration !== true) {
+    writeFileSync(join(work, ".yrd.yml"), declaresSetup ? "setup: " + JSON.stringify(setup) + "\n" : "{}\n")
+    await git(["add", ".yrd.yml"])
+    await git(["commit", "--quiet", "-m", declaresSetup ? "declare environment setup" : "declare the queue"])
+  } else {
+    writeFileSync(join(work, "READY"), "a repository no queue looks after\n")
+    await git(["add", "READY"])
+    await git(["commit", "--quiet", "-m", "a repository with no .yrd.yml"])
+  }
   await git(["push", "--quiet", "origin", "main"])
   isolateHome(work)
   return { git, work }
@@ -876,6 +885,8 @@ describe("yrd env open prepares the retained environment", () => {
       head,
       branch: "task/binding",
       name: "binding",
+      // 48119: the JSON names the repository the environment stands in.
+      repository: join(w.work, "..", "remote.git"),
     })
     expect(run.stderr()).not.toMatch(/^binding: reused /mu)
     expect(readFileSync(join(bay, "setup-head.txt"), "utf8")).toBe(`${head}\n`)
@@ -2190,5 +2201,58 @@ describe("yrd env open keep-rule (33758): an issue or an expiry, never neither",
     const read = readEnvOpenRecord(dir)
     expect(read.status).toBe("unreadable")
     if (read.status === "unreadable") expect(read.why).toContain("expiresAt must be an ISO instant string")
+  })
+})
+
+describe("an environment names its repository, and says what it did not install (48119)", () => {
+  it("names the repository in the text line and in --json", async () => {
+    const w = await world(":")
+    const repository = join(w.work, "..", "remote.git")
+    const run = capture(w.work)
+
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "names-repo", "--expires", "1d"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(run.stderr()).toContain("in " + repository)
+
+    const json = capture(w.work)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "env", "open", "--bay", "names-repo-json", "--json", "--expires", "1d"],
+        json.io,
+      ),
+      json.stderr(),
+    ).toBe(0)
+    expect((JSON.parse(json.stdout()) as { repository?: string }).repository).toBe(repository)
+  })
+
+  it("says no packages were installed when the base declares no setup", async () => {
+    const w = await world(":", { declareSetup: false })
+    const run = capture(w.work)
+
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "no-setup", "--expires", "1d"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(run.stderr()).toContain("declares no setup")
+    expect(run.stderr()).toContain("so no packages were installed")
+    // A queue DOES look after this repository, so the removal line must not fire.
+    expect(run.stderr()).not.toContain("no queue looks after")
+  })
+
+  it("says nothing removes it by itself, naming yrd env close, when the repository has no .yrd.yml", async () => {
+    const w = await world(":", { noDeclaration: true })
+    const run = capture(w.work)
+
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "no-queue", "--expires", "1d"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    const path = run.stdout().trim()
+    expect(run.stderr()).toContain("no queue looks after")
+    expect(run.stderr()).toContain("yrd env close " + path)
+    // With no declaration there is also no setup, and that line still fires.
+    expect(run.stderr()).toContain("so no packages were installed")
   })
 })

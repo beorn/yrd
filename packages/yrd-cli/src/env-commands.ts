@@ -47,6 +47,7 @@ import {
   listRefs,
   issueBindingsOf,
   issueOf,
+  normalizedRemote,
   refuseUntargetableBinding,
   readConfig,
   readRemoteCommit,
@@ -56,6 +57,7 @@ import {
   isAncestor,
   reconstructibleFromMain,
   refAt,
+  remoteUrl,
   resolveGitSelection,
   runId,
   runStartedAt,
@@ -291,6 +293,14 @@ function requireRepository(io: YrdCliIO): string {
     throw new Error(`yrd env needs a repository: no Git clone contains ${cwd}; run it inside a clone`)
   }
   return root
+}
+
+async function repositoryName(git: Git, root: string): Promise<string> {
+  try {
+    return normalizedRemote(await remoteUrl(git, "origin"))
+  } catch {
+    return root
+  }
 }
 
 function baysRootOf(repo: string): string {
@@ -1293,11 +1303,12 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
       handleOpenSetupFailure(error, { artifacts, io, name, path, setup })
     }
   }
+  const repository = await repositoryName(git, root)
   if (reused) {
     io.stderr(
       `${name}: reused ${provisioned.adoption} branch ${branch} at ${provisioned.headSha}; ` +
         `${holder === undefined ? "no commit of its own yet" : `newest own commit by ${holder.seat} at ${holder.at}`}; ` +
-        `requested target ${target} ${baseSha}\n`,
+        `requested target ${target} ${baseSha} in ${repository}\n`,
     )
   }
   // 28113: a branch opened without --issue carries no bead id, so every retirement path that keys on the
@@ -1311,16 +1322,25 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
         `This bay expires at ${expiresAt}\n`,
     )
   }
+  if (config?.setup === undefined) {
+    io.stderr(`${name}: ${repository} declares no setup at ${baseSha.slice(0, 12)}, so no packages were installed\n`)
+  }
+  if (config === undefined) {
+    io.stderr(
+      `${name}: no queue looks after ${repository}, so nothing removes this environment by itself; ` +
+        `close it with yrd env close ${path}\n`,
+    )
+  }
   // `base` is the base the caller REQUESTED, resolved in the owning root repository — never the head the
   // environment happens to stand at: a reused branch's head is reported as `head`, not as `base` (27165).
   if (options.json === true) {
     io.stdout(
-      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path, ...(skippedIssueKeys.length === 0 ? {} : { skippedIssueKeys }) })}\n`,
+      `${JSON.stringify({ base: baseSha, baseSource: resolvedBase.baseSource, branch, head: headSha, name, path, repository, ...(skippedIssueKeys.length === 0 ? {} : { skippedIssueKeys }) })}\n`,
     )
   } else {
     if (!reused) {
       io.stderr(
-        `${name} ${branch === undefined ? "detached" : `on ${branch}`} at ${headSha.slice(0, 12)}, cut from ${target} ${baseSha.slice(0, 12)}\n`,
+        `${name} ${branch === undefined ? "detached" : `on ${branch}`} at ${headSha.slice(0, 12)}, cut from ${target} ${baseSha.slice(0, 12)} in ${repository}\n`,
       )
     }
     io.stdout(`${path}\n`)
