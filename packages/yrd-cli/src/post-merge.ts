@@ -714,11 +714,16 @@ async function orphanClosingLines(
   git: GitRunner,
   revisions: readonly string[],
   branch: string,
-): Promise<Array<{ commit: string; trailer: string; value: string }>> {
-  const lines: Array<{ commit: string; trailer: string; value: string }> = []
+): Promise<Array<{ commit: string; trailer: string; value: string; source: "orphan-line" | "colonless-line" }>> {
+  const lines: Array<{ commit: string; trailer: string; value: string; source: "orphan-line" | "colonless-line" }> = []
   for await (const reference of auditIssueReferencesOf(git, revisions, branch)) {
-    if (reference.source !== "orphan-line" || reference.trailer === "Refs") continue
-    lines.push({ commit: reference.commit, trailer: reference.trailer, value: reference.value })
+    if (reference.source === "trailer" || reference.trailer === "Refs") continue
+    lines.push({
+      commit: reference.commit,
+      trailer: reference.trailer,
+      value: reference.value,
+      source: reference.source,
+    })
   }
   return lines
 }
@@ -1260,15 +1265,35 @@ async function closeMergedIssues(
                 ]
               : []
           if (stranded.length > 0) {
+            const outsideBlock = stranded.filter((entry) => entry.source === "orphan-line")
+            const colonless = stranded.filter((entry) => entry.source === "colonless-line")
             const diagnostic =
               `${branch}@${mergeSha}: closer did not run: ` +
-              stranded
-                .map(
-                  ({ commit, trailer, value }) => `${trailer}: ${value} at ${commit} is outside the Git trailer block`,
-                )
-                .join("; ") +
-              " (a later paragraph, often Co-Authored-By, ends the block); the issue is left open. " +
-              "CURE: put Closes: in the same last paragraph as Co-Authored-By, with no blank line between them."
+              [
+                ...(outsideBlock.length === 0
+                  ? []
+                  : [
+                      outsideBlock
+                        .map(
+                          ({ commit, trailer, value }) =>
+                            `${trailer}: ${value} at ${commit} is outside the Git trailer block`,
+                        )
+                        .join("; ") +
+                        " (a later paragraph, often Co-Authored-By, ends the block); the issue is left open. " +
+                        "CURE: put Closes: in the same last paragraph as Co-Authored-By, with no blank line between them.",
+                    ]),
+                ...(colonless.length === 0
+                  ? []
+                  : [
+                      colonless
+                        .map(
+                          ({ commit, trailer, value }) =>
+                            `${trailer} ${value} at ${commit} has no colon, so Git reads no closing trailer ` +
+                            `and the issue is left open. CURE: write "${trailer}: ${value}".`,
+                        )
+                        .join(" ") + " The colon is what makes it a trailer.",
+                    ]),
+              ].join(" ")
             outcomes.push({
               branch,
               mergedEvent: mergedEvent.id,

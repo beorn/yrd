@@ -123,6 +123,36 @@ const land = async (branch: string, message: string, settled: (diagnostics: stri
   return { ...fixture, said: diagnostics.join("") }
 }
 
+it(
+  "a closing line with no colon is reported with the colon form and closes nothing (hh 45185)",
+  async () => {
+    const branch = "task/colonless-close"
+    const message = `fix: the reader\n\nCloses #45185\n\n${CO_AUTHOR}`
+    const { closeCalls, said } = await land(branch, message, (diagnostics) =>
+      expect(diagnostics).toMatch(/closer did not run/u),
+    )
+    expect(closedKeys(closeCalls), said).toEqual([])
+    expect(said).toContain("Closes #45185 at ")
+    expect(said).toContain('CURE: write "Closes: #45185"')
+    expect(said).not.toContain("outside the Git trailer block")
+  },
+  180_000,
+)
+
+it(
+  "prose that names no issue number is not read as a closing line with no colon (hh 45185)",
+  async () => {
+    const branch = "task/prose-no-colon"
+    const message = `fix: the reader\n\nFixes @cto finding\n\n${CO_AUTHOR}`
+    const { closeCalls, said } = await land(branch, message, (diagnostics) =>
+      expect(diagnostics).toMatch(/names no issue/u),
+    )
+    expect(closedKeys(closeCalls)).toEqual([])
+    expect(said).not.toContain("closer did not run")
+  },
+  180_000,
+)
+
 it.each([
   ["hightea #44486", "#44486"],
   ["dev #44456", "44456"],
