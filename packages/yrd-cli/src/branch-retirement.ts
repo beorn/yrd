@@ -397,6 +397,7 @@ export async function retireIssueBranches(
   const defaults = new Map<string, Promise<string>>()
   const targets = new Map<string, Promise<{ target: string; targetRef: string; ownQueue: boolean }>>()
   const componentBindings = new Map<string, Set<string>>()
+  const recordedAuthorBranches = new Set<string>()
   const defaultBranch = (git: Git, remote: string): Promise<string> => {
     let reading = defaults.get(remote)
     if (reading === undefined) {
@@ -554,7 +555,19 @@ export async function retireIssueBranches(
           return
         }
         const same = await compareIssue(bound)
-        if (same.same) storeCandidates.push(candidate)
+        const publishedButNeverSubmitted =
+          same.same &&
+          path !== "" &&
+          originTip === head &&
+          !recordedAuthorBranches.has(`${path}\0${branch}\0${head}`) &&
+          (await isAncestor(childGit, head, (await targetFor(candidate)).target))
+        if (publishedButNeverSubmitted) {
+          await reportUnbound(
+            branch,
+            head,
+            `stands on a landed commit of ${bound}, but no submit recorded it as that work's branch`,
+          )
+        } else if (same.same) storeCandidates.push(candidate)
         else if (same.resolved) counts.unrelated++
         else await reportUnbound(branch, head, `cannot compare recorded issue ${bound} with ${issue}: ${same.why}`)
       } catch (cause) {
@@ -624,6 +637,9 @@ export async function retireIssueBranches(
       for (const event of history.events) {
         state = evolve(state, event)
         if (event.type === "merged" && state.issue !== undefined) {
+          for (const author of state.componentAuthors ?? []) {
+            recordedAuthorBranches.add(`${author.path}\0${author.branch}\0${author.tip}`)
+          }
           for (const pin of state.landedGitlinks ?? []) {
             const key = `${pin.path}\0${pin.target}`
             const bindings = componentBindings.get(key) ?? new Set<string>()
