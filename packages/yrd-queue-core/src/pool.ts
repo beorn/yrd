@@ -484,8 +484,7 @@ export class WorktreePool {
     // contains the pool: the first discard outside tmpdir threw and exited the whole queue 2
     // (28751). Whole classes of that fix are the primitive's now, so no caller here names a root.
     //
-    // No options, so no borrowers or compaction result to read.
-    await this.store(path).remove(path)
+    await this.store(path).remove(path, { throwaway: true })
   }
 
   private async preflight(path: string): Promise<void> {

@@ -796,7 +796,7 @@ async function consumeCloseRequests(
           ...(input.derivable === undefined ? {} : { derivable: input.derivable }),
           ...(ending === undefined
             ? {}
-            : { componentCustody: { primaryRoot: input.primaryRoot, targetBranch: ending.queue } }),
+            : { componentCustody: { primaryRoot: input.primaryRoot, targetBranch: ending.queue, walk: false } }),
         },
         {
           ...io,
@@ -2161,7 +2161,7 @@ async function cleanupEnvironments(
         {
           json: true,
           noRehome: true,
-          componentCustody: { primaryRoot, targetBranch: config.target.branch },
+          componentCustody: { primaryRoot, targetBranch: config.target.branch, walk: false },
           ...(config.derivable === undefined ? {} : { derivable: config.derivable }),
         },
         {

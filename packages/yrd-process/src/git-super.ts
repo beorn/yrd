@@ -1,5 +1,5 @@
 import { createGitLineStream, gitAuthenticationEnvironment } from "git-super/process"
-import type { GitProcess, GitProcessResult } from "git-super/process"
+import type { GitProcess, GitProcessResult, GitProcessStreamRequest } from "git-super/process"
 import type { OutputTruncation, Process, ProcessRequest } from "./index.ts"
 
 export type GitProcessDefaults = Readonly<{
@@ -98,6 +98,31 @@ function wholeTimeoutMs(timeoutMs: number | undefined): number | undefined {
   return Math.ceil(timeoutMs)
 }
 
+/** Input is held in memory before the child starts: a list of commit ids, 60 to 70 bytes each at most. */
+const STREAM_INPUT_LIMIT_BYTES = 64 * 1024 * 1024
+
+/** Process takes a child's input whole, so a streamed request's input is read to its end first. */
+async function wholeInput(
+  input: NonNullable<GitProcessStreamRequest["stdin"]>,
+  signal: AbortSignal,
+): Promise<string | Uint8Array> {
+  if (typeof input === "string" || input instanceof Uint8Array) return input
+  const chunks: Buffer[] = []
+  let bytes = 0
+  for await (const chunk of input) {
+    signal.throwIfAborted()
+    const next = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+    bytes += next.byteLength
+    if (bytes > STREAM_INPUT_LIMIT_BYTES) {
+      throw new RangeError(
+        `yrd: input for a streamed Git read passes ${String(STREAM_INPUT_LIMIT_BYTES)} bytes; not run`,
+      )
+    }
+    chunks.push(next)
+  }
+  return Buffer.concat(chunks)
+}
+
 /** Yrd's only adapter from its supervised process port to git-super's Git port. */
 export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProcessDefaults = {}): GitProcess {
   return {
@@ -138,6 +163,7 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
      * themselves incomplete count: stdout capture truncation does not (the framer already saw those bytes), while
      * stderr truncation still does, because a warning Git wrote there is evidence the read is short.
      */
+    streamsInput: true,
     stream(request) {
       const argv = [defaults.executable ?? "git", "-C", request.repo, ...request.args]
       const env = gitEnvironment(defaults.env ?? globalThis.process.env, request.env)
@@ -156,30 +182,33 @@ export function adaptProcessGit(process: Pick<Process, "run">, defaults: GitProc
         onCap: () => stop.abort(),
       })
       const timeoutMs = wholeTimeoutMs(request.timeoutMs ?? defaults.timeoutMs)
-      void process
-        .run({
+      const read = async () => {
+        const stdin = request.stdin === undefined ? undefined : await wholeInput(request.stdin, stop.signal)
+        return process.run({
           argv,
           cwd: request.repo,
           env,
           signal: stop.signal,
+          ...(stdin === undefined ? {} : { stdin }),
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
           onOutput: (output) => (output.stream === "stdout" ? framer.write(output.chunk) : undefined),
         })
-        .then(
-          async (result) => {
-            await framer.end()
-            const failure = streamSettlementFailure(argv, result)
-            return framer.settle({
-              code: result.exitCode,
-              stderr: result.stderr,
-              ...(result.timedOut ? { timedOut: true } : {}),
-              ...(failure === undefined ? {} : { failure }),
-            })
-          },
-          (error: unknown) => {
-            framer.fail(error)
-          },
-        )
+      }
+      void read().then(
+        async (result) => {
+          await framer.end()
+          const failure = streamSettlementFailure(argv, result)
+          return framer.settle({
+            code: result.exitCode,
+            stderr: result.stderr,
+            ...(result.timedOut ? { timedOut: true } : {}),
+            ...(failure === undefined ? {} : { failure }),
+          })
+        },
+        (error: unknown) => {
+          framer.fail(error)
+        },
+      )
       return framer
     },
   }

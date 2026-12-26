@@ -149,7 +149,7 @@ export type EnvCloseOptions = Readonly<{
   retain?: string
   noRehome?: boolean
   /** Internal automatic-cleanup policy; never inferred from manual close flags. */
-  componentCustody?: Readonly<{ primaryRoot: string; targetBranch: string }>
+  componentCustody?: Readonly<{ primaryRoot: string; targetBranch: string; walk?: false }>
   /** The queue round's own `derivable:`; absent, the environment head's declaration applies. */
   derivable?: QueueConfig["derivable"]
   /**

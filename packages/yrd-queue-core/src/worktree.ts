@@ -596,12 +596,11 @@ async function removeWorktree(git: Git, path: string, repo: string, options: Fre
       ...options.gitOptions,
     })
   }
-  // No options, so no borrowers or compaction result to read.
   await createGitWorktreeStore({
     env: gitTransportEnvironment(env),
     gitProcess: seamProcess(git, checkout, { also: [path], at }),
     repo: checkout,
-  }).remove(path)
+  }).remove(path, { throwaway: true })
 }
 
 /** An ended run drops its parent only after every child worktree is gone. */

@@ -81,6 +81,56 @@ describe("adaptProcessGit stream", () => {
     }
   })
 
+  /** @failure 48167: the input of a streamed read got lost, so Git answered an empty question with "nothing", exit 0. */
+  test.each([
+    ["text", (sha: string) => `${sha}\n`],
+    ["bytes", (sha: string) => Buffer.from(`${sha}\n`)],
+    [
+      "pieces",
+      async function* (sha: string) {
+        yield sha.slice(0, 7)
+        yield Buffer.from(sha.slice(7))
+        yield "\n"
+      },
+    ],
+  ] as const)("hands a streamed read its input as %s", async (_kind, input) => {
+    const { repo } = await bigBlobRepo()
+    await using process = createProcess({ cwd: repo, inject: { log: silentLog } })
+    const adapted = adaptProcessGit(process)
+    try {
+      expect(adapted.streamsInput).toBe(true)
+      const head = git(repo, "rev-parse", "HEAD")
+      const stream = streaming(adapted)({ repo, args: ["rev-list", "--stdin"], stdin: input(head) })
+      const lines: string[] = []
+      for await (const line of stream.lines) lines.push(String(line))
+      expect(await stream.outcome).toMatchObject({ code: 0 })
+      expect(lines).toEqual([head])
+    } finally {
+      safeRemoveSync(repo, { within: realpathSync(tmpdir()), allowMissing: true })
+    }
+  })
+
+  test("fails the read when its input fails, and never runs Git on a part of it", async () => {
+    let ran = false
+    const adapted = adaptProcessGit({
+      run: () => {
+        ran = true
+        return Promise.reject(new Error("must not run"))
+      },
+    })
+    const stream = streaming(adapted)({
+      repo: "/",
+      args: ["rev-list", "--stdin"],
+      stdin: (async function* () {
+        yield "abc"
+        throw new Error("list broke off")
+      })(),
+    })
+    const outcome = await stream.outcome.then((value) => JSON.stringify(value), String)
+    expect(outcome).toContain("list broke off")
+    expect(ran).toBe(false)
+  })
+
   test("a slow consumer keeps the queue at its bound instead of buffering the stream", async () => {
     const { repo, sha } = await bigBlobRepo()
     await using process = createProcess({ cwd: repo, inject: { log: silentLog } })
