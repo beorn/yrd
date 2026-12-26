@@ -150,3 +150,16 @@ it.each([
   },
   60_000,
 )
+
+/** @failure 48532: on Dec 24 a submit with a right number and wrong words was accepted, and its merge note never reached the issue. */
+it("a submit goes to the issue its number names and says which, and is refused when the store has none", async () => {
+  const answer = `[ "$1" = "#47867" ] && echo '{"keys":["@i/47867-a-new-title"]}' || { echo "no item matches \\"$1\\"" >&2; exit 3; }`
+  const { run } = await fixture(undefined, "one", JSON.stringify({ resolve: ["sh", "-c", answer, "km", "<raw>"] }))
+  const renamed = await run("--issue", "@i/47867-the-old-title", "--dry-run")
+  expect(renamed.exitCode, renamed.out).toBe(0)
+  expect(renamed.out).toContain("yrd: this change goes to @i/47867-a-new-title")
+  const unknown = await run("--issue", "#99999")
+  expect(unknown.exitCode, unknown.out).not.toBe(0)
+  expect(unknown.out).toContain('no item matches "#99999"; nothing was submitted')
+  expect(unknown.stdout).toBe("")
+}, 60_000)

@@ -26,6 +26,7 @@ import { basename, dirname, join } from "node:path"
 import { adoptInheritedFlock, tryAcquireFlock, type FlockHandle } from "@bearly/flock"
 import { normalizedRemote, selfInvocation } from "@yrd/queue-core"
 import { resolveExecutable } from "@yrd/process"
+import { issueNumberOf } from "./issue-sameness.ts"
 
 /**
  * hh #37333 (@cto 49d75c53): an event write's bound for a project whose issues.yml declares no `event-timeout-ms`.
@@ -154,7 +155,7 @@ export function launchIssueEvent(input: IssueEventLaunchInput): IssueEventLaunch
   const args = [
     "issues",
     "event",
-    input.issue,
+    issueNumberOf(input.issue),
     input.kind,
     input.source,
     input.text,

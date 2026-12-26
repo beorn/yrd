@@ -38,8 +38,8 @@ function queue() {
     lines,
     started: () => lines().map((line) => /--id (\S+)/u.exec(line)?.[1]),
     file: (opId: string, extension: "log" | "lock") => issueEventEvidencePath({ workdir, opId }, extension),
-    launch: async (opId: string, script: string): Promise<void> => {
-      const words = { issue: `issue-${opId}`, source: "repo@head", text: `task/${opId} submitted`, actor: "yrd" }
+    launch: async (opId: string, script: string, issue = `issue-${opId}`): Promise<void> => {
+      const words = { issue, source: "repo@head", text: `task/${opId} submitted`, actor: "yrd" }
       const note = { kind: "submitted" as const, ...words, opId, projectRoot: workdir, cwd: workdir }
       const launch = launchIssueEvent({ ...note, ...writer(script) })
       if (!launch.launched) throw new Error(launch.why)
@@ -56,11 +56,11 @@ function queue() {
 
 it("writes a note whose program was killed at the next start, in the same words and name, and never again", async () => {
   const notes = queue()
-  await notes.launch("killed", "kill -9 $$")
+  await notes.launch("killed", "kill -9 $$", "@i/48434-the-old-title")
   await notes.restart(LANDS)
   await notes.restart(LANDS)
   const [first, second, ...more] = notes.lines()
-  expect(first).toMatch(/^yrd issues event issue-killed submitted repo@head task\/killed submitted --id killed /u)
+  expect(first).toMatch(/^yrd issues event #48434 submitted repo@head task\/killed submitted --id killed /u)
   expect(second).toBe(first)
   expect(more).toEqual([])
   expect(notes.reports).toEqual([])

@@ -57,6 +57,7 @@ export type IssueComparerInput = Readonly<{
 export function issueComparer(input: IssueComparerInput): SameIssue & {
   forBranchOpen: SameIssue
   prime: (raws: readonly string[]) => Promise<void>
+  find: (raw: string) => Promise<Resolution>
   unanswered: () => Promise<boolean>
 } {
   const resolutions = new Map<string, Promise<Resolution>>()
@@ -137,6 +138,7 @@ export function issueComparer(input: IssueComparerInput): SameIssue & {
   return Object.assign(sameIssue, {
     forBranchOpen: (a: string, b: string) => compare(a, b, true),
     prime,
+    find: resolveOnce,
     unanswered: async () => (await Promise.all(resolutions.values())).some((each) => "unanswered" in each),
   })
 }
@@ -191,6 +193,15 @@ function missResolution(raw: string, lines: readonly string[]): Resolution {
     why: `${raw} does not resolve; the provider said: ${lines.join("; ")}`,
     ...(absent ? { absent: true as const } : {}),
   }
+}
+
+/**
+ * hh 48532 (@cto 1753f93a): a number is an issue's name, the words after it are for the reader and change with the title.
+ * So what goes to the store is the number alone. Five digits or more: a shorter one may be a year.
+ */
+export function issueNumberOf(raw: string): string {
+  const number = /^#?(\d{5,})-/u.exec(raw.trim().split("/").pop() ?? "")?.[1]
+  return number === undefined ? raw : `#${number}`
 }
 
 /** The key a reference names, without the one `#` a reference may be written with. Never more than one. */
