@@ -26,6 +26,7 @@ import {
   type OpenCloses,
   type QueueLocation,
 } from "@yrd/queue-core"
+import { treeDiffRows, type TreeDiffRow } from "@yrd/queue-core/git"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
 import { runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
 import {
@@ -332,8 +333,13 @@ export const settlePlanned = (
     }
   })
 
-const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
-  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
+const issueActionIdentity = (item: IssueAction): string => {
+  const providerId =
+    item.status === "skipped" && item.reason === "trailer-commit-superseded"
+      ? item.providerId.replace(/-superseded$/u, "")
+      : item.providerId
+  return JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, providerId])
+}
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -540,30 +546,75 @@ async function changedPathsOf(git: GitRunner, commit: string, base: string) {
       }
     }
   }
-  const out = await git(["diff", "--name-only", "-z", "--no-renames", against, commit])
-  return { paths: out.split("\0").filter((path) => path !== ""), against }
+  const rows = await treeDiffRows(git, against, commit)
+  return { paths: rows.map((row) => row.path), against, rows }
 }
 
 type Survival =
   | Readonly<{ survived: true; deliveredBy?: string }>
   | Readonly<{ survived: false; superseding: readonly string[]; why: "landing-empty" | "paths-taken-back" }>
 
+async function pinSurvival(
+  git: GitRunner,
+  submission: { head: string; store: string },
+  pins: readonly TreeDiffRow[],
+  against: string,
+  commit: string,
+  landing: string,
+  changed: boolean,
+): Promise<Survival> {
+  const carriesChange = async (revision: string) => {
+    if (revision === commit) return true
+    const moves = await gitlinkRows(git, against, revision)
+    for (const pin of pins) {
+      const move = moves.find((row) => row.path === pin.path)
+      if (move?.newMode !== "160000") return false
+      if (move.sha === pin.sha) continue
+      const checkout = join(submission.store, pin.path)
+      if (!(await isRepositoryAt((cwd) => git.at(cwd), checkout))) {
+        throw new Error(`cannot check delivery of ${pin.sha}: no component store at ${checkout}`)
+      }
+      if (!(await isAncestor(git.at(checkout), pin.sha, move.sha))) return false
+    }
+    return true
+  }
+  const tip = (await carriesChange(submission.head)) ? landing : submission.head
+  const delivered = tip === landing && (await carriesChange(landing))
+  if (delivered && changed) return { survived: true }
+  const touches = await git([
+    "--literal-pathspecs",
+    "log",
+    "--first-parent",
+    "--format=%H %P",
+    `${against}..${tip}`,
+    "--",
+    ...pins.map((pin) => pin.path),
+  ])
+  for (const row of touches.trim().split("\n")) {
+    const [touch, parent] = row.split(" ")
+    if (touch && parent && (await carriesChange(parent)) !== delivered) {
+      return delivered
+        ? { survived: true, deliveredBy: touch }
+        : { survived: false, superseding: [touch], why: "paths-taken-back" }
+    }
+  }
+  return { survived: false, superseding: [], why: "paths-taken-back" }
+}
+
 /**
- * Whether a closing trailer's commit survived its landing (hh 38978, cdde7969): the landing's net diff, restricted to
- * the paths that commit changed, is not empty. An empty commit carries no paths of its own — seats use one to hold
- * nothing but a trailer — so for it the whole landing's net diff is the question instead (@cto 5db8edbf): a landing
- * that changed something closes, a landing that changed nothing closes nothing. The verdict is read from the same range
- * the trailers were read from, root or component, so a landing that reverted its own work cannot close what it did not
- * deliver.
+ * A pin update survives when both the submission and the landing carry those component commits (hh 48775).
+ * Follow first parents back to the move that delivered or withdrew them, even if main started at a different pin.
+ * For ordinary files, check the landing's net diff on the trailer commit's paths (hh 38978, cdde7969).
+ * An empty commit carries only a trailer, so it needs a net change anywhere in the landing (@cto 5db8edbf).
  */
 async function survivalOf(
   git: GitRunner,
   base: string,
   landing: string,
   commit: string,
-  submitted?: string,
+  submission?: { head: string; store: string },
 ): Promise<Survival> {
-  const { paths, against } = await changedPathsOf(git, commit, base)
+  const { paths, against, rows } = await changedPathsOf(git, commit, base)
   // `--literal-pathspecs` (@cto ea5c5f52): a path with `*`, `[` or a leading `:` is otherwise read as a glob or as
   // pathspec magic, which can match some other file and decide a reverted change survived.
   const same = async (left: string, right: string, scope = paths) =>
@@ -580,13 +631,22 @@ async function survivalOf(
       "--",
       ...scope,
     ])) === ""
-  if (!(await same(base, landing))) return { survived: true }
+  const changed = !(await same(base, landing))
+  if (
+    submission &&
+    against &&
+    rows?.length &&
+    rows.every((row) => row.oldMode === "160000" && row.newMode === "160000")
+  ) {
+    return pinSurvival(git, submission, rows, against, commit, landing, changed)
+  }
+  if (changed) return { survived: true }
   // An empty commit names no paths of its own, so no commit took anything back: the landing itself delivered nothing.
   if (paths.length === 0) return { survived: false, superseding: [], why: "landing-empty" }
   if (
-    submitted !== undefined &&
+    submission !== undefined &&
     against !== undefined &&
-    (await same(commit, submitted)) &&
+    (await same(commit, submission.head)) &&
     (await same(commit, base)) &&
     (await same(base, landing, []))
   ) {
@@ -913,10 +973,32 @@ async function closeMergedIssues(
             // hh 38978: a closing trailer whose commit the landing did not carry closes nothing. Decided before the
             // no-resend record, because a landing that reverted its own work is not a delivery of that work.
             const landing = observed ? segment.head : mergeSha
-            const survival =
-              reference.component === undefined
-                ? await survivalOf(input.git, base, landing, reference.commit, observed ? undefined : segment.head)
-                : undefined
+            const trailerId = trailerEffectId(mergeSha, "close", "completed", reference.value)
+            let survival: Survival | undefined
+            if (reference.component === undefined) {
+              try {
+                survival = await survivalOf(
+                  input.git,
+                  base,
+                  landing,
+                  reference.commit,
+                  observed ? undefined : { head: segment.head, store: input.store.repo },
+                )
+              } catch (error) {
+                const diagnostic = `${reference.trailer}: ${reference.value} on ${reference.commit} could not be checked for delivery: ${String(error)}`
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId: trailerId,
+                  status: "failed",
+                  raw: reference.value,
+                  diagnostic,
+                })
+                input.report(`${branch}@${mergeSha}: ${diagnostic}`)
+                continue
+              }
+            }
             const superseded =
               reference.superseded ??
               (survival === undefined || survival.survived
@@ -988,7 +1070,7 @@ async function closeMergedIssues(
                 branch,
                 mergedEvent: mergedEvent.id,
                 mergeSha,
-                providerId: `${trailerEffectId(mergeSha, "close", "completed", reference.value)}-superseded`,
+                providerId: `${trailerId}-superseded`,
                 status: "skipped",
                 reason: "trailer-commit-superseded",
                 commit: reference.commit,
@@ -1000,7 +1082,6 @@ async function closeMergedIssues(
             }
             // 29630 (@cto baa5a4f1): the no-resend record is keyed on the merge and the trailer value it carries, and is
             // read before resolve, so an issue the provider re-keyed after a human reopened it is not closed again.
-            const trailerId = trailerEffectId(mergeSha, "close", "completed", reference.value)
             completed = await readEventQueue(input.store, input.queue, { knownQueue: completed })
             const answered = completed.issueEffects[trailerId]
             if (answered !== undefined) {
@@ -1092,14 +1173,24 @@ async function closeMergedIssues(
                 keysClosed = false
                 continue
               }
-              const closeIdentity = input.eventActor === undefined
-                ? undefined
-                : queueActorEnvironment(input.env ?? process.env, input.eventActor)
+              const closeIdentity =
+                input.eventActor === undefined
+                  ? undefined
+                  : queueActorEnvironment(input.env ?? process.env, input.eventActor)
               if (closeIdentity !== undefined && "why" in closeIdentity) {
                 closedKeys.set(providerId, false)
                 keysClosed = false
-                outcomes.push({ branch, mergedEvent: mergedEvent.id, mergeSha, providerId, status: "failed", diagnostic: closeIdentity.why })
-                input.report(`issuesProvider.close ${JSON.stringify(key)} not attempted for ${branch}@${mergeSha}: ${closeIdentity.why}`)
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId,
+                  status: "failed",
+                  diagnostic: closeIdentity.why,
+                })
+                input.report(
+                  `issuesProvider.close ${JSON.stringify(key)} not attempted for ${branch}@${mergeSha}: ${closeIdentity.why}`,
+                )
                 continue
               }
               const closeCall = {
@@ -1777,10 +1868,12 @@ export function createPostMerge<C extends Context>(
           // call, a stale host identity); carrying by class silently dropped every class nobody listed. Event rows have
           // their own recovery (41164) and are not closes.
           const failedClose = action.status === "failed" && !isEventRow(action)
-          // A failed resolve, or a plan row that names no key yet, resumes the branch's whole attempt (41156, 41228).
+          // An unresolved trailer or plan row names no provider key, so resume the whole attempt (41156, 41228, 48775).
           const resumeWholeAttempt =
             failedClose &&
-            (action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `) || action.providerId === "")
+            (("raw" in action && typeof action.raw === "string") ||
+              action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `) ||
+              action.providerId === "")
           if (failedClose) {
             stale.set(identity, {
               branch: action.branch,
