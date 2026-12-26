@@ -740,6 +740,12 @@ describe("readCheckResult and readCheckVerdict", () => {
     expect(readCheckResult("some log with no marker")).toBeUndefined()
     expect(readCheckResult('YRD-CHECK-RESULT {"exit":0}')).toBe("pass")
     expect(readCheckResult('YRD-CHECK-RESULT {"exit":1}')).toBe("fail")
+    expect(readCheckResult('YRD-CHECK-RESULT {"exit":"0"}')).toBe("pass")
+    expect(readCheckResult('YRD-CHECK-RESULT {"exit":"1"}')).toBe("fail")
+    expect(readCheckVerdict('YRD-CHECK-RESULT {"result":"deferred","boundMs":0}')).toMatchObject({
+      result: "deferred",
+      boundMs: 0,
+    })
   })
 
   it("readCheckVerdict returns full structured CheckVerdict", () => {
@@ -754,6 +760,17 @@ describe("readCheckResult and readCheckVerdict", () => {
       projectedMs: 3480000,
       boundMs: 1800000,
     })
+  })
+
+  it.each([
+    ["projectedMs", -1],
+    ["boundMs", 0.5],
+    ["projectedMs", Number.MAX_SAFE_INTEGER + 1],
+    ["boundMs", "10"],
+    ["exit", -1],
+  ] as const)("refuses an invalid check number %s = %j", (key, value) => {
+    const marker = JSON.stringify({ result: "deferred", [key]: value })
+    expect(() => readCheckVerdict(`YRD-CHECK-RESULT ${marker}`)).toThrow(key)
   })
 
   it("throws on unknown result marker", () => {

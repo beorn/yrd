@@ -3982,9 +3982,10 @@ async function eventQueueRound(
             for (const check of checks) {
               const evidencePhase = phase
               let checked: CheckResult
-              const start = new Date().toISOString()
-              const about = { branch, head, name: check.name, phase: evidencePhase, start }
-              recordProgramStart({ log }, { ...about, log: checkLogPath(logDir, check.name) })
+              const start = new Date()
+              const about = { branch, head, name: check.name, phase: evidencePhase, start: start.toISOString() }
+              const checkLog = checkLogPath(logDir, check.name)
+              recordProgramStart({ log }, { ...about, log: checkLog })
               const withdrawn = new AbortController()
               const watch = setInterval(() => {
                 try {
@@ -4018,6 +4019,15 @@ async function eventQueueRound(
                   groupRecord: checkGroupRecord({ branch, head, round: log.id, phase: evidencePhase }),
                   signal: withdrawn.signal,
                 })
+              } catch (error) {
+                checked = {
+                  name: check.name,
+                  log: checkLog,
+                  durationMs: Math.max(0, Date.now() - start.getTime()),
+                  exit: "unsettled",
+                  result: "stuck",
+                  why: error instanceof Error ? error.message : String(error),
+                }
               } finally {
                 clearInterval(watch)
               }

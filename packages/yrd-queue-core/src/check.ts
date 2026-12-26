@@ -604,44 +604,42 @@ export function readCheckVerdict(text: string): CheckVerdict | undefined {
   const marked = text.split("\n").filter((line) => line.startsWith(`${CHECK_RESULT_MARKER} `))
   const line = marked.at(-1)
   if (line === undefined) return undefined
+  let parsed: unknown
   try {
-    const parsed: unknown = JSON.parse(line.slice(CHECK_RESULT_MARKER.length + 1).trim())
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      console.error(`${CHECK_RESULT_MARKER} payload is not an object; not treating it as a verdict`)
-      return undefined
-    }
-    const body = parsed as {
-      result?: unknown
-      exit?: unknown
-      reason?: unknown
-      projectedMs?: unknown
-      boundMs?: unknown
-    }
-    if (body.result !== undefined) {
-      if (body.result === "pass" || body.result === "fail" || body.result === "deferred") {
-        return {
-          result: body.result,
-          exit: typeof body.exit === "number" ? body.exit : undefined,
-          reason: typeof body.reason === "string" ? body.reason : undefined,
-          projectedMs: typeof body.projectedMs === "number" ? body.projectedMs : undefined,
-          boundMs: typeof body.boundMs === "number" ? body.boundMs : undefined,
-        }
-      }
-      throw new Error(`${CHECK_RESULT_MARKER}: unknown result "${String(body.result)}"`)
-    }
-    if (body.exit === 0 || body.exit === "0") return { result: "pass", exit: 0 }
-    if (body.exit === 1 || body.exit === "1") return { result: "fail", exit: 1 }
-    console.error(`${CHECK_RESULT_MARKER} named neither pass nor fail (exit 0 or 1); not treating it as a verdict`)
+    parsed = JSON.parse(line.slice(CHECK_RESULT_MARKER.length + 1).trim())
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(`${CHECK_RESULT_MARKER}: unknown result`)) {
-      throw error
-    }
     console.error(
       `${CHECK_RESULT_MARKER} is unreadable; not treating it as a verdict:`,
       error instanceof Error ? error.message : String(error),
     )
     return undefined
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    console.error(`${CHECK_RESULT_MARKER} payload is not an object; not treating it as a verdict`)
+    return undefined
+  }
+  const body = parsed as Record<string, unknown>
+  const readNumber = (key: "exit" | "projectedMs" | "boundMs"): number | undefined => {
+    const value = body[key]
+    if (value === undefined) return undefined
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value
+    throw new Error(`${CHECK_RESULT_MARKER}: ${key} must be a nonnegative safe integer`)
+  }
+  const exit = body.exit === "0" || body.exit === "1" ? Number(body.exit) : readNumber("exit")
+  if (body.result !== undefined) {
+    if (body.result !== "pass" && body.result !== "fail" && body.result !== "deferred") {
+      throw new Error(`${CHECK_RESULT_MARKER}: unknown result "${String(body.result)}"`)
+    }
+    return {
+      result: body.result,
+      exit,
+      reason: typeof body.reason === "string" ? body.reason : undefined,
+      projectedMs: readNumber("projectedMs"),
+      boundMs: readNumber("boundMs"),
+    }
+  }
+  if (exit === 0 || exit === 1) return { result: exit === 0 ? "pass" : "fail", exit }
+  console.error(`${CHECK_RESULT_MARKER} named neither pass nor fail (exit 0 or 1); not treating it as a verdict`)
   return undefined
 }
 
@@ -654,18 +652,17 @@ export function readCheckResult(text: string): "pass" | "fail" | "deferred" | un
 }
 
 function checkResultFromLog(log: string): CheckVerdict | undefined {
+  let text: string
   try {
-    return readCheckVerdict(readFileSync(log, "utf8"))
+    text = readFileSync(log, "utf8")
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith(`${CHECK_RESULT_MARKER}: unknown result`)) {
-      throw error
-    }
     console.error(
       `${CHECK_RESULT_MARKER}: check log ${log} could not be read; not treating it as a verdict:`,
       error instanceof Error ? error.message : String(error),
     )
     return undefined
   }
+  return readCheckVerdict(text)
 }
 
 /** Compact last YRD-CHECK-PROGRESS on the log, or nothing. Never a verdict. */

@@ -3258,6 +3258,29 @@ it("repairs an ending whose event notice was not yet recorded", async () => {
   expect(messages(w)).toHaveLength(2)
 })
 
+it.each([
+  [{ result: "unknown-verdict" }, "unknown result"],
+  [{ result: "deferred", projectedMs: -1 }, "projectedMs"],
+] as const)("keeps a readable stop after a check refuses %j", async (marker, detail) => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branch = "task/check-result"
+  await submitCommit(w, branch, "one.txt")
+  const base = await w.options({ exit: 0 })
+  const checks = [{ ...base.checks[0]!, run: `echo 'YRD-CHECK-RESULT ${JSON.stringify(marker)}' && exit 3` }]
+
+  expect(await queueRun({ ...base, checks })).toMatchObject({ exitCode: 2, stuck: [branch], merged: [] })
+  const change = await readStatus(store, "main", branch)
+  expect(change.status).toBe("stuck")
+  expect(change.reason).toContain(detail)
+  expect(await queueRun(base)).toMatchObject({
+    exitCode: 0,
+    merged: [],
+    stopped: { ring: "pause", what: { cause: "stuck", change: { branch } } },
+  })
+})
+
 /** @failure A deferred change stayed in the queue but its submitter and supervisor never heard why (25741 P3).
  * @level l3 @consumer queue submitter and supervisor
  */
