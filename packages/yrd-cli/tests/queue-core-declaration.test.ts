@@ -7706,6 +7706,7 @@ describe("component-local retirement without a component queue", () => {
     "origin-merged-with-queue",
     "origin-only",
     "origin-equivalent",
+    "origin-equivalent-patch",
     "origin-unmerged",
     "origin-unmerged-preview",
     "origin-held",
@@ -7731,7 +7732,8 @@ describe("component-local retirement without a component queue", () => {
     "unreadable-declaration",
   ] as const)("retires exact %s component work through the declared root's existing log", async (fixtureMode) => {
     const preview = fixtureMode.endsWith("-preview")
-    const mode = fixtureMode.replace(/-preview$/, "")
+    const equalPatch = fixtureMode === "origin-equivalent-patch"
+    const mode = equalPatch ? "origin-equivalent" : fixtureMode.replace(/-preview$/, "")
     // The local-only fixture missed origin retirement and an absent local twin.
     // Fresh published-main custody suffices, but host holds and exact-tip races still keep the name.
     const originDiscard = mode.startsWith("origin-discard-")
@@ -7812,6 +7814,10 @@ describe("component-local retirement without a component queue", () => {
     if (contentIntegrated) {
       const publisher = gitIn(seed)
       writeFileSync(join(seed, "private.txt"), "reviewed unmerged work\n")
+      if (equalPatch) {
+        await publisher(["add", "private.txt"])
+        await publisher(["commit", "--quiet", "-m", "the same patch as its own commit"])
+      }
       writeFileSync(join(seed, "later.txt"), "independent main work\n")
       await publisher(["add", "private.txt", "later.txt"])
       await publisher(["commit", "--quiet", "-m", "independent integration and later work"])

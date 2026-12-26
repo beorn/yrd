@@ -3084,6 +3084,8 @@ type LandedCandidate = Omit<LocalBranchRetirement, "repo" | "git" | "disposition
 
 /** One store's origin-custody judgment, shared by explicit landing candidates and manual issue selection.
  * Selection stays with the caller; this operation never enumerates or guesses author branches.
+ * A store without `queue` is a component's: it has no chain and no ending event that keeps the exact commit, so
+ * only ancestry lets its branch go, never equal patches (48697).
  */
 export function createLandedBranchRetirement(
   store: Readonly<{
@@ -3125,14 +3127,15 @@ export function createLandedBranchRetirement(
     // lacks from the tip has a patch-equivalent commit in its history (34265). A commit with no patch — an empty
     // or graph-only one — and a multi-commit squash are not proved by per-commit matches, so both stay unique;
     // tree equality alone never licenses a retirement (29450).
-    const rebuilt = ancestry ? false : await patchEquivalentOffTarget(git, target, candidate.tip)
+    const component = store.queue === undefined
+    const rebuilt = !ancestry && !component && (await patchEquivalentOffTarget(git, target, candidate.tip))
     const custody = ancestry || rebuilt ? target : undefined
     const proof = ancestry ? { kind: "ancestry" as const } : { kind: "content" as const, via: "patch-id" as const }
     if (custody === undefined) {
       return {
         outcome: "kept",
         reason: "unreached",
-        detail: `exact branch head ${candidate.tip} is not an ancestor of target ${target} and no target commit carries its patches; kept for owner review`,
+        detail: `exact branch head ${candidate.tip} is not an ancestor of target ${target}${component ? "" : " and no target commit carries its patches"}; kept for owner review`,
       }
     }
     const landedNote = ancestry ? "landed by ancestry" : "landed by content (patch-id)"
