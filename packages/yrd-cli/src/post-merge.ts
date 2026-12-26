@@ -333,8 +333,13 @@ export const settlePlanned = (
     }
   })
 
-const issueActionIdentity = (item: Omit<IssueDiagnostic, "diagnostic">): string =>
-  JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, item.providerId])
+const issueActionIdentity = (item: IssueAction): string => {
+  const providerId =
+    item.status === "skipped" && item.reason === "trailer-commit-superseded"
+      ? item.providerId.replace(/-superseded$/u, "")
+      : item.providerId
+  return JSON.stringify([item.branch, item.mergedEvent, item.mergeSha, providerId])
+}
 
 /** The same attempt decoder serves recovery and the read-only diagnostic projection. */
 function readPostMergeAttempt(
@@ -447,8 +452,7 @@ export function readPostMergeIssueDiagnostics(
       // must reach the submitter the way a refusal does — queue diagnostics, not only the attempt log (@cto 5db8edbf).
       if (item.status === "skipped" && item.reason === "trailer-commit-superseded") {
         const tookBack = (item.superseding ?? []).map((sha) => sha.slice(0, 12)).join(", ")
-        const trailer = issueActionIdentity({ ...item, providerId: item.providerId.replace(/-superseded$/u, "") })
-        found.set(trailer, {
+        found.set(identity, {
           branch: item.branch,
           mergedEvent: item.mergedEvent,
           mergeSha: item.mergeSha,
@@ -982,7 +986,8 @@ async function closeMergedIssues(
                   mergedEvent: mergedEvent.id,
                   mergeSha,
                   providerId: trailerId,
-                  status: "unavailable",
+                  status: "failed",
+                  raw: reference.value,
                   diagnostic,
                 })
                 input.report(`${branch}@${mergeSha}: ${diagnostic}`)
@@ -1838,10 +1843,12 @@ export function createPostMerge<C extends Context>(
           // call, a stale host identity); carrying by class silently dropped every class nobody listed. Event rows have
           // their own recovery (41164) and are not closes.
           const failedClose = action.status === "failed" && !isEventRow(action)
-          // A failed resolve, or a plan row that names no key yet, resumes the branch's whole attempt (41156, 41228).
+          // An unresolved trailer or plan row names no provider key, so resume the whole attempt (41156, 41228, 48775).
           const resumeWholeAttempt =
             failedClose &&
-            (action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `) || action.providerId === "")
+            (("raw" in action && typeof action.raw === "string") ||
+              action.diagnostic.startsWith(`${ISSUES_CODES.providerFailed}: resolve `) ||
+              action.providerId === "")
           if (failedClose) {
             stale.set(identity, {
               branch: action.branch,

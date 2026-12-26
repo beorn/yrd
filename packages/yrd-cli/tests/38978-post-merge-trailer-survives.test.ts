@@ -930,15 +930,8 @@ async function checkPinReplay(scenario: string) {
   const reports: string[] = []
   const id = trailerEffectId(merge, "close", "completed", "issue-original")
   const independent = ["issue-empty", "issue-later", "issue-pin"]
-  for (const code of missing ? ["initial", "replay", "recovered"] : ["initial", "replay"]) {
-    if (code === "recovered") {
-      expect(closedKeys(closeCalls).sort(), reports.join(" ")).toEqual(independent)
-      const failure = readPostMergeIssueDiagnostics(workdir).find((action) => action.providerId === id)
-      expect(failure?.diagnostic).toContain("issue-original")
-      expect(failure?.diagnostic).toContain(next)
-      await tribe(["fetch", "--quiet", "--no-recurse-submodules", repo, next])
-    }
-    await using runner = createPostMerge({
+  const start = () =>
+    createPostMerge({
       workdir,
       cwd: repo,
       git,
@@ -947,8 +940,22 @@ async function checkPinReplay(scenario: string) {
       report: (message) => reports.push(message),
       launchEvent: () => ({ launched: true, log: join(workdir, "event.log") }),
     })
+  for (const code of missing ? ["initial", "replay", "recovered"] : ["initial", "replay"]) {
+    await using runner = start()
+    const staleCloses = runner.recover()
+    if (missing && code !== "initial") {
+      expect(staleCloses).toEqual([expect.objectContaining({ branch, providerId: id, resume: true })])
+    }
+    if (code === "recovered") {
+      expect(closedKeys(closeCalls).sort(), reports.join(" ")).toEqual(independent)
+      const failure = readPostMergeIssueDiagnostics(workdir).find((action) => action.providerId === id)
+      expect(failure?.diagnostic).toContain("issue-original")
+      expect(failure?.diagnostic).toContain(next)
+      await tribe(["fetch", "--quiet", "--no-recurse-submodules", repo, next])
+    }
     runner.nudge({
       code,
+      staleCloses,
       config: "fixture",
       repo,
       queue: "origin#main",
@@ -961,6 +968,8 @@ async function checkPinReplay(scenario: string) {
     })
   }
   if (missing) {
+    await using restart = start()
+    expect(restart.recover()).toEqual([])
     expect(closedKeys(closeCalls).sort(), reports.join(" ")).toEqual(independent)
     const remaining = readPostMergeIssueDiagnostics(workdir)
     expect(remaining.some((action) => action.providerId === id)).toBe(false)
