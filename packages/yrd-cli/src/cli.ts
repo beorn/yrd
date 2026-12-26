@@ -124,7 +124,7 @@ import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import { componentsHoldingBranch, componentDropHint } from "./branch-retirement.ts"
 import type { IssueEventSubmitter } from "./issue-event-edge.ts"
-import { issueComparer } from "./issue-sameness.ts"
+import { issueComparer, issueNumberOf } from "./issue-sameness.ts"
 
 /** The seat a submit names. Never the git author: the fleet's git identity
  * names nobody (ruling @i/10-yrd/24028). */
@@ -883,14 +883,20 @@ function buildProgram(
           ...(options.issue === undefined ? {} : { issue: options.issue }),
           sameIssue,
         })
-        await admitted.catch(async (error: unknown) => {
+        const named = await admitted.catch(async (error: unknown) => {
           const refusal = error instanceof Error ? error.message : String(error)
           const doubt =
             (await whyTheQueueMayDisagree(git, [`${base}..${head}`, `^${targetHead}`], probe.landed)) ??
             ((await sameIssue.unanswered()) ? "the issue store gave no answer here" : undefined)
           if (doubt === undefined) throw error
           io.stderr(`yrd: the queue may refuse the issue line: ${refusal}; submit goes on, because ${doubt}\n`)
+          return undefined
         })
+        if (named !== undefined) {
+          const found = await sameIssue.find(issueNumberOf(named.issue))
+          if ("key" in found) io.stderr(`yrd: this change goes to ${found.key}\n`)
+          else if (found.absent === true) throw new Error(`${found.why}; nothing was submitted`)
+        }
       }
       const declared = await readConfig(
         git,
