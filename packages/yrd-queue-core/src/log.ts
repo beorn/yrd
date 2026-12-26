@@ -1612,13 +1612,20 @@ const PUBLICATION_REFUSAL_THRESHOLD = 3
 type JournalBudget = Readonly<{ name: string; journals: number }>
 type ExhaustedJournalWindow = JournalBudget & Readonly<{ oldestFile: string }>
 
+/** The rows one try to publish a change leaves when it does not land. */
+const PUBLICATION_ATTEMPTS: ReadonlySet<string> = new Set([
+  "cas-refused",
+  "publication-not-landed",
+  "publication-rejected",
+])
+
 /** Read this marker's consecutive refused publications and retain the oldest observed journal time. */
 function recentPublicationWarnings(
   dir: string,
   ref: string,
   marker: string,
   openedAt: Date,
-  subject: "cas-refused" | "publication-not-landed" | "publication-rejected",
+  subject: "cas-refused" | "publication-not-landed" | "publication-rejected" | "attempt",
   budget?: JournalBudget,
   targetParent?: string,
 ): Readonly<{
@@ -1664,6 +1671,10 @@ function recentPublicationWarnings(
     for (const record of [...readRunLog(dir, id)].reverse()) {
       if (record.ref !== ref || record.marker !== marker) continue
       if (record.kind === "merge") return { count, firstAt }
+      if (subject === "attempt") {
+        if (record.kind === "warning" && PUBLICATION_ATTEMPTS.has(String(record.subject))) return { count: 1 }
+        continue
+      }
       if (subject === "publication-rejected") {
         if (record.kind !== "warning" || record.subject !== subject || record.targetParent !== targetParent) {
           continue
@@ -1715,6 +1726,11 @@ function recentPublicationWarnings(
 /** Count a marker's typed CAS refusals across run journals. */
 export function recentCasRefusals(dir: string, ref: string, marker: string, openedAt: Date): number {
   return recentPublicationWarnings(dir, ref, marker, openedAt, "cas-refused").count
+}
+
+/** Whether these journals record a try to publish exactly this marker. An unreadable journal throws; it never reads as a yes. */
+export function hasPublicationAttempt(dir: string, ref: string, marker: string, budget: JournalBudget): boolean {
+  return recentPublicationWarnings(dir, ref, marker, new Date(0), "attempt", budget).count > 0
 }
 
 /** The existing CAS streak, including its earliest journaled refusal. */

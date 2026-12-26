@@ -1845,9 +1845,9 @@ it("re-verifies an event after a root race and finishes without another child up
   expect(await submoduleMain(w)).toBe(ahead)
 })
 
-/** @failure A killed runner after child one could lose its exact checked plan.
+/** @failure A runner killed after child one could leave child two behind.
  * @level l3 @consumer queue operator
- * A fresh clone must replay the marker's frozen candidate, treating child one's source as identical.
+ * A fresh clone has no journal of its own: it composes the change anew, with child one's source already on its main.
  */
 it("finishes a two-child event from a cold clone after the runner dies between child pushes", async () => {
   let w = await world()
@@ -1953,20 +1953,22 @@ exit 0
     ...(await w.options()),
     repo: cold,
     workdir: join(root, "cold-workdir"),
+    populateReference: true,
     checks: [],
     notify: [],
   })
   expect(resumed).toMatchObject({ exitCode: 0, merged: ["task/event-two-child"], stuck: [] })
+  expect(resumed.target, "composed anew, not the dead round's candidate").not.toBe(marker.candidate)
   expect(await submoduleMain(w)).toBe(subAhead)
   expect(await otherMain()).toBe(other.ahead)
   expect(await remoteTip(w.git, "refs/heads/main")).not.toBe(rootBefore)
 })
 
-/** @failure A warm queue store could hide that no remote can supply the frozen source.
+/** @failure A warm queue store could hide that no remote can supply the change's source.
  * @level l3 @consumer queue operator
- * Restarting from a cold clone must stop before moving any child branch and name the missing object.
+ * Restarting from a cold clone must end the change before moving any child branch and name the missing object.
  */
-it("sticks a cold event replay when the marker's child source has vanished", async () => {
+it("fails a change found mid-merge from a cold clone when its child source has vanished", async () => {
   const w = await world()
   await createWorldEventQueue(w)
   const ahead = await aheadOfSubmodule(w, "event-vanished")
@@ -2005,14 +2007,15 @@ it("sticks a cold event replay when the marker's child source has vanished", asy
     ...(await w.options()),
     repo: cold,
     workdir: join(root, "cold-unfetchable-workdir"),
+    populateReference: true,
     checks: [],
     notify: [],
   })
-  expect(outcome).toMatchObject({ exitCode: 2, stuck: ["task/event-vanished"], merged: [] })
+  expect(outcome).toMatchObject({ exitCode: 1, failed: ["task/event-vanished"], stuck: [], merged: [] })
   expect(await remoteTip(w.git, "refs/heads/main")).toBe(rootBefore)
   expect(await submoduleMain(w)).toBe(w.main)
   const state = await readStatus(eventStore(w), "main", "task/event-vanished")
-  expect(state).toMatchObject({ status: "stuck" })
+  expect(state).toMatchObject({ status: "failed" })
   expect(state.reason).toContain(ahead)
 })
 
