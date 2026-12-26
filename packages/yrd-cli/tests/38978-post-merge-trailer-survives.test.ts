@@ -331,8 +331,13 @@ it("closes a Closes: issue under the declared event actor", async () => {
     stop.abort()
   }
 
-  const rows = readFileSync(closeCalls, "utf8").split("\n").filter((line) => line !== "")
-  expect(rows.map((line) => line.split("\t").slice(2).join(" ")), diagnostics.join(" ")).toEqual(["yrd yrd"])
+  const rows = readFileSync(closeCalls, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+  expect(
+    rows.map((line) => line.split("\t").slice(2).join(" ")),
+    diagnostics.join(" "),
+  ).toEqual(["yrd yrd"])
 }, 180_000)
 
 /**
@@ -835,80 +840,120 @@ it("closes an issue whose closing trailer sits on the branch's merge of main", a
   expect(launches.some((launch) => launch.opId.includes("superseded"))).toBe(false)
 }, 180_000)
 
-it("credits the first merge that delivered the same pin and closes once on a tree-identical landing", async () => {
-  const { git, queue, repo, store, target, queueTip, workdir, closeCalls } = await world()
-  const branch = "task/duplicate"
-  const pin = (sha: string) => git(["update-index", "--add", "--cacheinfo", `160000,${sha},vendor/tribe`])
-  const head = async () => (await git(["rev-parse", "HEAD"])).trim()
-  await pin(target)
-  await git(["commit", "-qm", "old pin"])
-  await git(["push", "-q", "origin", "main"])
-  const next = await head()
-  await queue(branch)
-  await pin(next)
-  await git(["commit", "-qm", "pin tribe\n\nCloses: issue-pin"])
-  const addRule = async (message: string) => {
-    writeFileSync(join(repo, "rule[1]"), "rule\n")
-    await git(["add", "--", "rule[1]"])
-    await git(["commit", "-qm", message])
-  }
-  await addRule("temporary rule\n\nCloses: issue-reverted")
-  await git(["revert", "--no-edit", "HEAD"])
-  await git(["commit", "--allow-empty", "-qm", "empty\n\nCloses: issue-empty"])
-  const submitted = await head()
-  await queue("task/earlier")
-  await pin(next)
-  await git(["commit", "-qm", "independent pin"])
-  await addRule("independent rule")
-  await git(["checkout", "-q", "main"])
-  await git(["merge", "--quiet", "--no-ff", "-m", "deliver the pin", "task/earlier"])
-  const delivery = await head()
-  writeFileSync(join(repo, "other"), "unrelated\n")
-  await git(["add", "other"])
-  await git(["commit", "-qm", "unrelated change"])
-  const base = await head()
-  await git(["merge", "--quiet", "--no-ff", "-m", "closing merge", branch])
-  const merge = await head()
-  expect(await git(["diff", "--name-only", "HEAD^1", "HEAD"])).toBe("")
-  await git(["push", "-q", "origin", "main", branch])
-  const events = await openEvents({ ...store, ref: changesRef("main", branch) })
-  const event = { queueTip, at: new Date(), commit: merge }
-  await events.append(
-    [
-      changeInput("opened", { ...event, commit: submitted, by: "fixture", base: next }),
-      changeInput("verifying", event),
-      changeInput("checking", { queueTip, at: event.at }),
-      changeInput("merging", { ...event, base }),
-      changeInput("merged", event),
-    ],
-    { expect: null },
-  )
-  const reports: string[] = []
-  for (const code of ["initial", "replay"]) {
-    await using runner = createPostMerge({
-      workdir,
-      cwd: repo,
-      git,
-      store,
-      cleanup: async () => {},
-      report: (message) => reports.push(message),
-      launchEvent: () => ({ launched: true, log: join(workdir, "event.log") }),
-    })
-    runner.nudge({
-      code,
-      config: "fixture",
-      repo,
-      queue: "origin#main",
-      target: merge,
-      base,
-      merged: [branch],
-      projectRoot: repo,
-      queueBranch: "main",
-      remote: "origin",
-    })
-  }
-  expect(closedKeys(closeCalls), reports.join(" ")).toEqual(["issue-pin"])
-  expect(reports.filter((line) => line.includes(`already on main since ${delivery}`))).toHaveLength(1)
-  expect(reports.some((line) => line.includes("issue-reverted") && line.includes("left open"))).toBe(true)
-  expect(reports.join(" ")).toContain("the landing itself changed nothing")
-}, 180_000)
+const pinCases = ["same", "different", "advanced", "back", "sideways", "withdrawn"]
+it.each(pinCases)(
+  "credits the first delivery or names the withdrawal on replay (%s)",
+  async (scenario) => {
+    const { git, queue, repo, store, queueTip, workdir, closeCalls } = await world()
+    const branch = "task/duplicate"
+    const pin = (sha: string) => git(["update-index", "--add", "--cacheinfo", `160000,${sha},vendor/tribe`])
+    const head = async () => (await git(["rev-parse", "HEAD"])).trim()
+    const storePath = scenario === "same" ? "source-only" : "vendor/tribe"
+    await git(["init", "-q", storePath])
+    const tribe = gitIn(join(repo, storePath))
+    await tribe(["config", "user.email", "tribe@yrd.test"])
+    await tribe(["config", "user.name", "fixture"])
+    const tree = (await tribe(["write-tree"])).trim()
+    const component = async (name: string, ...parents: string[]) =>
+      (await tribe(["commit-tree", tree, "-m", name, ...parents.flatMap((parent) => ["-p", parent])])).trim()
+    const a = await component("A")
+    const b = await component("B", a)
+    const c = await component("C", b, await component("topic", a))
+    await pin(a)
+    await git(["commit", "-qm", "old pin"])
+    await git(["push", "-q", "origin", "main"])
+    const next = await head()
+    await queue(branch)
+    await pin(c)
+    await git(["commit", "-qm", "pin tribe\n\nCloses: issue-pin"])
+    const addRule = async (message: string) => {
+      writeFileSync(join(repo, "rule[1]"), "rule\n")
+      await git(["add", "--", "rule[1]"])
+      await git(["commit", "-qm", message])
+    }
+    await addRule("temporary rule\n\nCloses: issue-reverted")
+    await git(["revert", "--no-edit", "HEAD"])
+    await git(["commit", "--allow-empty", "-qm", "empty\n\nCloses: issue-empty"])
+    if (scenario === "withdrawn") {
+      await pin(a)
+      await git(["commit", "-qm", "withdraw on branch"])
+    }
+    const submitted = await head()
+    await git(["checkout", "-q", "main"])
+    if (scenario !== "same") {
+      await pin(b)
+      await git(["commit", "-qm", "main advances first"])
+      await git(["push", "-q", "origin", "main"])
+    }
+    await queue("task/earlier")
+    await pin(c)
+    await git(["commit", "-qm", "independent pin"])
+    await addRule("independent rule")
+    await git(["checkout", "-q", "main"])
+    await git(["merge", "--quiet", "--no-ff", "-m", "deliver the pin", "task/earlier"])
+    const delivery = await head()
+    const movedAway = scenario === "back" || scenario === "sideways"
+    if (movedAway || scenario === "advanced") {
+      await pin(scenario === "back" ? b : await component(scenario, movedAway ? b : c))
+      await git(["commit", "-qm", scenario])
+    }
+    const lastMove = scenario === "withdrawn" ? submitted : await head()
+    writeFileSync(join(repo, "other"), "unrelated\n")
+    await git(["add", "other"])
+    await git(["commit", "-qm", "unrelated change"])
+    const base = await head()
+    const strategy = scenario === "same" || scenario === "different" ? [] : ["-s", "ours"]
+    await git(["merge", "--quiet", "--no-ff", ...strategy, "-m", "closing merge", branch])
+    const merge = await head()
+    expect(await git(["diff", "--name-only", "HEAD^1", "HEAD"])).toBe("")
+    await git(["push", "-q", "origin", "main", branch])
+    const events = await openEvents({ ...store, ref: changesRef("main", branch) })
+    const event = { queueTip, at: new Date(), commit: merge }
+    await events.append(
+      [
+        changeInput("opened", { ...event, commit: submitted, by: "fixture", base: next }),
+        changeInput("verifying", event),
+        changeInput("checking", { queueTip, at: event.at }),
+        changeInput("merging", { ...event, base }),
+        changeInput("merged", event),
+      ],
+      { expect: null },
+    )
+    const reports: string[] = []
+    for (const code of ["initial", "replay"]) {
+      await using runner = createPostMerge({
+        workdir,
+        cwd: repo,
+        git,
+        store,
+        cleanup: async () => {},
+        report: (message) => reports.push(message),
+        launchEvent: () => ({ launched: true, log: join(workdir, "event.log") }),
+      })
+      runner.nudge({
+        code,
+        config: "fixture",
+        repo,
+        queue: "origin#main",
+        target: merge,
+        base,
+        merged: [branch],
+        projectRoot: repo,
+        queueBranch: "main",
+        remote: "origin",
+      })
+    }
+    const delivered = !movedAway && scenario !== "withdrawn"
+    expect(closedKeys(closeCalls), reports.join(" ")).toEqual(delivered ? ["issue-pin"] : [])
+    if (!delivered) {
+      expect(reports.find((line) => line.includes("issue-pin"))).toContain(
+        `— ${lastMove.slice(0, 12)} took its change back`,
+      )
+    } else {
+      expect(reports.filter((line) => line.includes(`already on main since ${delivery}`))).toHaveLength(1)
+    }
+    expect(reports.some((line) => line.includes("issue-reverted") && line.includes("left open"))).toBe(true)
+    expect(reports.join(" ")).toContain("the landing itself changed nothing")
+  },
+  180_000,
+)
