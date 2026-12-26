@@ -447,7 +447,8 @@ export function readPostMergeIssueDiagnostics(
       // must reach the submitter the way a refusal does — queue diagnostics, not only the attempt log (@cto 5db8edbf).
       if (item.status === "skipped" && item.reason === "trailer-commit-superseded") {
         const tookBack = (item.superseding ?? []).map((sha) => sha.slice(0, 12)).join(", ")
-        found.set(identity, {
+        const trailer = issueActionIdentity({ ...item, providerId: item.providerId.replace(/-superseded$/u, "") })
+        found.set(trailer, {
           branch: item.branch,
           mergedEvent: item.mergedEvent,
           mergeSha: item.mergeSha,
@@ -963,16 +964,31 @@ async function closeMergedIssues(
             // hh 38978: a closing trailer whose commit the landing did not carry closes nothing. Decided before the
             // no-resend record, because a landing that reverted its own work is not a delivery of that work.
             const landing = observed ? segment.head : mergeSha
-            const survival =
-              reference.component === undefined
-                ? await survivalOf(
-                    input.git,
-                    base,
-                    landing,
-                    reference.commit,
-                    observed ? undefined : { head: segment.head, store: input.store.repo },
-                  )
-                : undefined
+            const trailerId = trailerEffectId(mergeSha, "close", "completed", reference.value)
+            let survival: Survival | undefined
+            if (reference.component === undefined) {
+              try {
+                survival = await survivalOf(
+                  input.git,
+                  base,
+                  landing,
+                  reference.commit,
+                  observed ? undefined : { head: segment.head, store: input.store.repo },
+                )
+              } catch (error) {
+                const diagnostic = `${reference.trailer}: ${reference.value} on ${reference.commit} could not be checked for delivery: ${String(error)}`
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId: trailerId,
+                  status: "unavailable",
+                  diagnostic,
+                })
+                input.report(`${branch}@${mergeSha}: ${diagnostic}`)
+                continue
+              }
+            }
             const superseded =
               reference.superseded ??
               (survival === undefined || survival.survived
@@ -1044,7 +1060,7 @@ async function closeMergedIssues(
                 branch,
                 mergedEvent: mergedEvent.id,
                 mergeSha,
-                providerId: `${trailerEffectId(mergeSha, "close", "completed", reference.value)}-superseded`,
+                providerId: `${trailerId}-superseded`,
                 status: "skipped",
                 reason: "trailer-commit-superseded",
                 commit: reference.commit,
@@ -1056,7 +1072,6 @@ async function closeMergedIssues(
             }
             // 29630 (@cto baa5a4f1): the no-resend record is keyed on the merge and the trailer value it carries, and is
             // read before resolve, so an issue the provider re-keyed after a human reopened it is not closed again.
-            const trailerId = trailerEffectId(mergeSha, "close", "completed", reference.value)
             completed = await readEventQueue(input.store, input.queue, { knownQueue: completed })
             const answered = completed.issueEffects[trailerId]
             if (answered !== undefined) {
