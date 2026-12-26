@@ -162,12 +162,23 @@ async function recordRetirementFixture(
   issue: string,
   end: "merged" | "cancelled",
   landedGitlinks?: { path: string; target: string }[],
+  authorBranches: readonly string[] = [],
 ): Promise<void> {
   const ref = changesRef("main", branch)
+  const submits = authorBranches.length === 0 ? [undefined] : authorBranches
   const chain = await openEvents({ ...createEventStore(repo, "origin", gitIn(repo).selection), ref, writer: "fixture" })
   await chain.append(
-    [
-      changeInput("opened", { queueTip, at: new Date(), commit, by: "fixture", issue }),
+    submits.flatMap((author) => [
+      changeInput("opened", {
+        queueTip,
+        at: new Date(),
+        commit,
+        by: "fixture",
+        issue,
+        ...(author === undefined
+          ? {}
+          : { componentAuthors: landedGitlinks?.map(({ path, target }) => ({ path, branch: author, tip: target })) }),
+      }),
       changeInput(end, {
         queueTip,
         at: new Date(),
@@ -176,7 +187,7 @@ async function recordRetirementFixture(
         reason: end === "cancelled" ? "withdrawn" : "fixture custody",
         landedGitlinks,
       }),
-    ],
+    ]),
     { expect: null },
   )
 }
@@ -2707,13 +2718,22 @@ describe("a queue is the selected origin branch carrying config", () => {
         })
       ).append(
         [
-          changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
-          changeInput("merged", {
-            queueTip,
-            at: new Date(),
-            commit: rootTip,
-            landedGitlinks: [{ path: "modules/child", target: landed }],
-          }),
+          ...["task/28988-landed", "task/1234-private"].flatMap((branch) => [
+            changeInput("opened", {
+              queueTip,
+              at: new Date(),
+              commit: rootTip,
+              by: "fixture",
+              issue,
+              componentAuthors: [{ path: "modules/child", branch, tip: landed }],
+            }),
+            changeInput("merged", {
+              queueTip,
+              at: new Date(),
+              commit: rootTip,
+              landedGitlinks: [{ path: "modules/child", target: landed }],
+            }),
+          ]),
         ],
         { expect: null },
       )
@@ -2735,6 +2755,8 @@ describe("a queue is the selected origin branch carrying config", () => {
       await childGit(["checkout", "--quiet", "-b", "task/99999-other", landed])
       await childGit(["commit", "--quiet", "--allow-empty", "-m", "unrelated work\n\nRefs: @example/other"])
       await childGit(["push", "--quiet", "origin", "refs/heads/task/28988-landed"])
+      await childGit(["branch", "production", landed])
+      await childGit(["push", "--quiet", "origin", "refs/heads/production"])
       await childGit(["checkout", "--quiet", "-b", "task/28988-unique", landed])
       writeFileSync(join(child, "unique.txt"), "unpublished\n")
       await childGit(["add", "unique.txt"])
@@ -2753,6 +2775,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         notMaterialized: unknown[]
         counts: { inspected: number; notMaterialized: number }
         excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[]
+        unnumbered: { branch: string; head: string; detail: string }[]
         eligible: { repo: string; branch: string; head: string }[]
         removed: { repo: string; branch: string; head: string }[]
         kept: { repo: string; branch: string; reason: string }[]
@@ -2783,7 +2806,10 @@ describe("a queue is the selected origin branch carrying config", () => {
             expect.objectContaining({ repo: child, branch: "task/28988-unique", reason: "unreached" }),
           ]),
         )
-        expect(result.excluded).toContainEqual({ repo: child, target: 1, unrelated: 1, unnumbered: 1 })
+        expect(result.excluded).toContainEqual({ repo: child, target: 1, unrelated: 1, unnumbered: 2 })
+        expect(result.unnumbered).toContainEqual(
+          expect.objectContaining({ branch: "production", head: landed, detail: expect.stringContaining(issue) }),
+        )
         expect(result.kept.every((row) => /(?:28988|1234)/u.test(row.branch))).toBe(true)
         expect(await refs(git)).toBe(rootBefore)
         expect(await refs(childGit)).toBe(childBefore)
@@ -2811,6 +2837,8 @@ describe("a queue is the selected origin branch carrying config", () => {
       expect(
         (await childGit(["ls-remote", "origin", "refs/heads/task/28988-landed", `refs/heads/${privateBranch}`])).trim(),
       ).toBe("")
+      expect(await childGit(["ls-remote", "origin", "refs/heads/production"])).toContain(landed)
+      expect((await childGit(["rev-parse", "refs/heads/production"])).trim()).toBe(landed)
       expect(result.kept).toContainEqual(
         expect.objectContaining({ repo: child, branch: "task/28988-moved", reason: "moved" }),
       )
@@ -2908,9 +2936,16 @@ describe("a queue is the selected origin branch carrying config", () => {
         issue,
         mode === "ended" ? "merged" : "cancelled",
       )
-      await recordRetirementFixture(repo, queueTip, "task/component-landing", rootTip, issue, "merged", [
-        { path: "child", target: childTip },
-      ])
+      await recordRetirementFixture(
+        repo,
+        queueTip,
+        "task/component-landing",
+        rootTip,
+        issue,
+        "merged",
+        [{ path: "child", target: childTip }],
+        [childBranch],
+      )
       const argv = ["bun", "yrd", "drop", "--issue", issue, "--submodules", "--submitter", "fixture", "--json"]
       let held = mode === "retry"
       const run = async (flags: string[], format: "json" | "human" = "json") => {
@@ -3067,22 +3102,15 @@ describe("a queue is the selected origin branch carrying config", () => {
     await git(["push", "--quiet", "origin", rootBranch])
     await childGit(["branch", childBranch, childTip])
     await childGit(["push", "--quiet", "origin", childBranch])
-    const chain = await openEvents({
-      ...createEventStore(repo, "origin", git.selection),
-      ref: changesRef("main", rootBranch),
-      writer: "fixture",
-    })
-    await chain.append(
-      [
-        changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
-        changeInput("merged", {
-          queueTip,
-          at: new Date(),
-          commit: rootTip,
-          landedGitlinks: [{ path: "child", target: childTip }],
-        }),
-      ],
-      { expect: null },
+    await recordRetirementFixture(
+      repo,
+      queueTip,
+      rootBranch,
+      rootTip,
+      issue,
+      "merged",
+      [{ path: "child", target: childTip }],
+      [childBranch],
     )
     const attached = join(dirname(repo), "attached-author")
     await git(["worktree", "add", "--quiet", attached, rootBranch])
@@ -3168,9 +3196,16 @@ describe("a queue is the selected origin branch carrying config", () => {
         await childGit(["push", "--quiet", "origin", branch])
       }
       const issue = "@example/1234-retirement"
-      await recordRetirementFixture(repo, queueTip, rootBranch, rootTip, issue, "merged", [
-        { path: "child", target: childTip },
-      ])
+      await recordRetirementFixture(
+        repo,
+        queueTip,
+        rootBranch,
+        rootTip,
+        issue,
+        "merged",
+        [{ path: "child", target: childTip }],
+        childBranches,
+      )
       const argv = ["bun", "yrd", "drop", "--issue", issue, "--submitter", "fixture", "--json"]
       const run = async (preview: boolean) => {
         const out = capture(repo)
@@ -3296,7 +3331,7 @@ describe("a queue is the selected origin branch carrying config", () => {
             target: (await gitIn(join(repo, path))(["rev-parse", "HEAD"])).trim(),
           })),
         )
-        await recordRetirementFixture(repo, queueTip, branch, rootTip, recordedIssue, "merged", pins)
+        await recordRetirementFixture(repo, queueTip, branch, rootTip, recordedIssue, "merged", pins, [branch])
       }
       for (const child of children) {
         const childGit = gitIn(child)

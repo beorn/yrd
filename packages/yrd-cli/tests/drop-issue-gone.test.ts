@@ -259,7 +259,14 @@ it("inspects and retires a component the issue names", async () => {
     await openEvents({ ...store, ref: changesRef("main", "task/30099-named"), writer: "yrd" })
   ).append(
     [
-      changeInput("opened", { queueTip, at: new Date(), commit: rootTip, by: "fixture", issue }),
+      changeInput("opened", {
+        queueTip,
+        at: new Date(),
+        commit: rootTip,
+        by: "fixture",
+        issue,
+        componentAuthors: [{ path: component, branch: "task/30099-named", tip: childTip }],
+      }),
       changeInput("merged", {
         queueTip,
         at: new Date(),
