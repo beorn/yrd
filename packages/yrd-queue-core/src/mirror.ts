@@ -407,7 +407,7 @@ async function createMirror(options: RefreshMirrorOptions, path: string): Promis
   const partial = `${path}.partial-${process.pid}`
   rmSync(partial, { force: true, recursive: true })
   try {
-    await options.gitIn(parent)(["clone", "--mirror", "--quiet", options.url, partial])
+    await options.gitIn(parent)(["clone", "--mirror", "--quiet", "--", options.url, partial])
     await options.gitIn(partial)(["config", "gc.auto", "0"])
   } catch (error) {
     rmSync(partial, { force: true, recursive: true })

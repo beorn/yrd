@@ -119,6 +119,18 @@ async function branchlessStore(repo: string, vendor: string): Promise<void> {
 }
 
 describe("populateReferenceStores", () => {
+  it.each(["path", "url"])("refuses a leading dash in a declared %s", async (key) => {
+    const repo = mkdtempSync(join(tmpdir(), "yrd-reference-declaration-"))
+    roots.push(repo)
+    await repository(repo, "root.txt")
+    const git = gitIn(repo)
+    writeFileSync(join(repo, ".gitmodules"), '[submodule "dep"]\n path = vendor/dep\n url = ../dep\n')
+    await git(["config", "--file", ".gitmodules", `submodule.dep.${key}`, "-dep"])
+    await git(["add", ".gitmodules"])
+    await git([...author, "commit", "--quiet", "--message", "declare child"])
+    await expect(populateReferenceStores({ repo, gitIn })).rejects.toThrow(`submodule ${key} cannot begin with -`)
+  })
+
   /** @failure A credential-bearing .gitmodules URL is sent to clone before the new store can be cured.
    * @level l2 @consumer queue-owned reference-store creation
    * The config-cure tests inspect existing repositories; only this boundary sees an uncreated store.
@@ -151,7 +163,7 @@ describe("populateReferenceStores", () => {
               const native = gitIn(cwd, undefined, undefined, { env })
               return async (args, input) => {
                 if (args.includes("clone")) {
-                  clones.push(args.at(-2)!)
+                  clones.push(...args.slice(-3, -1))
                   throw new Error("fixture stops before transport")
                 }
                 return native(args, input)
@@ -159,7 +171,7 @@ describe("populateReferenceStores", () => {
             },
           }),
         ).rejects.toThrow("fixture stops before transport")
-        expect(clones).toEqual(["https://github.com/owner/dep.git"])
+        expect(clones).toEqual(["--", "https://github.com/owner/dep.git"])
       } finally {
         vi.unstubAllEnvs()
       }
