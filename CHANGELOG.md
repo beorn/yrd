@@ -12,6 +12,12 @@
   can be an issue's name. With the new export `@yrd/cli/issue-sameness` a project can hold its own issue tool's words
   against this.
 
+- A change found mid-merge is published only when this queue's own journal shows that it already tried to publish exactly
+  that record (hh #48733). Otherwise it goes back to `verifying`, says why, and is composed and checked again: after a
+  killed round, when the journal is gone or cannot be read, and when `yrd merge` names it. The queue used to decide by
+  whether the process that wrote the round's journal was still there. New in
+  [operations.md](docs/operations.md#where-things-are): who may write `refs/yrd/`.
+
 - A finished issue gives its environment back (hh #33167, @cto 2026-12-23). The cleanup waited for the word `closed`, and
   km says `done`, so no finished km issue ever released one. On a branch, a commit that keeps its parent's files needs no
   publication any more: `yrd env open --issue` makes such a commit itself, and nobody pushes it. Without a branch

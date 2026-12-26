@@ -1018,13 +1018,20 @@ it("recognizes the exact staged merge event after an accepted push loses its ack
 /** @failure 25708: repeated definite non-publication must page a stuck change with the transport cause.
  * @level l3 @consumer queue operator
  */
-it("stops one change after three consecutive not-landed publication rounds", async () => {
+it.each(["submitted", "found mid-merge"])("stops a change after three not-landed rounds: %s", async (start) => {
   const w = await world()
   const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
   await createWorldEventQueue(w)
   const branch = "task/transport-repeat"
-  await submitCommit(w, branch, "one.txt")
+  const commit = await submitCommit(w, branch, "one.txt")
   const ref = changesRef("main", branch)
+  let found = (await readStatus(store, "main", branch)).tip ?? ""
+  if (start === "found mid-merge") {
+    for (const type of ["verifying", "checking", "merging"] as const) {
+      found = await appendChangeEvent(store, "main", branch, found, { type, at: new Date(), commit })
+    }
+  }
+  const markers = new Set<unknown>()
   let refused = 0
   using _publish = beforeGitomicPublish(async (_repo, updates) => {
     if (!updates.some((update) => update.ref === ref) || !updates.some((update) => update.ref === "refs/heads/main")) {
@@ -1033,17 +1040,20 @@ it("stops one change after three consecutive not-landed publication rounds", asy
     refused++
     throw new Error("injected transport outage before atomic push")
   })
-  const options = { ...(await w.options({ exit: 0 })), checks: [], notify: undefined }
+  const options = { ...(await w.options({ exit: 0 })), notify: undefined }
   for (const count of [1, 2, 3]) {
     const outcome = await queueRun(options)
-    expect(logRecords(outcome)).toContainEqual(
-      expect.objectContaining({ kind: "warning", subject: "publication-not-landed", branch, ref, count }),
-    )
+    const tried = logRecords(outcome).filter((row) => row.subject === "publication-not-landed")
+    expect(tried).toEqual([expect.objectContaining({ kind: "warning", branch, ref, count })])
+    markers.add(tried[0]?.marker)
     expect(outcome.exitCode).toBe(count === 3 ? 2 : 0)
     expect(outcome.stuck).toEqual(count === 3 ? [branch] : [])
     expect((await readStatus(store, "main", branch)).status).toBe(count === 3 ? "stuck" : "merging")
   }
   expect(refused).toBe(3)
+  expect(readFileSync(w.checkLog, "utf8").trim().split("\n"), "checked once, then only published again").toHaveLength(1)
+  expect(markers.size, "every try names the one marker this queue wrote after its checks").toBe(1)
+  expect(markers).not.toContain(found)
 })
 
 /** @failure 25708: a vanished change ref must not make the runner abandon unrelated rows.

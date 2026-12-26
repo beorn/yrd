@@ -3,12 +3,7 @@ import { mkdirSync, readFileSync } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
 import { withdrawnSince } from "./withdraw-intents.ts"
-import {
-  pidPresence,
-  sweepOrphanedProcessGroups,
-  type GroupSweepRow,
-  type ProcessGroupRecordRequest,
-} from "@yrd/process"
+import { sweepOrphanedProcessGroups, type GroupSweepRow, type ProcessGroupRecordRequest } from "@yrd/process"
 import { readCommitSubmodules } from "git-super/commit-graph"
 import { Conflict, PublicationRejected, RetriesExhausted, openEvents, trailer } from "./git.ts"
 import {
@@ -84,8 +79,7 @@ import {
   type GitRunner,
 } from "./git.ts"
 import {
-  readJournalLine,
-  readRetainedFile,
+  hasPublicationAttempt,
   recentCasRefusalStreak,
   recentCasRefusals,
   recentPublicationNotLanded,
@@ -216,8 +210,7 @@ const COMPONENTS_PUBLISHED_REASON = `${COMPONENT_FORWARD_MOVE_REASON}already pub
 // If all journals are live service rounds at its 120s interval, 128 cover
 // 4h16m, over 42 times the three-refusal page threshold. Manual runs and check
 // journals can shorten the span, so exhaustion is named, never a clean reset.
-const CAS_HISTORY_BUDGET_NAME = "cas-history-journals"
-const CAS_HISTORY_JOURNAL_BUDGET = 128
+const CAS_HISTORY_BUDGET = { name: "cas-history-journals", journals: 128 }
 type ExhaustedCasHistory = NonNullable<ReturnType<typeof recentCasRefusalStreak>["windowExhausted"]>
 
 function childPushRetryText({ state, detail }: ChildPublication): string {
@@ -459,44 +452,6 @@ async function settleEventNotices(
     }
   }
   return settled
-}
-
-/**
- * The pid a round's own journal header names, which is the liveness fact the
- * runner already reads (watch-runner's `.pid`/`kill -0` test). A round that
- * died leaves the file; one still executing answers for it (#38855).
- */
-function roundHeaderPid(
-  workdir: string,
-  run: string,
-): Readonly<{ kind: "pid"; pid?: number } | { kind: "unreadable"; reason: string }> {
-  const path = join(workdir, "logs", `${run}.jsonl`)
-  let text: string
-  try {
-    text = readFileSync(path, "utf8")
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      return { kind: "unreadable", reason: `round journal ${path} cannot be read: ${String(error)}` }
-    }
-    // Retention compresses a finished round to its `.gz` copy; a round still
-    // holding a change in `merging` is never old enough to be compressed, so
-    // this branch reads it only to say why it could not.
-    try {
-      text = readRetainedFile(path).toString("utf8")
-    } catch (retainedError) {
-      return { kind: "unreadable", reason: `round journal ${path} cannot be read: ${String(retainedError)}` }
-    }
-  }
-  const first = text.split("\n", 1)[0] ?? ""
-  const read = readJournalLine(first, 1)
-  if (read.value === undefined) {
-    return { kind: "unreadable", reason: `round journal ${path} ${read.malformed ?? "has no first record"}` }
-  }
-  if (read.value.kind !== "run") {
-    return { kind: "unreadable", reason: `round journal ${path} opens with ${read.value.kind}, not a run header` }
-  }
-  const pid = read.value.pid
-  return { kind: "pid", ...(typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0 ? { pid } : {}) }
 }
 
 type PreparedEventRound = Readonly<{
@@ -794,9 +749,7 @@ async function eventQueueRound(
         ref,
         marker,
         runnerMarkerAt ?? new Date(0),
-        runnerMarkerAt === undefined
-          ? { name: CAS_HISTORY_BUDGET_NAME, journals: CAS_HISTORY_JOURNAL_BUDGET }
-          : undefined,
+        runnerMarkerAt === undefined ? CAS_HISTORY_BUDGET : undefined,
       )
       const count = prior.count + 1
       const written = log.write({
@@ -1341,17 +1294,6 @@ async function eventQueueRound(
     branches.push(`deleted ${branch} at ${head.slice(0, 12)}, merged`)
   }
 
-  /**
-   * Settles a change whose `merging` round died (#38855, @cto 4b259503). A round
-   * that dies between its `merging` event and its landing leaves the change owned
-   * by nothing: no later round re-picks it, and it is counted in line around it.
-   * This runs under the lock every round already holds, before the round picks
-   * anything, and reuses the runner's own liveness fact (the journal header's pid,
-   * `kill -0`); it adds no timer, watcher or state. The settle is evidence, never
-   * age: the candidate's ancestry against the target decides merged or re-queued.
-   * A check that cannot be read leaves the change exactly where it is, and names
-   * itself, so nothing is retried silently.
-   */
   const checkGroupDir = join(options.workdir, "check-groups")
   const checkGroupRecord = (labels: Readonly<Record<string, string>>): ProcessGroupRecordRequest => ({
     dir: checkGroupDir,
@@ -1381,67 +1323,6 @@ async function eventQueueRound(
     }
     for (const row of outcome.unreadable) {
       log.write({ kind: "warning", subject: "orphan-check-group-unreadable", path: row.path, reason: row.reason })
-    }
-  }
-  const settleOrphanedMerging = async (changes: Map<string, EventChange>): Promise<void> => {
-    const unreadable = (branch: string, run: string | undefined, why: string): void => {
-      log.write({ kind: "warning", subject: "orphan-check-unreadable", branch, round: run ?? "none", reason: why })
-    }
-    // A snapshot: the loop sets entries of the map it walks.
-    for (const [branch, change] of Array.from(changes)) {
-      if (change.status !== "merging") continue
-      const run = change.run
-      if (run === undefined) {
-        unreadable(branch, undefined, "orphan check unreadable: the merging change records no round")
-        continue
-      }
-      const header = roundHeaderPid(options.workdir, run)
-      if (header.kind === "unreadable") {
-        unreadable(branch, run, `orphan check unreadable: ${header.reason}`)
-        continue
-      }
-      if (header.pid === undefined) {
-        unreadable(branch, run, "orphan check unreadable: the round's header names no pid")
-        continue
-      }
-      if (pidPresence(header.pid) === "present") continue
-      const commit = change.commit
-      const tip = change.tip
-      const candidate = change.candidate ?? commit
-      if (candidate === undefined || commit === undefined || tip === undefined) {
-        unreadable(branch, run, "orphan check unreadable: the merging change records no candidate or tip")
-        continue
-      }
-      let landed: boolean
-      try {
-        landed = await withRemoteSeamGap("orphanAncestry", () => isAncestor(git, commit, target))
-      } catch (error) {
-        unreadable(branch, run, `orphan check unreadable: ${error instanceof Error ? error.message : String(error)}`)
-        continue
-      }
-      // A submission already on the target is not orphaned work: this same round's
-      // observed-merge reading settles it, with the delivery intersection as its
-      // evidence, a few steps below. Only the other half needs a writer here: a
-      // change that never landed and whose round is gone.
-      if (landed) continue
-      const reason = `merging round ${run} (pid ${String(header.pid)}) lost its process; re-queued`
-      const want = "verifying"
-      const written = await appendOwnedChange("orphanSettleWrite", store, queue, branch, tip, {
-        type: want,
-        at: new Date(),
-        commit: candidate,
-        reason,
-        title: `${want} ${branch}`,
-        run: log.id,
-      })
-      const after = await readChange(branch, "orphanSettleRead")
-      if (after.status !== want || after.tip !== written) {
-        throw new Error(
-          `yrd queue ${queue}: orphan settle for ${branch} wrote ${written} but read back ${after.status} at ${after.tip ?? "no tip"}`,
-        )
-      }
-      changes.set(branch, after)
-      log.write({ kind: "change", branch, head: change.commit, decision: want, reason })
     }
   }
   // hh #41283 phase 0(k): what this round merged itself, and the line it read, for the outcome's `roundMerged` and
@@ -2210,11 +2091,6 @@ async function eventQueueRound(
   }
   const changes = new Map([...histories].map(([branch, history]) => [branch, history.state]))
 
-  // #38855: settle a change whose merging round died BEFORE this round picks
-  // anything. The lock is already held here (every round-runner takes it), and
-  // the test is the runner's own; a foreground `yrd merge` names one change and
-  // picks nothing, so it leaves the rest of the line alone.
-  if (options.only === undefined) await settleOrphanedMerging(changes)
   // #24052: stop a check group a SIGKILLed runner left behind BEFORE this round starts checks of its own. Only a
   // group whose writer is gone and whose identity still proves it is signalled; a live runner's checks are kept.
   await stopOrphanedCheckGroups()
@@ -2716,7 +2592,7 @@ async function eventQueueRound(
       )
       const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
       if (decision.kind === "apply" && waiting !== undefined) {
-        // A change already merging (left in the line by the orphan check) keeps its place ahead of the mark.
+        // A change already merging keeps its place ahead of the mark.
         const merging = remaining.filter((change) => change.status === "merging" && change !== waiting)
         markedFirst = [
           ...merging,
@@ -3058,6 +2934,7 @@ async function eventQueueRound(
       reason: `${authority} ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
     })
   }
+  /** Reached only after this queue's own judgement or for a marker it already tried here, so an attempt row proves passed checks. */
   const publish = async (
     branch: string,
     head: string,
@@ -3096,7 +2973,9 @@ async function eventQueueRound(
     }
     if (review?.kind === "go") noteVerifiedVerdict(branch, head, review)
     if (current.since === undefined) throw new Error(`${ref} at ${marker} has no opened time for rejection history`)
-    const priorRejection = recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
+    const priorRejection = freshInRound
+      ? undefined
+      : recentPublicationRejected(dirname(log.path), ref, marker, parent, current.since)
     if (
       priorRejection !== undefined &&
       matchTransientPush5xx([priorRejection.reason, ...priorRejection.remoteReasons].join("\n")) === undefined
@@ -3562,6 +3441,17 @@ async function eventQueueRound(
     })
     return undefined
   }
+  /** Why a change found as merging is checked again; undefined once this queue tried to publish exactly this marker. */
+  const recheckReason = (branch: string, marker: string): string | undefined => {
+    try {
+      if (hasPublicationAttempt(dirname(log.path), changesRef(queue, branch), marker, CAS_HISTORY_BUDGET)) {
+        return undefined
+      }
+      return `re-queued for fresh checks: no publication attempt for ${marker} in this queue's last ${CAS_HISTORY_BUDGET.journals} journals`
+    } catch (error) {
+      return `re-queued for fresh checks: this queue's journals cannot be read: ${messageOf(error)}`
+    }
+  }
   const prepareChange = async (
     selectedChange: SelectedChange,
     base: string,
@@ -3585,12 +3475,16 @@ async function eventQueueRound(
       await endDeletedChange({ ...selectedChange, tip })
       return undefined
     }
-    if (selectedChange.status === "merging") {
+    const recheck = selectedChange.status === "merging" ? recheckReason(branch, tip) : undefined
+    if (selectedChange.status === "merging" && recheck === undefined) {
       const candidate = changes.get(branch)?.candidate
       if (candidate === undefined) {
         throw new Error(`event queue ${url}#${queue}: merging ${branch} lost its checked candidate`)
       }
       return publish(branch, head, candidate, tip, selectedChange.reason)
+    }
+    if (recheck !== undefined) {
+      log.write({ kind: "warning", subject: "found-mid-merge", branch, head, reason: recheck })
     }
     log.write({ kind: "change", branch, head, ...(base === target ? {} : { base }) })
     const path = join(options.workdir, "worktrees", log.id, logPrefix + branch.replaceAll("/", "_"))
@@ -3603,7 +3497,8 @@ async function eventQueueRound(
           repo: options.repo,
           // A verifying event with a reason records a lost publication lease.
           // Re-judgment must observe current component mains even when the old pin was cached.
-          noFetch: selectedChange.status !== "verifying" || selectedChange.reason === undefined,
+          noFetch:
+            recheck === undefined && (selectedChange.status !== "verifying" || selectedChange.reason === undefined),
           targetHead: base,
           ...(base === target ? {} : { predecessor: base }),
           head,
@@ -3743,7 +3638,7 @@ async function eventQueueRound(
         queue,
         branch,
         tip,
-        { type: "verifying", at, commit: candidate },
+        { type: "verifying", at, commit: candidate, reason: recheck },
       )
       if (verifyingTip === undefined || checkingTip === undefined) {
         throw new Error(`${changesRef(queue, branch)}: the verifying and checking push returned no pair`)

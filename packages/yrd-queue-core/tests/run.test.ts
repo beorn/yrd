@@ -1658,7 +1658,8 @@ it("reverifies an unfinished event phase in a later round", async () => {
 /**
  * Put one change into `merging` under a round journal of its own, as a round
  * that died between its merging event and its landing leaves it: the header's
- * pid is `pid`, which the case chooses dead or alive.
+ * pid is `pid`, which the case chooses dead or alive. The records name `candidate`
+ * as what was checked; absent, that is the submitted commit itself.
  */
 async function mergingUnderRound(
   w: World,
@@ -1666,8 +1667,10 @@ async function mergingUnderRound(
   branch: string,
   pid: number,
   ctoVerdict?: string,
-): Promise<Readonly<{ run: string; head: string; journal: string }>> {
+  candidate?: string,
+): Promise<Readonly<{ run: string; head: string; journal: string; write: ReturnType<typeof openLog>["write"] }>> {
   const head = await submitCommit(w, branch, `${branch.replace("/", "-")}.txt`, ctoVerdict)
+  const commit = candidate ?? head
   const queued = await readStatus(store, "main", branch)
   if (queued.tip === undefined) throw new Error("submitted event has no tip")
   const run = openLog(join(w.workdir, "logs"))
@@ -1683,23 +1686,23 @@ async function mergingUnderRound(
   const verifying = await appendChangeEvent(store, "main", branch, queued.tip, {
     type: "verifying",
     at: new Date(),
-    commit: head,
+    commit,
     run: run.id,
   })
   const checking = await appendChangeEvent(store, "main", branch, verifying, {
     type: "checking",
     at: new Date(),
-    commit: head,
+    commit,
     run: run.id,
   })
   await appendChangeEvent(store, "main", branch, checking, {
     type: "merging",
     at: new Date(),
-    commit: head,
+    commit,
     reason: "merge checks passed (verify)",
     run: run.id,
   })
-  return { run: run.id, head, journal: run.path }
+  return { run: run.id, head, journal: run.path, write: run.write }
 }
 
 /** @failure A recovered merging marker publishes a protected change after its GO is revoked.
@@ -1741,64 +1744,67 @@ it("applies CTO publication review after recovery of an interrupted merging mark
   expect((await readStatus(store, "main", branch)).reason).toContain("later CTO NO-GO")
 })
 
-/** @failure A merging change whose round is alive is settled out from under that round.
- * @level l3 @consumer queue operator and the round still merging
+/** @failure A change found mid-merge landed on the word of its record, with no try of this queue in its journal.
+ * @level l3 @consumer queue operator, and every reader of the target
  */
-it("leaves a merging change alone while its round answers for it", async () => {
-  const w = await world()
-  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
-  await createWorldEventQueue(w)
-  await mergingUnderRound(w, store, "task/live-merge", process.pid)
+it.each(["its round has no journal", "the journal tried another marker", "a person names the one change"] as const)(
+  "checks a change found mid-merge again before it can land: %s",
+  async (prior) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const branch = "task/resume"
+    const recorded = await authorCommit(w, "task/recorded", "recorded.txt")
+    const { head, journal, write } = await mergingUnderRound(w, store, branch, process.pid, undefined, recorded)
+    if (prior === "its round has no journal") rmSync(journal)
+    if (prior === "the journal tried another marker") {
+      write({ kind: "warning", subject: "cas-refused", ref: changesRef("main", branch), marker: w.target })
+    }
 
-  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined })
+    const outcome = await queueRun({
+      ...(await w.options({ exit: 1, everywhere: true })),
+      ...(prior === "a person names the one change" ? { only: { branch, head } } : {}),
+    })
 
-  expect(outcome.exitCode).toBe(0)
-  // The settle writes nothing for a change whose round answers for it. What the
-  // round path then does with such a change is its own pre-existing reading, and
-  // this case deliberately does not assert that: it asserts the reconcile is silent.
-  expect(logRecords(outcome)).not.toContainEqual(expect.objectContaining({ subject: "orphan-check-unreadable" }))
-  expect(logRecords(outcome)).not.toContainEqual(
-    expect.objectContaining({ kind: "change", branch: "task/live-merge", decision: "verifying" }),
-  )
-  const chain = await readChangeEvents(
-    store,
-    "main",
-    "task/live-merge",
-    (await readStatus(store, "main", "task/live-merge")).tip ?? "",
-  )
-  expect(
-    chain.some((event) => event.props.some(([key, value]) => key === "Reason" && value.includes("lost its process"))),
-  ).toBe(false)
-})
+    expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
+    expect(await remoteTarget(w)).toBe(w.target)
+    expect(await readStatus(store, "main", branch)).toMatchObject({ status: "failed", commit: head })
+    expect(readFileSync(w.checkLog, "utf8")).toContain("exit=1")
+  },
+)
 
 /** @failure A change killed mid-merge before its push stayed in merging forever and the line grew around it.
  * @level l3 @consumer queue operator and every later submitter
  */
-it("re-queues a merging change whose round died, and the same round merges it", async () => {
-  const w = await world()
-  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
-  await createWorldEventQueue(w)
-  const dead = exitedPid()
-  const killed = await mergingUnderRound(w, store, "task/orphan", dead)
+it.each(["its round died", "a journal cannot be read"] as const)(
+  "re-queues a change found mid-merge, and the same round checks and merges it: %s",
+  async (prior) => {
+    const w = await world()
+    const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+    await createWorldEventQueue(w)
+    const recorded = await authorCommit(w, "task/recorded", "recorded.txt")
+    const found = await mergingUnderRound(w, store, "task/orphan", exitedPid(), undefined, recorded)
+    if (prior === "a journal cannot be read") writeFileSync(`${found.journal.replace(found.run, "q-0")}.gz`, "not gzip")
 
-  const outcome = await queueRun({ ...(await w.options({ exit: 0 })), checks: [], notify: undefined })
+    const outcome = await queueRun(await w.options({ exit: 0 }))
 
-  expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/orphan"] })
-  const settled = await readStatus(store, "main", "task/orphan")
-  expect(settled.status).toBe("merged")
-  const chain = await readChangeEvents(store, "main", "task/orphan", settled.tip ?? "")
-  const requeued = chain.find(
-    (event) =>
-      event.type === "verifying" && (event.props.find(([key]) => key === "Reason")?.[1] ?? "").includes(killed.run),
-  )
-  expect(requeued?.props).toContainEqual([
-    "Reason",
-    `merging round ${killed.run} (pid ${String(dead)}) lost its process; re-queued`,
-  ])
-  // The round re-verifies it after the settle, so the chain carries the fixture's
-  // own verifying, the settle's, and the round's.
-  expect(chain.filter((event) => event.type === "verifying").length).toBeGreaterThanOrEqual(2)
-})
+    expect(outcome).toMatchObject({ exitCode: 0, merged: ["task/orphan"] })
+    const settled = await readStatus(store, "main", "task/orphan")
+    expect(settled).toMatchObject({ status: "merged", commit: found.head })
+    const chain = await readChangeEvents(store, "main", "task/orphan", settled.tip ?? "")
+    const reasons = chain
+      .filter((event) => event.type === "verifying")
+      .map((event) => event.props.find(([key]) => key === "Reason")?.[1])
+    const why = expect.stringContaining(prior === "its round died" ? "no publication attempt for" : "cannot be read")
+    expect(reasons).toEqual([undefined, why])
+    expect(logRecords(outcome)).toContainEqual(expect.objectContaining({ subject: "found-mid-merge", reason: why }))
+    expect(readFileSync(w.checkLog, "utf8")).toContain("exit=0")
+    await w.git(["fetch", "--quiet", "origin", "main"])
+    const files = (await w.git(["ls-tree", "--name-only", "FETCH_HEAD"])).trim().split("\n")
+    expect(files).toContain("task-orphan.txt")
+    expect(files, "what only the record named never lands").not.toContain("recorded.txt")
+  },
+)
 
 /** @failure #24052: a runner SIGKILLed mid-check leaves its check group running and nothing ever stops it; the next
  *          round re-runs the change beside the orphan instead of ending it first.
