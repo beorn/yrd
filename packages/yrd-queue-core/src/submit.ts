@@ -1848,6 +1848,8 @@ export async function refuseUntargetableClosingValues(
 const ISSUE_REFERENCE_TRAILERS = ["Closes", "Fixes", "Resolves", "Refs"] as const
 const NAMED_ISSUE_REFERENCE = /^(Closes|Fixes|Resolves|Refs)[ \t]*:([\s\S]*)$/iu
 
+const COLONLESS_CLOSING_REFERENCE = /^(Closes|Fixes|Resolves)[ \t]+(#\d+)[ \t]*$/iu
+
 /**
  * hh 44544: the key a submit records becomes the target of that change's submitted and merged events after it
  * lands. A value that is not one issue — prose such as "pill team", or several keys in one trailer ("#1, #2") —
@@ -1880,7 +1882,7 @@ type AuditIssueReference = Readonly<{
   atMs: number
   value: string
   trailer: string
-  source: "trailer" | "orphan-line"
+  source: "trailer" | "orphan-line" | "colonless-line"
 }>
 
 /** Read opaque issue references for activity reports, retaining Git's distinction between a trailer and a body line. */
@@ -1920,7 +1922,13 @@ export async function* auditIssueReferencesOf(
     const orphanLines: AuditIssueReference[] = []
     for (const line of body.split(/\r?\n/u).reverse()) {
       const match = NAMED_ISSUE_REFERENCE.exec(line)
-      if (match?.[1] === undefined || match[2] === undefined) continue
+      if (match?.[1] === undefined || match[2] === undefined) {
+        const colonless = COLONLESS_CLOSING_REFERENCE.exec(line)
+        if (colonless?.[1] !== undefined && colonless[2] !== undefined) {
+          orphanLines.push({ commit, atMs, value: colonless[2], trailer: colonless[1], source: "colonless-line" })
+        }
+        continue
+      }
       const [, trailer, rawValue] = match
       const value = rawValue.trim()
       if (value === "") continue
