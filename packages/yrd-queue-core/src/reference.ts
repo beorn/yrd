@@ -301,6 +301,7 @@ export async function populateReferenceStores(options: PopulateReference): Promi
               "--no-checkout",
               "--origin",
               "origin",
+              "--",
               url,
               store,
             ])
@@ -532,6 +533,9 @@ async function gitmodulesSections(git: Git, commit: string): Promise<ReadonlyMap
     const key = match?.[2]
     const value = record.slice(separator + 1)
     if (name === undefined || key === undefined) continue
+    if ((key === "path" || key === "url") && value.startsWith("-")) {
+      throw new Error(`${commit}:.gitmodules submodule ${key} cannot begin with -`)
+    }
     const section = sections.get(name) ?? new Map<string, string[]>()
     sections.set(name, section)
     section.set(key, [...(section.get(key) ?? []), value])
