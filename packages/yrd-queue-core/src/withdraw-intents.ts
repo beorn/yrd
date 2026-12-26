@@ -924,6 +924,22 @@ export function unstageQueueIntent(staged: string, file: string): boolean {
 }
 
 /**
+ * Put a request that a dead round left staged back in its slot. A newer request may stand there by now: it wins, and
+ * the older one settles `refused`, naming it (#48754). Returns that receipt, or undefined when the request is back.
+ */
+export function restoreQueueIntent(staged: string, file: string, at: string): string | undefined {
+  if (unstageQueueIntent(staged, file)) return undefined
+  const intent = readQueueIntent(staged)
+  const reason = `replaced by the newer request at ${file}: the round that had taken this one ended before it was done`
+  return settleQueueIntent(
+    staged,
+    intent?.intent === "retire"
+      ? { kind: "refused", reason, requester: intent.requester, at }
+      : { kind: "refused", reason, at },
+  )
+}
+
+/**
  * Record what became of a staged intent and keep it, never delete it: "too
  * late" and "leftover ref" are outcomes a reader must be able to find, and a
  * silent drop is exactly what the ruling forbids. The settled file lives under

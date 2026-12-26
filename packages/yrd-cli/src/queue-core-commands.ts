@@ -78,13 +78,13 @@ import {
   settleWaitingSubmit,
   markWithdrawn,
   stageQueueIntent,
-  unstageQueueIntent,
   importSubmitIntent,
   preflightQueueGitConfig,
   isQueueEventShapeUnreadable,
   listRetireIntents,
   listStagedRetireIntents,
   retireIntentFile,
+  restoreQueueIntent,
   retireRequestFor,
   retireRequestLine,
   listLegacyWithdrawIntents,
@@ -262,6 +262,8 @@ import {
   type Git,
   type IssueResolution,
   type Submitted,
+  type RetireIntent,
+  type SubmitIntent,
   type GitRunner,
   type GitObservation,
   type GitSelection,
@@ -2248,6 +2250,14 @@ export async function coreQueueCommand(
     }
   }
 
+  const restoreStaged = (staged: string, file: string, intent: SubmitIntent | RetireIntent): void => {
+    const receipt = restoreQueueIntent(staged, file, new Date().toISOString())
+    if (receipt === undefined) return
+    io.stderr(
+      `yrd: ${intent.intent} request for ${intent.branch}@${intent.head}, left by a round that ended early, is replaced by the newer request ${file}; receipt ${receipt}\n`,
+    )
+  }
+
   /**
    * hh 41081 (@cto 26ed4b36, 4286f8d5): a seat's retire request, run under the round lock by the service with the ONE
    * `drop --retire` path, the requester as By:, and today's custody rules unchanged. A tip the branch no longer has
@@ -2259,11 +2269,7 @@ export async function coreQueueCommand(
     for (const staged of listStagedRetireIntents(workdir)) {
       const intent = readQueueIntent(staged)
       if (intent?.intent !== "retire" || intent.queue !== queue) continue
-      if (!unstageQueueIntent(staged, retireIntentFile(workdir, intent.queue, intent.branch))) {
-        throw new Error(
-          `retire request ${staged} could not be restored: a standing request occupies its slot; inspect both`,
-        )
-      }
+      restoreStaged(staged, retireIntentFile(workdir, intent.queue, intent.branch), intent)
     }
     for (const file of listRetireIntents(workdir)) {
       const intent = readQueueIntent(file)
@@ -2326,11 +2332,7 @@ export async function coreQueueCommand(
     for (const staged of listStagedQueueIntents(workdir)) {
       const intent = readQueueIntent(staged)
       if (intent?.intent !== "submit" || intent.queue !== queue) continue
-      if (!unstageQueueIntent(staged, queueIntentFile(workdir, intent))) {
-        throw new Error(
-          `submit request ${staged} could not be restored: a standing request occupies its slot; inspect both requests`,
-        )
-      }
+      restoreStaged(staged, queueIntentFile(workdir, intent), intent)
     }
     let marked: string | undefined
     try {

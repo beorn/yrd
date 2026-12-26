@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A submit or retire request that a dead round left behind no longer stops the queue when the same branch was asked for
+  again (hh #48754). The older request ends as refused, replaced by the newer one; the log names both, and the round
+  goes on.
+
 - The issue store finds an issue whose file has moved, so Yrd asks it once (hh #47990). A comparison, a batch and a
   merge's closing trailer no longer ask again for the last part of a path. The store has to answer the path an issue
   left, as km does. A raw counts as naming no issue only when the store says `no item matches` for every word of it that

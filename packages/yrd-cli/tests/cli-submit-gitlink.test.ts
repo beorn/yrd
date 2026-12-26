@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { shellQuote } from "git-super/shell-command"
 import { afterAll, describe, expect, it, vi } from "vitest"
 import { safeRemoveSync } from "removely"
@@ -38,7 +38,9 @@ import {
   inspectSubmitAtHead,
   listQueueIntents,
   readQueueIntent,
+  stageQueueIntent,
   withdraw,
+  writeQueueIntent,
   readRunLog,
   readStatus,
   submit,
@@ -877,6 +879,48 @@ pre-submit: [words]
       // The yrd state root is outside the removal allow-list, so the test renames its files out of the reader's way.
       moveOutOfRequests(join(dirname(requested.file), ".unreadable"))
       moveOutOfRequests(corrupt)
+    }
+  }, 90_000)
+
+  it("ends a request that a dead round left when a newer one stands, and the round goes on", async () => {
+    const w = await world()
+    const branch = "task/requested-twice"
+    const older = await authorPins(w, branch)
+    const requested = await requestLocal(w, branch)
+    const leftSubmit = stageQueueIntent(requested.file)
+    await gitIn(w.work)(["commit", "--quiet", "--allow-empty", "-m", "more\n\nRefs: 25804"])
+    const newer = (await gitIn(w.work)(["rev-parse", "HEAD"])).trim()
+    expect((await requestLocal(w, branch)).file).toBe(requested.file)
+
+    const retire = { intent: "retire", queue: "main", branch: "task/gone", head: older, uid: 1000 } as const
+    const workdir = resolve(dirname(requested.file), "../../..")
+    const asked = (requester: string, at: string) =>
+      writeQueueIntent(workdir, { ...retire, requester, at, reason: "done" }).file
+    const leftRetire = stageQueueIntent(asked("first", "2026-12-26T16:00:00.000Z"))
+    const retireFile = asked("second", "2026-12-26T16:01:00.000Z")
+
+    const round = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(round.exitCode, round.report).toBe(0)
+    for (const [kind, name, head, file] of [
+      ["submit", branch, older, requested.file],
+      ["retire", "task/gone", older, retireFile],
+    ])
+      expect(round.stderr, round.report).toContain(
+        `yrd: ${kind} request for ${name}@${head}, left by a round that ended early, is replaced by the newer request ${file}; receipt `,
+      )
+    expect([leftSubmit, leftRetire].filter((path) => existsSync(path))).toEqual([])
+    const settled = (path: string) => readQueueIntent(join(dirname(path), ".settled", basename(path)))
+    expect(settled(requested.file), round.report).toMatchObject({ head: newer, outcome: { kind: "submitted" } })
+    expect(settled(retireFile), round.report).toMatchObject({ requester: "second", outcome: { kind: "absent" } })
+    for (const [path, row] of [
+      [requested.file, { head: older }],
+      [retireFile, { requester: "first" }],
+    ] as const) {
+      const earlier = join(dirname(path), ".settled", ".earlier")
+      const kept = readdirSync(earlier).filter((name) => name.startsWith(basename(path, ".json")))
+      expect(kept.map((name) => readQueueIntent(join(earlier, name)))).toMatchObject([
+        { ...row, outcome: { kind: "refused", reason: expect.stringContaining("replaced by the newer request") } },
+      ])
     }
   }, 90_000)
 
