@@ -123,6 +123,13 @@ function cleanupRows(root: string): readonly Record<string, unknown>[] {
   return allCleanupRows(root).filter((row) => row.census !== undefined)
 }
 
+function seedExpiredRoundOutput(workdir: string): string {
+  const expired = join(workdir, "logs", "q-20250101T000000000Z-deadbeef")
+  fs.mkdirSync(join(expired, "git"), { recursive: true })
+  writeFileSync(join(expired, "git", "1.stdout.bin"), "cited\n")
+  return expired
+}
+
 /**
  * An issues.yml at the target whose `resolve` is `sh provider ready release <raw>`, so Yrd's post-merge closer holds
  * its attempt open on the first closing trailer it reads (run with --project-root); `close` is never reached.
@@ -809,9 +816,7 @@ describe("yrd queue up, the service", () => {
       w,
       `setup: ':'\nretention:\n  holds: [${JSON.stringify(process.execPath)}, ${JSON.stringify(judge)}]\n`,
     )
-    const expired = join(workdir, "logs", "q-20250101T000000000Z-deadbeef")
-    fs.mkdirSync(join(expired, "git"), { recursive: true })
-    writeFileSync(join(expired, "git", "1.stdout.bin"), "cited\n")
+    const expired = seedExpiredRoundOutput(workdir)
     const branch = "task/34952-holds"
     await w.git(["checkout", "--quiet", "-b", branch, "main"])
     writeFileSync(join(w.work, "work.txt"), `${branch}\n`)
@@ -1443,6 +1448,11 @@ describe("yrd queue up, the service", () => {
       writeCloseRequest(workdir, request)
       const gone = environment.path + "-gone"
       writeCloseRequest(workdir, { ...request, path: gone, name: basename(gone) })
+      const expired = seedExpiredRoundOutput(workdir)
+      const loop = join(workdir, "loop")
+      fs.symlinkSync(loop, loop)
+      const unreadable = join(loop, "cannot-read")
+      writeCloseRequest(workdir, { ...request, path: unreadable, name: basename(unreadable) })
       const census = vi
         .spyOn(removely, "inspectProcessCwds")
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
@@ -1462,6 +1472,7 @@ describe("yrd queue up, the service", () => {
           ),
           run.stderr(),
         ).toBe(0)
+        expect(existsSync(expired), "the round still sweeps expired output").toBe(false)
         if (held === "preview") {
           expect(allCleanupRows(workdir)).toContainEqual(
             expect.objectContaining({
@@ -1470,13 +1481,18 @@ describe("yrd queue up, the service", () => {
               pending: expect.arrayContaining([
                 expect.objectContaining({ path: environment.path, state: "registered", head: selected }),
                 expect.objectContaining({ path: gone, state: "gone" }),
+                expect.objectContaining({ path: unreadable, state: "unreadable" }),
               ]),
             }),
           )
           expect(existsSync(environment.path)).toBe(true)
-          expect(listCloseRequests(workdir)).toHaveLength(2)
+          expect(listCloseRequests(workdir)).toHaveLength(3)
           return
         }
+        expect(allCleanupRows(workdir)).toContainEqual(
+          expect.objectContaining({ path: unreadable, result: "unreadable" }),
+        )
+        expect(existsSync(closeRequestFile(workdir, unreadable))).toBe(true)
         expect(allCleanupRows(workdir)).toContainEqual(
           expect.objectContaining({ path: gone, result: "already-removed" }),
         )

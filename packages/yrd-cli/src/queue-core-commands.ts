@@ -1625,7 +1625,7 @@ export async function coreQueueCommand(
       io.stderr(`yrd: staged worktree recovery failed in '${worktrees}': ${String(cause)}\n`)
     }
   }
-  const cleanupAfterRound = async (
+  const cleanupAuthors = async (
     outcome: CleanupOutcome,
     declared: CapturedDeclaration,
     render: (record: LogRecord) => void,
@@ -1635,7 +1635,7 @@ export async function coreQueueCommand(
     // whether that pass actually stopped on it, so a catch-up that ran to its end is never queued again.
     yieldTo?: AbortSignal,
     onYielded?: () => void,
-  ): Promise<void> => {
+  ): Promise<string | void> => {
     const config = declared.config
     const author = await authorRegistry(config)
     const { registry: authorRepo, registryGit: authorGit } = author
@@ -1643,9 +1643,6 @@ export async function coreQueueCommand(
       await cleanupEnvironments({ repo, git, author, config, workdir, outcome, io, env, selection })
       return
     }
-    const fetchTarget = async () =>
-      authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
-    if (author.listOnly && outcome.merged.length > 0) await fetchTarget()
     if (author.listOnly) return listPendingCloses(author, workdir, outcome) // #47647
     // A merged bay must close before its branch is judged for retirement.
     // The round is already durable and its flock released.
@@ -1678,7 +1675,7 @@ export async function coreQueueCommand(
     if (outcome.merged.length > 0) {
       try {
         // Capture native identities before cleanup can destroy their checkout metadata.
-        await fetchTarget()
+        await authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
         // #42288: one registry read for the whole pass, taken on first need, never one per merged branch.
         let registry: ReturnType<typeof registeredWorktrees> | undefined
         const readRegistry = (): ReturnType<typeof registeredWorktrees> => (registry ??= registeredWorktrees(authorGit))
@@ -1878,6 +1875,10 @@ export async function coreQueueCommand(
         )
       }
     }
+    return authorRepo
+  }
+  const cleanupAfterRound = async (...args: Parameters<typeof cleanupAuthors>): Promise<void> => {
+    const authorRepo = await cleanupAuthors(...args)
     // The round ALSO drains its own raw output, one ROUND_REMOVAL_BATCH per
     // round (28499, @cto 2026-10-10T22:53Z), beside cleanupEnvironments: both
     // are post-judgment disposal. A disposal step must never stop the merge
@@ -1887,7 +1888,7 @@ export async function coreQueueCommand(
     // The same sweep gzip-compresses what it keeps, bounded per round (34923).
     // A target that declares `retention.holds` (34952, @cto 72645433) has every destructive unit of the pass judged
     // first, by its argv run in the queue repo, under the queue's env.
-    const holds = config.retention?.holds
+    const holds = args[1].config.retention?.holds
     const now = new Date()
     const retention = await sweepRoundOutputInRound({
       workdir,
@@ -1905,7 +1906,7 @@ export async function coreQueueCommand(
             pace: retentionPace,
           }),
     })
-    if (retention !== undefined && retention.holdsFailure === undefined && holds !== undefined) {
+    if (authorRepo && retention !== undefined && retention.holdsFailure === undefined && holds !== undefined) {
       await recoverExpiredStages(holds, now, authorRepo, postMergeSignal)
     }
   }

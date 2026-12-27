@@ -663,7 +663,12 @@ async function consumeCloseRequests(
     // Cheap dispositions: missing path, absent registration, held registration, or changed HEAD.
     // After admission fills, use the captured inventory; refreshing it would spawn Git for a deferred row.
     handled.add(request.path)
-    if (absent(request.path)) {
+    const presence = pathState(request.path)
+    if (presence instanceof Error) {
+      journal(file, request, request.path, "unreadable", presence.message)
+      continue
+    }
+    if (presence === "gone") {
       input.custodyRefusals.delete(request.path)
       journal(file, request, request.path, "already-removed", `${request.path} is gone; the request is satisfied`)
       dropCloseRequest(file)
@@ -745,7 +750,13 @@ async function consumeCloseRequests(
     // environment still retires. Component custody does not come here: #31206's freshness suppression is its
     // standing form (@cto 76a8ecde (b)), and retrying a cure only a person can do is churn.
     const keepRefusedClose = (why: string): void => {
-      if (absent(request.path)) {
+      const present = pathState(request.path)
+      if (present instanceof Error) {
+        journal(file, request, request.path, "unreadable", present.message, fingerprint, timing)
+        if (!unstageCloseRequest(staged, file)) io.stderr(`yrd: ${staged} kept beside a newer request\n`)
+        return
+      }
+      if (present === "gone") {
         journal(file, request, request.path, "retired", `${why}; environment is gone`, fingerprint, timing)
         dropCloseRequest(staged)
         return
@@ -1501,8 +1512,13 @@ export type ClosedEnvironment = Readonly<{
   proof?: WorktreeRemovalProof
 }>
 
-function absent(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false }) === undefined
+function pathState(path: string): "present" | "gone" | Error {
+  try {
+    lstatSync(path)
+    return "present"
+  } catch (cause) {
+    return (cause as NodeJS.ErrnoException).code === "ENOENT" ? "gone" : new Error(String(cause), { cause })
+  }
 }
 
 export async function cleanupRegistry(
@@ -1529,19 +1545,29 @@ export async function listPendingCloses(
 ) {
   const rows = await registeredWorktrees(registryGit)
   const pending = [...listCloseRequests(workdir), ...listStagedCloseRequests(workdir)].map((file) => {
-    const request = readCloseRequest(file)
+    let request
+    try {
+      request = readCloseRequest(file)
+    } catch (cause) {
+      return { file, state: "unreadable", why: String(cause) }
+    }
     if (!request) return { file, state: "request gone" }
     const { path } = request
     const row = rows.find((entry) => entry.path === path)
-    const state = absent(path)
-      ? "gone"
-      : !row
-        ? "unregistered"
-        : row.locked !== undefined
-          ? "held"
-          : request.intent === "close" && request.head !== row.head
-            ? "moved"
-            : "registered"
+    const presence = pathState(path)
+    if (presence instanceof Error) {
+      return { path, head: row?.head, branch: row?.branch, state: "unreadable", why: presence.message }
+    }
+    const state =
+      presence === "gone"
+        ? "gone"
+        : !row
+          ? "unregistered"
+          : row.locked !== undefined
+            ? "held"
+            : request.intent === "close" && request.head !== row.head
+              ? "moved"
+              : "registered"
     return { path, head: row?.head, branch: row?.branch, state, intent: request.intent }
   })
   appendFileSync(
@@ -2082,7 +2108,9 @@ async function cleanupEnvironments(
         // filed request or suppressed an unchanged terminal custody refusal; evaluating it again here only repeats the census.
         continue
       }
-      if (absent(row.path)) {
+      const presence = pathState(row.path)
+      if (presence instanceof Error) throw presence
+      if (presence === "gone") {
         if (sweepAttempted >= CLOSE_ATTEMPTS_PER_ROUTE) {
           preserve(row.path, "gone; yielding to the next queue round before its registration is dropped")
           stoppedAt = index
