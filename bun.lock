@@ -87,7 +87,7 @@
     },
   },
   "overrides": {
-    "git-super": "github:beorn/git-super#775cac0cb397491d83d0e40d4071f3800336d554",
+    "git-super": "github:beorn/git-super#2d6e1917faf1148928a990c6052f6a5d4f14d0ce",
     "gitomic": "github:beorn/gitomic#43bea2a1669c43299cac52b6686f2de3845af068",
     "loggily": "github:beorn/loggily#a60ddd58b16ef8b9cac34b0d7adec548ee251da2",
   },
@@ -384,7 +384,7 @@
 
     "gifenc": ["gifenc@1.0.3", "", {}, "sha512-xdr6AdrfGBcfzncONUOlXMBuc5wJDtOueE3c5rdG0oNgtINLD+f2iFZltrBRZYzACRbKr+mSVU/x98zv2u3jmw=="],
 
-    "git-super": ["git-super@github:beorn/git-super#775cac0", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.2.0", "@silvery/command": "0.31.1", "@silvery/commander": "0.31.1", "gitomic": "^0.11.0", "loggily": "^0.14.0", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.31.1" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-775cac0", "sha512-5xp8An3B/Bk1wQOnMYZlDhSsJmiOPStOAPYXFEFbpOu64c4rwEzHaKJXXrBLg2mJYZBbbxFojeflvEkPncIk9g=="],
+    "git-super": ["git-super@github:beorn/git-super#2d6e191", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.2.0", "@silvery/command": "0.31.1", "@silvery/commander": "0.31.1", "gitomic": "^0.11.0", "loggily": "^0.14.0", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.31.1" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-2d6e191", "sha512-fs0AIr0hKllRhT6fhptlML3fYcZmUN2/i02Qi19H2Q7NwDIZ0KY90V+z/QlGdXArLvENZBiuFKuX5KUUMPCYag=="],
 
     "gitomic": ["gitomic@github:beorn/gitomic#43bea2a", { "dependencies": { "@bearly/cli-process": "0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.2.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-43bea2a", "sha512-aofpYes9SXDhabZNQoIryc1tejt6qyzzKzDWEuThw4lySQq92fb9ehkOr/ny0KztNj4wUDPvPm1KPPABEFDSIw=="],
 
