@@ -417,10 +417,14 @@ export function unstageCloseRequest(staged: string, file: string): boolean {
   return true
 }
 
+function restoreUnlessRefiled(staged: string, file: string, request: StoredEnvRequest): void {
+  publishCloseRequest(staged, { ...request, triedAt: new Date().toISOString() })
+  unstageCloseRequest(staged, file)
+}
+
 /** Put a staged request back under its own name, carrying the consumer's retry bound. */
 export function restoreCloseRequest(staged: string, file: string, attempts: number): void {
-  publishCloseRequest(file, { ...requireStaged(staged), coverageAttempts: attempts, triedAt: new Date().toISOString() })
-  removeFile(staged)
+  restoreUnlessRefiled(staged, file, { ...requireStaged(staged), coverageAttempts: attempts })
 }
 
 /**
@@ -432,8 +436,7 @@ export function standCloseRequest(staged: string, file: string, standing: Custod
   if (stored.intent === "release-checkout") {
     throw new Error(`staged request ${staged} is a release, and only a close stands on custody (#42304)`)
   }
-  publishCloseRequest(file, { ...stored, custodyUnknown: standing, triedAt: new Date().toISOString() })
-  removeFile(staged)
+  restoreUnlessRefiled(staged, file, { ...stored, custodyUnknown: standing })
 }
 
 /** Delete a request file; an already-absent one is not a fault. */
