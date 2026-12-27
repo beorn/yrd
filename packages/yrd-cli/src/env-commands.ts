@@ -20,7 +20,7 @@
 import { shellQuote } from "git-super/shell-command"
 import { statusWithGit } from "git-super/status"
 import { runCli as runGitSuper } from "git-super/cli"
-import { rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
+import { inspectCheckoutGitMetadata, rebuildRetainedCopyProof, verifyRetainedCopy } from "git-super"
 import {
   existsSync,
   lstatSync,
@@ -758,6 +758,28 @@ async function pinDeclaredIdentity(
   )
 }
 
+async function hasBranchTrackingSetting(path: string, io: YrdCliIO): Promise<boolean> {
+  try {
+    const { gitDirectory } = await inspectCheckoutGitMetadata(path)
+    const file = join(gitDirectory, "config.worktree")
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false
+    const config = readFileSync(file, "utf8")
+    return (
+      /^\[branch\]\n\tautoSetupMerge = (?:false|true)$/mu.test(config) &&
+      config.match(/autoSetupMerge/giu)?.length === 1 &&
+      config.startsWith("[") &&
+      !/^\[include/imu.test(config) &&
+      config
+        .trimEnd()
+        .split("\n")
+        .every((line) => /^\[[a-z][a-z0-9-]*\]$/iu.test(line) || /^\t[a-z][a-z0-9-]* = [^"\\#;]+$/iu.test(line))
+    )
+  } catch (error) {
+    io.stderr(path + ": checking branch.autoSetupMerge with Git after config read failed: " + String(error) + "\n")
+    return false
+  }
+}
+
 /**
  * hh#43896 2c (@cto pmr-1211-K LOW-3): provision writes branch.autoSetupMerge=false into each new environment's own
  * config.worktree, so a branch made there from a remote-tracking ref writes no upstream into the shared config. An
@@ -775,6 +797,7 @@ async function scopeEnvironmentsBranchTracking(git: GitRunner, root: string, io:
   const bays = `${resolve(baysRootOf(root))}/`
   for (const { path } of await registeredWorktrees(git)) {
     if (!resolve(path).startsWith(bays) || !existsSync(path)) continue
+    if (await hasBranchTrackingSetting(path, io)) continue
     try {
       const at = git.at(path)
       if ((await at(["config", "--worktree", "--get", "--default=", "branch.autoSetupMerge"])).trim() !== "") continue

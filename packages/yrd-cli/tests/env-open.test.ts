@@ -845,10 +845,17 @@ describe("yrd env open prepares the retained environment", () => {
     const shared = join(w.work, ".git", "config")
     const run = capture(w.work)
 
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "newer", "--expires", "1d"], run.io),
-      run.stderr(),
-    ).toBe(0)
+    const trace = join(dirname(w.work), "open.trace")
+    vi.stubEnv("GIT_TRACE2_EVENT", trace)
+    const argv = ["bun", "yrd", "env", "open", "--bay", "newer", "--expires", "1d"]
+    const exit = await runYrdProcess(argv, run.io).finally(() => vi.unstubAllEnvs())
+    expect(exit, run.stderr()).toBe(0)
+    const lines = readFileSync(trace, "utf8").trim().split("\n")
+    const reads = lines.filter((line) => {
+      const call = JSON.parse(line) as { event: string; argv?: string[] }
+      return call.event === "start" && call.argv?.includes("--get") && call.argv.includes("branch.autoSetupMerge")
+    })
+    expect(reads).toHaveLength(1)
 
     const older = gitIn(old)
     expect((await older(["config", "--worktree", "--get", "branch.autoSetupMerge"])).trim()).toBe("false")
