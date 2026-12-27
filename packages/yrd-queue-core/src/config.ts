@@ -105,6 +105,7 @@ export const ENDINGS = [
   "override",
   "env-retired",
   "post-merge-abandoned",
+  "close-open-rows",
   "cancelled",
   "outbox",
   // hh #41283 queue-30s phase 0(k), @cto 03d45610 B.2 and f790215b: a waiting head that no longer merges cleanly

@@ -77,6 +77,7 @@ export type NotifyRecord =
   | OverrideNotice
   | EnvRetiredNotice
   | PostMergeAbandonedNotice
+  | CloseOpenRowsNotice
   | OutboxNotice
   | ConflictNotice
   | ReceiptRefusedNotice
@@ -87,6 +88,7 @@ export type NotifyRecord =
         | "override"
         | "env-retired"
         | "post-merge-abandoned"
+        | "close-open-rows"
         | "outbox"
         | "conflict"
         | "receipt-refused"
@@ -179,6 +181,18 @@ export type PostMergeAbandonedNotice = Readonly<{
   reason: string
   log: string
   attempts: number
+}>
+
+/** A merged change's issue stays open because its own rows are open. `submitter` is who settles them: the issue's owner. */
+export type CloseOpenRowsNotice = Readonly<{
+  record: "close-open-rows"
+  change: string
+  endingId: string
+  endedAt: string
+  submitter?: string
+  issue: string
+  merge: string
+  rows: number
 }>
 
 /**
@@ -464,6 +478,14 @@ export async function notifyPostMergeAbandoned(
   notices: readonly PostMergeAbandonedNotice[],
 ): Promise<readonly NotifyDelivery[]> {
   return dispatchNotifications(context, "post-merge-abandoned", notices)
+}
+
+/** Hand close-open-rows notices to every `notify:` entry that wants them. Never gates: the merges stand. */
+export async function notifyCloseOpenRows(
+  context: OutsideRound,
+  notices: readonly CloseOpenRowsNotice[],
+): Promise<readonly NotifyDelivery[]> {
+  return dispatchNotifications(context, "close-open-rows", notices)
 }
 
 /**

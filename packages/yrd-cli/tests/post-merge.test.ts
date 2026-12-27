@@ -2563,6 +2563,91 @@ const closeAcrossStarts = async (issue: string, declared: Record<string, unknown
   return { ...queue, branch, diagnostics, start, abandonedRecords }
 }
 
+it("a close refused for open rows is tried once, tells the issue's owner once, and the merge's other issue closes", async () => {
+  const root = world()
+  const [tried, told] = [join(root, "tried"), join(root, "told")]
+  const refusal = [
+    "2 rows of @i/half are still open:",
+    "  [ ] first  (@i/half.md#^t:1)",
+    "  [/] second  (@i/half.md#^t:2)",
+    "Settle each row, then close again:",
+    "  done:         km task close '@i/half.md#^t:1' --line 'first'",
+    "  not done:     km task drop '@i/half.md#^t:1' --line 'first' -m '<why, or: moved to #N>'",
+    "  several rows: add the next row to the same command, each with its own --line",
+    "km: write refused (OPEN_ROWS): owner @dev/9; 2 open in @i/half. Nothing was written.",
+  ].join("\n")
+  writeFileSync(join(root, "refusal"), refusal + "\n")
+  const queue = await eventQueue(
+    (calls) => ({
+      ...eventDeclared(join(root, "event-calls")),
+      resolve: ["sh", "-c", `printf '{"keys":["%s"]}\\n' "$1"`, "resolve", "<raw>"],
+      close: [
+        "sh",
+        "-c",
+        `echo "$1" >> "$4"; if test "$1" = half; then cat "$5" >&2; exit 3; fi; echo "$1" >> "$3"; printf '{"applied":true}\\n'`,
+        "close",
+        "<key>",
+        "<id>",
+        calls,
+        tried,
+        join(root, "refusal"),
+      ],
+    }),
+    { notify: [{ owner: { on: ["close-open-rows"], run: `cat >> ${told}; echo >> ${told}` } }] },
+  )
+  const { repo, workdir, git, calls } = queue
+  await git(["checkout", "--quiet", "-b", "task/two", "origin/main"])
+  for (const issue of ["half", "whole"]) {
+    writeFileSync(join(repo, `${issue}.txt`), issue)
+    await git(["add", "."])
+    await git(["commit", "--quiet", "-m", `land ${issue}\n\nCloses: ${issue}`])
+  }
+  await submit(git, "origin", {
+    branch: "task/two",
+    issue: "half",
+    submitter: "@dev/1",
+    target: { remote: "origin", branch: "main" },
+  })
+  await git(["checkout", "--quiet", "main"])
+  const diagnostics: string[] = []
+  const start = async (until: () => void) => {
+    const stop = new AbortController()
+    const afterRound = async () => {
+      await vi.waitFor(until, { timeout: 15000 })
+      stop.abort()
+    }
+    try {
+      await coreQueueCommand(
+        repo,
+        fixtureIo(repo, diagnostics),
+        { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound },
+        { workdir, json: true, projectRoot: repo, launchEvent: testLauncher },
+      )
+    } finally {
+      stop.abort()
+    }
+  }
+  const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : [])
+  await start(() => {
+    expect(lines(calls)).toEqual(["whole"])
+    expect(lines(told)).toHaveLength(1)
+  })
+  expect(JSON.parse(lines(told)[0]!)).toMatchObject({
+    record: "close-open-rows",
+    change: expect.stringContaining("task/two"),
+    issue: "half",
+    submitter: "@dev/9",
+    rows: 2,
+  })
+  await start(() => {})
+  expect(lines(tried).filter((issue) => issue === "half")).toHaveLength(1)
+  expect(lines(told)).toHaveLength(1)
+  expect(diagnostics.join("")).not.toContain("is no longer carried")
+  expect(readPostMergeIssueDiagnostics(workdir).map(({ diagnostic }) => diagnostic)).toEqual([
+    "merged, issue half still open: 2 of its rows are open, its owner settles them (@dev/9)",
+  ])
+}, 120000)
+
 /**
  * @failure A close that kept failing across restarts never reached the abandoned notice: each start began its count
  *   at zero, so a landing promotion's restart before the third attempt reset it and nobody was told (hh 41733).

@@ -22,6 +22,7 @@ import { issueComparer, namesNoBead, samenessDetail } from "./issue-sameness.ts"
 import { formatYrdCommand } from "./command-format.ts"
 import {
   type AbandonedPostMerge,
+  type CloseWithOpenRows,
   createPostMerge,
   declaresEvent,
   mergesWithoutFollowUp,
@@ -195,6 +196,7 @@ import {
   type OverrideEntry,
   type EnvRetiredNotice,
   type PostMergeAbandonedNotice,
+  type CloseOpenRowsNotice,
   type OutboxNotice,
   type NotifyRecord,
   type OutsideRound,
@@ -208,6 +210,7 @@ import {
   notifyOutsideRound,
   notifyEnvRetired,
   notifyPostMergeAbandoned,
+  notifyCloseOpenRows,
   notifyOutbox,
   drainPendingNotifies,
   drainSweptAt,
@@ -1950,6 +1953,13 @@ export async function coreQueueCommand(
                   ...(env === undefined ? {} : { env }),
                   timeoutMs: ABANDONED_ISSUE_READ_TIMEOUT_MS,
                 }),
+            ),
+          openRows: (context, left) =>
+            tellCloseOpenRows(
+              { config, git, repo, targetSha: context.target, workdir, env },
+              left,
+              (branch) => readClosedChange(eventStore, config.target.branch, branch),
+              io,
             ),
           cleanup: async (
             context: {
@@ -7438,6 +7448,41 @@ async function tellPostMergeAbandoned(
         `yrd: no notify entry in .yrd.yml wants post-merge-abandoned, so nobody was told that ${branchOf(each)}'s issue update was given up on\n`,
       failed: (each) =>
         `yrd: could not tell ${each.name} that ${branchOf(each)}'s issue update was given up on: ${each.failure ?? "no reason given"}\n`,
+    },
+    io,
+  )
+}
+
+/** Tell each issue's owner, or the change's submitter when it has none, that the merge left the issue open. */
+async function tellCloseOpenRows(
+  context: OutsideRoundTellContext,
+  left: readonly CloseWithOpenRows[],
+  readChange: (branch: string) => Promise<EventChange | undefined>,
+  io: YrdCliIO,
+): Promise<void> {
+  const notices: CloseOpenRowsNotice[] = []
+  for (const each of left) {
+    const to = each.owner ?? (await readChange(each.branch))?.submitter
+    notices.push({
+      record: "close-open-rows",
+      change: each.branch,
+      endingId: `close-open-rows:${each.mergeSha}:${each.issue}`,
+      endedAt: new Date().toISOString(),
+      ...(to === undefined ? {} : { submitter: to }),
+      issue: each.issue,
+      merge: each.mergeSha,
+      rows: each.rows,
+    })
+  }
+  const issues = left.map(({ issue }) => issue).join(", ")
+  await handToEntries(
+    context,
+    (outside) => notifyCloseOpenRows(outside, notices),
+    {
+      none: () =>
+        `yrd: no notify entry in .yrd.yml wants close-open-rows, so nobody was told that ${issues} stays open\n`,
+      failed: (each) =>
+        `yrd: could not tell ${each.name} that ${issues} stays open: ${each.failure ?? "no reason given"}\n`,
     },
     io,
   )

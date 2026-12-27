@@ -136,6 +136,18 @@ const PROVIDER_READ_GATE_MS = [400, 1_200] as const
 /** A provider refusal saying the issue already ended: the replay's intent already holds, so it is a no-op success. */
 const ISSUE_ALREADY_ENDED = /is already (?:closed|done)\b/iu
 
+/** The provider left the issue open because its own rows are open: its owner settles them, so no retry can help. */
+const ISSUE_OPEN_ROWS = /\(OPEN_ROWS\): owner (.+?); (\d+) open\b/u
+
+/** A close the provider refused because the issue's own rows are open. */
+export type CloseWithOpenRows = Readonly<{
+  branch: string
+  mergeSha: string
+  issue: string
+  owner?: string
+  rows: number
+}>
+
 /** One issues read, retried across a service replacement (#39332). A healthy answer and the round's own stop are final. */
 async function readProviderWithGate<Answer extends IssuesCommandOutcome>(
   stop: AbortSignal | undefined,
@@ -270,6 +282,10 @@ type IssueAction = Omit<IssueDiagnostic, "diagnostic"> &
         /** Set by the superseded-trailer rule (38978), so a skip that left an issue open can still be read. */
         commit?: string
         superseding?: readonly string[]
+        /** Set with the reason `open-rows`. */
+        issue?: string
+        owner?: string
+        rows?: number
       }
     /** The write left with a detached child (hh #38766); `log` is where that child's own outcome lands. */
     | { status: "launched"; log: string }
@@ -458,6 +474,16 @@ export function readPostMergeIssueDiagnostics(
           mergeSha: item.mergeSha,
           providerId: item.providerId,
           diagnostic: `${item.branch}@${item.mergeSha}: closing trailer commit ${String(item.commit ?? "?")} did not survive the landing — ${tookBack === "" ? "the landing changed nothing" : `${tookBack} took its change back`}; the issue was left open`,
+        })
+        continue
+      }
+      if (item.status === "skipped" && item.reason === "open-rows") {
+        found.set(identity, {
+          branch: item.branch,
+          mergedEvent: item.mergedEvent,
+          mergeSha: item.mergeSha,
+          providerId: item.providerId,
+          diagnostic: `merged, issue ${String(item.issue)} still open: ${String(item.rows)} of its rows are open, its owner settles them (${item.owner ?? "none"})`,
         })
         continue
       }
@@ -1208,7 +1234,29 @@ async function closeMergedIssues(
                 timeoutMs: UPDATE_TIMEOUT_MS,
                 noProgressTimeoutMs: UPDATE_TIMEOUT_MS,
               } as const
+              const leftOpen = (message: string): boolean => {
+                const said = ISSUE_OPEN_ROWS.exec(message)
+                if (said === null) return false
+                closedKeys.set(providerId, false)
+                keysClosed = false
+                outcomes.push({
+                  branch,
+                  mergedEvent: mergedEvent.id,
+                  mergeSha,
+                  providerId,
+                  status: "skipped",
+                  reason: "open-rows",
+                  issue: key,
+                  rows: Number(said[2]),
+                  ...(said[1] === "none" ? {} : { owner: said[1] }),
+                })
+                input.report(
+                  `${branch}@${mergeSha}: ${JSON.stringify(key)} stays open, ${said[2]} of its rows are open`,
+                )
+                return true
+              }
               const closed = await readProviderWithGate(input.stop, () => runIssuesVerb(closeCall))
+              if (!closed.ok && leftOpen(closed.message)) continue
               if (!closed.ok && ISSUE_ALREADY_ENDED.test(closed.message)) {
                 // #39332: the replay's intent already holds — another closer ended the issue, or this merge's own
                 // earlier attempt did — so the answer is a no-op success, not a provider failure that carries the
@@ -1243,6 +1291,7 @@ async function closeMergedIssues(
                     }
                     continue
                   }
+                  if (leftOpen(settled.message)) continue
                   // The retry's own failure is part of this attempt's evidence: the first refusal alone cannot say
                   // whether the retry was refused, lost, or never landed, and swallowing it hid why a carried branch
                   // never settled (#38952).
@@ -1770,6 +1819,8 @@ export function createPostMerge<C extends Context>(
     launchEvent?: IssueEventLauncher
     /** Told the branches given up on after {@link POST_MERGE_ATTEMPTS} failures; a throw here is reported, never raised. */
     abandoned?: (context: C, abandoned: readonly AbandonedPostMerge[]) => Promise<void>
+    /** Told the merged issues left open for their own open rows; a throw here is reported, never raised. */
+    openRows?: (context: C, left: readonly CloseWithOpenRows[]) => Promise<void>
     /** Told every close still carried after a failure, after recovery and after each settled attempt (hh 41733). */
     open?: (open: OpenCloses | undefined) => void
   }>,
@@ -2210,6 +2261,22 @@ export function createPostMerge<C extends Context>(
           settled = { ...settled, status: "failed" }
         }
         if (closed.queue !== undefined) completedQueue = { branch: context.queueBranch, value: closed.queue }
+        const left = closed.outcomes
+          .filter((row) => row.status === "skipped" && row.reason === "open-rows")
+          .map((row): CloseWithOpenRows => ({
+            branch: String(row.branch),
+            mergeSha: String(row.mergeSha),
+            issue: String(row.issue),
+            rows: Number(row.rows),
+            ...(typeof row.owner === "string" ? { owner: row.owner } : {}),
+          }))
+        if (left.length > 0) {
+          await options.openRows?.(context, left).catch((error: unknown) => {
+            options.report(
+              `could not tell the owners of ${left.map(({ issue }) => issue).join(", ")}: ${String(error)}`,
+            )
+          })
+        }
       } else if (context.merged.length > 0 && context.projectRoot === undefined) {
         options.report(
           "automatic issue close skipped: pass --project-root <path> to opt in; issues.yml must be committed at the delivered merge in that repository",

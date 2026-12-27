@@ -425,9 +425,11 @@ export {
   OUTBOX_EVERY_MS,
   notifyConflict,
   notifyPostMergeAbandoned,
+  notifyCloseOpenRows,
   overrideNotice,
 } from "./with-notify.ts"
 export type {
+  CloseOpenRowsNotice,
   ConflictNotice,
   EnvRetiredNotice,
   OutboxNotice,
