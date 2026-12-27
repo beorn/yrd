@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs"
 import { lstat, readdir } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import { atomicWriteFileSync } from "@bearly/durable-file"
@@ -663,7 +663,7 @@ async function consumeCloseRequests(
     // Cheap dispositions: missing path, absent registration, held registration, or changed HEAD.
     // After admission fills, use the captured inventory; refreshing it would spawn Git for a deferred row.
     handled.add(request.path)
-    if (!existsSync(request.path)) {
+    if (absent(request.path)) {
       input.custodyRefusals.delete(request.path)
       journal(file, request, request.path, "already-removed", `${request.path} is gone; the request is satisfied`)
       dropCloseRequest(file)
@@ -745,7 +745,7 @@ async function consumeCloseRequests(
     // environment still retires. Component custody does not come here: #31206's freshness suppression is its
     // standing form (@cto 76a8ecde (b)), and retrying a cure only a person can do is churn.
     const keepRefusedClose = (why: string): void => {
-      if (!existsSync(request.path)) {
+      if (absent(request.path)) {
         journal(file, request, request.path, "retired", `${why}; environment is gone`, fingerprint, timing)
         dropCloseRequest(staged)
         return
@@ -1501,10 +1501,32 @@ export type ClosedEnvironment = Readonly<{
   proof?: WorktreeRemovalProof
 }>
 
+function absent(path: string): boolean {
+  return lstatSync(path, { throwIfNoEntry: false }) === undefined
+}
+
+export async function cleanupRegistry(
+  repo: string,
+  git: GitRunner,
+  remote: string,
+  cwd: string,
+  env?: NodeJS.ProcessEnv,
+  projectRoot?: string,
+) {
+  const registry = projectRoot === undefined ? (repositoryHere(cwd) ?? repo) : resolve(cwd, projectRoot)
+  const registryGit = registry === repo ? git : gitIn(registry, undefined, git.selection, { env })
+  const queueAt = registry === repo ? undefined : normalizedRemote(await remoteUrl(git, remote))
+  const origin = queueAt === undefined ? undefined : await configMatches(registryGit, "^remote\\.origin\\.url$")
+  const first = origin?.split("\0", 1)[0]?.split("\n", 2)[1]
+  const own = queueAt === undefined || (first !== undefined && normalizedRemote(first) === queueAt)
+  return { registry, registryGit, own, queueAt }
+}
+
 async function cleanupEnvironments(
   input: Readonly<{
     repo: string
     git: GitRunner
+    author?: Awaited<ReturnType<typeof cleanupRegistry>>
     config: QueueConfig
     workdir: string
     outcome: Pick<QueueRunOutcome, "run" | "log" | "merged" | "target">
@@ -1526,17 +1548,10 @@ async function cleanupEnvironments(
 ): Promise<readonly WorktreeRemovalProof[]> {
   const proofs: WorktreeRemovalProof[] = []
   const { repo, git, config, workdir, outcome, io } = input
-  // The author environments live in the worktree registry of the repository
-  // this command STANDS IN — the declaration's own repository — never the
-  // queue-owned clone the round reads its authority from (27723 @cto ruling
-  // 2026-10-06: `yrd env open` registers an author environment in the
-  // repository it runs in, and the fleet's are registered in /hh/dev). The
-  // service stands in its landing, whose common dir is /hh/dev/.git, so the
-  // same registry is read without naming any path.
-  const registry = repositoryHere(io.cwd) ?? repo
-  const registryGit = registry === repo ? git : gitIn(registry, undefined, input.selection, { env: input.env })
-  const inventory = await environmentInventory(registry, registryGit, workdir)
-  if (inventory.rows.length === 0) {
+  const { registry, registryGit, own, queueAt } =
+    input.author ?? (await cleanupRegistry(repo, git, config.target.remote, io.cwd, input.env))
+  const inventory = own ? await environmentInventory(registry, registryGit, workdir) : { rows: [], roots: [] }
+  if (!own || (inventory.rows.length === 0 && listCloseRequests(workdir).length === 0)) {
     // An empty registry is a fact about WHERE the round looked, never a silent
     // no-op: name the repository whose registry was read and the roots excluded.
     appendFileSync(
@@ -1549,20 +1564,17 @@ async function cleanupEnvironments(
         registry,
         closed: 0,
         kept: 0,
-        remaining: 0,
+        remaining: inventory.rows.length,
+        charged: 0,
         deferred: 0,
         result: "none",
-        why: `no registered environments under ${inventory.roots.join(" or ")}`,
+        why: own
+          ? `no registered environments under ${inventory.roots.join(" or ")}`
+          : `${registry} is not ${queueAt}: this queue walks only its own repository's environments`,
       })}\n`,
     )
     return proofs
   }
-  // One repository is git@github.com:… in its checkout and https://… in the queue's clone, so queue names are compared.
-  const queueAt = registry === repo ? undefined : normalizedRemote(await remoteUrl(git, config.target.remote))
-  const remotes = queueAt === undefined ? undefined : await configMatches(registryGit, "^remote\\..*\\.url$")
-  const own =
-    queueAt === undefined ||
-    (remotes ?? "").split("\0").some((entry) => normalizedRemote(entry.slice(entry.indexOf("\n") + 1)) === queueAt)
   let closed = 0
   let kept = 0
   const record = (
@@ -1819,6 +1831,7 @@ async function cleanupEnvironments(
    * bounds the map to the registry this round walked, so a retired environment leaves no entry behind.
    */
   const persistState = (): void => {
+    if (!inventory.rows.length) return
     const live = new Set(inventory.rows.map((row) => row.path))
     progress.reported = new Map([...progress.reported].filter(([path]) => live.has(path)))
     progress.custodyRefusals = new Map([...progress.custodyRefusals].filter(([path]) => live.has(path)))
@@ -1864,7 +1877,7 @@ async function cleanupEnvironments(
   await fileTerminalCloseRequests({
     workdir,
     io,
-    rows: own ? inventory.rows : [],
+    rows: inventory.rows,
     terminal: [...outcome.merged, ...(input.withdrawn ?? [])],
     branchRoots,
     selection: input.selection,
@@ -2013,7 +2026,7 @@ async function cleanupEnvironments(
   // Resume where the last round ran out of budget, so a row that keeps failing
   // a cheap check cannot starve the tail of the registry.
   const offset = inventory.rows.length === 0 ? 0 : progress.cursor % inventory.rows.length
-  const ordered = own ? [...inventory.rows.slice(offset), ...inventory.rows.slice(0, offset)] : []
+  const ordered = [...inventory.rows.slice(offset), ...inventory.rows.slice(0, offset)]
   let charged = 0
   let sweepAttempted = 0
   let stoppedAt = -1
@@ -2031,7 +2044,7 @@ async function cleanupEnvironments(
         // filed request or suppressed an unchanged terminal custody refusal; evaluating it again here only repeats the census.
         continue
       }
-      if (!existsSync(row.path)) {
+      if (absent(row.path)) {
         if (sweepAttempted >= CLOSE_ATTEMPTS_PER_ROUTE) {
           preserve(row.path, "gone; yielding to the next queue round before its registration is dropped")
           stoppedAt = index
@@ -2263,7 +2276,6 @@ async function cleanupEnvironments(
       charged,
       deferred: ordered.length - charged,
       remaining: inventory.rows.length - closed,
-      ...(own ? {} : { why: `${registry} is not ${queueAt}: this queue walks only its own repository's environments` }),
       ms: Date.now() - startedAt,
       lookups,
       ...(censusReceipt === undefined ? {} : { census: { ...censusReceipt, decision_ages_ms: decisionAges } }),

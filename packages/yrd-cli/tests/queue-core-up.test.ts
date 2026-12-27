@@ -1408,7 +1408,7 @@ describe("yrd queue up, the service", () => {
    * @testonly none
    */
   it.each([false, true])(
-    "consumes a filed close request without discarding a host-held environment: %s",
+    "consumes a filed close request from another repository without discarding a host-held environment: %s",
     async (held) => {
       const w = await world()
       await w.git(["config", "yrd.workdir", w.workdir])
@@ -1429,7 +1429,7 @@ describe("yrd queue up, the service", () => {
       const uid = process.getuid?.()
       if (uid === undefined) throw new Error("this queue case needs a real unix uid")
       const file = closeRequestFile(workdir, environment.path)
-      writeCloseRequest(workdir, {
+      const request = {
         name: basename(environment.path),
         path: environment.path,
         requester: "@dev/luna2",
@@ -1439,12 +1439,15 @@ describe("yrd queue up, the service", () => {
         predicate: "direct-admission",
         options: { noRehome: true },
         head: selected,
-      })
+      } as const
+      writeCloseRequest(workdir, request)
+      const gone = environment.path + "-gone"
+      writeCloseRequest(workdir, { ...request, path: gone, name: basename(gone) })
       const census = vi
         .spyOn(removely, "inspectProcessCwds")
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
       const stop = new AbortController()
-      const run = capture(w.work)
+      const run = capture((await world()).work)
       run.io.liveEnvironmentUse = async (target?: string) =>
         held && target === environment.path ? [{ path: target, reason: "active owner acquired after filing" }] : []
       try {
@@ -1453,10 +1456,13 @@ describe("yrd queue up, the service", () => {
             w.work,
             run.io,
             { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
-            { json: true, workdir },
+            { json: true, workdir, projectRoot: w.work },
           ),
           run.stderr(),
         ).toBe(0)
+        expect(allCleanupRows(workdir)).toContainEqual(
+          expect.objectContaining({ path: gone, result: "already-removed" }),
+        )
         expect(existsSync(environment.path), run.stderr()).toBe(held)
         // #41802 (a)+(b) c2 (@cto 76a8ecde (b)): a host-held environment's close request is not retired — it stays
         // STANDING, bounded and named, so the seat's in-flight use does not erase who asked for the close.
@@ -5490,12 +5496,13 @@ describe("yrd queue up, the service", () => {
     writeFileSync(join(target.work, "change.txt"), "foreign queue change\n")
     await target.git(["add", "change.txt"])
     await target.git(["commit", "--quiet", "-m", "change for the foreign queue"])
+    const tip = (await target.git(["rev-parse", "HEAD"])).trim()
     await target.git(["checkout", "--quiet", "main"])
     await submit(target.git, "origin", { branch, submitter: "fixture", target: { branch: "main", remote: "origin" } })
 
     const component = gitIn(join(runtime.work, "submodule"))
     await component(["fetch", "--quiet", "origin", "main"])
-    const run = capture(target.work)
+    const run = capture(runtime.work)
     const stop = new AbortController()
     let rounds = 0
     const service = runtime.command(
@@ -5522,7 +5529,12 @@ describe("yrd queue up, the service", () => {
           } else stop.abort()
         },
       },
-      { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
+      {
+        env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work },
+        json: true,
+        workdir: target.workdir,
+        projectRoot: target.work,
+      },
     )
 
     try {
@@ -5543,6 +5555,7 @@ describe("yrd queue up, the service", () => {
 
     const store = createEventStore(target.work, "origin", gitIn(target.work).selection)
     expect((await readStatus(store, "main", branch)).status).toBe("merged")
+    await expect(runtime.git(["cat-file", "-t", tip])).rejects.toThrow(/could not get object info|Not a valid object/i)
     expect(records(run).at(-1), run.stderr()).toMatchObject({
       exitCode: 0,
       from: runtime.a,

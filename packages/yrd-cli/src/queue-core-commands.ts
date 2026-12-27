@@ -30,7 +30,7 @@ import {
   readPostMergeIssueDiagnostics,
 } from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
-import { createEnvironmentCleanup, type ClosedEnvironment } from "./env-cleanup.ts"
+import { cleanupRegistry, createEnvironmentCleanup, type ClosedEnvironment } from "./env-cleanup.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
@@ -1443,6 +1443,8 @@ export async function coreQueueCommand(
     return (await Promise.all(terms.map((term) => otherQueues(workdir, say, term)))).join("")
   }
   const cleanupEnvironments = createEnvironmentCleanup()
+  const authorRegistry = (config: QueueConfig) =>
+    cleanupRegistry(repo, git, config.target.remote, io.cwd, env, options.projectRoot)
   mkdirSync(workdir, { recursive: true })
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
@@ -1627,7 +1629,12 @@ export async function coreQueueCommand(
     onYielded?: () => void,
   ): Promise<void> => {
     const config = declared.config
-    const authorRepo = repositoryHere(io.cwd) ?? repo
+    const author = await authorRegistry(config)
+    const { registry: authorRepo, registryGit: authorGit } = author
+    if (!author.own) {
+      await cleanupEnvironments({ repo, git, author, config, workdir, outcome, io, env, selection })
+      return
+    }
     // A merged bay must close before its branch is judged for retirement.
     // The round is already durable and its flock released.
     const retirementLog: Parameters<typeof retireLocalBranch>[0]["log"] = {
@@ -1638,7 +1645,6 @@ export async function coreQueueCommand(
         return row
       },
     }
-    const authorGit = gitIn(authorRepo, undefined, selection, { env })
     const componentAuthors: Awaited<ReturnType<typeof captureMergedComponentAuthors>>[number][] = []
     /**
      * hh 41966: the queue is fixed once the round is durable, so every status read in this pass shares one
@@ -1720,6 +1726,7 @@ export async function coreQueueCommand(
         proofs = await cleanupEnvironments({
           repo,
           git,
+          author,
           config,
           workdir,
           outcome,
@@ -5643,9 +5650,10 @@ export async function coreQueueCommand(
                 io.stderr(`yrd: ${branch === undefined ? targetLabel : branch}: ${reason}\n`)
               }
               try {
-                const authorRepo = repositoryHere(io.cwd) ?? repo
-                const authorGit = gitIn(authorRepo, undefined, selection, { env })
-                const inventory = await environmentInventory(authorRepo, authorGit, workdir)
+                const author = await authorRegistry(declared.config)
+                const inventory = author.own
+                  ? await environmentInventory(author.registry, author.registryGit, workdir)
+                  : { rows: [] }
                 const branches = new Set(
                   inventory.rows.flatMap((row) => (row.branch === undefined ? [] : [row.branch])),
                 )
