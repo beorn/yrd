@@ -123,6 +123,13 @@ function cleanupRows(root: string): readonly Record<string, unknown>[] {
   return allCleanupRows(root).filter((row) => row.census !== undefined)
 }
 
+function seedExpiredRoundOutput(workdir: string): string {
+  const expired = join(workdir, "logs", "q-20250101T000000000Z-deadbeef")
+  fs.mkdirSync(join(expired, "git"), { recursive: true })
+  writeFileSync(join(expired, "git", "1.stdout.bin"), "cited\n")
+  return expired
+}
+
 /**
  * An issues.yml at the target whose `resolve` is `sh provider ready release <raw>`, so Yrd's post-merge closer holds
  * its attempt open on the first closing trailer it reads (run with --project-root); `close` is never reached.
@@ -809,9 +816,7 @@ describe("yrd queue up, the service", () => {
       w,
       `setup: ':'\nretention:\n  holds: [${JSON.stringify(process.execPath)}, ${JSON.stringify(judge)}]\n`,
     )
-    const expired = join(workdir, "logs", "q-20250101T000000000Z-deadbeef")
-    fs.mkdirSync(join(expired, "git"), { recursive: true })
-    writeFileSync(join(expired, "git", "1.stdout.bin"), "cited\n")
+    const expired = seedExpiredRoundOutput(workdir)
     const branch = "task/34952-holds"
     await w.git(["checkout", "--quiet", "-b", branch, "main"])
     writeFileSync(join(w.work, "work.txt"), `${branch}\n`)
@@ -1407,8 +1412,8 @@ describe("yrd queue up, the service", () => {
    * @consumer the seat whose sandbox scopes ptrace over other same-UID pids
    * @testonly none
    */
-  it.each([false, true])(
-    "consumes a filed close request without discarding a host-held environment: %s",
+  it.each([false, true, "preview"] as const)(
+    "consumes a filed close request locally and lists it from another repository: %s",
     async (held) => {
       const w = await world()
       await w.git(["config", "yrd.workdir", w.workdir])
@@ -1429,7 +1434,7 @@ describe("yrd queue up, the service", () => {
       const uid = process.getuid?.()
       if (uid === undefined) throw new Error("this queue case needs a real unix uid")
       const file = closeRequestFile(workdir, environment.path)
-      writeCloseRequest(workdir, {
+      const request = {
         name: basename(environment.path),
         path: environment.path,
         requester: "@dev/luna2",
@@ -1439,24 +1444,73 @@ describe("yrd queue up, the service", () => {
         predicate: "direct-admission",
         options: { noRehome: true },
         head: selected,
-      })
+      } as const
+      writeCloseRequest(workdir, request)
+      const gone = environment.path + "-gone"
+      writeCloseRequest(workdir, { ...request, path: gone, name: basename(gone) })
+      const expired = seedExpiredRoundOutput(workdir)
+      const loop = join(workdir, "loop")
+      fs.symlinkSync(loop, loop)
+      const unreadable = join(loop, "cannot-read")
+      writeCloseRequest(workdir, { ...request, path: unreadable, name: basename(unreadable) })
       const census = vi
         .spyOn(removely, "inspectProcessCwds")
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
       const stop = new AbortController()
-      const run = capture(w.work)
+      const run = capture(held === "preview" ? (await world()).work : w.work)
+      const runs: string[] = []
       run.io.liveEnvironmentUse = async (target?: string) =>
-        held && target === environment.path ? [{ path: target, reason: "active owner acquired after filing" }] : []
+        held === true && target === environment.path
+          ? [{ path: target, reason: "active owner acquired after filing" }]
+          : []
       try {
         expect(
           await queueCommand(
             w.work,
             run.io,
-            { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
-            { json: true, workdir },
+            {
+              command: "up",
+              intervalSeconds: 0,
+              stop: stop.signal,
+              afterRound: (outcome) => {
+                runs.push(outcome.run)
+                if (held !== "preview" || runs.length === 4) stop.abort()
+              },
+            },
+            { json: true, workdir, projectRoot: w.work },
           ),
           run.stderr(),
         ).toBe(0)
+        expect(existsSync(expired), "the round still sweeps expired output").toBe(false)
+        if (held === "preview") {
+          expect(runs).toHaveLength(4)
+          for (const tick of runs.slice(2)) {
+            expect(readRunLog(join(workdir, "logs"), tick)).toContainEqual(
+              expect.objectContaining({ subject: "round-skipped" }),
+            )
+          }
+          expect(allCleanupRows(workdir)).toContainEqual(
+            expect.objectContaining({
+              registry: w.work,
+              closed: 0,
+              pending: expect.arrayContaining([
+                expect.objectContaining({ path: environment.path, state: "registered", head: selected }),
+                expect.objectContaining({ path: gone, state: "gone" }),
+                expect.objectContaining({ path: unreadable, state: "unreadable" }),
+              ]),
+            }),
+          )
+          expect(existsSync(environment.path)).toBe(true)
+          expect(listCloseRequests(workdir)).toHaveLength(3)
+          return
+        }
+        expect(allCleanupRows(workdir)).toContainEqual(
+          expect.objectContaining({ path: unreadable, result: "unreadable" }),
+        )
+        expect(readCloseRequest(closeRequestFile(workdir, unreadable))?.triedAt).toBeDefined()
+        expect(allCleanupRows(workdir)).toContainEqual(
+          expect.objectContaining({ path: gone, result: "already-removed" }),
+        )
         expect(existsSync(environment.path), run.stderr()).toBe(held)
         // #41802 (a)+(b) c2 (@cto 76a8ecde (b)): a host-held environment's close request is not retired — it stays
         // STANDING, bounded and named, so the seat's in-flight use does not erase who asked for the close.
@@ -5490,12 +5544,13 @@ describe("yrd queue up, the service", () => {
     writeFileSync(join(target.work, "change.txt"), "foreign queue change\n")
     await target.git(["add", "change.txt"])
     await target.git(["commit", "--quiet", "-m", "change for the foreign queue"])
+    const tip = (await target.git(["rev-parse", "HEAD"])).trim()
     await target.git(["checkout", "--quiet", "main"])
     await submit(target.git, "origin", { branch, submitter: "fixture", target: { branch: "main", remote: "origin" } })
 
     const component = gitIn(join(runtime.work, "submodule"))
     await component(["fetch", "--quiet", "origin", "main"])
-    const run = capture(target.work)
+    const run = capture(runtime.work)
     const stop = new AbortController()
     let rounds = 0
     const service = runtime.command(
@@ -5522,7 +5577,12 @@ describe("yrd queue up, the service", () => {
           } else stop.abort()
         },
       },
-      { env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work }, json: true, workdir: target.workdir },
+      {
+        env: { ...process.env, YRD_RELAUNCH_SOURCE: runtime.work },
+        json: true,
+        workdir: target.workdir,
+        projectRoot: target.work,
+      },
     )
 
     try {
@@ -5543,6 +5603,7 @@ describe("yrd queue up, the service", () => {
 
     const store = createEventStore(target.work, "origin", gitIn(target.work).selection)
     expect((await readStatus(store, "main", branch)).status).toBe("merged")
+    await expect(runtime.git(["cat-file", "-t", tip])).rejects.toThrow(/could not get object info|Not a valid object/i)
     expect(records(run).at(-1), run.stderr()).toMatchObject({
       exitCode: 0,
       from: runtime.a,

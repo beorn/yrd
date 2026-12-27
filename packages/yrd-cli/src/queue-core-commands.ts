@@ -30,7 +30,7 @@ import {
   readPostMergeIssueDiagnostics,
 } from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
-import { createEnvironmentCleanup, type ClosedEnvironment } from "./env-cleanup.ts"
+import { cleanupRegistry, createEnvironmentCleanup, listPendingCloses, type ClosedEnvironment } from "./env-cleanup.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
@@ -1443,6 +1443,18 @@ export async function coreQueueCommand(
     return (await Promise.all(terms.map((term) => otherQueues(workdir, say, term)))).join("")
   }
   const cleanupEnvironments = createEnvironmentCleanup()
+  let consumesCloseRequests = true
+  const authorRegistry = async (config: QueueConfig) => {
+    const author = await cleanupRegistry(repo, git, config.target.remote, io.cwd, env, options.projectRoot)
+    const service = repositoryHere(io.cwd)
+    const common = async (root: string) => realpathSync((await inspectCheckoutGitMetadata(root)).commonDirectory)
+    const listOnly =
+      author.own &&
+      options.projectRoot !== undefined &&
+      (service === undefined || (await common(service)) !== (await common(author.registry)))
+    consumesCloseRequests = author.own && !listOnly
+    return { ...author, listOnly }
+  }
   mkdirSync(workdir, { recursive: true })
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
@@ -1615,7 +1627,7 @@ export async function coreQueueCommand(
       io.stderr(`yrd: staged worktree recovery failed in '${worktrees}': ${String(cause)}\n`)
     }
   }
-  const cleanupAfterRound = async (
+  const cleanupAuthors = async (
     outcome: CleanupOutcome,
     declared: CapturedDeclaration,
     render: (record: LogRecord) => void,
@@ -1625,9 +1637,15 @@ export async function coreQueueCommand(
     // whether that pass actually stopped on it, so a catch-up that ran to its end is never queued again.
     yieldTo?: AbortSignal,
     onYielded?: () => void,
-  ): Promise<void> => {
+  ): Promise<string | void> => {
     const config = declared.config
-    const authorRepo = repositoryHere(io.cwd) ?? repo
+    const author = await authorRegistry(config)
+    const { registry: authorRepo, registryGit: authorGit } = author
+    if (!author.own) {
+      await cleanupEnvironments({ repo, git, author, config, workdir, outcome, io, env, selection })
+      return
+    }
+    if (author.listOnly) return listPendingCloses(author, workdir, outcome) // #47647
     // A merged bay must close before its branch is judged for retirement.
     // The round is already durable and its flock released.
     const retirementLog: Parameters<typeof retireLocalBranch>[0]["log"] = {
@@ -1638,7 +1656,6 @@ export async function coreQueueCommand(
         return row
       },
     }
-    const authorGit = gitIn(authorRepo, undefined, selection, { env })
     const componentAuthors: Awaited<ReturnType<typeof captureMergedComponentAuthors>>[number][] = []
     /**
      * hh 41966: the queue is fixed once the round is durable, so every status read in this pass shares one
@@ -1720,6 +1737,7 @@ export async function coreQueueCommand(
         proofs = await cleanupEnvironments({
           repo,
           git,
+          author,
           config,
           workdir,
           outcome,
@@ -1859,6 +1877,17 @@ export async function coreQueueCommand(
         )
       }
     }
+    return authorRepo
+  }
+  const cleanupAfterRound = async (...args: Parameters<typeof cleanupAuthors>): Promise<void> => {
+    let authorRepo: string | void = undefined
+    try {
+      authorRepo = await cleanupAuthors(...args)
+    } finally {
+      await sweepOutput(args[1].config, authorRepo)
+    }
+  }
+  const sweepOutput = async (config: QueueConfig, authorRepo: string | void): Promise<void> => {
     // The round ALSO drains its own raw output, one ROUND_REMOVAL_BATCH per
     // round (28499, @cto 2026-10-10T22:53Z), beside cleanupEnvironments: both
     // are post-judgment disposal. A disposal step must never stop the merge
@@ -1886,7 +1915,7 @@ export async function coreQueueCommand(
             pace: retentionPace,
           }),
     })
-    if (retention !== undefined && retention.holdsFailure === undefined && holds !== undefined) {
+    if (authorRepo && retention !== undefined && retention.holdsFailure === undefined && holds !== undefined) {
       await recoverExpiredStages(holds, now, authorRepo, postMergeSignal)
     }
   }
@@ -2027,6 +2056,7 @@ export async function coreQueueCommand(
       if (only === undefined) idleRound = undefined
       outcome = await queueRun({
         ...baseOptions,
+        closeRequestsStanding: () => consumesCloseRequests && usableCloseRequests(workdir).length > 0,
         reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
         ...(io.readLatestVerdict === undefined ? {} : { readLatestVerdict: io.readLatestVerdict }),
@@ -3812,13 +3842,19 @@ export async function coreQueueCommand(
             log = openLog(join(workdir, "logs"))
             log.write({ kind: "run", command: "withdraw", config: config.blob, target: targetLabel })
             log.write({ kind: "queue", queue: `${eventStore.remote}#${config.target.branch}` })
-            const authorRepo = repositoryHere(io.cwd) ?? repo
-            const authorGit = gitIn(authorRepo, undefined, selection, { env })
+            const author = await authorRegistry(config)
+            if (!author.own) throw new Error(`${author.registry} is not ${author.queueAt}, keeping local branches`)
+            if (author.listOnly) {
+              await listPendingCloses(author, workdir, { run: log.id, log: log.path })
+              return 0
+            }
+            const { registry: authorRepo, registryGit: authorGit } = author
             const target = await readRemoteCommit(authorGit, config.target.remote, `refs/heads/${config.target.branch}`)
             if (target === undefined) throw new Error(`${targetLabel}: published main custody is missing`)
             await cleanupEnvironments({
               repo,
               git,
+              author,
               config,
               workdir,
               outcome: { run: log.id, log: log.path, merged: [], target },
@@ -5643,9 +5679,11 @@ export async function coreQueueCommand(
                 io.stderr(`yrd: ${branch === undefined ? targetLabel : branch}: ${reason}\n`)
               }
               try {
-                const authorRepo = repositoryHere(io.cwd) ?? repo
-                const authorGit = gitIn(authorRepo, undefined, selection, { env })
-                const inventory = await environmentInventory(authorRepo, authorGit, workdir)
+                const author = await authorRegistry(declared.config)
+                const inventory =
+                  author.own && !author.listOnly
+                    ? await environmentInventory(author.registry, author.registryGit, workdir)
+                    : { rows: [] }
                 const branches = new Set(
                   inventory.rows.flatMap((row) => (row.branch === undefined ? [] : [row.branch])),
                 )
@@ -7667,10 +7705,6 @@ function runOptions(
     train: config.train,
     tempRoot,
     workdir,
-    // #41802: a close request standing in the workdir is work even when the queue listing is idle, so the round
-    // cannot skip before the cleanup that would consume it. #42232: a request its last attempt already put back
-    // standing is not work until it changes, or one unclosable request runs full rounds forever.
-    closeRequestsStanding: () => usableCloseRequests(workdir).length > 0,
   }
 }
 

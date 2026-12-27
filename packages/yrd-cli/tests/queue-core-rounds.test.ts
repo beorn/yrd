@@ -4412,7 +4412,10 @@ describe("yrd queue run --tier long", () => {
       // Only the repository the command stands in holds this environment.
       expect(await w.git(["worktree", "list", "--porcelain", "-z"])).not.toContain(environment)
       expect(await siblingGit(["worktree", "list", "--porcelain", "-z"])).toContain(environment)
-      if (!own) await siblingGit(["remote", "set-url", "origin", `git@yrd-own.test:${org}/other.git`])
+      if (!own) {
+        await siblingGit(["remote", "set-url", "origin", `git@yrd-own.test:${org}/other.git`])
+        await siblingGit(["remote", "add", "review", `git@yrd-own.test:${org}/queue.git`])
+      }
       const census = vi
         .spyOn(removely, "inspectProcessCwds")
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
