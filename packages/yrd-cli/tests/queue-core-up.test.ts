@@ -70,7 +70,9 @@ import {
   closeRequestFile,
   listCloseRequests,
   readCloseRequest,
+  restoreCloseRequest,
   stageCloseRequest,
+  standCloseRequest,
   writeCloseRequest,
   writeReleaseRequest,
 } from "../src/env-close-requests.ts"
@@ -2024,9 +2026,15 @@ describe("yrd queue up, the service", () => {
     writeCloseRequest(workdir, request(first))
     const firstStaged = stageCloseRequest(closeRequestFile(workdir, first))
     const second = await open("delegated-superseded")
-    writeCloseRequest(workdir, request(second))
-    const secondStaged = stageCloseRequest(closeRequestFile(workdir, second))
-    writeCloseRequest(workdir, request(second))
+    writeCloseRequest(workdir, { ...request(second), options: { preserve: true } })
+    const slot = closeRequestFile(workdir, second)
+    const secondStaged = stageCloseRequest(slot)
+    const newer = { ...request(second), requester: "@dev/luna3" }
+    writeCloseRequest(workdir, newer)
+    restoreCloseRequest(secondStaged, slot, 0)
+    expect(readCloseRequest(slot)).toMatchObject(newer)
+    standCloseRequest(secondStaged, slot, { since: newer.at })
+    expect(readCloseRequest(slot)).toMatchObject(newer)
     expect(existsSync(firstStaged)).toBe(true)
     expect(existsSync(secondStaged)).toBe(true)
     const census = vi
