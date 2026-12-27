@@ -15,6 +15,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterAll, afterEach, expect, it, vi } from "vitest"
 import { BUSY_PREFIX } from "git-super/exclusive"
+import type { GitProcess } from "git-super/process"
 import { inspectProcessCensus, type ProcessCensus } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
@@ -25,30 +26,19 @@ import { capture } from "./support/capture.ts"
 // The real remover still runs. This seam inserts author config only after the
 // CLI's status admission, so an earlier one-time preflight cannot satisfy it.
 const nativeBoundary = vi.hoisted(() => ({
-  beforeRemove: undefined as ((path: string) => Promise<void>) | undefined,
-  requests: [] as (readonly string[])[],
+  beforeRemove: undefined as ((path: string, git: GitProcess) => Promise<void>) | undefined,
 }))
 vi.mock("git-super/worktree", async (importOriginal) => {
   const actual = await importOriginal<typeof import("git-super/worktree")>()
   return {
     ...actual,
     createGitWorktreeStore: (...args: Parameters<typeof actual.createGitWorktreeStore>) => {
-      if (nativeBoundary.beforeRemove === undefined) return actual.createGitWorktreeStore(...args)
-      const [options] = args
-      const store = actual.createGitWorktreeStore({
-        ...options,
-        gitProcess: {
-          ...options.gitProcess,
-          run(request) {
-            nativeBoundary.requests.push(request.args)
-            return options.gitProcess.run(request)
-          },
-        },
-      })
+      const store = actual.createGitWorktreeStore(...args)
+      if (nativeBoundary.beforeRemove === undefined) return store
       return {
         ...store,
         async remove(...removeArgs: Parameters<typeof store.remove>) {
-          await nativeBoundary.beforeRemove?.(removeArgs[0])
+          await nativeBoundary.beforeRemove?.(removeArgs[0], args[0].gitProcess)
           return store.remove(...removeArgs)
         },
       }
@@ -66,7 +56,6 @@ afterAll(() => {
 })
 afterEach(() => {
   nativeBoundary.beforeRemove = undefined
-  nativeBoundary.requests.length = 0
 })
 
 type World = Readonly<{ git: ReturnType<typeof gitIn>; work: string }>
@@ -257,18 +246,21 @@ it("direct close refuses a declared-empty component's scoped header before its r
   expect(run.stdout()).toBe("")
 })
 
-it("direct close with policy alone rechecks a scoped header before retained native refresh fetch", async () => {
+it("direct close with policy alone preserves the checkout after a late remote read is refused", async () => {
   const w = await world()
   const head = (await w.git(["rev-parse", "HEAD"])).trim()
   const { path } = await openEnvironment(w.work, head)
   const config = join(w.work, ".git", "config")
   let before: string | undefined
   let nativeRemovals = 0
-  nativeBoundary.beforeRemove = async (target) => {
+  nativeBoundary.beforeRemove = async (target, git) => {
     expect(target).toBe(path)
     nativeRemovals += 1
     await gitIn(path)(["config", "http.https://github.com/.extraHeader", "Authorization: fixture-close-secret"])
     before = readFileSync(config, "utf8")
+    await expect(git.run({ repo: target, args: ["ls-remote", "origin", "HEAD"] })).rejects.toThrow(
+      "auth-config-refused",
+    )
   }
   const run = capture(w.work)
   const io = {
@@ -284,9 +276,8 @@ it("direct close with policy alone rechecks a scoped header before retained nati
     (error: unknown) => String(error),
   )
   expect(nativeRemovals, failure + run.stdout() + run.stderr()).toBe(1)
-  expect(nativeBoundary.requests.some((args) => args.includes("fetch"))).toBe(true)
   expect(run.stderr()).toContain(`auth-config-refused repo=${JSON.stringify(path)} key=http.<url>.extraheader`)
-  expect(failure, run.stdout() + run.stderr()).toContain("auth-config-refused")
+  expect(failure, run.stdout() + run.stderr()).toContain(`environment ${path} preserved: auth-config-refused`)
   expect(failure + run.stdout() + run.stderr()).not.toContain("fixture-close-secret")
   expect(readFileSync(config, "utf8")).toBe(before)
   expect(existsSync(path)).toBe(true)
