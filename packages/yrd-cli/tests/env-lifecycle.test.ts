@@ -4980,7 +4980,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       reason: ignored ? "worktree-remove-failed" : "component-custody",
       proof: { nestedCheckouts: [{ path: external, disposition }] },
     })
-    if (!ignored) expect(receipt.custody.status).toBe("unknown")
+    if (!ignored) expect(receipt).toMatchObject({ custody: { status: "unknown" } })
     expect(receipt).not.toHaveProperty("kept")
     expect(receipt).not.toHaveProperty("closed")
   })
