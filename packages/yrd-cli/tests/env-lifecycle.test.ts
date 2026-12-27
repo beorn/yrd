@@ -4949,6 +4949,42 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     },
   )
 
+  it.each(["deleted", "refused"])("reports a %s nested checkout on failed close (48867)", async (disposition) => {
+    const w = await world(":")
+    await addMaterializedDependency(w)
+    const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    const root = realpathSync(dirname(w.work))
+    const external = join(root, "outside")
+    await gitIn(join(path, "vendor", "dependency"))(["worktree", "add", "--detach", external, "HEAD"])
+    const ignored = disposition === "refused"
+    const note = join(external, "note.txt")
+    if (ignored) {
+      const excludes = join(root, "excludes")
+      writeFileSync(excludes, "/note.txt\n")
+      await gitIn(external)(["config", "core.excludesFile", excludes])
+      writeFileSync(note, "keep me")
+    }
+    const run = capture(w.work)
+    const componentCustody = { primaryRoot: join(root, "missing"), targetBranch: "main" }
+    const exit = await publicCli.closeEnvironment(path, { json: true, noRehome: true, componentCustody }, run.io, {
+      budget: { signal: new AbortController().signal, remainingMs: () => 30_000 },
+    })
+    expect(existsSync(path)).toBe(true)
+    if (ignored) expect(readFileSync(note, "utf8")).toBe("keep me")
+    else expect(existsSync(external), run.stderr()).toBe(false)
+    expect(exit, run.stdout()).toBe(2)
+    const receipt = JSON.parse(run.stdout())
+    expect(receipt).toMatchObject({
+      state: "unknown",
+      path,
+      reason: ignored ? "worktree-remove-failed" : "component-custody",
+      proof: { nestedCheckouts: [{ path: external, disposition }] },
+    })
+    if (!ignored) expect(receipt.custody.status).toBe("unknown")
+    expect(receipt).not.toHaveProperty("kept")
+    expect(receipt).not.toHaveProperty("closed")
+  })
+
   /**
    * @failure Automatic close can discard GitSuper's borrowed KEEP result or fail to forward its no-rehome policy.
    * @level l2

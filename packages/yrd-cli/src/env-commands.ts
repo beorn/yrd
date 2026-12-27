@@ -3375,7 +3375,7 @@ export async function closeEnvironment(
   // 34787: the automatic sweep and a queued delivery ending ask for component custody proof at removal (21122) and keep
   // the refusal; an owner's close retains a clean component instead.
   const retainComponents = options.componentCustody === undefined
-  let closeState = await inspectEnvironmentCloseState(
+  const closeState = await inspectEnvironmentCloseState(
     path,
     treeGit,
     process,
@@ -3734,6 +3734,7 @@ export async function closeEnvironment(
     // declared root is ours to create; a --retain the caller named must already exist.
     if (options.retain === undefined) mkdirSync(retain, { recursive: true })
     let removed: unknown
+    let nativeProof: WorktreeRemovalProof | undefined
     await assertNoLiveEnvironmentUse(path, io, context?.budget)
     const alignedGitlinks: AdmissibleGitlink[] = []
     const restoreAlignedGitlinks = async (): Promise<void> => {
@@ -3747,6 +3748,21 @@ export async function closeEnvironment(
       }
       alignedGitlinks.length = 0
     }
+    const unknownRemoval = async (detail: {
+      reason: string
+      custody?: unknown
+      borrowers?: readonly string[]
+      error?: string
+    }): Promise<YrdCliExitCode> => {
+      const recovery = await restoreAlignedGitlinks().catch((error: unknown) => ({ restoreError: String(error) }))
+      const receipt = { state: "unknown", path, ...detail, ...recovery, proof: nativeProof, stages: stageReceipt() }
+      const prefix =
+        options.json === true
+          ? ""
+          : "Environment removal uncertain. Inspect the nested checkout proof before retrying. "
+      io.stdout(`${prefix}${JSON.stringify(receipt)}\n`)
+      return 2
+    }
     if (preservedRefs.length === 0) {
       for (const entry of closeState.admissibleGitlinks) {
         const subGit = git.at(entry.root)
@@ -3759,7 +3775,6 @@ export async function closeEnvironment(
     try {
       if (context !== undefined || env.GIT_SUPER_AUTH_POLICY !== undefined || automaticClose) {
         if (context !== undefined) closeWorkRemaining(context.budget)
-        let nativeProof: WorktreeRemovalProof | undefined
         const native = createGitWorktreeStore({
           repo: root,
           gitProcess: adaptProcessGit(process, { env }),
@@ -3803,18 +3818,24 @@ export async function closeEnvironment(
             closeWorkRemaining(context.budget)
           },
         })
-        removed =
-          outcome !== undefined && "custodyRefusal" in outcome
-            ? { state: "unchanged", path, reason: "component-custody", custody: outcome.custodyRefusal }
-            : outcome !== undefined && "borrowers" in outcome
-              ? { state: "unchanged", path, reason: "borrowed", borrowers: outcome.borrowers }
-              : {
-                  state: "updated",
-                  path,
-                  proof: nativeProof,
-                  ...(outcome !== undefined && "compaction" in outcome ? { compaction: outcome.compaction } : {}),
-                  ...(outcome !== undefined && "remainder" in outcome ? { remainder: outcome.remainder } : {}),
-                }
+        if (outcome !== undefined && ("custodyRefusal" in outcome || "borrowers" in outcome)) {
+          const refusal =
+            "custodyRefusal" in outcome
+              ? { reason: "component-custody", custody: outcome.custodyRefusal }
+              : { reason: "borrowed", borrowers: outcome.borrowers }
+          if (nativeProof?.nestedCheckouts?.some((row) => row.disposition === "deleted")) {
+            return await unknownRemoval(refusal)
+          }
+          removed = { state: "unchanged", path, ...refusal }
+        } else {
+          removed = {
+            state: "updated",
+            path,
+            proof: nativeProof,
+            ...(outcome !== undefined && "compaction" in outcome ? { compaction: outcome.compaction } : {}),
+            ...(outcome !== undefined && "remainder" in outcome ? { remainder: outcome.remainder } : {}),
+          }
+        }
       } else {
         const removalOutput = await git([
           "super",
@@ -3839,6 +3860,12 @@ export async function closeEnvironment(
         removed = JSON.parse(removalOutput)
       }
     } catch (error) {
+      if (nativeProof?.nestedCheckouts?.length) {
+        return await unknownRemoval({
+          reason: "worktree-remove-failed",
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
       const settled = await concurrentClose(error)
       if (settled !== false) return settled
       await restoreAlignedGitlinks()
