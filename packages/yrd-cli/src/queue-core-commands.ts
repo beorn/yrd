@@ -1443,6 +1443,7 @@ export async function coreQueueCommand(
     return (await Promise.all(terms.map((term) => otherQueues(workdir, say, term)))).join("")
   }
   const cleanupEnvironments = createEnvironmentCleanup()
+  let consumesCloseRequests = true
   const authorRegistry = async (config: QueueConfig) => {
     const author = await cleanupRegistry(repo, git, config.target.remote, io.cwd, env, options.projectRoot)
     const service = repositoryHere(io.cwd)
@@ -1451,6 +1452,7 @@ export async function coreQueueCommand(
       author.own &&
       options.projectRoot !== undefined &&
       (service === undefined || (await common(service)) !== (await common(author.registry)))
+    consumesCloseRequests = author.own && !listOnly
     return { ...author, listOnly }
   }
   mkdirSync(workdir, { recursive: true })
@@ -1878,7 +1880,14 @@ export async function coreQueueCommand(
     return authorRepo
   }
   const cleanupAfterRound = async (...args: Parameters<typeof cleanupAuthors>): Promise<void> => {
-    const authorRepo = await cleanupAuthors(...args)
+    let authorRepo: string | void = undefined
+    try {
+      authorRepo = await cleanupAuthors(...args)
+    } finally {
+      await sweepOutput(args[1].config, authorRepo)
+    }
+  }
+  const sweepOutput = async (config: QueueConfig, authorRepo: string | void): Promise<void> => {
     // The round ALSO drains its own raw output, one ROUND_REMOVAL_BATCH per
     // round (28499, @cto 2026-10-10T22:53Z), beside cleanupEnvironments: both
     // are post-judgment disposal. A disposal step must never stop the merge
@@ -1888,7 +1897,7 @@ export async function coreQueueCommand(
     // The same sweep gzip-compresses what it keeps, bounded per round (34923).
     // A target that declares `retention.holds` (34952, @cto 72645433) has every destructive unit of the pass judged
     // first, by its argv run in the queue repo, under the queue's env.
-    const holds = args[1].config.retention?.holds
+    const holds = config.retention?.holds
     const now = new Date()
     const retention = await sweepRoundOutputInRound({
       workdir,
@@ -2047,6 +2056,7 @@ export async function coreQueueCommand(
       if (only === undefined) idleRound = undefined
       outcome = await queueRun({
         ...baseOptions,
+        closeRequestsStanding: () => consumesCloseRequests && usableCloseRequests(workdir).length > 0,
         reportGitAuthCure: io.reportGitAuthCure,
         ...(io.readPublicationVerdict === undefined ? {} : { readPublicationVerdict: io.readPublicationVerdict }),
         ...(io.readLatestVerdict === undefined ? {} : { readLatestVerdict: io.readLatestVerdict }),
@@ -7695,10 +7705,6 @@ function runOptions(
     train: config.train,
     tempRoot,
     workdir,
-    // #41802: a close request standing in the workdir is work even when the queue listing is idle, so the round
-    // cannot skip before the cleanup that would consume it. #42232: a request its last attempt already put back
-    // standing is not work until it changes, or one unclosable request runs full rounds forever.
-    closeRequestsStanding: () => usableCloseRequests(workdir).length > 0,
   }
 }
 

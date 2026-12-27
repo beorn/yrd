@@ -666,6 +666,7 @@ async function consumeCloseRequests(
     const presence = pathState(request.path)
     if (presence instanceof Error) {
       journal(file, request, request.path, "unreadable", presence.message)
+      restoreCloseRequest(stageCloseRequest(file), file, request.coverageAttempts ?? 0)
       continue
     }
     if (presence === "gone") {
@@ -753,7 +754,7 @@ async function consumeCloseRequests(
       const present = pathState(request.path)
       if (present instanceof Error) {
         journal(file, request, request.path, "unreadable", present.message, fingerprint, timing)
-        if (!unstageCloseRequest(staged, file)) io.stderr(`yrd: ${staged} kept beside a newer request\n`)
+        restoreCloseRequest(staged, file, request.coverageAttempts ?? 0)
         return
       }
       if (present === "gone") {

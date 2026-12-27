@@ -1458,6 +1458,7 @@ describe("yrd queue up, the service", () => {
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
       const stop = new AbortController()
       const run = capture(held === "preview" ? (await world()).work : w.work)
+      const runs: string[] = []
       run.io.liveEnvironmentUse = async (target?: string) =>
         held === true && target === environment.path
           ? [{ path: target, reason: "active owner acquired after filing" }]
@@ -1467,13 +1468,27 @@ describe("yrd queue up, the service", () => {
           await queueCommand(
             w.work,
             run.io,
-            { command: "up", intervalSeconds: 0, stop: stop.signal, afterRound: () => stop.abort() },
+            {
+              command: "up",
+              intervalSeconds: 0,
+              stop: stop.signal,
+              afterRound: (outcome) => {
+                runs.push(outcome.run)
+                if (held !== "preview" || runs.length === 4) stop.abort()
+              },
+            },
             { json: true, workdir, projectRoot: w.work },
           ),
           run.stderr(),
         ).toBe(0)
         expect(existsSync(expired), "the round still sweeps expired output").toBe(false)
         if (held === "preview") {
+          expect(runs).toHaveLength(4)
+          for (const tick of runs.slice(2)) {
+            expect(readRunLog(join(workdir, "logs"), tick)).toContainEqual(
+              expect.objectContaining({ subject: "round-skipped" }),
+            )
+          }
           expect(allCleanupRows(workdir)).toContainEqual(
             expect.objectContaining({
               registry: w.work,
@@ -1492,7 +1507,7 @@ describe("yrd queue up, the service", () => {
         expect(allCleanupRows(workdir)).toContainEqual(
           expect.objectContaining({ path: unreadable, result: "unreadable" }),
         )
-        expect(existsSync(closeRequestFile(workdir, unreadable))).toBe(true)
+        expect(readCloseRequest(closeRequestFile(workdir, unreadable))?.triedAt).toBeDefined()
         expect(allCleanupRows(workdir)).toContainEqual(
           expect.objectContaining({ path: gone, result: "already-removed" }),
         )
