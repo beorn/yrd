@@ -1522,6 +1522,7 @@ describe("yrd queue up, the service", () => {
         )
         expect(outcome, JSON.stringify(allCleanupRows(workdir))).toBeDefined()
         expect(outcome?.path).toBe(environment.path)
+        if (!held) expect(outcome).toMatchObject({ head: selected, branch: null })
         expect(outcome?.request).toMatchObject({
           requester: "@dev/luna2",
           path: environment.path,
