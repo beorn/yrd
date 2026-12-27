@@ -326,6 +326,8 @@ function closeRemedy(options: EnvCloseRequestOptions): string {
  * with its reason — never a standing, retried refusal (#41802, @cto 76a8ecde).
  */
 class StaleCloseEnding extends Error {}
+class OffTarget extends Error {}
+type ClosedWorktree = Readonly<{ head: string; branch: string | null }>
 
 /**
  * Consume the durable close requests a caller filed because its own same-UID CWD
@@ -385,6 +387,7 @@ async function consumeCloseRequests(
     why: string,
     fingerprint?: string,
     timing?: Readonly<{ started_at: string; elapsed_ms: number; stages?: Readonly<Record<string, unknown>> }>,
+    identity?: ClosedWorktree,
   ): void => {
     if (liveUsePrecheckFailure !== undefined) {
       why += `; live-use precheck unavailable: ${liveUsePrecheckFailure}; direct-close recheck retained`
@@ -431,6 +434,7 @@ async function consumeCloseRequests(
         result,
         why: diagnostic,
         ...timing,
+        ...identity,
       })}\n`,
     )
     io.stderr(`yrd: environment close request ${file}: ${result}: ${diagnostic}\n`)
@@ -456,7 +460,7 @@ async function consumeCloseRequests(
         interrupted,
         interrupted.path,
         "interrupted-superseded",
-        `${staged} was left by a round that died mid-close; a re-request already stands at ${slot}`,
+        `${staged} was put aside. A newer request already stands at ${slot}`,
       )
       dropCloseRequest(staged)
       continue
@@ -962,6 +966,7 @@ async function consumeCloseRequests(
         `closed at the request of ${request.requester}${failed === undefined ? "" : `; branch retirement failed: ${failed.join("; ")}`}`,
         fingerprint,
         timing,
+        { head: request.head, branch: current.branch ?? null },
       )
       dropCloseRequest(staged)
       closed++
@@ -1351,7 +1356,7 @@ async function proveEnvironmentRemovable(input: {
   try {
     await input.ancestor(input.path, input.head, input.target)
   } catch (cause) {
-    if (input.closedIssue === undefined) throw cause
+    if (!(cause instanceof OffTarget) || input.closedIssue === undefined) throw cause
     offTarget = { cause }
   }
   // A private store is reported by its own class and retire route (#27120 AC2). Removal inspection refuses an empty
@@ -1647,6 +1652,7 @@ async function cleanupEnvironments(
     result: string,
     why: string,
     timing?: Readonly<{ started_at: string; elapsed_ms: number; bytes?: number | "unknown"; issue?: string }>,
+    identity?: ClosedWorktree,
   ): void => {
     // A kept folder is written once per CHANGE of reason, never once per round (#29679 row 5, log-retention
     // ruling "Not archival"): a live registry reprinted ~50 unchanged keeps every 2 minutes, which is writer
@@ -1667,6 +1673,7 @@ async function cleanupEnvironments(
       result,
       why,
       ...timing,
+      ...identity,
     }
     appendFileSync(outcome.log, `${JSON.stringify(row)}\n`)
     io.stderr(`yrd: environment ${path}: ${result}: ${why}\n`)
@@ -1775,7 +1782,7 @@ async function cleanupEnvironments(
       throw new Error(`ancestry ${head} -> ${target} in ${root} failed: ${JSON.stringify(result)}`)
     }
     if (result.code === 1) {
-      throw new Error(
+      throw new OffTarget(
         `commit ${head} in ${root} is not on target ${target}; this environment's work is not on the target, ` +
           "so every round keeps it until it is removed deliberately with `yrd env close <environment path>`",
       )
@@ -2291,6 +2298,7 @@ async function cleanupEnvironments(
             released === undefined ? "" : `; head not on target, released by issue ${released.issue} ${released.state}`
           }${failed === undefined ? "" : `; branch retirement failed: ${failed.join("; ")}`}`,
           { ...timing, bytes, ...(released === undefined ? {} : { issue: released.issue }) },
+          { head, branch: current.branch ?? null },
         )
         // Telling never gates the close (29720): the close is already
         // committed, so a telling failure is named here, at the source, and

@@ -370,7 +370,7 @@ it("an unlanded environment whose issue closed, with its branch published, is re
   const { rows, closes } = await sweep(w, "closed-published")
   expect(closes, JSON.stringify(rows)).toHaveLength(1)
   const closed = rows.find((row) => row.result === "closed")
-  expect(closed, JSON.stringify(rows)).toMatchObject({ path: w.env, issue: ISSUE })
+  expect(closed, JSON.stringify(rows)).toMatchObject({ path: w.env, head: w.head, branch: w.branch, issue: ISSUE })
   expect(typeof closed?.bytes === "number" && closed.bytes > 0, JSON.stringify(closed)).toBe(true)
   expect(String(closed?.why)).toContain(`released by issue ${ISSUE} closed`)
   expect(vi.mocked(readEnvIssueState)).toHaveBeenCalledTimes(1)
@@ -526,6 +526,15 @@ it("a dropped issue releases the same way", async () => {
   const { rows, closes } = await sweep(w, "dropped-published")
   expect(closes, JSON.stringify(rows)).toHaveLength(1)
   expect(String(rows.find((row) => row.result === "closed")?.why)).toContain("dropped")
+})
+
+it("an ancestry read failure keeps the folder without trying to release it by issue", async () => {
+  const w = await world({ issue: ISSUE, pushBranch: true })
+  vi.mocked(readEnvIssueState).mockResolvedValue({ kind: "closed", issue: ISSUE })
+  const { rows, closes } = await sweep({ ...w, target: "f".repeat(40) }, "bad-target")
+  expect(closes, JSON.stringify(rows)).toEqual([])
+  expect(String(rows.find((row) => row.result === "kept")?.why)).toContain("ancestry")
+  expect(vi.mocked(readEnvIssueState)).not.toHaveBeenCalled()
 })
 
 it("a closed issue whose head is on no remote is kept, naming the commit", async () => {
