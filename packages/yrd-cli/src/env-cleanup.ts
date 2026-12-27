@@ -1522,6 +1522,44 @@ export async function cleanupRegistry(
   return { registry, registryGit, own, queueAt }
 }
 
+export async function listPendingCloses(
+  { registry, registryGit }: Awaited<ReturnType<typeof cleanupRegistry>>,
+  workdir: string,
+  outcome: Pick<QueueRunOutcome, "run" | "log">,
+) {
+  const rows = await registeredWorktrees(registryGit)
+  const pending = [...listCloseRequests(workdir), ...listStagedCloseRequests(workdir)].map((file) => {
+    const request = readCloseRequest(file)
+    if (!request) return { file, state: "request gone" }
+    const { path } = request
+    const row = rows.find((entry) => entry.path === path)
+    const state = absent(path)
+      ? "gone"
+      : !row
+        ? "unregistered"
+        : row.locked !== undefined
+          ? "held"
+          : request.intent === "close" && request.head !== row.head
+            ? "moved"
+            : "registered"
+    return { path, head: row?.head, branch: row?.branch, state, intent: request.intent }
+  })
+  appendFileSync(
+    outcome.log,
+    JSON.stringify({
+      kind: "observation",
+      run: outcome.run,
+      at: new Date().toISOString(),
+      scope: "environment-cleanup",
+      registry,
+      charged: 0,
+      closed: 0,
+      pending,
+      why: "another service repository: list only (#47647)",
+    }) + "\n",
+  )
+}
+
 async function cleanupEnvironments(
   input: Readonly<{
     repo: string

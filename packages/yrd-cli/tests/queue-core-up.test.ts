@@ -1407,8 +1407,8 @@ describe("yrd queue up, the service", () => {
    * @consumer the seat whose sandbox scopes ptrace over other same-UID pids
    * @testonly none
    */
-  it.each([false, true])(
-    "consumes a filed close request from another repository without discarding a host-held environment: %s",
+  it.each([false, true, "preview"] as const)(
+    "consumes a filed close request locally and lists it from another repository: %s",
     async (held) => {
       const w = await world()
       await w.git(["config", "yrd.workdir", w.workdir])
@@ -1447,9 +1447,11 @@ describe("yrd queue up, the service", () => {
         .spyOn(removely, "inspectProcessCwds")
         .mockResolvedValue({ complete: true, unreadable: [], mechanism: "proc", rows: [] })
       const stop = new AbortController()
-      const run = capture((await world()).work)
+      const run = capture(held === "preview" ? (await world()).work : w.work)
       run.io.liveEnvironmentUse = async (target?: string) =>
-        held && target === environment.path ? [{ path: target, reason: "active owner acquired after filing" }] : []
+        held === true && target === environment.path
+          ? [{ path: target, reason: "active owner acquired after filing" }]
+          : []
       try {
         expect(
           await queueCommand(
@@ -1460,6 +1462,21 @@ describe("yrd queue up, the service", () => {
           ),
           run.stderr(),
         ).toBe(0)
+        if (held === "preview") {
+          expect(allCleanupRows(workdir)).toContainEqual(
+            expect.objectContaining({
+              registry: w.work,
+              closed: 0,
+              pending: expect.arrayContaining([
+                expect.objectContaining({ path: environment.path, state: "registered", head: selected }),
+                expect.objectContaining({ path: gone, state: "gone" }),
+              ]),
+            }),
+          )
+          expect(existsSync(environment.path)).toBe(true)
+          expect(listCloseRequests(workdir)).toHaveLength(2)
+          return
+        }
         expect(allCleanupRows(workdir)).toContainEqual(
           expect.objectContaining({ path: gone, result: "already-removed" }),
         )

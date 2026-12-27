@@ -30,7 +30,7 @@ import {
   readPostMergeIssueDiagnostics,
 } from "./post-merge.ts"
 import { repositoryHere } from "./declaration.ts"
-import { cleanupRegistry, createEnvironmentCleanup, type ClosedEnvironment } from "./env-cleanup.ts"
+import { cleanupRegistry, createEnvironmentCleanup, listPendingCloses, type ClosedEnvironment } from "./env-cleanup.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
 import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
@@ -1443,8 +1443,16 @@ export async function coreQueueCommand(
     return (await Promise.all(terms.map((term) => otherQueues(workdir, say, term)))).join("")
   }
   const cleanupEnvironments = createEnvironmentCleanup()
-  const authorRegistry = (config: QueueConfig) =>
-    cleanupRegistry(repo, git, config.target.remote, io.cwd, env, options.projectRoot)
+  const authorRegistry = async (config: QueueConfig) => {
+    const author = await cleanupRegistry(repo, git, config.target.remote, io.cwd, env, options.projectRoot)
+    const service = repositoryHere(io.cwd)
+    const common = async (root: string) => realpathSync((await inspectCheckoutGitMetadata(root)).commonDirectory)
+    const listOnly =
+      author.own &&
+      options.projectRoot !== undefined &&
+      (service === undefined || (await common(service)) !== (await common(author.registry)))
+    return { ...author, listOnly }
+  }
   mkdirSync(workdir, { recursive: true })
   // One generic temp root, resolved here and carried down (27721). The queue core never re-derives it: a
   // supplied TMPDIR is adopted verbatim, and an absent one keeps today's `<workdir>/tmp`.
@@ -1635,6 +1643,10 @@ export async function coreQueueCommand(
       await cleanupEnvironments({ repo, git, author, config, workdir, outcome, io, env, selection })
       return
     }
+    const fetchTarget = async () =>
+      authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
+    if (author.listOnly && outcome.merged.length > 0) await fetchTarget()
+    if (author.listOnly) return listPendingCloses(author, workdir, outcome) // #47647
     // A merged bay must close before its branch is judged for retirement.
     // The round is already durable and its flock released.
     const retirementLog: Parameters<typeof retireLocalBranch>[0]["log"] = {
@@ -1666,7 +1678,7 @@ export async function coreQueueCommand(
     if (outcome.merged.length > 0) {
       try {
         // Capture native identities before cleanup can destroy their checkout metadata.
-        await authorGit(["fetch", "--no-tags", await remoteUrl(git, config.target.remote), outcome.target])
+        await fetchTarget()
         // #42288: one registry read for the whole pass, taken on first need, never one per merged branch.
         let registry: ReturnType<typeof registeredWorktrees> | undefined
         const readRegistry = (): ReturnType<typeof registeredWorktrees> => (registry ??= registeredWorktrees(authorGit))
@@ -3819,13 +3831,19 @@ export async function coreQueueCommand(
             log = openLog(join(workdir, "logs"))
             log.write({ kind: "run", command: "withdraw", config: config.blob, target: targetLabel })
             log.write({ kind: "queue", queue: `${eventStore.remote}#${config.target.branch}` })
-            const authorRepo = repositoryHere(io.cwd) ?? repo
-            const authorGit = gitIn(authorRepo, undefined, selection, { env })
+            const author = await authorRegistry(config)
+            if (!author.own) throw new Error(`${author.registry} is not ${author.queueAt}, keeping local branches`)
+            if (author.listOnly) {
+              await listPendingCloses(author, workdir, { run: log.id, log: log.path })
+              return 0
+            }
+            const { registry: authorRepo, registryGit: authorGit } = author
             const target = await readRemoteCommit(authorGit, config.target.remote, `refs/heads/${config.target.branch}`)
             if (target === undefined) throw new Error(`${targetLabel}: published main custody is missing`)
             await cleanupEnvironments({
               repo,
               git,
+              author,
               config,
               workdir,
               outcome: { run: log.id, log: log.path, merged: [], target },
@@ -5651,9 +5669,10 @@ export async function coreQueueCommand(
               }
               try {
                 const author = await authorRegistry(declared.config)
-                const inventory = author.own
-                  ? await environmentInventory(author.registry, author.registryGit, workdir)
-                  : { rows: [] }
+                const inventory =
+                  author.own && !author.listOnly
+                    ? await environmentInventory(author.registry, author.registryGit, workdir)
+                    : { rows: [] }
                 const branches = new Set(
                   inventory.rows.flatMap((row) => (row.branch === undefined ? [] : [row.branch])),
                 )
