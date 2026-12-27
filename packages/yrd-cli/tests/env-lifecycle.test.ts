@@ -70,7 +70,7 @@ process.env.GIT_CONFIG_VALUE_0 = "always"
 
 // A spy cannot replace a binding of an installed ESM package's namespace (standalone CI), so the seam is a module mock.
 //
-// 33659: BOTH census seams are mocked. The cleanup and close paths read `inspectProcessCwds`, a different export
+// 33659: The cleanup and close paths read `inspectProcessCwds`, a different export
 // from the `inspectProcessCensus` this file wrapped first, so `...actual` handed the real one through and the
 // in-process lifecycle tests read the caller host's process table while the comment below claimed they did not —
 // which reds them on any host whose pids the caller cannot read, on unmodified main. A test that needs a REAL
@@ -83,6 +83,7 @@ vi.mock("removely", async (importOriginal) => {
     ...actual,
     inspectProcessCensus: vi.fn(actual.inspectProcessCensus),
     inspectProcessCwds: vi.fn(actual.inspectProcessCwds),
+    inspectPathHolderCensus: vi.fn(actual.inspectPathHolderCensus),
   }
 })
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -145,6 +146,7 @@ beforeEach(async () => {
 afterEach(() => {
   processCensus.mockReset()
   processCwds.mockReset()
+  vi.mocked(removely.inspectPathHolderCensus).mockReset()
   vi.unstubAllEnvs()
 })
 
@@ -4949,41 +4951,53 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     },
   )
 
-  it.each(["deleted", "refused"])("reports a %s nested checkout on failed close (48867)", async (disposition) => {
-    const w = await world(":")
-    await addMaterializedDependency(w)
-    const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
-    const root = realpathSync(dirname(w.work))
-    const external = join(root, "outside")
-    await gitIn(join(path, "vendor", "dependency"))(["worktree", "add", "--detach", external, "HEAD"])
-    const ignored = disposition === "refused"
-    const note = join(external, "note.txt")
-    if (ignored) {
-      const excludes = join(root, "excludes")
-      writeFileSync(excludes, "/note.txt\n")
-      await gitIn(external)(["config", "core.excludesFile", excludes])
-      writeFileSync(note, "keep me")
-    }
-    const run = capture(w.work)
-    const componentCustody = { primaryRoot: join(root, "missing"), targetBranch: "main" }
-    const exit = await publicCli.closeEnvironment(path, { json: true, noRehome: true, componentCustody }, run.io, {
-      budget: { signal: new AbortController().signal, remainingMs: () => 30_000 },
-    })
-    expect(existsSync(path)).toBe(true)
-    if (ignored) expect(readFileSync(note, "utf8")).toBe("keep me")
-    else expect(existsSync(external), run.stderr()).toBe(false)
-    expect(exit, run.stdout()).toBe(2)
-    const receipt = JSON.parse(run.stdout())
-    expect(receipt).toMatchObject({
-      state: "unknown",
-      path,
-      reason: ignored ? "worktree-remove-failed" : "component-custody",
-      proof: { nestedCheckouts: [{ path: external, disposition }] },
-    })
-    if (!ignored) expect(receipt).toMatchObject({ custody: { status: "unknown" } })
-    expect(receipt).not.toHaveProperty("kept")
-    expect(receipt).not.toHaveProperty("closed")
-  })
+  it.each(["deleted", "ignored note", "late census failure"])(
+    "reports a nested checkout on failed close (48867, %s)",
+    async (mode) => {
+      const w = await world(":")
+      await addMaterializedDependency(w)
+      const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+      const root = realpathSync(dirname(w.work))
+      const external = join(root, "outside")
+      await gitIn(join(path, "vendor", "dependency"))(["worktree", "add", "--detach", external, "HEAD"])
+      const deleted = mode === "deleted"
+      const clean: removely.PathHolderCensus = {
+        holders: [],
+        coverage: { platform: "darwin", mechanism: "lsof", complete: true },
+      }
+      const census = vi.mocked(removely.inspectPathHolderCensus).mockResolvedValue(clean)
+      if (mode === "late census failure") {
+        census.mockResolvedValueOnce(clean).mockRejectedValueOnce(new Error("procfs denied"))
+      }
+      const note = join(external, "note.txt")
+      if (mode === "ignored note") {
+        const excludes = join(root, "excludes")
+        writeFileSync(excludes, "/note.txt\n")
+        await gitIn(external)(["config", "core.excludesFile", excludes])
+        writeFileSync(note, "keep me")
+      }
+      const run = capture(w.work)
+      const componentCustody = { primaryRoot: join(root, "missing"), targetBranch: "main" }
+      const exit = await publicCli.closeEnvironment(path, { json: true, noRehome: true, componentCustody }, run.io, {
+        budget: { signal: new AbortController().signal, remainingMs: () => 30_000 },
+      })
+      expect(existsSync(path)).toBe(true)
+      if (mode === "ignored note") expect(readFileSync(note, "utf8")).toBe("keep me")
+      expect(existsSync(external), run.stderr()).toBe(!deleted)
+      expect(exit, run.stdout()).toBe(2)
+      const receipt = JSON.parse(run.stdout())
+      expect(receipt).toMatchObject({
+        state: "unknown",
+        path,
+        reason: deleted ? "component-custody" : "worktree-remove-failed",
+        proof: { nestedCheckouts: [{ path: external, disposition: deleted ? "deleted" : "refused" }] },
+      })
+      if (deleted) expect(receipt).toMatchObject({ custody: { status: "unknown" } })
+      if (mode === "late census failure") expect(run.stdout()).toContain("census incomplete (procfs denied)")
+      expect(receipt).not.toHaveProperty("kept")
+      expect(receipt).not.toHaveProperty("closed")
+    },
+  )
 
   /**
    * @failure Automatic close can discard GitSuper's borrowed KEEP result or fail to forward its no-rehome policy.
