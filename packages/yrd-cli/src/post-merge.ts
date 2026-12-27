@@ -137,7 +137,7 @@ const PROVIDER_READ_GATE_MS = [400, 1_200] as const
 const ISSUE_ALREADY_ENDED = /is already (?:closed|done)\b/iu
 
 /** The provider left the issue open because its own rows are open: its owner settles them, so no retry can help. */
-const ISSUE_OPEN_ROWS = /\(OPEN_ROWS\): owner (.+?); (\d+) open\b/u
+const ISSUE_OPEN_ROWS = /\(OPEN_ROWS\): owner ([^,;]+)[^;]*; (\d+) open\b/u
 
 /** A close the provider refused because the issue's own rows are open. */
 export type CloseWithOpenRows = Readonly<{

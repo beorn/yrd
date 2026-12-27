@@ -2574,7 +2574,7 @@ it("a close refused for open rows is tried once, tells the issue's owner once, a
     "  done:         km task close '@i/half.md#^t:1' --line 'first'",
     "  not done:     km task drop '@i/half.md#^t:1' --line 'first' -m '<why, or: moved to #N>'",
     "  several rows: add the next row to the same command, each with its own --line",
-    "km: write refused (OPEN_ROWS): owner @dev/9; 2 open in @i/half. Nothing was written.",
+    "km: write refused (OPEN_ROWS): owner @dev/9, @dev/8; 2 open in @i/half. Nothing was written.",
   ].join("\n")
   writeFileSync(join(root, "refusal"), refusal + "\n")
   const queue = await eventQueue(
