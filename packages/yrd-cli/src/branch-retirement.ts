@@ -22,6 +22,7 @@ import {
   collectMovedGitlinks,
   drop,
   changesRef,
+  normalizedRemote,
   enumerateChangeSegments,
   queueRef,
   seamProcess,
@@ -2559,7 +2560,7 @@ export async function prepareRelease(
  * capture exact native identity, recheck its release, then fresh event/ref/store/protection/CAS and custody-first retire.
  */
 /**
- * The queue workdir's own clone when it serves the same URL the author's repository names and holds this queue's
+ * The queue workdir's own clone when it serves the author's origin and holds this queue's
  * records (the service's refresh writes them), else undefined: a clone the service never refreshed knows nothing yet.
  */
 async function queueCloneServing(
@@ -2568,11 +2569,23 @@ async function queueCloneServing(
   url: string,
   queue: string,
   source: Git,
+  ownerClose: boolean,
 ): Promise<string | undefined> {
   const clone = join(workdir, "repo")
   if (!existsSync(clone)) return undefined
   const git = runnerFor(source).at(clone)
-  if ((await remoteUrl(git, remote)) !== url) return undefined
+  const served = await remoteUrl(git, remote)
+  if (served !== url) {
+    const github = /^(?:git@github\.com:|https:\/\/github\.com\/)[A-Za-z0-9-]+\/(?!\.*(?:\.git)?$)[\w.-]+$/u
+    if (
+      !ownerClose ||
+      !github.test(url) ||
+      !github.test(served) ||
+      normalizedRemote(url) !== normalizedRemote(served)
+    ) {
+      return undefined
+    }
+  }
   return (await refAt(git, queueRef(queue))) === undefined ? undefined : clone
 }
 
@@ -2615,7 +2628,7 @@ export async function previewCloseBranch(
     const queue = await originHead(git, "origin", true)
     if (queue !== "main") return unknown(`The queue targets ${queue}, so ancestry on main is unproved.`)
     const url = await remoteUrl(git, "origin")
-    const clone = await queueCloneServing(workdir, "origin", url, "main", git)
+    const clone = await queueCloneServing(workdir, "origin", url, "main", git, true)
     const local = clone === undefined ? git : git.at(clone)
     const ref = clone === undefined ? "refs/remotes/origin/main" : "refs/heads/main"
     const main = await refAt(local, ref)
@@ -2687,7 +2700,9 @@ async function captureAuthorRelease(
   // queue tip are the queue's records, so when its clone serves this remote they are read there; a seat whose git
   // routes the remote to a refusal (hh) would otherwise report every successful release as a fetch failure. With no
   // such clone on this host, the remote is read as before and fails loud there.
-  const queueClone = await queueCloneServing(input.workdir, remote, url, queue, input.git)
+  const servingClone = () =>
+    queueCloneServing(input.workdir, remote, url, queue, input.git, input.closeBranch !== undefined)
+  const queueClone = await servingClone()
   const historySource =
     queueClone === undefined
       ? url
@@ -2780,6 +2795,13 @@ async function captureAuthorRelease(
             }
             if ((await inspectCheckoutGitMetadata(input.repo)).commonDirectory !== input.metadata.commonDirectory) {
               throw new Error(`${input.repo}: primary repository identity changed after capture`)
+            }
+            if (
+              input.closeBranch &&
+              queueClone &&
+              ((await remoteUrl(input.git, remote)) !== url || (await servingClone()) !== queueClone)
+            ) {
+              throw new Error(`${branch}: the local queue no longer matches the original repository`)
             }
             const freshTarget = await readRemoteCommit(input.git, store.remote, `refs/heads/${queue}`)
             if (freshTarget === undefined) {

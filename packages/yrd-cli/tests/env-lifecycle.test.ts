@@ -1436,7 +1436,7 @@ it.each(["released", "unreleased", "rebound", "reused", "disposed", "unreadable"
  * the queue's own clone holds that merged history and the queue tip (#42832).
  * @level l3 @consumer tools/worktree.ts remove and reset composing prepareAuthorRelease
  */
-it("author release reads the queue's own clone when the remote cannot be fetched (#42832)", async () => {
+async function localReleaseFixture() {
   const w = await world(":")
   await birthEventQueue(w.work, "main", { localStore: false })
   const opened = capture(w.work)
@@ -1476,6 +1476,11 @@ it("author release reads the queue's own clone when the remote cannot be fetched
     "+refs/yrd/*:refs/yrd/*",
     "+refs/heads/main:refs/heads/main",
   ])
+  return { w, branch, author, remote, workdir }
+}
+
+it("author release reads the queue's own clone when the remote cannot be fetched (#42832)", async () => {
+  const { w, branch, author, remote } = await localReleaseFixture()
   // The remote keeps its URL and stops answering: what a seat sees when its git config routes the host to a refusal.
   renameSync(remote, `${remote}.unreachable`)
   try {
@@ -1500,6 +1505,77 @@ it("author release reads the queue's own clone when the remote cannot be fetched
     renameSync(`${remote}.unreachable`, remote)
   }
 }, 60_000)
+
+it.each(["landed", "rewound", "other repository"])(
+  "owner close uses the same GitHub queue across transports (%s)",
+  async (mode) => {
+    const rewound = mode === "rewound"
+    const { w, branch, author, workdir } = await localReleaseFixture()
+    const clone = join(workdir, "repo")
+    const mirror = gitIn(clone)
+    const tip = (await w.git(["rev-parse", branch])).trim()
+    vi.stubEnv("GIT_ALLOW_PROTOCOL", "file")
+    const ssh = "git@github.com:owner/project.git"
+    const https = "https://github.com/owner/project"
+    await w.git(["config", "remote.origin.url", rewound ? https : ssh])
+    const preview = async (url: string) => {
+      await mirror(["config", "remote.origin.url", url])
+      const output = capture(w.work)
+      expect(
+        await closeEnvironment(author, { json: true, dryRun: true }, { ...output.io, workdir }),
+        output.stderr(),
+      ).toBe(0)
+      return JSON.parse(output.stdout()).branchDecision
+    }
+    if (!rewound) {
+      for (const other of [
+        "https://github.test/owner/project",
+        "https://github.com/other/project",
+        "https://github.com/owner/Project",
+        "http://github.com/owner/project",
+        "https://github.com/owner/project/",
+        "https://github.com/owner/project?redirect",
+      ]) {
+        expect((await preview(other)).outcome).not.toBe("would-delete")
+      }
+    }
+    expect(await preview(rewound ? ssh : https)).toMatchObject({ branch, tip, outcome: "would-delete" })
+    const output = capture(w.work)
+    let reads = 0
+    const exit = await closeEnvironment(
+      author,
+      { json: true },
+      { ...output.io, workdir },
+      undefined,
+      "delegate",
+      async () => {
+        if (++reads !== 2) return
+        if (mode === "other repository") {
+          await mirror(["config", "remote.origin.url", "https://github.com/other/project"])
+        }
+        if (!rewound) return
+        const prior = join(workdir, "prior")
+        renameSync(clone, prior)
+        await w.git(["init", "--quiet", "--bare", "--initial-branch=main", clone])
+        await mirror(["fetch", "--quiet", prior, "refs/yrd/*:refs/yrd/*"])
+        await gitIn(prior)(["push", "--quiet", clone, `${tip}^:refs/heads/main`])
+        await mirror(["config", "remote.origin.url", ssh])
+      },
+    )
+    expect(exit, output.stderr()).toBe(mode === "other repository" ? 1 : 0)
+    expect(reads).toBe(2)
+    expect(JSON.parse(output.stdout()).branchDecision, output.stderr()).toMatchObject({
+      branch,
+      tip,
+      outcome: mode === "landed" ? "removed" : "kept",
+    })
+    if (rewound) expect(output.stderr()).toContain("is not on main")
+    expect((await w.git(["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`])).trim()).toBe(
+      mode === "landed" ? "" : tip,
+    )
+  },
+  60_000,
+)
 
 /** @failure A release that finds no merged history in the queue's own clone names the GitHub URL, not the clone it
  * read, and says nothing of how stale that clone is, so a merge the clone has not fetched yet reads as "never
