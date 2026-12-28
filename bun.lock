@@ -89,7 +89,7 @@
   "overrides": {
     "git-super": "github:beorn/git-super#f035e77600c74145ec126a207e9ea69be862d998",
     "gitomic": "github:beorn/gitomic#75a5d76242a46c6090ffde578047cea3a77f2854",
-    "loggily": "github:beorn/loggily#50cd57904d66b811bbd46e86f25546dcf11b90eb",
+    "loggily": "github:beorn/loggily#f6cbd8c04c95f03ad8e487d67e0407c0dcfe8bd8",
   },
   "packages": {
     "@bearly/cli-process": ["@bearly/cli-process@0.1.0", "", {}, "sha512-rMue1/wZy0eO3mTTOqhiB48E54z1uDggW6qItP/BH9mJvFz//tJ8b1FrPv0TELwbd5oUIHz3QUt3x0AcrudLVA=="],
@@ -422,7 +422,7 @@
 
     "lightningcss-win32-x64-msvc": ["lightningcss-win32-x64-msvc@1.32.0", "", { "os": "win32", "cpu": "x64" }, "sha512-Amq9B/SoZYdDi1kFrojnoqPLxYhQ4Wo5XiL8EVJrVsB8ARoC1PWW6VGtT0WKCemjy8aC+louJnjS7U18x3b06Q=="],
 
-    "loggily": ["loggily@github:beorn/loggily#50cd579", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-50cd579", "sha512-TIpTfqWYdJit69U+ggmgLxhYN5H6whfeRT9QMor1lHHHkGIZROE/RVUNs0WsYYLn7pcpB1exoQWqIKa12Jctiw=="],
+    "loggily": ["loggily@github:beorn/loggily#f6cbd8c", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-f6cbd8c", "sha512-0KqfzSMLTekTy+Glv0z+dviqcJj4B5EZ14gg4dLQHkbrspp42NY5txfS+HaC7ya85kEqRWQ6EbQaDrc1l3fsPg=="],
 
     "lru-cache": ["lru-cache@11.5.4", "", {}, "sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw=="],
 
