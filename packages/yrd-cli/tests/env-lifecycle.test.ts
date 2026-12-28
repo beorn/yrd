@@ -1981,14 +1981,21 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     const root = await workdirOf(w.git, { cwd: w.work })
     const path = join(root, "environments", "edge-trunk")
     await w.git(["worktree", "add", "-b", "task/trunk", path, "main"])
+    const alias = join(dirname(w.work), "linked")
+    symlinkSync(path, alias, "dir")
     renameSync(remote, `${remote}.unavailable`)
-    const result = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "env", "close", path, "--dry-run", "--json"], result.io),
-      result.stderr(),
-    ).toBe(0)
-    expect(JSON.parse(result.stdout())).toMatchObject({ branchDecision: { branch: "task/trunk", outcome: "unknown" } })
-    expect(result.stderr()).toContain("can't say before the real close whether the branch goes")
+    for (const operand of [path, alias]) {
+      const result = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "env", "close", operand, "--dry-run", "--json"], result.io),
+        result.stderr(),
+      ).toBe(0)
+      expect(JSON.parse(result.stdout())).toMatchObject({
+        path: realpathSync(path),
+        branchDecision: { branch: "task/trunk", outcome: "unknown" },
+      })
+      expect(result.stderr()).toContain("can't say before the real close whether the branch goes")
+    }
   })
 
   /** @failure A preview reaches removal or preservation, or promises removal without custody proof.

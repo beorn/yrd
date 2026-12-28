@@ -2969,6 +2969,12 @@ export async function checkEnvironmentPreserve(
   return { kind: result.exitCode === 0 ? "would-preserve" : "nothing" }
 }
 
+function canonicalEnvironmentPath(requested: string): string {
+  if (existsSync(requested)) return realpathSync(requested)
+  const parent = dirname(requested)
+  return existsSync(parent) ? join(realpathSync(parent), basename(requested)) : requested
+}
+
 /**
  * #43135: a close whose goal is already true. An operand directly inside an environment root, gone from disk AND
  * from git's worktree list has nothing left to close, so `env close` reports it instead of failing the caller
@@ -2981,9 +2987,7 @@ async function goneEnvironment(
 ): Promise<Readonly<{ path: string; registered: boolean }> | undefined> {
   const requested = resolve(io.cwd, operand)
   if (existsSync(requested)) return undefined
-  // The leaf is gone, so canonicalize through its parent when that still exists (a symlinked tmp, a bay root).
-  const parent = dirname(requested)
-  const canonical = existsSync(parent) ? join(realpathSync(parent), basename(requested)) : requested
+  const canonical = canonicalEnvironmentPath(requested)
   const inside = roots.some((directory) => {
     const bases = existsSync(directory) ? [directory, realpathSync(directory)] : [directory]
     return bases.some((base) => {
@@ -3245,7 +3249,7 @@ export async function closeEnvironment(
       await workdirOf(git, {
         cwd: root,
         env: io.commandEnv,
-        ...(options.dryRun && { previewClose: resolve(io.cwd, operand) }),
+        ...(options.dryRun && { previewClose: canonicalEnvironmentPath(resolve(io.cwd, operand)) }),
       }),
     )
   const roots = [baysRootOf(root), legacyBaysRoot(root), join(workdir, "environments")]
