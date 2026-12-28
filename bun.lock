@@ -88,7 +88,7 @@
   },
   "overrides": {
     "git-super": "github:beorn/git-super#5e0d96e7a98e95baadb8dd5e346d643b57fb1a9d",
-    "gitomic": "github:beorn/gitomic#7af88b72b3699e50738f088b8cc993d391be204d",
+    "gitomic": "github:beorn/gitomic#f9133c3eb23edc0438d789bc67d70d62f51e5f12",
     "loggily": "github:beorn/loggily#e6d02e9a902b11cb0db81f00a2fd3ffaf5f70cc4",
   },
   "packages": {
@@ -386,7 +386,7 @@
 
     "git-super": ["git-super@github:beorn/git-super#5e0d96e", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.2.0", "@silvery/command": "0.31.1", "@silvery/commander": "0.31.1", "gitomic": "^0.11.0", "loggily": "^0.14.0", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.31.1" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-5e0d96e", "sha512-3sM7wruqYDjYsIILdGiLdW2SUSU16L9tTODXp1m63P0453mlqh1yvDlUxG5kOfPuBDBOZlNWKI1WydP5bPIsFQ=="],
 
-    "gitomic": ["gitomic@github:beorn/gitomic#7af88b7", { "dependencies": { "@bearly/cli-process": "0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.2.0", "removely": "0.5.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-7af88b7", "sha512-LG9Z8xPRpFgk8KZBeupDBlYqlXQKJuCMw6qcU96EmkkxlnUXWsHfkhTn96zwhCcMP71qscNc8RzSdczXizwQJg=="],
+    "gitomic": ["gitomic@github:beorn/gitomic#f9133c3", { "dependencies": { "@bearly/cli-process": "0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.2.0", "removely": "0.5.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-f9133c3", "sha512-ke1TDamJTJDg4pK+DjfOhaXg7OXSDGWmMgV7xIKHutd6J5gDYi5gL+O4MFo3hYoVyxs8dOxffRtLKVBviq0AXw=="],
 
     "hast-util-to-html": ["hast-util-to-html@9.0.7", "", { "dependencies": { "@types/hast": "^3.0.0", "@types/unist": "^3.0.0", "ccount": "^2.0.0", "comma-separated-tokens": "^2.0.0", "hast-util-whitespace": "^3.0.0", "html-void-elements": "^3.0.0", "mdast-util-to-hast": "^13.0.0", "property-information": "^7.0.0", "space-separated-tokens": "^2.0.0", "stringify-entities": "^4.0.0", "zwitch": "^2.0.4" } }, "sha512-HYNDA3qdnzUPitY/LcQm1nWs8z0cWFNH1Nz09jdI/tXifAqF7h3+jrLl4S/b9Mi4VSjn0Dsn54ctuTV6zhBthA=="],
 
