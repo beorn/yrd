@@ -861,6 +861,7 @@ it.each([
   "released",
   "rebuilt",
   "other",
+  "second",
   "notified",
   "reopened",
   "resubmitted",
@@ -969,7 +970,12 @@ it.each([
     if (mode === "held") {
       closed.io.localBranchProtections = async () => ({ protections: ["fixture external hold"], evidence: [] })
     }
-    if (mode === "released" || mode === "rebuilt" || mode === "held") {
+    if (mode === "second") {
+      const second = join(dirname(w.work), "second")
+      await w.git(["worktree", "add", "--quiet", "--detach", second, head])
+      await gitIn(second)(["switch", "--ignore-other-worktrees", branch])
+    }
+    if (mode === "released" || mode === "rebuilt" || mode === "held" || mode === "second") {
       await w.git(["fetch", "--quiet", "origin", "refs/yrd/*:refs/yrd/*", "+refs/heads/main:refs/remotes/origin/main"])
       await w.git(["remote", "set-head", "origin", "main"])
       const preview = await previewBranch()
@@ -1079,7 +1085,7 @@ it.each([
       expect(closed.stderr()).not.toContain("Unable to read current working directory")
       expect(JSON.parse(closed.stdout())).not.toHaveProperty("retirement")
     }
-    if (mode === "released" || mode === "rebuilt" || mode === "held") {
+    if (mode === "released" || mode === "rebuilt" || mode === "held" || mode === "second") {
       expect(JSON.parse(closed.stdout())).toMatchObject({
         branchDecision: { branch, tip: head, outcome: mode === "released" ? "removed" : "kept" },
       })
@@ -1967,6 +1973,24 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     expect(existsSync(admin)).toBe(false)
   })
 
+  it("previews an offline non-main queue under its own root without assuming a branch decision", async () => {
+    const w = await world(":")
+    const remote = join(dirname(w.work), "remote.git")
+    await w.git(["push", "--quiet", "origin", "main:trunk"])
+    await gitIn(remote)(["symbolic-ref", "HEAD", "refs/heads/trunk"])
+    const root = await workdirOf(w.git, { cwd: w.work })
+    const path = join(root, "environments", "edge-trunk")
+    await w.git(["worktree", "add", "-b", "task/trunk", path, "main"])
+    renameSync(remote, `${remote}.unavailable`)
+    const result = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "close", path, "--dry-run", "--json"], result.io),
+      result.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(result.stdout())).toMatchObject({ branchDecision: { branch: "task/trunk", outcome: "unknown" } })
+    expect(result.stderr()).toContain("can't say before the real close whether the branch goes")
+  })
+
   /** @failure A preview reaches removal or preservation, or promises removal without custody proof.
    * @level l2 @consumer WIP cleanup callers inspecting an environment before any delete
    */
@@ -2570,57 +2594,68 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     )
   }, 60_000)
 
-  it("keeps the withdrawn author branch outside main even when the event holds its tip", async () => {
-    const w = await world(":")
-    await birthEventQueue(w.work, "main", { localStore: false })
-    const opened = capture(w.work)
-    expect(
-      await runYrdProcess(
-        ["bun", "yrd", "env", "open", "--bay", "withdrawn-tip", "--keep", "--json", "--expires", "1d"],
-        opened.io,
-      ),
-      opened.stderr(),
-    ).toBe(0)
-    const author = (JSON.parse(opened.stdout()) as { path: string }).path
-    const authorGit = gitIn(author)
-    const branch = "task/withdrawn-tip"
-    await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/43544-withdrawn-tip"])
-    const tip = (await authorGit(["rev-parse", "HEAD"])).trim()
-    const submitted = capture(author)
-    expect(
-      await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
-      submitted.stderr(),
-    ).toBe(0)
-    // Admit the submission without merging it: a paused queue takes the request in but runs no merge.
-    const paused = capture(w.work)
-    expect(
-      await runYrdProcess(
-        ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "withdraw before merge"],
-        paused.io,
-      ),
-      paused.stderr(),
-    ).toBe(0)
-    const admitted = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], admitted.io),
-      admitted.stderr(),
-    ).toBe(0)
-    expect(JSON.parse(admitted.stdout())).not.toMatchObject({ merged: [branch] })
-    const withdrawn = capture(w.work)
-    expect(
-      await runYrdProcess(["bun", "yrd", "queue", "withdraw", branch, "--queue", "main"], withdrawn.io),
-      withdrawn.stderr(),
-    ).toBe(0)
-    expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
-    const closed = capture(w.work)
-    const code = await runYrdProcess(["bun", "yrd", "env", "close", author, "--json"], closed.io)
-    expect({ code, stderr: closed.stderr() }).toMatchObject({ code: 0 })
-    expect(existsSync(author)).toBe(false)
-    expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
-    expect(closed.stderr()).toContain(`keeps the branch ${branch}`)
-    expect(closed.stderr()).toContain("withdrawn")
-    expect(JSON.parse(closed.stdout())).toMatchObject({ branchDecision: { branch, tip, outcome: "kept" } })
-  }, 60_000)
+  it.each(["attached", "attached during close"])(
+    "keeps the withdrawn author branch outside main (%s)",
+    async (when) => {
+      const w = await world(":")
+      await birthEventQueue(w.work, "main", { localStore: false })
+      const opened = capture(w.work)
+      expect(
+        await runYrdProcess(
+          ["bun", "yrd", "env", "open", "--bay", "withdrawn-tip", "--keep", "--json", "--expires", "1d"],
+          opened.io,
+        ),
+        opened.stderr(),
+      ).toBe(0)
+      const author = (JSON.parse(opened.stdout()) as { path: string }).path
+      const authorGit = gitIn(author)
+      const branch = "task/withdrawn-tip"
+      await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/43544-withdrawn-tip"])
+      const tip = (await authorGit(["rev-parse", "HEAD"])).trim()
+      const submitted = capture(author)
+      expect(
+        await runYrdProcess(["bun", "yrd", "submit", "--queue", "main", "--json"], submitted.io),
+        submitted.stderr(),
+      ).toBe(0)
+      // Admit the submission without merging it: a paused queue takes the request in but runs no merge.
+      const paused = capture(w.work)
+      expect(
+        await runYrdProcess(
+          ["bun", "yrd", "queue", "pause", "--queue", "main", "--reason", "withdraw before merge"],
+          paused.io,
+        ),
+        paused.stderr(),
+      ).toBe(0)
+      const admitted = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], admitted.io),
+        admitted.stderr(),
+      ).toBe(0)
+      expect(JSON.parse(admitted.stdout())).not.toMatchObject({ merged: [branch] })
+      const withdrawn = capture(w.work)
+      expect(
+        await runYrdProcess(["bun", "yrd", "queue", "withdraw", branch, "--queue", "main"], withdrawn.io),
+        withdrawn.stderr(),
+      ).toBe(0)
+      expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
+      const closed = capture(w.work)
+      if (when === "attached during close") await authorGit(["switch", "--detach", tip])
+      const code =
+        when === "attached"
+          ? await runYrdProcess(["bun", "yrd", "env", "close", author, "--json"], closed.io)
+          : await closeEnvironment(author, { json: true }, closed.io, undefined, "delegate", async () => {
+              await authorGit(["switch", branch])
+            })
+      expect({ code, stderr: closed.stderr() }).toMatchObject({ code: 0 })
+      expect(existsSync(author)).toBe(false)
+      expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
+      if (when === "attached during close") return
+      expect(closed.stderr()).toContain(`keeps the branch ${branch}`)
+      expect(closed.stderr()).toContain("withdrawn")
+      expect(JSON.parse(closed.stdout())).toMatchObject({ branchDecision: { branch, tip, outcome: "kept" } })
+    },
+    60_000,
+  )
 
   /**
    * @failure 29406: bearly's receipt names the repositories it consulted and skipped (a child shared

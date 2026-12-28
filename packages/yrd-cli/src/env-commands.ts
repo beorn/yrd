@@ -3239,7 +3239,15 @@ export async function closeEnvironment(
   const selection = await resolveGitSelection(root, { process, env })
   const git = gitIn(root, process, selection, { env })
   const workdir =
-    io.workdir ?? resolve(root, await workdirOf(git, { cwd: root, env: io.commandEnv, previewClose: options.dryRun }))
+    io.workdir ??
+    resolve(
+      root,
+      await workdirOf(git, {
+        cwd: root,
+        env: io.commandEnv,
+        ...(options.dryRun && { previewClose: resolve(io.cwd, operand) }),
+      }),
+    )
   const roots = [baysRootOf(root), legacyBaysRoot(root), join(workdir, "environments")]
   // 28991: a relative `--retain` — a mistyped flag like `--retain --json` is the
   // observed shape — resolved against the caller's cwd and made git-super write a
@@ -3541,6 +3549,7 @@ export async function closeEnvironment(
       closeBranch &&
       (await previewCloseBranch({
         ...closeBranch,
+        checkout: path,
         git,
         repo: root,
         workdir,
@@ -3700,7 +3709,7 @@ export async function closeEnvironment(
   // removal. Any custody pass retains every author branch, so capture only for
   // the ordinary clean close with no preservation ref.
   const retirement =
-    preservedRefs.length === 0
+    preservedRefs.length === 0 && (!retainComponents || closeBranch !== undefined)
       ? await prepareRelease(path, io, {
           ...(closeBranch && { closeBranch }),
           process,
@@ -4085,7 +4094,9 @@ export async function closeEnvironment(
     const { branch, tip, outcome, reason } = branchDecision
     if (outcome === "removed") io.stderr(`yrd: also deletes the local branch ${branch} (${tip}, on main)\n`)
     else if (outcome === "kept") io.stderr(`yrd: keeps the branch ${branch}, because ${reason}\n`)
-    else io.stderr(`yrd: branch ${branch}@${tip} ${outcome} (${reason})\n`)
+    else if (outcome === "failed") {
+      io.stderr(`yrd: ${branch}@${tip} retirement failed. Inspect the ref and custody (${reason})\n`)
+    } else io.stderr(`yrd: branch ${branch}@${tip} ${outcome} (${reason})\n`)
   }
   if (removalProof !== undefined) removedProof?.(removalProof)
   markStage("retirement")

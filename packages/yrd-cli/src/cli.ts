@@ -2286,9 +2286,9 @@ function buildProgram(
     .description("remove a clean, unlocked environment, retaining its submodule stores")
     .addHelpSection(
       "Preview (--dry-run):",
-      "Read the same admission checks without changing the environment, its branches or the queue. The environment would be admitted; " +
-        "the branch decision uses local records. Close rechecks main and keeps a branch unless main contains its exact commit. " +
-        "component custody and retention are proved only by the real close. " +
+      "Check admission without changing the environment, its branches or the queue. The branch decision uses local records. " +
+        "Close rechecks main and keeps a branch unless main contains its exact commit. " +
+        "Only the real close proves component custody and retention. " +
         "Remote re-read is also not performed, except that --preserve asks the worktree preserve check, which reads the owning " +
         "remotes and may refresh their fetch caches and objects (no branch or custody ref). An incomplete census fails without filing a close request.",
     )

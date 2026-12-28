@@ -14,7 +14,7 @@ import { readCommitSubmodules } from "git-super/commit-graph"
 import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
 import { shellQuote } from "git-super/shell-command"
 import type { RefDeleteEnvLink } from "git-super/ref-delete-requests"
-import { createGitWorktreeStore } from "git-super/worktree"
+import { createGitWorktreeStore, worktreeOperationBranch } from "git-super/worktree"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { inspectCheckoutGitMetadata, verifyRetainedCopy } from "git-super"
 import type { GitWorktreeStore } from "git-super/worktree"
@@ -2595,6 +2595,7 @@ export async function previewCloseBranch(
     Readonly<{
       git: ReturnType<typeof gitIn>
       repo: string
+      checkout: string
       workdir: string
       io: YrdCliIO
       preserve: boolean
@@ -2637,6 +2638,14 @@ export async function previewCloseBranch(
     }
     if (!withdrawn && change.status !== "merged") return keep(`the change is ${change.status}`)
     if (change.commit !== tip) return keep("the tip differs from the submission")
+    for (const row of await registeredWorktrees(git)) {
+      if (resolve(row.path) === input.checkout) continue
+      if (row.branch === branch) return keep(`the branch is checked out at ${row.path}`)
+      const operation = row.branch === undefined && worktreeOperationBranch(row.path)
+      if (operation && operation.branch === branch) {
+        return keep(`${operation.operation} holds the branch at ${row.path}`)
+      }
+    }
     if (!(await isAncestor(local, tip, main))) {
       return keep(offMainReason(tip, withdrawn, !withdrawn && (await patchEquivalentOffTarget(local, main, tip))))
     }
