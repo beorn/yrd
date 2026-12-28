@@ -1605,7 +1605,9 @@ export async function createEventQueue(
   }
   let blob: string
   try {
-    blob = await store.backend.head(store.repo, `${commit}:.yrd.yml`)
+    const entry = await store.backend.readTreeExact(store.repo, commit, ".yrd.yml")
+    if (entry === undefined || entry.mode === "160000") throw new Error(`${commit}:.yrd.yml is not a blob`)
+    blob = entry.oid
   } catch (cause) {
     throw new Error(
       `cannot create event queue ${queue} at ${commit}: the pinned .yrd.yml could not be validated in ${store.repo}; declare checks there and restore its public objects before creating an event queue`,
