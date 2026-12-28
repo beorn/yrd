@@ -87,9 +87,9 @@
     },
   },
   "overrides": {
-    "git-super": "github:beorn/git-super#cb6194f5f6d2541c43c21ac9a96829d1dd3f1f16",
-    "gitomic": "github:beorn/gitomic#a8fd4ced1049d1668015e636831d76dd93d33b61",
-    "loggily": "github:beorn/loggily#a60ddd58b16ef8b9cac34b0d7adec548ee251da2",
+    "git-super": "github:beorn/git-super#f035e77600c74145ec126a207e9ea69be862d998",
+    "gitomic": "github:beorn/gitomic#75a5d76242a46c6090ffde578047cea3a77f2854",
+    "loggily": "github:beorn/loggily#50cd57904d66b811bbd46e86f25546dcf11b90eb",
   },
   "packages": {
     "@bearly/cli-process": ["@bearly/cli-process@0.1.0", "", {}, "sha512-rMue1/wZy0eO3mTTOqhiB48E54z1uDggW6qItP/BH9mJvFz//tJ8b1FrPv0TELwbd5oUIHz3QUt3x0AcrudLVA=="],
@@ -384,9 +384,9 @@
 
     "gifenc": ["gifenc@1.0.3", "", {}, "sha512-xdr6AdrfGBcfzncONUOlXMBuc5wJDtOueE3c5rdG0oNgtINLD+f2iFZltrBRZYzACRbKr+mSVU/x98zv2u3jmw=="],
 
-    "git-super": ["git-super@github:beorn/git-super#cb6194f", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.2.0", "@silvery/command": "0.31.1", "@silvery/commander": "0.31.1", "gitomic": "^0.11.0", "loggily": "^0.14.0", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.31.1" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-cb6194f", "sha512-NOHjXkMNOJ/+eRvP8lfMGRB5kKzBifl9zZGZ8QumeA1HB1tP7u3I2eusqmMq4I+e8T+pyYHdavXpG3YNIwG27A=="],
+    "git-super": ["git-super@github:beorn/git-super#f035e77", { "dependencies": { "@bearly/flock": "0.2.3", "@bearly/pacing": "^0.2.0", "@silvery/command": "0.31.1", "@silvery/commander": "0.31.1", "gitomic": "^0.11.0", "loggily": "^0.14.0", "react": "19.3.1", "removely": "0.5.0", "silvery": "0.31.1" }, "bin": { "git-super": "bin/git-super" } }, "beorn-git-super-f035e77", "sha512-k/xVHUMf9ysqsaCiI44R6d0vCXHWB4tgmrO24zZ9REt6yxGiZA7/D9fT1J+riAeW2pOqVgEI1rghi8ugqblvPA=="],
 
-    "gitomic": ["gitomic@github:beorn/gitomic#a8fd4ce", { "dependencies": { "@bearly/cli-process": "0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.2.0", "removely": "0.5.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-a8fd4ce", "sha512-tX8/t/5TQYq5ms5fsYQfRAuRWBebyx9W7D28bXBtlCyPW7GEyxN0KD+tbVZoHx+usc8kzHpKwXMVidBGYkn5Dw=="],
+    "gitomic": ["gitomic@github:beorn/gitomic#75a5d76", { "dependencies": { "@bearly/cli-process": "0.1.0", "@bearly/flock": "^0.2.2", "@bearly/pacing": "^0.2.0", "removely": "0.5.0" }, "peerDependencies": { "isomorphic-git": "^1.38.7" }, "optionalPeers": ["isomorphic-git"], "bin": { "gitomic": "./src/bin.ts" } }, "beorn-gitomic-75a5d76", "sha512-qB/bKyITM+qKhoGznKzh1wh5isJhEJ3gF+Kq3CSB65gsnch7TT8Z9hgRnNYx9VD9bLYhVPvmpYFR/9P82kkP0A=="],
 
     "hast-util-to-html": ["hast-util-to-html@9.0.7", "", { "dependencies": { "@types/hast": "^3.0.0", "@types/unist": "^3.0.0", "ccount": "^2.0.0", "comma-separated-tokens": "^2.0.0", "hast-util-whitespace": "^3.0.0", "html-void-elements": "^3.0.0", "mdast-util-to-hast": "^13.0.0", "property-information": "^7.0.0", "space-separated-tokens": "^2.0.0", "stringify-entities": "^4.0.0", "zwitch": "^2.0.4" } }, "sha512-HYNDA3qdnzUPitY/LcQm1nWs8z0cWFNH1Nz09jdI/tXifAqF7h3+jrLl4S/b9Mi4VSjn0Dsn54ctuTV6zhBthA=="],
 
@@ -422,7 +422,7 @@
 
     "lightningcss-win32-x64-msvc": ["lightningcss-win32-x64-msvc@1.32.0", "", { "os": "win32", "cpu": "x64" }, "sha512-Amq9B/SoZYdDi1kFrojnoqPLxYhQ4Wo5XiL8EVJrVsB8ARoC1PWW6VGtT0WKCemjy8aC+louJnjS7U18x3b06Q=="],
 
-    "loggily": ["loggily@github:beorn/loggily#a60ddd5", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-a60ddd5", "sha512-nb/PAn5suQ2PbvlHEsS9H9Tq9ymLe47SO9WU2cLqZEM7Phi0FMRa1nE4fmz8SXOYdZQ+dWpJvLGsrCSh2+6RUg=="],
+    "loggily": ["loggily@github:beorn/loggily#50cd579", { "peerDependencies": { "@opentelemetry/api": ">=1.0.0" }, "optionalPeers": ["@opentelemetry/api"] }, "beorn-loggily-50cd579", "sha512-TIpTfqWYdJit69U+ggmgLxhYN5H6whfeRT9QMor1lHHHkGIZROE/RVUNs0WsYYLn7pcpB1exoQWqIKa12Jctiw=="],
 
     "lru-cache": ["lru-cache@11.5.4", "", {}, "sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw=="],
 
