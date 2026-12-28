@@ -1525,7 +1525,7 @@ it.each(["landed", "rewound", "other repository"])(
         await closeEnvironment(author, { json: true, dryRun: true }, { ...output.io, workdir }),
         output.stderr(),
       ).toBe(0)
-      return JSON.parse(output.stdout()).branchDecision
+      return JSON.parse(output.stdout())
     }
     if (!rewound) {
       for (const other of [
@@ -1536,10 +1536,14 @@ it.each(["landed", "rewound", "other repository"])(
         "https://github.com/owner/project/",
         "https://github.com/owner/project?redirect",
       ]) {
-        expect((await preview(other)).outcome).not.toBe("would-delete")
+        expect(await preview(other)).toMatchObject({
+          branchDecision: { branch, tip, outcome: expect.stringMatching(/^(would-keep|unknown)$/u) },
+        })
       }
     }
-    expect(await preview(rewound ? ssh : https)).toMatchObject({ branch, tip, outcome: "would-delete" })
+    expect(await preview(rewound ? ssh : https)).toMatchObject({
+      branchDecision: { branch, tip, outcome: "would-delete" },
+    })
     const output = capture(w.work)
     let reads = 0
     const exit = await closeEnvironment(
@@ -1564,11 +1568,10 @@ it.each(["landed", "rewound", "other repository"])(
     )
     expect(exit, output.stderr()).toBe(mode === "other repository" ? 1 : 0)
     expect(reads).toBe(2)
-    expect(JSON.parse(output.stdout()).branchDecision, output.stderr()).toMatchObject({
-      branch,
-      tip,
-      outcome: mode === "landed" ? "removed" : "kept",
+    expect(JSON.parse(output.stdout()), output.stderr()).toMatchObject({
+      branchDecision: { branch, tip, outcome: mode === "landed" ? "removed" : "kept" },
     })
+    if (mode === "other repository") expect(output.stderr()).toContain("no longer matches the original repository")
     if (rewound) expect(output.stderr()).toContain("is not on main")
     expect((await w.git(["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`])).trim()).toBe(
       mode === "landed" ? "" : tip,
