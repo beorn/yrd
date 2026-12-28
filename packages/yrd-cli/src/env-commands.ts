@@ -130,7 +130,7 @@ import {
 } from "./env-close-requests.ts"
 import type { ProcessCensus } from "removely"
 import { saysUnknownNames } from "./version.ts"
-import { prepareAuthorRelease } from "./branch-retirement.ts"
+import { prepareRelease, previewCloseBranch } from "./branch-retirement.ts"
 
 export type EnvOpenOptions = Readonly<{
   bay?: string
@@ -3238,7 +3238,8 @@ export async function closeEnvironment(
         }
   const selection = await resolveGitSelection(root, { process, env })
   const git = gitIn(root, process, selection, { env })
-  const workdir = io.workdir ?? resolve(root, await workdirOf(git, { cwd: root, env: io.commandEnv }))
+  const workdir =
+    io.workdir ?? resolve(root, await workdirOf(git, { cwd: root, env: io.commandEnv, previewClose: options.dryRun }))
   const roots = [baysRootOf(root), legacyBaysRoot(root), join(workdir, "environments")]
   // 28991: a relative `--retain` — a mistyped flag like `--retain --json` is the
   // observed shape — resolved against the caller's cwd and made git-super write a
@@ -3398,6 +3399,8 @@ export async function closeEnvironment(
   // 34787: the automatic sweep and a queued delivery ending ask for component custody proof at removal (21122) and keep
   // the refusal; an owner's close retains a clean component instead.
   const retainComponents = options.componentCustody === undefined
+  const closeBranch =
+    retainComponents && registered.branch !== undefined ? { branch: registered.branch, tip: commit } : undefined
   const closeState = await inspectEnvironmentCloseState(
     path,
     treeGit,
@@ -3534,8 +3537,21 @@ export async function closeEnvironment(
     // 34777 (@dev/review2 nit 2, @chief cb6a790f): with no host reader wired, assertNoLiveEnvironmentUse checks nothing,
     // so live-use is listed as not checked rather than passed.
     const liveUseChecked = io.liveEnvironmentUse !== undefined
+    const branchDecision =
+      closeBranch &&
+      (await previewCloseBranch({
+        ...closeBranch,
+        git,
+        repo: root,
+        workdir,
+        io,
+        certified,
+        preserve: options.preserve === true && closeState.dirty.length > 0,
+        ...(context && { budget: context.budget }),
+      }))
     const preview = {
       dryRun: true,
+      ...(branchDecision && { branchDecision }),
       path,
       head: commit,
       admitted: certified,
@@ -3685,7 +3701,8 @@ export async function closeEnvironment(
   // the ordinary clean close with no preservation ref.
   const retirement =
     preservedRefs.length === 0
-      ? await prepareAuthorRelease(path, io, {
+      ? await prepareRelease(path, io, {
+          ...(closeBranch && { closeBranch }),
           process,
           workdir,
           ...(context === undefined ? {} : { budget: context.budget }),
@@ -4048,6 +4065,28 @@ export async function closeEnvironment(
   markStage("removal")
   const retirementOutcome =
     retirementHandle !== undefined ? await retirementHandle.retireAfterRelease(removalProof) : undefined
+  const result = retirementOutcome?.root
+  const branchDecision = closeBranch && {
+    branch: closeBranch.branch,
+    tip:
+      custody.findLast((entry) => entry.path === "" && entry.ref === `refs/heads/${closeBranch.branch}`)?.sha ??
+      closeBranch.tip,
+    outcome:
+      result?.outcome === "removed" && result.detail
+        ? "already-gone"
+        : (result?.outcome ?? (retirementOutcome?.failed.length ? "failed" : "kept")),
+    reason:
+      result?.detail ??
+      (result?.outcome === "removed" ? "on main" : result?.reason) ??
+      retirementOutcome?.reasons.join(", ") ??
+      (retirement && retirement.kind !== "eligible" ? retirement.reason : "the close preserved work"),
+  }
+  if (branchDecision) {
+    const { branch, tip, outcome, reason } = branchDecision
+    if (outcome === "removed") io.stderr(`yrd: also deletes the local branch ${branch} (${tip}, on main)\n`)
+    else if (outcome === "kept") io.stderr(`yrd: keeps the branch ${branch}, because ${reason}\n`)
+    else io.stderr(`yrd: branch ${branch}@${tip} ${outcome} (${reason})\n`)
+  }
   if (removalProof !== undefined) removedProof?.(removalProof)
   markStage("retirement")
   const incomplete = retirementOutcome?.retirement === "incomplete"
@@ -4072,6 +4111,7 @@ export async function closeEnvironment(
       ? `${JSON.stringify({
           closed: path,
           stages: stageReceipt(),
+          ...(branchDecision && { branchDecision }),
           ...(cleanupRemainder.length === 0 ? {} : { cleanup: "removed-with-remainder", remainder: cleanupRemainder }),
           ...(discarded.length === 0 ? {} : { discarded }),
           ...(retainedReceipt.length === 0 ? {} : { retained: retainedReceipt }),

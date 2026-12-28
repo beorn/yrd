@@ -1,5 +1,5 @@
 import { isAbsolute, join, resolve } from "node:path"
-import { queueName, remoteUrl, type Git } from "@yrd/queue-core"
+import { queueName, refAt, remoteUrl, type Git } from "@yrd/queue-core"
 import { parseQueueAddress, queueRoot, type QueueAddress } from "./address.ts"
 import { hostWorkdir, originHead } from "./queue-location.ts"
 
@@ -35,7 +35,7 @@ export function queueTempRoot(workdir: string, env: NodeJS.ProcessEnv): string {
  */
 export async function workdirOf(
   git: Git,
-  options?: { address?: QueueAddress; cwd?: string; env?: NodeJS.ProcessEnv },
+  options?: { address?: QueueAddress; cwd?: string; env?: NodeJS.ProcessEnv; previewClose?: boolean },
 ): Promise<string> {
   const cwd = options?.cwd ?? process.cwd()
   const env = options?.env ?? process.env
@@ -43,7 +43,10 @@ export async function workdirOf(
   // A repository without an origin has no queue address, so its workdir is the host's. Any other failure to read
   // origin (unreachable, no HEAD branch, a bad url) is an error: guessing would move every environment and log (25843).
   if (address === undefined && (await hasOrigin(git))) {
-    const queue = await originHead(git)
+    const queue =
+      options?.previewClose && !(await refAt(git, "refs/remotes/origin/HEAD"))
+        ? "main"
+        : await originHead(git, "origin", options?.previewClose)
     const remote = "origin"
     const url = await remoteUrl(git, remote)
     address = parseQueueAddress(queueName({ branch: queue, remote }, url))

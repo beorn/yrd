@@ -2295,6 +2295,11 @@ function notifiedOnlySince(
   return index !== -1 && events.slice(index + 1).every((event) => event.type === "notified")
 }
 
+function offMainReason(tip: string, withdrawn: boolean, rebuilt: boolean): string {
+  if (rebuilt) return "the same changes are on main, under other numbers"
+  return `${withdrawn ? "the change was withdrawn and " : ""}${tip} is not on main`
+}
+
 /** Both landing and successful native release use the same root retirement caller. */
 export async function retireMergedRootAuthor(
   input: Readonly<{
@@ -2311,6 +2316,7 @@ export async function retireMergedRootAuthor(
     queue: string
     /** The closing environment, read before its removal: a sandboxed delete is then queued for the updater. */
     env?: RefDeleteEnvLink
+    closeBranch?: CloseBranch
   }>,
 ): Promise<LocalBranchRetirementResult> {
   const { change, branch, git, repo, log } = input
@@ -2324,11 +2330,14 @@ export async function retireMergedRootAuthor(
   // lacks from the tip has a patch-equivalent commit in its history (34265). A commit with no patch — an empty
   // or graph-only one — and a multi-commit squash are not proved by per-commit matches, so both still keep here.
   const rebuilt = !ancestry && !withdrawn && (await patchEquivalentOffTarget(git, input.target, tip))
-  if (!withdrawn && !ancestry && !rebuilt) {
+  if (!ancestry && (input.closeBranch !== undefined || (!withdrawn && !rebuilt))) {
     const result = {
       outcome: "kept",
       reason: "unreached",
-      detail: `exact author head ${tip} is not an ancestor of ${input.target} and no target commit carries its patches; kept for owner review; branch kept`,
+      detail:
+        input.closeBranch !== undefined
+          ? offMainReason(tip, withdrawn, rebuilt)
+          : `exact author head ${tip} is not an ancestor of ${input.target} and no target commit carries its patches; kept for owner review; branch kept`,
     } as const
     log.write({
       kind: "local-branch-retirement",
@@ -2342,7 +2351,7 @@ export async function retireMergedRootAuthor(
       detail: result.detail,
       outcome: result.outcome,
     })
-    input.io.stderr(`yrd: ${branch}@${tip} kept: ${result.detail}\n`)
+    if (input.closeBranch === undefined) input.io.stderr(`yrd: ${branch}@${tip} kept: ${result.detail}\n`)
     return result
   }
   let disposition: LocalBranchRetirement["disposition"] =
@@ -2354,7 +2363,7 @@ export async function retireMergedRootAuthor(
           proof: ancestry ? { kind: "ancestry" } : { kind: "content", via: "patch-id" },
         }
   if (withdrawn) {
-    disposition = (await isAncestor(git, tip, input.target))
+    disposition = ancestry
       ? { kind: "landed", target: input.target, proof: { kind: "ancestry" } }
       : // The withdrawal event keeps the exact tip as a Git parent; its chain is the custody (30683).
         { kind: "closed", target: input.target, store: input.store, queue: input.queue }
@@ -2441,10 +2450,11 @@ export function retentionOf(proof: WorktreeRemovalProof): RetentionRecord | unde
   return undefined
 }
 
-/** The retained copy's manifest for a caller that must read the file; a `not-retained` receipt has none by design. */
+type CloseBranch = Readonly<{ branch: string; tip: string }>
 
 export type AuthorReleaseOutcome = Readonly<{
   retirement: "complete" | "incomplete"
+  root?: LocalBranchRetirementResult
   reasons: readonly string[]
   /** Each retirement that failed, naming its branch@tip and cause; a deliberate keep is a reason only (30642). */
   failed: readonly string[]
@@ -2467,6 +2477,14 @@ export async function prepareAuthorRelease(
   io: YrdCliIO,
   options: Readonly<{ process?: Pick<Process, "run">; budget?: CloseExecutionBudget; workdir?: string }> = {},
 ): Promise<AuthorReleaseResult> {
+  return prepareRelease(checkout, io, options)
+}
+
+export async function prepareRelease(
+  checkout: string,
+  io: YrdCliIO,
+  options: Parameters<typeof prepareAuthorRelease>[2] & { closeBranch?: CloseBranch },
+): Promise<AuthorReleaseResult> {
   const reads: string[] = []
   try {
     if (options.budget !== undefined) closeWorkRemaining(options.budget)
@@ -2482,6 +2500,10 @@ export async function prepareAuthorRelease(
     const author = rows.find((row) => resolve(row.path) === path)
     if (author === undefined || author.head === undefined) {
       throw new Error(`${path}: no exact native checkout registration and HEAD`)
+    }
+    const { closeBranch } = options
+    if (closeBranch && (author.branch !== closeBranch.branch || author.head !== closeBranch.tip)) {
+      throw new Error(`${path}: checkout branch or tip changed before close`)
     }
     if (author.branch === undefined) return { kind: "none", reason: `${path}: detached checkout has no author branch` }
     // Git lists its primary worktree first. Validate its metadata instead of guessing a queue clone.
@@ -2515,6 +2537,7 @@ export async function prepareAuthorRelease(
           }
         : undefined
     return await captureAuthorRelease({
+      ...(closeBranch === undefined ? {} : { closeBranch }),
       ...(env === undefined ? {} : { env }),
       repo: primary.path,
       git,
@@ -2544,11 +2567,11 @@ async function queueCloneServing(
   remote: string,
   url: string,
   queue: string,
-  selection: Parameters<typeof gitIn>[2],
+  source: Git,
 ): Promise<string | undefined> {
   const clone = join(workdir, "repo")
   if (!existsSync(clone)) return undefined
-  const git = gitIn(clone, undefined, selection)
+  const git = runnerFor(source).at(clone)
   if ((await remoteUrl(git, remote)) !== url) return undefined
   return (await refAt(git, queueRef(queue))) === undefined ? undefined : clone
 }
@@ -2567,8 +2590,70 @@ async function cloneFetchAge(clone: string, selection: Parameters<typeof gitIn>[
   return `last fetched ${Math.max(0, Math.round((Date.now() - at.getTime()) / 1000))} s ago, at ${at.toISOString()}`
 }
 
+export async function previewCloseBranch(
+  input: CloseBranch &
+    Readonly<{
+      git: ReturnType<typeof gitIn>
+      repo: string
+      workdir: string
+      io: YrdCliIO
+      preserve: boolean
+      certified: boolean
+      budget?: CloseExecutionBudget
+    }>,
+) {
+  const { branch, tip, git, repo, workdir, io } = input
+  let snapshot: { main: string; asOf: string | null } | undefined
+  const reading = () => (snapshot ? ` by the local copy of main from ${snapshot.asOf ?? "an unrecorded time"}` : "")
+  const unknown = (reason: string) => {
+    io.stderr(`yrd: can't say before the real close whether the branch goes (${branch})${reading()}. ${reason}\n`)
+    return { branch, tip, outcome: "unknown", reason, ...snapshot }
+  }
+  if (!input.certified) return unknown("The real close would queue a request.")
+  try {
+    const queue = await originHead(git, "origin", true)
+    if (queue !== "main") return unknown(`The queue targets ${queue}, so ancestry on main is unproved.`)
+    const url = await remoteUrl(git, "origin")
+    const clone = await queueCloneServing(workdir, "origin", url, "main", git)
+    const local = clone === undefined ? git : git.at(clone)
+    const ref = clone === undefined ? "refs/remotes/origin/main" : "refs/heads/main"
+    const main = await refAt(local, ref)
+    if (!main) return unknown(`No local copy at ${ref}.`)
+    const entry = await local(["reflog", "show", "-1", "--date=iso-strict", "--format=%H %gD", ref])
+    const asOf = entry.startsWith(`${main} `) ? /@\{([^}]+)\}/u.exec(entry)?.[1] : undefined
+    snapshot = { main, asOf: asOf ?? null }
+    const store = createLocalEventStore(clone ?? repo, local.selection, local.backend)
+    const { history } = await readBranchHistory(store, "main", branch)
+    const change = history?.state
+    const withdrawn = change?.status === "cancelled" && change.reason === "withdrawn"
+    const keep = (reason: string) => {
+      io.stderr(`yrd: would keep the branch ${branch}${reading()}, because ${reason}. The real close asks again.\n`)
+      return { branch, tip, outcome: "would-keep", reason, ...snapshot }
+    }
+    if (input.preserve) return keep("the close would preserve work")
+    if (!change) {
+      if (!(await isAncestor(git, tip, main))) return keep(offMainReason(tip, false, false))
+      return unknown("No local submission history.")
+    }
+    if (!withdrawn && change.status !== "merged") return keep(`the change is ${change.status}`)
+    if (change.commit !== tip) return keep("the tip differs from the submission")
+    if (!(await isAncestor(local, tip, main))) {
+      return keep(offMainReason(tip, withdrawn, !withdrawn && (await patchEquivalentOffTarget(local, main, tip))))
+    }
+    const holds = await readBranchProtections(io, { repo, branch, tip, issue: change.issue }, input.budget)
+    if (holds.protections.length) return keep(holds.protections.join(", "))
+    io.stderr(
+      `yrd: would also delete the local branch ${branch} (${tip}, on main)${reading()}. The real close asks again.\n`,
+    )
+    return { branch, tip, outcome: "would-delete", reason: "on main", ...snapshot }
+  } catch (error) {
+    return unknown(error instanceof Error ? error.message : String(error))
+  }
+}
+
 async function captureAuthorRelease(
   input: Readonly<{
+    closeBranch?: CloseBranch
     repo: string
     git: Git
     selection: GitSelection
@@ -2585,12 +2670,15 @@ async function captureAuthorRelease(
   const { branch, tip } = input
   const remote = "origin"
   const queue = await originHead(input.git, remote)
+  if (input.closeBranch && queue !== "main") {
+    return { kind: "none", reason: `the queue targets ${queue}, so ancestry on main is unproved` }
+  }
   const url = await remoteUrl(input.git, remote)
   // #42832: a read never fetches what the queue's own clone already holds (@cto b9269c70). Merged history and the
   // queue tip are the queue's records, so when its clone serves this remote they are read there; a seat whose git
   // routes the remote to a refusal (hh) would otherwise report every successful release as a fetch failure. With no
   // such clone on this host, the remote is read as before and fails loud there.
-  const queueClone = await queueCloneServing(input.workdir, remote, url, queue, input.selection)
+  const queueClone = await queueCloneServing(input.workdir, remote, url, queue, input.git)
   const historySource =
     queueClone === undefined
       ? url
@@ -2606,7 +2694,9 @@ async function captureAuthorRelease(
   ) {
     return {
       kind: "none",
-      reason: `${historySource}#${queue}: ${branch} has ${history?.state.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
+      reason: input.closeBranch
+        ? `the branch has ${history?.state.status ?? "no submitted"} history on main`
+        : `${historySource}#${queue}: ${branch} has ${history?.state.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
     }
   }
   const change = history.state
@@ -2695,9 +2785,7 @@ async function captureAuthorRelease(
               proofs: proof === undefined ? [] : [proof],
             })
             const root = await retireMergedRootAuthor({ ...captured, target: freshTarget, actor })
-            // #43544 (@chief f683da08): a close that deletes a branch name says so, with the tip and where it stays.
-            // The withdrawn arm (30683) removes a name whose tip never reached the target; its custody is the event chain.
-            if (root.outcome === "removed") {
+            if (!input.closeBranch && root.outcome === "removed") {
               const kept =
                 root.event !== undefined
                   ? `tip kept in ${root.event.ref} (event ${root.event.tip.slice(0, 12)})`
@@ -2707,10 +2795,11 @@ async function captureAuthorRelease(
               input.io.stderr(`yrd: branch ${branch}@${tip} removed (${root.reason}); ${kept}\n`)
             }
             // hh#44466 part 4: a sandboxed delete is queued, never reported deleted; the updater decides and logs it.
-            if (root.outcome === "queued") {
+            if (!input.closeBranch && root.outcome === "queued") {
               input.io.stderr(`yrd: branch ${branch}@${tip} ${root.detail ?? root.reason}\n`)
             }
             if (
+              !input.closeBranch &&
               root.outcome !== "removed" &&
               root.outcome !== "queued" &&
               !(root.outcome === "kept" && root.reason === "unreached")
@@ -2720,8 +2809,10 @@ async function captureAuthorRelease(
               )
             }
             const rootIncomplete = root.outcome === "failed"
+            const receipt = input.closeBranch ? { root } : {}
             if (componentResult.incomplete.length > 0 || rootIncomplete) {
               return {
+                ...receipt,
                 retirement: "incomplete",
                 reasons: [...componentResult.incomplete, ...(rootIncomplete ? [root.detail ?? root.reason] : [])],
                 failed: [
@@ -2730,7 +2821,7 @@ async function captureAuthorRelease(
                 ],
               }
             }
-            return { retirement: "complete", reasons: [], failed: [] }
+            return { ...receipt, retirement: "complete", reasons: [], failed: [] }
           } catch (cause) {
             const outcome = attempted ? "retirement incomplete; inspect ref and custody" : "kept before retirement"
             input.io.stderr(`yrd: ${branch}@${tip} ${outcome}: ${String(cause)}\n`)

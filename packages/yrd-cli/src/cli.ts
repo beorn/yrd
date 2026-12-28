@@ -2287,6 +2287,7 @@ function buildProgram(
     .addHelpSection(
       "Preview (--dry-run):",
       "Read the same admission checks without changing the environment, its branches or the queue. The environment would be admitted; " +
+        "the branch decision uses local records. Close rechecks main and keeps a branch unless main contains its exact commit. " +
         "component custody and retention are proved only by the real close. " +
         "Remote re-read is also not performed, except that --preserve asks the worktree preserve check, which reads the owning " +
         "remotes and may refresh their fetch caches and objects (no branch or custody ref). An incomplete census fails without filing a close request.",
@@ -2989,8 +2990,9 @@ async function whyTheQueueMayDisagree(
   if (landed === undefined) return "this host has no queue clone that knows what has landed"
   try {
     for (const commit of (await git(["rev-list", ...judged])).split("\n")) {
-      if (commit !== "" && (await landed(commit)))
+      if (commit !== "" && (await landed(commit))) {
         return `commit ${commit.slice(0, 12)} has already landed, so the queue may not count it`
+      }
     }
   } catch (error) {
     return `the queue clone could not say what has landed (${error instanceof Error ? error.message : String(error)})`

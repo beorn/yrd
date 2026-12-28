@@ -857,7 +857,18 @@ it.each([
  */
 // "inside" (37460): the close runs with the process cwd inside the environment it removes, as `@in <env> -- bun yrd
 // env close <env>` does for a non-dev repo; the retirement after removal must still read its store and retire.
-it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", "inside", "failed"] as const)(
+it.each([
+  "released",
+  "rebuilt",
+  "other",
+  "notified",
+  "reopened",
+  "resubmitted",
+  "held",
+  "advanced",
+  "inside",
+  "failed",
+] as const)(
   "retries a held merged author branch after native close: %s",
   async (mode) => {
     const w = await world(":")
@@ -880,6 +891,10 @@ it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", 
     const author = (JSON.parse(opened.stdout()) as { path: string }).path
     const authorGit = gitIn(author)
     const branch = "task/release-retirement"
+    if (mode === "rebuilt") {
+      writeFileSync(join(author, "change"), "landed under another number\n")
+      await authorGit(["add", "change"])
+    }
     await authorGit(["commit", "--quiet", "--allow-empty", "-m", "author work\n\nRefs: @example/29340-release"])
     const head = (await authorGit(["rev-parse", "HEAD"])).trim()
     const submitted = capture(author)
@@ -897,6 +912,54 @@ it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", 
     expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(head)
     const journals = dirname((JSON.parse(landed.stdout()) as { log: string }).log)
     const beforeClose = new Set(readdirSync(journals))
+    const previewBranch = async () => {
+      const preview = capture(w.work)
+      if (mode === "held") {
+        preview.io.localBranchProtections = async () => ({ protections: ["fixture external hold"], evidence: [] })
+      }
+      const refs = await w.git(["for-each-ref"])
+      expect(
+        await runYrdProcess(
+          ["bun", "yrd", "--workdir", closeWorkdir, "env", "close", author, "--dry-run", "--json"],
+          preview.io,
+        ),
+        preview.stderr(),
+      ).toBe(0)
+      expect(await w.git(["for-each-ref"])).toBe(refs)
+      return preview
+    }
+    if (mode === "released") {
+      const remote = join(dirname(w.work), "remote.git")
+      renameSync(remote, `${remote}.offline`)
+      try {
+        const missing = await previewBranch()
+        expect(missing.stderr()).toContain("can't say before the real close whether the branch goes")
+        expect(JSON.parse(missing.stdout())).toMatchObject({
+          branchDecision: { branch, tip: head, outcome: "unknown" },
+        })
+      } finally {
+        renameSync(`${remote}.offline`, remote)
+      }
+    }
+    if (mode === "other") {
+      await w.git(["fetch", "--quiet", "origin", "refs/heads/main:refs/remotes/origin/other"])
+      await w.git(["remote", "set-head", "origin", "other"])
+      const preview = await previewBranch()
+      expect(preview.stderr()).toContain("queue targets other")
+      expect(JSON.parse(preview.stdout())).toMatchObject({ branchDecision: { outcome: "unknown" } })
+    }
+    if (mode === "rebuilt") {
+      const rebuilt = join(dirname(w.work), "rebuilt.git")
+      await w.git(["init", "--bare", "--initial-branch=main", rebuilt])
+      const other = (await authorGit(["commit-tree", `${head}^{tree}`, "-p", `${head}^`, "-m", "rebuilt"])).trim()
+      await authorGit(["push", "--quiet", rebuilt, `${other}:refs/heads/main`])
+      await gitIn(join(dirname(w.work), "remote.git"))(["push", "--quiet", rebuilt, "refs/yrd/*:refs/yrd/*"])
+      await w.git(["fetch", "--quiet", "origin", "refs/yrd/*:refs/yrd/*", "+refs/heads/main:refs/remotes/origin/main"])
+      await w.git(["remote", "set-head", "origin", "main"])
+      await w.git(["remote", "set-url", "origin", rebuilt])
+      const stale = await previewBranch()
+      expect(JSON.parse(stale.stdout()), stale.stderr()).toMatchObject({ branchDecision: { outcome: "would-delete" } })
+    }
     let expectedHead = head
     if (mode === "advanced") {
       await authorGit(["commit", "--quiet", "--allow-empty", "-m", "new unsubmitted author work"])
@@ -905,6 +968,19 @@ it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", 
     const closed = capture(w.work)
     if (mode === "held") {
       closed.io.localBranchProtections = async () => ({ protections: ["fixture external hold"], evidence: [] })
+    }
+    if (mode === "released" || mode === "rebuilt" || mode === "held") {
+      await w.git(["fetch", "--quiet", "origin", "refs/yrd/*:refs/yrd/*", "+refs/heads/main:refs/remotes/origin/main"])
+      await w.git(["remote", "set-head", "origin", "main"])
+      const preview = await previewBranch()
+      expect(JSON.parse(preview.stdout())).toMatchObject({
+        branchDecision: { branch, tip: head, outcome: mode === "released" ? "would-delete" : "would-keep" },
+      })
+      expect(preview.stderr()).toContain(
+        `would ${mode === "released" ? "also delete the local" : "keep the"} branch ${branch}`,
+      )
+      expect(preview.stderr()).toContain("by the local copy of main from ")
+      expect(preview.stderr()).toContain("The real close asks again")
     }
     if (mode === "failed") {
       // Release admission succeeds before capture, then loses certification before removal.
@@ -1003,8 +1079,23 @@ it.each(["released", "notified", "reopened", "resubmitted", "held", "advanced", 
       expect(closed.stderr()).not.toContain("Unable to read current working directory")
       expect(JSON.parse(closed.stdout())).not.toHaveProperty("retirement")
     }
+    if (mode === "released" || mode === "rebuilt" || mode === "held") {
+      expect(JSON.parse(closed.stdout())).toMatchObject({
+        branchDecision: { branch, tip: head, outcome: mode === "released" ? "removed" : "kept" },
+      })
+      expect(closed.stderr()).toContain(
+        mode === "released"
+          ? `also deletes the local branch ${branch} (${head}, on main)`
+          : `keeps the branch ${branch}`,
+      )
+      if (mode === "rebuilt") expect(closed.stderr()).toContain("the same changes are on main, under other numbers")
+    }
     if (mode === "notified") {
       expect(closed.stderr()).not.toContain("terminal history changed or reopened before root retirement")
+    }
+    if (mode === "other") {
+      expect(closed.stderr()).toContain("queue targets other")
+      expect(JSON.parse(closed.stdout())).toMatchObject({ branchDecision: { branch, tip: head, outcome: "kept" } })
     }
     if (mode === "reopened" || mode === "resubmitted") {
       expect(closed.stderr()).toContain(`${branch}: terminal history changed or reopened before root retirement`)
@@ -1382,6 +1473,14 @@ it("author release reads the queue's own clone when the remote cannot be fetched
   // The remote keeps its URL and stops answering: what a seat sees when its git config routes the host to a refusal.
   renameSync(remote, `${remote}.unreachable`)
   try {
+    const preview = capture(w.work)
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "close", author, "--dry-run", "--json"], preview.io),
+      preview.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(preview.stdout()), preview.stderr()).toMatchObject({
+      branchDecision: { branch, outcome: "would-delete", asOf: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) },
+    })
     const output = capture(w.work)
     const prepared = await publicCli.prepareAuthorRelease(author, output.io)
     expect(prepared, JSON.stringify(prepared)).toMatchObject({ kind: "eligible" })
@@ -2343,6 +2442,8 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     expect(existsSync(path)).toBe(false)
     // yrd's half: the receipt's ref is the custody it relied on before removing the environment.
     expect((await w.git(["show", `refs/heads/${branch}:root-dirt.txt`])).trim()).toBe("root preserved")
+    const tip = (await w.git(["rev-parse", `refs/heads/${branch}`])).trim()
+    expect(JSON.parse(run.stdout())).toMatchObject({ branchDecision: { branch, tip, outcome: "kept" } })
   })
 
   /**
@@ -2469,14 +2570,7 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     )
   }, 60_000)
 
-  /**
-   * @failure #43544 (@chief f683da08): env close retires a withdrawn change's branch whose tip never reached main
-   *          (by design, 30683: the withdrawal event keeps the tip), but it printed nothing about that branch, only the
-   *          environment's own custody ref. A seat read the silence as data loss. The close must name the branch it
-   *          removes and where its tip is kept, and that ref must hold the tip.
-   * @level l3 @consumer a seat closing the environment of a change it withdrew
-   */
-  it("names the withdrawn author branch it removes and where its tip is kept", async () => {
+  it("keeps the withdrawn author branch outside main even when the event holds its tip", async () => {
     const w = await world(":")
     await birthEventQueue(w.work, "main", { localStore: false })
     const opened = capture(w.work)
@@ -2522,18 +2616,10 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     const code = await runYrdProcess(["bun", "yrd", "env", "close", author, "--json"], closed.io)
     expect({ code, stderr: closed.stderr() }).toMatchObject({ code: 0 })
     expect(existsSync(author)).toBe(false)
-    expect((await w.git(["rev-parse", "--verify", "-q", `refs/heads/${branch}`]).catch(() => "")).trim()).toBe("")
-    const custody = `refs/yrd/main/changes/${branch}`
-    expect(closed.stderr()).toContain(
-      `yrd: branch ${branch}@${tip} removed (withdrawn); tip kept in ${custody} (event `,
-    )
-    await w.git(["fetch", "--quiet", "origin", `${custody}:refs/probe/custody`])
-    expect(
-      await w.git(["merge-base", "--is-ancestor", tip, "refs/probe/custody"]).then(
-        () => true,
-        () => false,
-      ),
-    ).toBe(true)
+    expect((await w.git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
+    expect(closed.stderr()).toContain(`keeps the branch ${branch}`)
+    expect(closed.stderr()).toContain("withdrawn")
+    expect(JSON.parse(closed.stdout())).toMatchObject({ branchDecision: { branch, tip, outcome: "kept" } })
   }, 60_000)
 
   /**
