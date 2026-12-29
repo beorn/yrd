@@ -388,6 +388,16 @@ it("strips userinfo before clone arguments are built, retaining GitHub's HTTPS p
   expect(queueTransportUrl("git@github.com:owner/repo.git", env)).toBe("git@github.com:owner/repo.git")
 })
 
+it("names what a refused read wanted, without the sign-in in its address", async () => {
+  const { root } = fixture()
+  const address = "github-refused-use-yrd-or-hallo-app://person:fixture-secret@repo.invalid/a.git"
+  const reading = createLegacyBackend("git", env).fetchRefs!(root, "refs/heads/main", address)
+  const said = await reading.then(() => "it was read", String)
+  const shown = address.replace("person:fixture-secret@", "")
+  expect(said).toContain(`refused: git fetch ${shown} "refs/heads/main" in ${root}`)
+  expect(said).not.toContain("fixture-secret")
+})
+
 it("removes inherited HTTP credentials and stops at the selected helper before contacting the remote", async () => {
   const { root, git } = fixture()
   const headers: (string | null)[] = []

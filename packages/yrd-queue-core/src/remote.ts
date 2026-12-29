@@ -10,6 +10,11 @@ export function queueTransportUrl(url: string, env: NodeJS.ProcessEnv): string {
   return gitAuthenticationTransportUrl(url, gitTransportEnvironment(env))
 }
 
+/** `text` without the sign-in part of any address in it: transport keeps the configured URL, receipts and messages never do. */
+export function publicText(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s]*@/giu, "$1")
+}
+
 /** Cure queue-owned config; author custody delegates to the shared read-only check. */
 export function preflightQueueGitConfig(
   repo: string,

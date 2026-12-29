@@ -145,7 +145,7 @@ export type {
 } from "./events.ts"
 export { eventListRows, eventRows } from "./event-table.ts"
 export { transientPush5xxOf } from "./transient-push.ts"
-export { DIRECT_MERGE, mergedBy, mergedByRun, trailer, trailers } from "./git.ts"
+export { DIRECT_MERGE, mergedBy, mergedByRun, REFUSED_TRANSPORT, trailer, trailers } from "./git.ts"
 export { EventRefsAcquireExhausted, EventRefsMoved } from "./event-read.ts"
 export { incidentIn, incidentLine, incidentLines, incidentTrailers } from "./incident.ts"
 export type { Incident } from "./incident.ts"
@@ -442,7 +442,14 @@ export type {
 } from "./with-notify.ts"
 
 export { conflictingFiles, conflictPassLine, findConflicts, noticeConflicts, readTold } from "./conflict-notice.ts"
-export { preflightQueueGitConfig, queueTransportUrl, remoteHead, remoteUrl, type GitAuthCure } from "./remote.ts"
+export {
+  preflightQueueGitConfig,
+  publicText,
+  queueTransportUrl,
+  remoteHead,
+  remoteUrl,
+  type GitAuthCure,
+} from "./remote.ts"
 export { preflightGitProcess } from "./preflight-git-process.ts"
 
 export {

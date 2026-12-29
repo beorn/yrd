@@ -51,7 +51,7 @@ import {
   applyGitObjectContext,
   type GitObjectContext,
 } from "git-super/process"
-import type { GitAuthCure, QueueObservation } from "./remote.ts"
+import { publicText, type GitAuthCure, type QueueObservation } from "./remote.ts"
 import { preflightGitProcess, preflightGitRequest } from "./preflight-git-process.ts"
 import { remoteSeam } from "./remote-calls.ts"
 import { projectPrivateGitWorktree } from "git-super"
@@ -1081,7 +1081,12 @@ async function retryLegacyPublickeyRead<T>(
         `yrd: git ${verb} ${remote} ${JSON.stringify(refs)} in ${repo}: ${cause}; ` +
         `retry 2/2 after ${String(PUBLICKEY_BACKOFF_MS)}ms`
     } else {
-      if (!isLegacyPublickeyRefusal(error, verb)) throw error
+      if (!isLegacyPublickeyRefusal(error, verb)) {
+        if (error instanceof Error && REFUSED_TRANSPORT.test(message)) {
+          error.message += `\nrefused: git ${verb} ${publicText(remote)} ${JSON.stringify(refs)} in ${repo}`
+        }
+        throw error
+      }
       let verbose: ReturnType<typeof verboseSshRetryEnvironment>
       try {
         const config = baseEnv.GIT_SSH_COMMAND === undefined ? await readCoreSshCommand(repo, baseEnv) : undefined
@@ -1178,6 +1183,10 @@ export function runnerFor(git: Git): GitRunner {
 export function executableFor(git: Git): string {
   return selectionFor(git).executable
 }
+
+/** Git's words where a seat's own Git may not reach GitHub: its address is rewritten to a helper that doesn't exist. */
+export const REFUSED_TRANSPORT =
+  /(?:transport 'github-refused-use-yrd-or-hallo-app' not allowed|remote helper 'github-refused-use-yrd-or-hallo-app' aborted session)/u
 
 export class GitExit extends Error {
   constructor(
