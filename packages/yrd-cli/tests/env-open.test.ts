@@ -1450,6 +1450,50 @@ describe("yrd env open says which input selects which path", () => {
     expect(existsSync(join(w.work, ".bays"))).toBe(false)
   })
 
+  it("opens the one commit a shortened ID stands for, and refuses one that stands for none or two (47386)", async () => {
+    const w = await world("true")
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const open = async (...args: string[]) => {
+      const run = capture(w.work)
+      return { code: await runYrdProcess(["bun", "yrd", "env", "open", ...args], run.io), ...run }
+    }
+
+    const opened = await open(head.slice(0, 12), "--expires", "1d", "--json")
+    expect(opened.code, opened.stderr()).toBe(0)
+    expect(JSON.parse(opened.stdout())).toMatchObject({ head })
+
+    writeFileSync(join(w.work, "BLOB"), "47386 fixture\n")
+    const blob = (await w.git(["hash-object", "-w", "BLOB"])).trim().slice(0, 12)
+    const none = await open(blob, "--expires", "1d")
+    expect(none.code).toBe(2)
+    expect(none.stderr()).toContain(`no commit in ${w.work} begins with ${blob}; fetch that commit`)
+
+    const messagesWhoseIdsBeginAlike = [13126, 13711]
+    for (const n of messagesWhoseIdsBeginAlike) {
+      const person = "a <a> 0 +0000"
+      const text = `tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor ${person}\ncommitter ${person}\n\n${n}\n`
+      writeFileSync(join(w.work, "COMMIT"), text)
+      await w.git(["hash-object", "-t", "commit", "-w", "COMMIT"])
+    }
+    const two = await open("a542e61", "--expires", "1d")
+    expect(two.code).toBe(2)
+    expect(two.stderr()).toContain("a542e61c97a4ca5f6d08191906f5489ed5b5e027")
+    expect(two.stderr()).toContain("a542e617630441befb542e0bce39b99773b933ff")
+  })
+
+  it("names the one flag a commit still needs, and never both a commit and an issue (47386)", async () => {
+    const w = await world("true")
+    const head = (await w.git(["rev-parse", "HEAD"])).trim().slice(0, 12)
+    const bare = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", head], bare.io)).toBe(2)
+    expect(bare.stderr()).toContain(`yrd env open ${head} needs --expires`)
+    expect(bare.stderr()).not.toContain("--issue")
+    const both = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", head, "--issue", "41938"], both.io)).toBe(2)
+    expect(both.stderr()).toContain(`yrd env open ${head} --expires`)
+    expect(both.stderr()).toContain("yrd env open --issue 41938")
+  })
+
   it("still tells a missing full commit id to fetch it first (31210 control)", async () => {
     const w = await world("true")
     const missing = "1".repeat(40)

@@ -32,7 +32,7 @@ yrd queue show --all --json --compact               the same segments, event IDs
 yrd queue show --all --json --compact --no-annotations  also skip display subjects and local post-merge issue-attempt diagnostics. The JSON declares these in omitted. Structural invalid-chain diagnostics are retained.
 yrd queue archive ...                               move old ended histories to cold storage; see operations.md
 yrd check <name...>                                 run the named checks here, now, in a fresh checkout of HEAD
-yrd env open ([commit] | --bay <name> | --issue <ref>) [--hold [reason]]
+yrd env open (<commit> --expires <time> | --issue <ref> [--bay <name>] | --bay <name> --expires <time>) [--hold [reason]]
     keep a commit checked out, or open a task branch; prints the path
 yrd env list                                        this repository's environments
 yrd env retained [--retain <directory>]              count retained stores by their recorded deadlines
@@ -128,7 +128,7 @@ Cleanup deletes a branch name only when its tip is provably kept by the publishe
 
 An environment is a separate Git worktree for one branch or commit.
 
-- `yrd env open <commit>` needs a full commit ID already present locally, and refuses `--issue`.
+- `yrd env open <commit> --expires <time>` needs a commit already present locally: its full ID, or its first seven or more digits if only one commit here begins with them. It refuses `--issue`.
 - `--bay <name>` opens or adopts exactly `task/<name>`. `--issue <ref>` uses `task/<last segment of the ref>`, or an existing `task/<full ref>` if there is one. Two issues with the same last segment cannot share a branch; the refusal suggests `--bay <name> --issue <ref>`.
 - With `--issue`, a first commit with a `Refs:` trailer records the binding before setup. A matching binding adds nothing; a conflicting one refuses.
 - `--hold [reason]` locks the worktree before setup, so a later failure leaves it locked. The reason defaults to `manual`. `env list --json` reports it as `hold` (`null` when unlocked). It is free text, not proof of ownership. `git worktree unlock <path>` clears it.

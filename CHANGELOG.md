@@ -69,6 +69,12 @@
   not check. Where the queue may know better, submit prints the refusal as a warning and goes on: this host has no queue
   clone, one of the commits it judged has already landed, or the issue store gives no answer.
 
+- `yrd env open` asks for less and says more (hh #47386). Its commit may be shortened to seven digits or more, if only one
+  commit here begins with them. A commit without `--expires` is refused by the name of that one flag, and a commit beside
+  `--issue` by the two calls that work. A branch pushed here from another repository, which shares no commit with main, no
+  longer stops the opens of all the issues its history names: it is passed over by name. Only an open that would take its
+  very name is refused, or one for an issue it names while it hides another branch that origin holds under that name.
+
 - An environment whose folder is gone loses only its own registration (hh #24504). The queue's cleanup used to run
   `git worktree prune`, which drops every registration in the repository whose folder is missing, also of one that was
   only moved, and deletes the submodule stores inside them with commits that were never pushed. It now copies the one
