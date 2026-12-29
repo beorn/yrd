@@ -345,6 +345,7 @@ export {
   type QuarantinedRequest,
   submitIntentFile,
   submitRequestFor,
+  submitRequestIsNewer,
   submitRequestLine,
   type SubmitRequestReading,
   listLegacyWithdrawIntents,

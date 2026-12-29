@@ -860,6 +860,27 @@ export function submitRequestLine(reading: SubmitRequestReading): string {
   }
 }
 
+/**
+ * Whether a submit request is newer than the branch's latest change, so it and not the change says where the branch
+ * stands: it waits, it was refused since, or the change that holds it isn't in this copy yet. The queue writes nothing
+ * for a head that already waits in it, so that change can be older than the request. A notice after a change's end says
+ * nothing new about it: only its opening and its end count. A branch dropped after its change ended records that drop
+ * alone, and a history nobody can read records no time at all.
+ */
+export function submitRequestIsNewer(
+  reading: SubmitRequestReading,
+  change: Readonly<{ head: string; since?: Date; endedAt?: Date }> | undefined,
+): boolean {
+  const outcome = reading.outcome
+  if (outcome === undefined || change === undefined) return true
+  const ended = change.endedAt?.getTime()
+  const opened = change.since?.getTime() ?? ended
+  if (opened === undefined) return outcome.kind === "refused"
+  if (Math.max(opened, ended ?? opened) > Date.parse(outcome.at)) return false
+  if (outcome.kind === "refused" || outcome.head !== change.head) return true
+  return ended !== undefined && opened < Date.parse(reading.requestedAt)
+}
+
 /** The one line `yrd queue show` prints for a local retire request. */
 export function retireRequestLine(reading: RetireRequestReading): string {
   const id = `(request ${reading.id})`

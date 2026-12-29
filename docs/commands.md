@@ -26,7 +26,7 @@ yrd queue list [filter...] [--latest] [--watch]     the line, once; plain text w
 yrd watch [filter...]                               the same list, printed again every 5 seconds; with a filter it ends with that change: exit 0 merged, 1 failed or withdrawn, 2 stuck
 yrd queue stats [--since 3h|<time>|<sha>] [--by submitter|branch]
     merged, failed, same-head retries, re-pushed branches, drafts, submit-to-merge latency
-yrd queue show <branch>                             that branch's changes, newest first, each with its events and ending
+yrd queue show <branch>                             where that branch stands, in the first line; then its changes, newest first, each with its events and ending
 yrd queue show --all --json                         every branch's changes in one document
 yrd queue show --all --json --compact               the same segments, event IDs and queue stop, with no check views or journals
 yrd queue show --all --json --compact --no-annotations  also skip display subjects and local post-merge issue-attempt diagnostics. The JSON declares these in omitted. Structural invalid-chain diagnostics are retained.

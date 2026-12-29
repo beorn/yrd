@@ -98,6 +98,7 @@ import {
   listQuarantinedRequests,
   quarantinedRequestEffect,
   submitRequestFor,
+  submitRequestIsNewer,
   submitRequestLine,
   checksOf,
   claimWorktrees,
@@ -6849,7 +6850,6 @@ export async function coreQueueCommand(
         io.stderr("yrd: queue show needs a branch or --all --json\n")
         return 2
       }
-      if (options.json !== true) io.stdout(`${statusLine()}\n`)
       {
         const selectedStore = statusEventStore(config.target.remote)
         if (localStatus !== undefined && (await queueFormat(selectedStore, config.target.branch)) === "legacy") {
@@ -7003,6 +7003,7 @@ export async function coreQueueCommand(
           ...(submitRequest === undefined ? [] : [`${request.branch}: ${submitRequestLine(submitRequest)}`]),
           ...(retireRequest === undefined ? [] : [`${request.branch}: ${retireRequestLine(retireRequest)}`]),
         ]
+        const requestFirst = submitRequest !== undefined && submitRequestIsNewer(submitRequest, histories[0])
         void journalDir
         void journalMalformed
         const execution =
@@ -7037,11 +7038,11 @@ export async function coreQueueCommand(
             scope,
           },
           histories.length === 0 && requestLines.length > 0
-            ? requestLines.join("\n")
+            ? [...requestLines, statusLine()].join("\n")
             : histories.length === 0
-              ? `no change for ${request.branch} on ${name}. ${scope}`
+              ? `no change for ${request.branch} on ${name}. ${scope}\n${statusLine()}`
               : [
-                  ...requestLines,
+                  ...(requestFirst ? [...requestLines, statusLine()] : []),
                   histories
                     .map((history, index) => {
                       const { events, ...row } = history
@@ -7058,6 +7059,7 @@ export async function coreQueueCommand(
                       })
                       return [
                         rowLine({ row }),
+                        ...(index === 0 && !requestFirst ? [statusLine(), ...requestLines] : []),
                         ...(view?.note === undefined ? [] : [`  (${view.note})`]),
                         ...(view?.checks ?? []).flatMap(checkLines),
                         ...(row.diagnostic === undefined ? [] : [`  diagnostic: ${row.diagnostic}`]),

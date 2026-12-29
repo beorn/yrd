@@ -75,6 +75,10 @@
   longer stops the opens of all the issues its history names: it is passed over by name. Only an open that would take its
   very name is refused, or one for an issue it names while it hides another branch that origin holds under that name.
 
+- The first line of `yrd queue show <branch>` says where the branch stands (hh #47386): merged, failed, checking, or a
+  submit that waits. The reader's stand and the request come after it. A request stands first only while the newest change
+  this computer knows doesn't show it yet.
+
 - An environment whose folder is gone loses only its own registration (hh #24504). The queue's cleanup used to run
   `git worktree prune`, which drops every registration in the repository whose folder is missing, also of one that was
   only moved, and deletes the submodule stores inside them with commits that were never pushed. It now copies the one

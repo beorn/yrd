@@ -24,6 +24,7 @@ import {
   stageQueueIntent,
   standingSubmitRequests,
   submitIntentFile,
+  submitRequestIsNewer,
   unstageQueueIntent,
   writeQueueIntent,
   type RetireIntent,
@@ -68,6 +69,43 @@ function submit(overrides: Partial<SubmitIntent> = {}): SubmitIntent {
     ...overrides,
   }
 }
+
+it("a submit request says where a branch stands only while its latest change doesn't show it (47386)", () => {
+  const minute = (n: number) => new Date(Date.UTC(2026, 11, 28, 20, n))
+  const [head, other] = ["a".repeat(40), "b".repeat(40)]
+  const [requestedAt, at] = [minute(3).toISOString(), minute(5).toISOString()]
+  const waiting = { id: "submit-one", file: "/submit-one.json", submitter: "@dev/9", requestedAt, head }
+  const submitted = { ...waiting, outcome: { kind: "submitted", head, at } } as const
+  const refused = { ...waiting, outcome: { kind: "refused", reason: "no", at } } as const
+  const change = (of: string, opened: number, ended?: number) => ({
+    head: of,
+    since: minute(opened),
+    ...(ended === undefined ? {} : { endedAt: minute(ended) }),
+  })
+  for (const [what, request, latest, newer] of [
+    ["it waits", waiting, change(head, 1, 6), true],
+    ["no change at all", submitted, undefined, true],
+    ["a history nobody can read", submitted, { head }, false],
+    ["refused, with a history nobody can read", refused, { head }, true],
+    ["the change it opened", submitted, change(head, 4), false],
+    ["that change, merged", submitted, change(head, 4, 6), false],
+    ["that change, ended before the request was settled", submitted, change(head, 4, 4), false],
+    ["the same head already waited", submitted, change(head, 1), false],
+    ["the same head already waited, and merged since", submitted, change(head, 1, 6), false],
+    ["the same head had failed before", submitted, change(head, 1, 2), true],
+    ["the same head failed before the queue took the request", submitted, change(head, 1, 4), true],
+    ["dropped since that change failed", submitted, { head, endedAt: minute(7) }, false],
+    ["dropped before the request", submitted, { head, endedAt: minute(2) }, true],
+    ["another head, from before", submitted, change(other, 1), true],
+    ["another head, submitted since", submitted, change(other, 6), false],
+    ["refused since the merge", refused, change(other, 1, 2), true],
+    ["refused while an older head waits", refused, change(other, 1), true],
+    ["that older head merged since", refused, change(other, 1, 6), false],
+    ["submitted another way since", refused, change(head, 6), false],
+  ] as const) {
+    expect(submitRequestIsNewer(request, latest), what).toBe(newer)
+  }
+})
 
 describe("queue request intents", () => {
   it("keeps submit and retire separate through the shared request lifecycle", () => {
