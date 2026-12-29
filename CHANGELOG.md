@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Closing an environment that nobody used takes its branch along (hh #31855). `yrd env open --issue` puts one empty
+  commit on a new branch, which ties it to its issue, and that commit is never on main, so every such branch stayed for
+  good. Now it goes when its own log shows nothing but that commit on top of a commit main has, the environment made no
+  other commit, no component had one that nothing else holds, and no other checkout or hold has the branch. If any of that
+  isn't so or can't be read, the branch stays. `yrd env close --dry-run` says which, and the close names the commit it
+  removed.
+
 - A submit or retire request that a dead round left behind no longer stops the queue when the same branch was asked for
   again (hh #48754). The older request ends as refused, replaced by the newer one; the log names both, and the round
   goes on.

@@ -2,12 +2,35 @@
  * @failure A rebuilt landing keeps its branch forever because reachability ignores equivalent patches, so
  * retirement judges a landed branch unreached (34265); or a whitespace-only difference (a space inside a string
  * literal) passes for the same change, so retirement deletes a branch whose program the target never received
- * (44682).
+ * (44682); or a branch that never held more than its binding outlives its closed environment (31855).
  * @level l2 (real Git; the fixture lives in packages/yrd-cli/tests/retirement-content-proof.test.ts)
- * @consumer Yrd post-merge local and root retirement, the powered drop's failed-change guard, and the shared-main updater's ref-delete drain
+ * @consumer Yrd post-merge local and root retirement, the close of an unused environment, the powered drop's failed-change guard, and the shared-main updater's ref-delete drain
  * @testonly none
  */
 import type { Git } from "./git.ts"
+
+/**
+ * The issue `branch` was bound to, when the branch never held anything else (31855). Its own log has to say so: made on
+ * a commit the target has, then moved once, by `yrd env open`, to `tip`, which keeps that commit's files. The log says
+ * who made the commit; its message proves nothing, anybody can write one like it. With a longer log (work that was reset
+ * away), another one or none the answer is undefined.
+ */
+export async function onlyBoundTo(git: Git, target: string, branch: string, tip: string): Promise<string | undefined> {
+  const [bound, made, ...more] = (
+    await git(["reflog", "show", "--format=%H%x09%T%x09%P%x09%gs", `refs/heads/${branch}`, "--"])
+  )
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => line.split("\t"))
+  if (bound === undefined || made === undefined || more.length > 0) return undefined
+  const [commit, files, parents, ...said] = bound
+  const [base, baseFiles] = made
+  const issue = /^yrd env open: bind (\S.*)$/u.exec(said.join("\t"))?.[1]
+  if (issue === undefined || base === undefined || commit !== tip || parents !== base || files !== baseFiles) {
+    return undefined
+  }
+  return (await git(["rev-list", "--max-count=1", base, "--not", target])).trim() === "" ? issue : undefined
+}
 
 /**
  * Whether every commit the target lacks from `tip` already has a commit in the target making the byte-identical

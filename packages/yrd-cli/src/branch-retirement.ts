@@ -36,6 +36,7 @@ import {
   keptLinkAdmits,
   listRefs,
   openLog,
+  onlyBoundTo,
   patchEquivalentOffTarget,
   readRunLog,
   readBranchHistory,
@@ -66,6 +67,7 @@ import {
   type QueueConfig,
   type SameIssue,
 } from "@yrd/queue-core"
+import { environmentProvenance } from "./env-cleanup-provenance.ts"
 import { readEnvOpenRecord } from "./env-open-record.ts"
 import { samenessDetail } from "./issue-sameness.ts"
 import { gitTransportEnvironment, type Process } from "@yrd/process"
@@ -2399,6 +2401,80 @@ export async function retireMergedRootAuthor(
   })
 }
 
+const ONLY_BOUND = "only the empty commit that bound it to its issue"
+
+/** Work its branch doesn't show: a commit the environment made while it stood on another branch, or on none. */
+async function madeBesides(git: Git, checkout: string, tip: string): Promise<string | undefined> {
+  const { commits } = await environmentProvenance(checkout, runnerFor(git).at(checkout))
+  const last = commits.findLast((commit) => commit !== tip)
+  return last && `its environment also made other commits, the last one ${last}`
+}
+
+/** Undefined when the removal doesn't tell of all of them. Its certificate has them; the proof is handed over before. */
+async function commitsOnlyComponentsHad(
+  repo: string,
+  git: Git,
+  tip: string,
+  proof: WorktreeRemovalProof | undefined,
+): Promise<NonNullable<WorktreeRemovalProof["commits"]>["kept"] | undefined> {
+  if (proof === undefined) {
+    // Git removes a folder without components by itself, so then there is no proof and nothing to ask.
+    return (await git(["ls-tree", tip, "--", ".gitmodules"])).trim() === "" ? [] : undefined
+  }
+  const retention = retentionOf(proof)
+  if (retention?.kind !== "retained") return undefined
+  const { commits, nestedCheckouts, path, repositories } = JSON.parse(
+    readFileSync(retention.manifest, "utf8"),
+  ) as WorktreeRemovalProof
+  // Its list leaves out a component's second checkout, and a component the main checkout lacks: only the copy has that.
+  const complete =
+    !nestedCheckouts?.length && repositories.every((one) => existsSync(join(repo, relative(path, one), ".git")))
+  return complete ? commits?.kept : undefined
+}
+
+/** Retires a branch that never held more than its binding, unless the closed folder had work in a component. */
+async function retireUnusedBranch(
+  input: Readonly<{
+    repo: string
+    git: Git
+    branch: string
+    tip: string
+    issue: string | undefined
+    target: string
+    actor: string
+    io: YrdCliIO
+    log: LocalBranchRetirement["log"]
+    env?: RefDeleteEnvLink
+    proof: WorktreeRemovalProof | undefined
+  }>,
+): Promise<LocalBranchRetirementResult> {
+  const { repo, git, branch, tip, issue, target, actor, io, log, env, proof } = input
+  return retireLocalBranch({
+    repo,
+    git,
+    branch,
+    tip,
+    actor,
+    issue,
+    reason: ONLY_BOUND,
+    log,
+    ...(env === undefined ? {} : { queueRefDelete: { env } }),
+    protections: async () => {
+      try {
+        const own = await commitsOnlyComponentsHad(repo, git, tip, proof)
+        const work = own?.map((one) => `a component had a commit of its own, ${one.commit} in ${one.repository}`) ?? [
+          "the removal doesn't say whether a component had commits of its own",
+        ]
+        return [...work, ...(await readBranchProtections(io, { repo, branch, tip, issue })).protections]
+      } catch (cause) {
+        // The environment is closed all the same: a branch that may stay is no failure of the close.
+        return [`what may hold it can't be read: ${cause instanceof Error ? cause.message : String(cause)}`]
+      }
+    },
+    disposition: { kind: "unused", target },
+  })
+}
+
 /** The existing public store's retention report owns the proof shape. */
 export type WorktreeRemovalProof = Parameters<
   NonNullable<NonNullable<Parameters<GitWorktreeStore["remove"]>[1]>["retention"]>["report"]
@@ -2645,12 +2721,15 @@ export async function previewCloseBranch(
       return { branch, tip, outcome: "would-keep", reason, ...snapshot }
     }
     if (input.preserve) return keep("the close would preserve work")
-    if (!change) {
+    const issue = change ? change.issue : await onlyBoundTo(git, main, branch, tip)
+    if (!change && issue === undefined) {
       if (!(await isAncestor(git, tip, main))) return keep(offMainReason(tip, false, false))
       return unknown("No local submission history.")
     }
-    if (!withdrawn && change.status !== "merged") return keep(`the change is ${change.status}`)
-    if (change.commit !== tip) return keep("the tip differs from the submission")
+    const besides = change ? undefined : await madeBesides(git, input.checkout, tip)
+    if (besides !== undefined) return keep(besides)
+    if (change && !withdrawn && change.status !== "merged") return keep(`the change is ${change.status}`)
+    if (change && change.commit !== tip) return keep("the tip differs from the submission")
     for (const row of await registeredWorktrees(git)) {
       if (resolve(row.path) === input.checkout) continue
       if (row.branch === branch) return keep(`the branch is checked out at ${row.path}`)
@@ -2659,15 +2738,17 @@ export async function previewCloseBranch(
         return keep(`${operation.operation} holds the branch at ${row.path}`)
       }
     }
-    if (!(await isAncestor(local, tip, main))) {
+    if (change && !(await isAncestor(local, tip, main))) {
       return keep(offMainReason(tip, withdrawn, !withdrawn && (await patchEquivalentOffTarget(local, main, tip))))
     }
-    const holds = await readBranchProtections(io, { repo, branch, tip, issue: change.issue }, input.budget)
+    const holds = await readBranchProtections(io, { repo, branch, tip, issue }, input.budget)
     if (holds.protections.length) return keep(holds.protections.join(", "))
+    const reason = change ? "on main" : ONLY_BOUND
+    const unless = change ? "" : ", unless a component has commits of its own"
     io.stderr(
-      `yrd: would also delete the local branch ${branch} (${tip}, on main)${reading()}. The real close asks again.\n`,
+      `yrd: would also delete the local branch ${branch} (${tip}, ${reason})${reading()}${unless}. The real close asks again.\n`,
     )
-    return { branch, tip, outcome: "would-delete", reason: "on main", ...snapshot }
+    return { branch, tip, outcome: "would-delete", reason, ...snapshot }
   } catch (error) {
     return unknown(error instanceof Error ? error.message : String(error))
   }
@@ -2710,23 +2791,24 @@ async function captureAuthorRelease(
   input.reads.push(`merged event history: ${historySource}#${queue} branch ${branch}`)
   // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
   const store = createEventStore(input.repo, queueClone ?? url, input.selection, runnerFor(input.git).backend)
-  const { history } = await readBranchHistory(store, queue, branch)
-  if (
-    history === undefined ||
-    (history.state.status !== "merged" &&
-      !(history.state.status === "cancelled" && history.state.reason === "withdrawn"))
-  ) {
-    return {
-      kind: "none",
-      reason: input.closeBranch
-        ? `the branch has ${history?.state.status ?? "no submitted"} history on main`
-        : `${historySource}#${queue}: ${branch} has ${history?.state.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
+  const change = (await readBranchHistory(store, queue, branch)).history?.state
+  const none: AuthorReleaseResult = {
+    kind: "none",
+    reason: input.closeBranch
+      ? `the branch has ${change?.status ?? "no submitted"} history on main`
+      : `${historySource}#${queue}: ${branch} has ${change?.status ?? "no submitted"} history; no merged or withdrawn author ref to retire`,
+  }
+  if (change !== undefined) {
+    if (change.status !== "merged" && !(change.status === "cancelled" && change.reason === "withdrawn")) return none
+    if (change.commit !== tip || (await refAt(input.git, `refs/heads/${branch}`)) !== tip) {
+      throw new Error(`${branch}@${tip}: checkout no longer matches its merged submission and local ref`)
     }
   }
-  const change = history.state
-  if (change.commit !== tip || (await refAt(input.git, `refs/heads/${branch}`)) !== tip) {
-    throw new Error(`${branch}@${tip}: checkout no longer matches its merged submission and local ref`)
-  }
+  // Measured against its own parent: that asks the branch's log alone. The target is read only for a branch that may go.
+  const boundTo = change === undefined ? await onlyBoundTo(input.git, `${tip}^`, branch, tip) : undefined
+  if (change === undefined && boundTo === undefined) return none
+  const besides = change === undefined ? await madeBesides(input.git, input.checkout, tip) : undefined
+  if (besides !== undefined) return { kind: "none", reason: besides }
   input.reads.push(`queue custody: ${store.remote}#${queue}`)
   const target = await readRemoteCommit(input.git, store.remote, `refs/heads/${queue}`)
   if (target === undefined) throw new Error(`${branch}: ${store.remote}#${queue} is missing; branch kept`)
@@ -2749,15 +2831,15 @@ async function captureAuthorRelease(
     })
     log.write({ kind: "queue", queue: `${store.remote}#${queue}` })
     let base = tip
-    if (change.status === "merged" && change.componentAuthors?.length) {
+    if (change?.status === "merged" && change.componentAuthors?.length) {
       if (change.merge === undefined) throw new Error(`${branch}: merged history has no component landing commit`)
       const parent = await refAt(input.git, `${change.merge}^1`)
       if (parent === undefined) throw new Error(`${branch}: landing ${change.merge} has no readable parent`)
       base = parent
     }
-    const captured = { ...input, branch, change, base, target, store, queue, log }
-    const authors = change.status === "merged" ? await captureMergedComponentAuthors(captured) : []
-    if (change.status !== "merged" && change.componentAuthors?.length) {
+    const captured = { ...input, branch, base, target, store, queue, log }
+    const authors = change?.status === "merged" ? await captureMergedComponentAuthors({ ...captured, change }) : []
+    if (change?.status !== "merged" && change?.componentAuthors?.length) {
       input.io.stderr(`yrd: ${branch}: withdrawn component authors kept; no merged component landing was proved\n`)
     }
     let used = false
@@ -2815,14 +2897,18 @@ async function captureAuthorRelease(
               actor,
               proofs: proof === undefined ? [] : [proof],
             })
-            const root = await retireMergedRootAuthor({ ...captured, target: freshTarget, actor })
+            const root = change
+              ? await retireMergedRootAuthor({ ...captured, change, target: freshTarget, actor })
+              : await retireUnusedBranch({ ...captured, issue: boundTo, target: freshTarget, actor, proof })
             if (!input.closeBranch && root.outcome === "removed") {
               const kept =
                 root.event !== undefined
                   ? `tip kept in ${root.event.ref} (event ${root.event.tip.slice(0, 12)})`
                   : root.archiveRef !== undefined
                     ? `tip kept in ${root.archiveRef}`
-                    : `tip is on ${queue} at ${freshTarget.slice(0, 12)}`
+                    : change === undefined
+                      ? "there was nothing to keep"
+                      : `tip is on ${queue} at ${freshTarget.slice(0, 12)}`
               input.io.stderr(`yrd: branch ${branch}@${tip} removed (${root.reason}); ${kept}\n`)
             }
             // hh#44466 part 4: a sandboxed delete is queued, never reported deleted; the updater decides and logs it.
@@ -2840,7 +2926,9 @@ async function captureAuthorRelease(
               )
             }
             const rootIncomplete = root.outcome === "failed"
-            const receipt = input.closeBranch ? { root } : {}
+            const receipt = input.closeBranch
+              ? { root: change && root.outcome === "removed" ? { ...root, reason: "on main" } : root }
+              : {}
             if (componentResult.incomplete.length > 0 || rootIncomplete) {
               return {
                 ...receipt,

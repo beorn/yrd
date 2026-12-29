@@ -1453,7 +1453,7 @@ async function addsNothing(git: GitRunner, target: string, commit: string): Prom
  * 33170 @cto 1a7a3153 condition 2: an off-target head is removable only when the root commit at HEAD and the tip of
  * its local branch are each contained in what `origin` publishes now — its target branch or the same-named branch —
  * read from the remote, never from a remote-tracking ref that may be stale. On a branch, a tip that adds nothing needs
- * no publication. The removal leaves the branch (closeEnvironment removes the worktree only), so a reopened issue
+ * no publication. The local branch goes only when the target has its commit or it never held any, so a reopened issue
  * finds `task/<name>` on the remote and `yrd env open --issue <ref> --bay <name>` adopts it into a new environment.
  */
 async function proveRootPublished(

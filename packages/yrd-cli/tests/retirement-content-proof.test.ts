@@ -6,12 +6,12 @@
  * @reach fs-walk <fixture-only: temporary native Git repositories>
  * @testonly none
  */
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, expect, it } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
-import { patchEquivalentOffTarget } from "@yrd/queue-core"
+import { onlyBoundTo, patchEquivalentOffTarget } from "@yrd/queue-core"
 
 describe("patch equivalence off the target", () => {
   // @failure A parentless graph-only root is admitted when a missing tree reply is read as an object id.
@@ -208,6 +208,36 @@ describe("patch equivalence off the target", () => {
     expect(listed.every((line) => line.startsWith("- "))).toBe(true)
     await expect(patchEquivalentOffTarget(git, "main", tip)).resolves.toBe(false)
   })
+})
+
+it.each([
+  ["nothing but its binding", "31855"],
+  ["a commit that was reset away", undefined],
+  ["a commit by hand with the binding's words", undefined],
+  ["a binding that changes a file", undefined],
+  ["a binding on another commit than its first", undefined],
+  ["a first commit the target lacks", undefined],
+  ["another tip than the one asked about", undefined],
+  ["no log", undefined],
+] as const)("a branch with %s was only bound to: %s (31855)", async (held, issue) => {
+  const { root, git } = await equivalenceFixture("only-bound")
+  const main = await commitFiles(root, git, { "r.txt": "r\n" }, "root")
+  const commit = async (files: string, parent: string) =>
+    (await git(["commit-tree", files, "-p", parent, "-m", "Bind work to 31855"])).trim()
+  const other = await commit(`${main}^{tree}`, main)
+  const first = held === "a first commit the target lacks" ? other : main
+  await git(["branch", "unused", first])
+  if (held === "a commit that was reset away") {
+    await git(["update-ref", "refs/heads/unused", other])
+    await git(["update-ref", "refs/heads/unused", first])
+  }
+  const files = held === "a binding that changes a file" ? (await git(["mktree"], "")).trim() : `${first}^{tree}`
+  const tip = await commit(files, held === "a binding on another commit than its first" ? other : first)
+  const said = held === "a commit by hand with the binding's words" ? "commit: Bind work to" : "yrd env open: bind"
+  await git(["update-ref", "-m", `${said} 31855`, "refs/heads/unused", tip])
+  if (held === "no log") rmSync(join(root, ".git/logs/refs/heads/unused"))
+  const asked = held === "another tip than the one asked about" ? first : tip
+  await expect(onlyBoundTo(git, "main", "unused", asked)).resolves.toBe(issue)
 })
 
 async function equivalenceFixture(name: string): Promise<{ root: string; git: ReturnType<typeof gitIn> }> {

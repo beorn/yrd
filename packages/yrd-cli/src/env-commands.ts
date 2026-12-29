@@ -4090,13 +4090,13 @@ export async function closeEnvironment(
         : (result?.outcome ?? (retirementOutcome?.failed.length ? "failed" : "kept")),
     reason:
       result?.detail ??
-      (result?.outcome === "removed" ? "on main" : result?.reason) ??
+      result?.reason ??
       retirementOutcome?.reasons.join(", ") ??
       (retirement && retirement.kind !== "eligible" ? retirement.reason : "the close preserved work"),
   }
   if (branchDecision) {
     const { branch, tip, outcome, reason } = branchDecision
-    if (outcome === "removed") io.stderr(`yrd: also deletes the local branch ${branch} (${tip}, on main)\n`)
+    if (outcome === "removed") io.stderr(`yrd: also deletes the local branch ${branch} (${tip}, ${reason})\n`)
     else if (outcome === "kept") io.stderr(`yrd: keeps the branch ${branch}, because ${reason}\n`)
     else if (outcome === "failed") {
       io.stderr(`yrd: ${branch}@${tip} retirement failed. Inspect the ref and custody (${reason})\n`)
