@@ -15,6 +15,7 @@ import {
   remoteHead,
   remoteUrl,
   resolveGitSelection,
+  YRD_RUNTIME_ENTRY,
   type Git,
   type GitAuthCure,
   type GitSelection,
@@ -162,6 +163,13 @@ function ownRepository(location: string): Readonly<{ repository: string } | { no
   if (!existsSync(location)) return { none: `${location} does not exist` }
   if (repositoryHere(location) === undefined) return { none: `${location} is in no repository` }
   return { repository: mainCheckoutOf(outermostRepository(location)) }
+}
+
+/** The launcher of the repository Yrd ships in, in its main checkout; undefined where there is none. */
+export function hostLauncher(ownLocation: string = yrdOwnLocation()): string | undefined {
+  const own = ownRepository(ownLocation)
+  const launcher = "none" in own ? undefined : join(own.repository, YRD_RUNTIME_ENTRY)
+  return launcher !== undefined && existsSync(launcher) ? launcher : undefined
 }
 
 /**

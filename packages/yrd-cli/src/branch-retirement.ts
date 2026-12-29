@@ -52,6 +52,7 @@ import {
   registeredWorktrees,
   retireLocalBranch,
   retireOriginBranch,
+  publicText,
   remoteHead,
   remoteUrl,
   yrdQueueRunnerDeclarations,
@@ -1629,9 +1630,6 @@ export async function releaseRetainedCheckouts(
   if (request.discard === true && request.submodules === true) {
     throw new Error("retained-checkout discard selects one exact component; omit --submodules")
   }
-  // Transport keeps the configured URL; receipts and diagnostics never retain
-  // its userinfo. Match URLs within error text as well as standalone origins.
-  const publicText = (value: string) => value.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s]*@/giu, "$1")
   type Row = {
     repo: string
     path: string

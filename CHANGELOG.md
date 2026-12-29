@@ -6,6 +6,12 @@
   again (hh #48754). The older request ends as refused, replaced by the newer one; the log names both, and the round
   goes on.
 
+- A bare `yrd` that needs its host's launcher says what to run instead (hh #48129). Where a seat's own Git may not reach
+  GitHub, or git-super is missing, every command ends with the same call through `tools/yrd-runtime.mjs`, its folder and
+  arguments quoted, ready to paste. A refused read also names its remote, refs and folder, never the sign-in in an
+  address. The advice that only `drop` had is gone. Where Yrd ships in a repository without that launcher, nothing is
+  added.
+
 - The issue store finds an issue whose file has moved, so Yrd asks it once (hh #47990). A comparison, a batch and a
   merge's closing trailer no longer ask again for the last part of a path. The store has to answer the path an issue
   left, as km does. A raw counts as naming no issue only when the store says `no item matches` for every word of it that

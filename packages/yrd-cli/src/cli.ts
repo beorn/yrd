@@ -121,7 +121,7 @@ import {
   ISSUES_WRITE_VERBS,
 } from "./issues/declaration.ts"
 import type { YrdCliExitCode, YrdCliIO } from "./types.ts"
-import { formatYrdCommand } from "./command-format.ts"
+import { formatYrdCommand, launcherCure } from "./command-format.ts"
 import { componentsHoldingBranch, componentDropHint } from "./branch-retirement.ts"
 import type { IssueEventSubmitter } from "./issue-event-edge.ts"
 import { issueComparer, issueNumberOf } from "./issue-sameness.ts"
@@ -243,23 +243,6 @@ export function resolveSubmitter(declared: string | undefined, env: NodeJS.Proce
   if (named !== undefined && named !== "") return named
   const launched = env[DEFAULT_SUBMITTER_ENV]?.trim()
   return launched === undefined || launched === "" ? "unknown" : launched
-}
-
-const REFUSED_TRANSPORT =
-  /(?:transport 'github-refused-use-yrd-or-hallo-app' not allowed|remote helper 'github-refused-use-yrd-or-hallo-app' aborted session)/u
-
-/**
- * A drop that cannot fetch the author checkout's origin — its remote is the seat's redirected transport, which only
- * the Yrd launcher's credential path may use — names the route that can: the checkout the launcher ships in, with
- * `--repo` naming the author store. Any other failure is returned unchanged.
- */
-export function dropTransportCure(message: string, branch: string, tip: string, dropRepo: string): string | undefined {
-  if (!REFUSED_TRANSPORT.test(message)) return undefined
-  return (
-    `${message}\n${dropRepo}: its origin is a seat's refused Git transport, so this drop cannot fetch there; run the ` +
-    `same drop from the checkout the Yrd launcher ships in, naming the author store: ` +
-    `yrd drop ${branch} --local --tip ${tip} --repo ${dropRepo}`
-  )
 }
 
 function submitterOption(
@@ -719,13 +702,8 @@ function buildProgram(
     try {
       code = await direct()
     } catch (cause) {
-      const said = cause instanceof Error ? cause.message : String(cause)
-      const repo = options.repo === undefined ? cwd() : resolve(options.repo)
-      const cured =
-        subject.command === "drop-local" ? dropTransportCure(said, subject.branch, subject.tip, repo) : undefined
-      if (cured !== undefined) throw new Error(cured, { cause })
       if (offlineHint === undefined) throw cause
-      throw new Error(`${said}\n${offlineHint}`, { cause })
+      throw new Error(`${cause instanceof Error ? cause.message : String(cause)}\n${offlineHint}`, { cause })
     }
     if (offlineHint !== undefined && code !== 0) io.stderr(`yrd: ${offlineHint}\n`)
     setExit(code)
@@ -2940,7 +2918,10 @@ export async function runYrdProcess(argv: readonly string[], io: YrdCliIO): Prom
       )
       return 2
     }
-    io.stderr(`yrd: ${error instanceof Error ? error.message : String(error)}\n`)
+    const said = error instanceof Error ? error.message : String(error)
+    io.stderr(`yrd: ${said}\n`)
+    const cure = launcherCure(said, io, args)
+    if (cure !== undefined) io.stderr(`${cure}\n`)
     return 2
   } finally {
     logger?.end?.()
