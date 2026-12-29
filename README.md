@@ -83,7 +83,7 @@ yrd merge <branch>              check and merge one branch now, ahead of the lin
 yrd queue withdraw <branch>     take a change out of the line; its ending event keeps the commit
 yrd queue list                  the line, printed once (also `yrd list`)
 yrd watch                       the same list, printed again every 5 seconds
-yrd queue show <branch>         one branch's changes, newest first, each with its events and ending
+yrd queue show <branch>         where one branch stands, then its changes, newest first, each with its events and ending
 yrd queue stats                 merged, failed and retried counts, and time from submit to merge
 yrd queue run                   one round of the queue
 yrd queue up                    a round every 15 seconds; run this under your supervisor

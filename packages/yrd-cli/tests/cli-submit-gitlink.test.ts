@@ -814,7 +814,7 @@ pre-submit: [words]
 
     const shown = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
     expect(shown.exitCode, shown.report).toBe(0)
-    expect(shown.stdout, shown.report).toContain(
+    expect(shown.stdout.split("\n")[0], shown.report).toContain(
       `${branch}: submit requested at ${requested.at} by fixture for ${head} (request ${requested.id}); ` +
         "the queue's next round imports it",
     )
@@ -832,8 +832,28 @@ pre-submit: [words]
     const consumed = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
     expect(consumed.exitCode, consumed.report).toBe(0)
     const after = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+    expect(after.stdout.split("\n")[0], after.report).toMatch(
+      new RegExp(`^ +merged +${branch} ${head.slice(0, 12)} `, "u"),
+    )
     expect(after.stdout, after.report).toContain(`${branch}: submitted at `)
     expect(after.stdout, after.report).toContain(`(request ${requested.id})`)
+
+    // The queue writes nothing new for a head that already waits, so this change is older than its request (47386).
+    const git = gitIn(w.work)
+    writeFileSync(join(w.work, "more.txt"), "more\n")
+    await git(["add", "more.txt"])
+    await git(["commit", "--quiet", "-m", "more\n\nRefs: 25804"])
+    const next = (await git(["rev-parse", "HEAD"])).trim()
+    const target = { remote: "origin", branch: "main" }
+    await submit(git, "origin", { branch, head: next, target, issue: "25804", submitter: "fixture" })
+    const again = await requestLocal(w, branch)
+    const consumedAgain = await yrd(w.work, "queue", "run", "--queue", "main", "--json")
+    expect(consumedAgain.exitCode, consumedAgain.report).toBe(0)
+    expect(settlement(again)).toMatchObject({ outcome: { kind: "submitted", head: next } })
+    const joined = await yrd(w.work, "queue", "show", branch, "--queue", "main", "--fresh")
+    expect(joined.stdout.split("\n")[0], joined.report).toMatch(
+      new RegExp(`^ +merged +${branch} ${next.slice(0, 12)} `, "u"),
+    )
   }, 90_000)
 
   // hh 42589 follow-up (@cto 8f87813f): one request file nothing can parse must not stop every round on the host or

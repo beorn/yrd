@@ -55,6 +55,7 @@ import {
   preflightQueueGitConfig,
   preflightGitProcess,
   isAncestor,
+  mergeBase,
   reconstructibleFromMain,
   refAt,
   remoteUrl,
@@ -379,11 +380,12 @@ async function implicitIssueName(
     sameIssue: SameIssue
     /** hh #43243: the opening seat's declared name; a branch another seat holds is refused, never adopted. */
     seat?: string
+    stderr: (text: string) => void
   }>,
   /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
   unread: string[],
 ): Promise<string> {
-  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue, seat } = input
+  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue, seat, stderr } = input
   const prefix = "refs/heads/task/"
   const trackingPrefix = "refs/remotes/origin/task/"
   const local = createLocalEventStore(root, git.selection)
@@ -406,6 +408,35 @@ async function implicitIssueName(
         throw new Error(`yrd env open: origin branch ${ref} moved during issue binding lookup; retry the open`)
       }
       branches.set(ref, head)
+    }
+  }
+  const strays = new Set<string>()
+  // A shallow clone hides where histories meet, so nothing in it is shown to come from another repository.
+  const shallow = (await git(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+  if (branches.size > 0 && !shallow) {
+    const beyond = [...new Set(branches.values()), `^${base}`]
+    const roots = (await git(["rev-list", "--max-parents=0", ...beyond])).split("\n").filter((root) => root !== "")
+    const foreign =
+      roots.length === 0 ? "" : await git(["rev-list", ...roots.map((root) => `--ancestry-path=${root}`), ...beyond])
+    const reachesForeignRoot = new Set(foreign.split("\n"))
+    // A commit that shares none with the base came from another repository, and so did the issues it names.
+    const isForeign = async (head: string): Promise<boolean> => (await mergeBase(git, head, base)) === undefined
+    for (const [ref, head] of branches) {
+      if (!reachesForeignRoot.has(head) || !(await isForeign(head))) continue
+      const name = ref.slice(prefix.length)
+      // Every head of that name counts, here and at origin: a foreign one that hides our own stays, and is refused when read.
+      const tracked = tracking.get(`${trackingPrefix}${name}`) ?? head
+      let atOrigin = remote.get(ref) ?? head
+      if (atOrigin !== head && atOrigin !== tracked) {
+        atOrigin = (await readRemoteCommits(git, "origin", [ref])).get(ref) ?? head
+      }
+      if (!(await isForeign(tracked)) || !(await isForeign(atOrigin))) continue
+      branches.delete(ref)
+      strays.add(ref)
+      stderr(
+        `yrd: env open: passed over task/${name}: it shares no commit with ${base.slice(0, 12)}, so it came ` +
+          `from another repository; its owner should remove it here\n`,
+      )
     }
   }
   if (branches.size > 0) {
@@ -486,7 +517,14 @@ async function implicitIssueName(
     }
   }
   // Preserve the old full-path branch if one predates explicit bindings.
-  return branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
+  const name = branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
+  if (strays.has(`${prefix}${name}`)) {
+    throw new Error(
+      `yrd env open: task/${name} is a branch of another repository, so nothing was opened; ` +
+        `take another name with --bay <name> --issue ${issue}`,
+    )
+  }
+  return name
 }
 
 /**
@@ -1066,6 +1104,43 @@ function announceBinding(io: YrdCliIO, branch: string, issue: string, verb: "ope
   )
 }
 
+/** The commit `env open` was given: a full object ID as written, or the one commit a shortened ID stands for here. */
+async function commitArgument(git: GitRunner, root: string, given: string): Promise<string> {
+  if (/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(given)) return given
+  // Git itself shortens to no fewer than seven digits; an issue's number has fewer.
+  if (/^[0-9a-f]{7,}$/u.test(given)) {
+    const commits: string[] = []
+    for (const object of (await git(["rev-parse", `--disambiguate=${given}`])).split("\n")) {
+      if (object !== "" && (await git(["cat-file", "-t", object])).trim() === "commit") commits.push(object)
+    }
+    const [commit] = commits
+    if (commit !== undefined && commits.length === 1) return commit
+    throw new Error(
+      commit === undefined
+        ? `yrd env open: no commit in ${root} begins with ${given}; fetch that commit before opening it`
+        : `yrd env open: ${commits.length} commits in ${root} begin with ${given}; name one in full: ${commits.join(", ")}`,
+    )
+  }
+  // The argument is an exact commit and nothing else; a BRANCH is opened
+  // with --bay/--issue and no argument. Offering only `rev-parse HEAD`
+  // answered a question the caller had not asked: it resolves to a commit
+  // and detaches, discarding the branch identity they named.
+  // A decimal issue id is all hex, and git reads a short all-hex string as an object prefix too: the ref probe
+  // rethrew its blob/tree error in place of this message (31210, @cto f847cdae), so an all-hex argument is not probed.
+  const issueId = /^\d+$/u.test(given)
+  const resolved = /^[0-9a-f]+$/u.test(given) ? undefined : await refAt(git, given)
+  throw new Error(
+    `yrd env open takes an exact commit object ID as its argument, not '${given}'.` +
+      (issueId ? ` To open an environment for issue ${given}: yrd env open --issue ${given}.` : "") +
+      (resolved === undefined ? "" : ` '${given}' is a ref here, and this argument never accepts one.`) +
+      ` To open or adopt a branch, pass --bay <name> or --issue <ref> with no argument;` +
+      ` the branch it opens or adopts is always task/<name>.` +
+      (issueId
+        ? ""
+        : ` To retain an exact commit detached, resolve one first with git rev-parse ${resolved === undefined ? "HEAD" : given}.`),
+  )
+}
+
 /**
  * `yrd env open` — open an environment for one branch and keep it. Prints its
  * path on stdout, which is what a caller `cd`s into.
@@ -1076,14 +1151,27 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   if (options.hold !== undefined && options.hold.trim() === "") {
     throw new Error("yrd env open --hold needs a non-empty reason")
   }
+  if (options.commit !== undefined && options.issue !== undefined) {
+    throw new Error(
+      `yrd env open takes a commit or an issue, not both: a commit is opened detached, without a branch. ` +
+        `Either yrd env open ${options.commit} --expires <duration|instant>, or yrd env open --issue ${options.issue}.`,
+    )
+  }
+  const commit =
+    options.commit === undefined
+      ? undefined
+      : await commitArgument(gitIn(root, undefined, selection), root, options.commit)
   // 33758 keep-rule: an environment with neither an issue nor an expiry is unowned — no retirement path can
   // name it and the census only sees it by ancestry. Refused before a bay, branch or worktree exists, naming
   // both cures in one line.
   if (options.issue === undefined && options.expires === undefined) {
     throw new Error(
-      "yrd env open refuses to open an environment with neither an issue nor an expiry: nothing would name it " +
-        "for retirement or review later. Pass --issue <ref> to bind the branch with a Refs commit, or " +
-        "--expires <duration|instant> (at most 7d) for a bay retained at an exact commit.",
+      commit === undefined
+        ? "yrd env open refuses to open an environment with neither an issue nor an expiry: nothing would name it " +
+            "for retirement or review later. Pass --issue <ref> to bind the branch with a Refs commit, or " +
+            "--expires <duration|instant> (at most 7d) for a bay retained at an exact commit."
+        : `yrd env open ${options.commit} needs --expires <duration|instant> (at most 7d), such as --expires 1d: ` +
+            "a commit opened without a branch has nothing else that would name it for retirement later.",
     )
   }
   const expiresAt = options.expires === undefined ? undefined : parseEnvExpires(options.expires)
@@ -1092,32 +1180,6 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
   // or worktree registration behind. Reading it only at the pin — after
   // provisioning — stranded an unlocked environment on every refusal.
   const declaredIdentity = declaredSeatIdentity()
-  const commit = options.commit
-  if (commit !== undefined && options.issue !== undefined) {
-    throw new Error(
-      `yrd env open cannot bind --issue ${options.issue} to a detached commit; open a branch with --issue and no commit argument`,
-    )
-  }
-  if (commit !== undefined && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(commit)) {
-    // The argument is an exact commit and nothing else; a BRANCH is opened
-    // with --bay/--issue and no argument. Offering only `rev-parse HEAD`
-    // answered a question the caller had not asked: it resolves to a commit
-    // and detaches, discarding the branch identity they named.
-    // A decimal issue id is all hex, and git reads a short all-hex string as an object prefix too: the ref probe
-    // rethrew its blob/tree error in place of this message (31210, @cto f847cdae), so an all-hex argument is not probed.
-    const issueId = /^\d+$/u.test(commit)
-    const resolved = /^[0-9a-f]+$/u.test(commit) ? undefined : await refAt(gitIn(root, undefined, selection), commit)
-    throw new Error(
-      `yrd env open takes an exact commit object ID as its argument, not '${commit}'.` +
-        (issueId ? ` To open an environment for issue ${commit}: yrd env open --issue ${commit}.` : "") +
-        (resolved === undefined ? "" : ` '${commit}' is a ref here, and this argument never accepts one.`) +
-        ` To open or adopt a branch, pass --bay <name> or --issue <ref> with no argument;` +
-        ` the branch it opens or adopts is always task/<name>.` +
-        (issueId
-          ? ""
-          : ` To retain an exact commit detached, resolve one first with git rev-parse ${resolved === undefined ? "HEAD" : commit}.`),
-    )
-  }
   const target = commit === undefined ? await originHead(gitIn(root, undefined, selection)) : "HEAD"
   const canResolveAliases =
     options.issue !== undefined &&
@@ -1146,6 +1208,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
             ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen, primeAliases: sameIssue.prime } : {}),
             sameIssue,
             ...(declaredIdentity === undefined ? {} : { seat: declaredIdentity.name }),
+            stderr: (text) => io.stderr(text),
           },
           skippedIssueKeys,
         )) ??

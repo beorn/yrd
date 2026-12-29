@@ -2534,7 +2534,7 @@ function addExamples(program: CliCommand, name: string): void {
     [`$ ${name} queue show fix-login`, "the branch's changes, each check's result and log"],
     [`$ ${name} queue run`, "one round of queue work, run now"],
     [`$ ${name} check affected-tests`, "run one of the queue's checks here, now"],
-    [`$ ${name} env open <commit>`, "open an exact commit detached and keep it"],
+    [`$ ${name} env open <commit> --expires 1d`, "open an exact commit detached and keep it for a day"],
   ])
 }
 

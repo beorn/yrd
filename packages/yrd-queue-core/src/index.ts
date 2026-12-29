@@ -15,9 +15,7 @@
  * worktree plumbing, the log writer, the shapes of arguments nobody names —
  * and every one of them read as a promise the package was not keeping. A name
  * a consumer needs is one line to add back; a name nobody needs is a surface
- * that has to keep working. `mergeBase` is deliberately NOT here: the two
- * modules that use it are inside this package and import `./git.ts`, which is
- * their path, not this one.
+ * that has to keep working.
  */
 
 export {
@@ -165,6 +163,7 @@ export {
   readRemoteCommit,
   readRemoteCommits,
   isAncestor,
+  mergeBase,
   gitlinkRows,
   mergeChangesNothing,
   reconstructibleFromMain,
@@ -346,6 +345,7 @@ export {
   type QuarantinedRequest,
   submitIntentFile,
   submitRequestFor,
+  submitRequestIsNewer,
   submitRequestLine,
   type SubmitRequestReading,
   listLegacyWithdrawIntents,

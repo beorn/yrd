@@ -1450,6 +1450,50 @@ describe("yrd env open says which input selects which path", () => {
     expect(existsSync(join(w.work, ".bays"))).toBe(false)
   })
 
+  it("opens the one commit a shortened ID stands for, and refuses one that stands for none or two (47386)", async () => {
+    const w = await world("true")
+    const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const open = async (...args: string[]) => {
+      const run = capture(w.work)
+      return { code: await runYrdProcess(["bun", "yrd", "env", "open", ...args], run.io), ...run }
+    }
+
+    const opened = await open(head.slice(0, 12), "--expires", "1d", "--json")
+    expect(opened.code, opened.stderr()).toBe(0)
+    expect(JSON.parse(opened.stdout())).toMatchObject({ head })
+
+    writeFileSync(join(w.work, "BLOB"), "47386 fixture\n")
+    const blob = (await w.git(["hash-object", "-w", "BLOB"])).trim().slice(0, 12)
+    const none = await open(blob, "--expires", "1d")
+    expect(none.code).toBe(2)
+    expect(none.stderr()).toContain(`no commit in ${w.work} begins with ${blob}; fetch that commit`)
+
+    const messagesWhoseIdsBeginAlike = [13126, 13711]
+    for (const n of messagesWhoseIdsBeginAlike) {
+      const person = "a <a> 0 +0000"
+      const text = `tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor ${person}\ncommitter ${person}\n\n${n}\n`
+      writeFileSync(join(w.work, "COMMIT"), text)
+      await w.git(["hash-object", "-t", "commit", "-w", "COMMIT"])
+    }
+    const two = await open("a542e61", "--expires", "1d")
+    expect(two.code).toBe(2)
+    expect(two.stderr()).toContain("a542e61c97a4ca5f6d08191906f5489ed5b5e027")
+    expect(two.stderr()).toContain("a542e617630441befb542e0bce39b99773b933ff")
+  })
+
+  it("names the one flag a commit still needs, and never both a commit and an issue (47386)", async () => {
+    const w = await world("true")
+    const head = (await w.git(["rev-parse", "HEAD"])).trim().slice(0, 12)
+    const bare = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", head], bare.io)).toBe(2)
+    expect(bare.stderr()).toContain(`yrd env open ${head} needs --expires`)
+    expect(bare.stderr()).not.toContain("--issue")
+    const both = capture(w.work)
+    expect(await runYrdProcess(["bun", "yrd", "env", "open", head, "--issue", "41938"], both.io)).toBe(2)
+    expect(both.stderr()).toContain(`yrd env open ${head} --expires`)
+    expect(both.stderr()).toContain("yrd env open --issue 41938")
+  })
+
   it("still tells a missing full commit id to fetch it first (31210 control)", async () => {
     const w = await world("true")
     const missing = "1".repeat(40)
@@ -2088,7 +2132,7 @@ console.log(JSON.stringify({keys: [raw]}))\n`,
     expect(named.stderr()).toContain("but it names issue 41938; refusing")
   })
 
-  it.each(["alias", "split", "fresh", "ambiguous"] as const)(
+  it.each(["alias", "split", "fresh", "ambiguous", "stray", "same name", "over new", "over old", "shallow"] as const)(
     "compares opaque branch aliases before provisioning (%s)",
     async (mode) => {
       const w = await world(":")
@@ -2118,15 +2162,45 @@ console.log(JSON.stringify({keys}))\n`,
         await w.git(["switch", "--quiet", "-c", branch, base])
         await w.git(["commit", "--quiet", "--allow-empty", "-m", "bind work", "-m", `Refs: ${key}`])
       }
+      const createNewBranch = mode === "fresh" || mode === "ambiguous" || mode === "same name"
+      const key = createNewBranch ? "new-issue" : "requested-alias"
+      // A stray over origin's own branch of its name: one never fetched here, and one only the last fetch still knows.
+      const hides = mode === "over new" || mode === "over old"
+      if (hides || mode === "shallow") await w.git(["push", "--quiet", "origin", "task/renamed"])
+      if (mode === "over new") await w.git(["update-ref", "-d", "refs/remotes/origin/task/renamed"])
+      if (mode === "over old") await gitIn(join(w.work, "..", "remote.git"))(["branch", "-D", "task/renamed"])
+      if (mode === "shallow") await w.git(["fetch", "--quiet", "--depth=1", "origin"])
+      if (mode === "stray" || mode === "same name" || hides) {
+        // Pushed here from another repository by mistake: it names the very key, and shares no commit with main.
+        const name = hides ? "renamed" : mode === "stray" ? "stray" : key
+        const stray = await w.git(["commit-tree", "-m", "bind work", "-m", `Refs: ${key}`, `${base}^{tree}`])
+        await w.git(["update-ref", `refs/heads/task/${name}`, stray.trim()])
+      }
+      if (mode === "stray") {
+        await w.git(["push", "--quiet", "origin", "task/stray"])
+        const origin = gitIn(join(w.work, "..", "remote.git"))
+        const theirs = ["commit-tree", "-p", "task/stray", "-m", "went on at origin", "task/stray^{tree}"]
+        await origin(["update-ref", "refs/heads/task/stray", (await origin(theirs)).trim()])
+        await w.git(["switch", "--quiet", "task/stray"])
+        await w.git(["commit", "--quiet", "--allow-empty", "-m", "went on after the push"])
+        await w.git(["switch", "--quiet", "task/renamed"])
+        await w.git(["merge", "--quiet", "--allow-unrelated-histories", "-m", "take it in", "task/stray"])
+      }
       await w.git(["switch", "--quiet", "main"])
       const before = await w.git(["worktree", "list", "--porcelain"])
       const run = capture(w.work)
-      const createNewBranch = mode === "fresh" || mode === "ambiguous"
-      const key = createNewBranch ? "new-issue" : "requested-alias"
       const code = await runYrdProcess(["bun", "yrd", "env", "open", "--issue", key, "--json"], run.io)
       if (mode === "split") {
         expect(code, run.stderr()).toBe(2)
         expect(run.stderr()).toContain("task/renamed, task/unrelated")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else if (mode === "same name") {
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain("task/new-issue is a branch of another repository, so nothing was opened")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
+      } else if (hides || mode === "shallow") {
+        expect(code, run.stderr()).toBe(2)
+        expect(run.stderr()).toContain("cannot read issue binding for task/renamed")
         expect(await w.git(["worktree", "list", "--porcelain"])).toBe(before)
       } else if (mode === "ambiguous") {
         // #42029 (@cto 029f8059): when the answer's own keys name the requested issue the record may BE this
@@ -2140,6 +2214,7 @@ console.log(JSON.stringify({keys}))\n`,
       } else {
         expect(code, run.stderr()).toBe(0)
         expect(JSON.parse(run.stdout())).toMatchObject({ branch: createNewBranch ? "task/new-issue" : "task/renamed" })
+        expect(run.stderr().includes("task/stray")).toBe(mode === "stray")
       }
       expect((await w.git(["branch", "--list", "task/requested-alias"])).trim()).toBe("")
     },
