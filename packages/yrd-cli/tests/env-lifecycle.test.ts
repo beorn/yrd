@@ -2743,6 +2743,163 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     60_000,
   )
 
+  it.each([
+    ["nothing", "would-delete", undefined],
+    ["nothing, closed by the queue", "would-delete", undefined],
+    ["a clean component", "would-delete", undefined],
+    ["a commit", "would-keep", "no submitted history"],
+    ["a commit on no branch", "would-keep", "its environment also made other commits"],
+    ["a hold on its issue", "would-keep", "held for 31855-unused"],
+    ["a hold that can't be read", "unknown", "can't be read: no issue store"],
+    ["a second checkout", "would-keep", "branch is checked out at"],
+    ["a branch that moves during the close", "would-delete", "branch moved"],
+    ["a branch that moves and returns during the close", "would-delete", "its log doesn't show only the commit"],
+    ["a component's own commit", "would-delete", "a component had a commit of its own"],
+    ["a component's second checkout", "would-delete", "doesn't say whether a component"],
+    ["a component it had for a while", "would-delete", "doesn't say whether a component"],
+  ] as const)("env close, environment with %s: %s, kept because: %s (31855)", async (held, preview, because) => {
+    const w = await world(":")
+    if (held.includes("component")) await addMaterializedDependency(w)
+    await birthEventQueue(w.work, "main", { localStore: false })
+    await w.git(["remote", "set-head", "origin", "main"])
+    const opened = capture(w.work)
+    expect(
+      await runYrdProcess(
+        ["bun", "yrd", "env", "open", "--bay", "unused", "--issue", "31855-unused", "--json", "--expires", "1d"],
+        opened.io,
+      ),
+      opened.stderr(),
+    ).toBe(0)
+    const { path, branch } = JSON.parse(opened.stdout()) as { path: string; branch: string }
+    const ref = `refs/heads/${branch}`
+    if (held === "a commit") {
+      writeFileSync(join(path, "work.txt"), "work\n")
+      await gitIn(path)(["add", "work.txt"])
+      await gitIn(path)(["commit", "--quiet", "-m", "work"])
+    }
+    if (held === "a commit on no branch") {
+      await gitIn(path)(["checkout", "--quiet", "--detach"])
+      await gitIn(path)(["commit", "--quiet", "--allow-empty", "-m", "work"])
+      await gitIn(path)(["checkout", "--quiet", branch])
+    }
+    if (held === "a second checkout") {
+      await w.git(["worktree", "add", "--quiet", "--force", join(dirname(w.work), "second"), branch])
+    }
+    if (held === "a component's second checkout") {
+      const extra = join(dirname(w.work), "extra")
+      await gitIn(join(path, "vendor/dependency"))(["worktree", "add", "--quiet", "-b", "side", extra])
+      await gitIn(extra)(["commit", "--quiet", "--allow-empty", "-m", "only this folder has it"])
+    }
+    if (held === "a component's own commit") {
+      const component = gitIn(join(path, "vendor/dependency"))
+      const pin = (await component(["rev-parse", "HEAD"])).trim()
+      await component(["switch", "--quiet", "-c", "side"])
+      await component(["commit", "--quiet", "--allow-empty", "-m", "only this folder has it"])
+      await component(["checkout", "--quiet", "--detach", pin])
+    }
+    if (held === "a component it had for a while") {
+      const { gitDirectory } = await inspectCheckoutGitMetadata(path)
+      const store = join(gitDirectory, "modules/vendor/tried")
+      cpSync(join(gitDirectory, "modules/vendor/dependency"), store, { recursive: true })
+      const git = gitIn(w.work)
+      const tree = (await git(["--git-dir", store, "rev-parse", "HEAD^{tree}"])).trim()
+      const work = (await git(["--git-dir", store, "commit-tree", tree, "-m", "only this folder has it"])).trim()
+      await git(["--git-dir", store, "update-ref", "refs/heads/side", work])
+    }
+    let tip = (await w.git(["rev-parse", ref])).trim()
+    const looked = capture(w.work)
+    const closed = capture(w.work)
+    if (held === "a hold that can't be read") {
+      looked.io.localBranchProtections = closed.io.localBranchProtections = async () => {
+        throw new Error("no issue store")
+      }
+    }
+    if (held === "a hold on its issue") {
+      looked.io.localBranchProtections = closed.io.localBranchProtections = async ({ issue }) => ({
+        protections: [`held for ${issue}`],
+        evidence: [],
+      })
+    }
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "close", path, "--dry-run", "--json"], looked.io),
+      looked.stderr(),
+    ).toBe(0)
+    expect(JSON.parse(looked.stdout()), looked.stderr()).toMatchObject({ branchDecision: { branch, outcome: preview } })
+    if (held.startsWith("a branch that moves")) {
+      const own = tip
+      const other = (await w.git(["commit-tree", `${own}^{tree}`, "-p", own, "-m", "somebody else's"])).trim()
+      if (!held.includes("returns")) tip = other
+      let asked = 0
+      closed.io.localBranchProtections = async () => {
+        if (++asked === 2) {
+          await w.git(["update-ref", ref, other])
+          await w.git(["update-ref", ref, tip])
+        }
+        return { protections: [], evidence: [] }
+      }
+    }
+    const queue = held === "nothing, closed by the queue"
+    const custody = { componentCustody: { primaryRoot: w.work, targetBranch: "main" }, noRehome: true }
+    expect(
+      queue
+        ? await closeEnvironment(path, { json: true, ...custody }, closed.io, undefined, "refuse")
+        : await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], closed.io),
+      closed.stderr(),
+    ).toBe(0)
+    expect(existsSync(path)).toBe(false)
+    expect((await w.git(["for-each-ref", "--format=%(objectname)", ref])).trim(), closed.stderr()).toBe(
+      because === undefined ? "" : tip,
+    )
+    expect(closed.stderr()).toContain(
+      queue
+        ? `branch ${branch}@${tip} removed (only the empty commit that bound it to its issue)`
+        : because === undefined
+          ? `also deletes the local branch ${branch} (${tip}, only the empty commit that bound it to its issue)`
+          : `keeps the branch ${branch}, because`,
+    )
+    if (queue) return
+    expect(JSON.parse(closed.stdout())).toMatchObject({
+      branchDecision:
+        because === undefined
+          ? { branch, tip, outcome: "removed" }
+          : { branch, outcome: "kept", reason: expect.stringContaining(because) },
+    })
+  })
+
+  it("keeps an unused branch when its queue isn't main's, or the removal says nothing of components (31855)", async () => {
+    const w = await world(":")
+    await addMaterializedDependency(w)
+    await birthEventQueue(w.work, "main", { localStore: false })
+    const opened = capture(w.work)
+    const open = [
+      "bun",
+      "yrd",
+      "env",
+      "open",
+      "--bay",
+      "unused",
+      "--issue",
+      "31855-unused",
+      "--json",
+      "--expires",
+      "1d",
+    ]
+    expect(await runYrdProcess(open, opened.io), opened.stderr()).toBe(0)
+    const { path, branch } = JSON.parse(opened.stdout()) as { path: string; branch: string }
+    const output = capture(w.work)
+    await w.git(["push", "--quiet", "origin", "main:release"])
+    await w.git(["remote", "set-head", "origin", "release"])
+    expect(await publicCli.prepareAuthorRelease(path, output.io)).toMatchObject({ kind: "none" })
+    await w.git(["remote", "set-head", "origin", "main"])
+    const prepared = await publicCli.prepareAuthorRelease(path, output.io)
+    if (prepared.kind !== "eligible") throw new Error(JSON.stringify(prepared))
+    using handle = prepared.handle
+    await w.git(["worktree", "remove", "--force", path])
+    await handle.retireAfterRelease()
+    expect((await w.git(["for-each-ref", "--format=%(refname:short)", `refs/heads/${branch}`])).trim()).toBe(branch)
+    expect(output.stderr()).toContain("the removal doesn't say whether a component had commits of its own; branch kept")
+  })
+
   /**
    * @failure 29406: bearly's receipt names the repositories it consulted and skipped (a child shared
    *          main has no primary store for, clean on its recorded pin — 29392), and yrd dropped that

@@ -17,6 +17,7 @@ import {
 } from "./events.ts"
 import { isAncestor, refAt, seamProcess, type Git } from "./git.ts"
 import { readRunLog, type LogRecord, type QueueRunLog } from "./log.ts"
+import { onlyBoundTo } from "./retirement-content-proof.ts"
 
 export type LocalBranchRetirement = Readonly<{
   repo: string
@@ -78,6 +79,11 @@ export type LocalBranchRetirement = Readonly<{
         target: string
         /** How custody was proven: ancestry, or a rebuilt landing whose patches the target already carries (34265). */
         proof: { kind: "ancestry" } | { kind: "content"; via: "patch-id" }
+      }>
+    | Readonly<{
+        /** Never held more than the commit that bound it: nothing to keep, so no archive and no event. */
+        kind: "unused"
+        target: string
       }>
 }>
 
@@ -194,6 +200,13 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     if (disposition.kind === "discarded") {
       if (await isAncestor(git, tip, disposition.target)) {
         return { code: "unreached", detail: `tip ${tip} is contained in ${disposition.target}; use merged retirement` }
+      }
+    } else if (disposition.kind === "unused") {
+      if ((await onlyBoundTo(git, disposition.target, branch, tip)) === undefined) {
+        return {
+          code: "unreached",
+          detail: "its log doesn't show only the commit that bound it to its issue, made on a commit the target has",
+        }
       }
     } else if (
       disposition.kind !== "closed" &&
@@ -341,7 +354,8 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         ...(input.retainedCheckout === undefined ? {} : { retainedCheckout: input.retainedCheckout }),
         ...(input.queueRefDelete === undefined ? {} : { deferral: refDeleteDeferral(input, input.queueRefDelete) }),
         beforeRemove: async () => {
-          const held = await protection()
+          // An unused branch is proved by its log, which can grow and still come back to the same tip.
+          const held = (await protection()) ?? (disposition.kind === "unused" ? await reachability() : undefined)
           if (held !== undefined) throw new RetirementKept(held)
           if (disposition.kind === "discarded") {
             try {

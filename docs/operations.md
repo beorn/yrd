@@ -144,7 +144,7 @@ Submit refuses a repository whose queue has never run a round: when the queue di
   tmp/                                           TMPDIR for checks
 ```
 
-`yrd check` and `yrd env` use the current repository and `git config yrd.workdir`, otherwise `<git-common-dir>/yrd`. Environments live at `<workdir>/environments/<sha-prefix>-<run id>/`, with setup logs under `<workdir>/logs/environments/<name>/`. Branch environments opened with `--bay` live under `.bays`.
+`yrd check` and `yrd env` use the current repository and `git config yrd.workdir`, otherwise `<git-common-dir>/yrd`. Environments live at `<workdir>/environments/<sha-prefix>-<run id>/`, with setup logs under `<workdir>/logs/environments/<name>/`. Branch environments opened with `--bay` live under `.bays`. Closing an environment also deletes its local branch when main has that exact commit, or when the environment never made a commit but the empty one that `yrd env open --issue` binds its branch with, and no component had a commit that nothing else holds; `yrd env close <path> --dry-run` says which.
 
 ## History and archiving
 

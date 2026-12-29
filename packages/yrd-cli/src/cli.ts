@@ -2287,7 +2287,9 @@ function buildProgram(
     .addHelpSection(
       "Preview (--dry-run):",
       "Check admission without changing the environment, its branches or the queue. The branch decision uses local records. " +
-        "Close rechecks main and keeps a branch unless main contains its exact commit. " +
+        "Close rechecks main and keeps a branch unless main contains its exact commit, or the branch never held more than " +
+        "the empty commit that bound it to its issue, the environment made no other commit, and no component had one " +
+        "that nothing else holds. " +
         "Only the real close proves component custody and retention. " +
         "Remote re-read is also not performed, except that --preserve asks the worktree preserve check, which reads the owning " +
         "remotes and may refresh their fetch caches and objects (no branch or custody ref). An incomplete census fails without filing a close request.",
