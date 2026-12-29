@@ -76,8 +76,11 @@
   very name is refused, or one for an issue it names while it hides another branch that origin holds under that name.
 
 - The first line of `yrd queue show <branch>` says where the branch stands (hh #47386): merged, failed, checking, or a
-  submit that waits. The reader's stand and the request come after it. A request stands first only while the newest change
-  this computer knows doesn't show it yet.
+  submit that waits. How old this computer's copy is, and the submit request, come after it. The request stands first only
+  while the newest change in that copy doesn't show it yet.
+
+- A submit refused by one of its checks says when it shows only the end of the check's output (hh #47386): "the last 20 of
+  68 lines; the command below shows them all". It used to begin in the middle, and an author repaired two findings of nine.
 
 - An environment whose folder is gone loses only its own registration (hh #24504). The queue's cleanup used to run
   `git worktree prune`, which drops every registration in the repository whose folder is missing, also of one that was

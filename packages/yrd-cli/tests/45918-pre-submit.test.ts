@@ -50,6 +50,17 @@ test("a clean checkout at the submitted head passes, and exit 1 refuses with the
   expect(reason).toContain("lint-ratchet exited 1")
   expect(reason).toContain("lint-ratchet: 2 issue numbers added")
   expect(reason).toContain("run it again")
+  expect(reason, "nothing was cut").not.toContain("the last 20 of")
+  const long = async (run: string) => {
+    const said = await runPreSubmit(gitIn(root), root, [check("lint", run)], ["lint"],
+      { branch: "b", head }, process.env, budget)
+    return said.kind === "refuse" ? said.reason : ""
+  }
+  expect(await long("seq 1 25; exit 1"), "a cut list says so (47386)").toContain(
+    ":\n(the last 20 of 25 lines; the command below shows them all)\n6\n7\n",
+  )
+  expect(await long("seq 1 20 >&2; exit 1"), "and a whole one doesn't").toContain(":\n1\n2\n")
+  expect(await long("seq 1 15; seq 16 21 >&2; exit 1"), "both streams count").toContain("(the last 20 of 21 lines;")
 })
 
 test.each([

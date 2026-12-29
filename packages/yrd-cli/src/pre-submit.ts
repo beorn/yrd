@@ -8,12 +8,15 @@ const TOTAL_MS = 60_000
 /** How much of a refusing check's own output is carried, by line, so the cure is the check's words and not a paraphrase. */
 const TAIL_LINES = 20
 
-/** The last lines a refusing check printed, both streams, bounded — the check's own words are the cure. */
+/** The last lines a refusing check printed, both streams, and how many were left out — the check's own words are the cure. */
 function tailOf(stdout: string, stderr: string): string {
-  const lines = (stderr.trim() === "" ? stdout : `${stdout}${stdout.endsWith("\n") ? "" : "\n"}${stderr}`)
-    .trimEnd()
-    .split("\n")
-  return lines.slice(-TAIL_LINES).join("\n")
+  const streams = [stdout.trimEnd(), stderr.trimEnd()].filter((text) => text !== "")
+  const lines = streams.join("\n").split("\n")
+  const cut =
+    lines.length > TAIL_LINES
+      ? [`(the last ${TAIL_LINES} of ${lines.length} lines; the command below shows them all)`]
+      : []
+  return [...cut, ...lines.slice(-TAIL_LINES)].join("\n")
 }
 
 /** The command a reader would retype, for the line that says a check was printed instead of run. */
