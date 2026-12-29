@@ -42,8 +42,8 @@ async function world(launcher: boolean) {
   await gitIn(host)(["config", "--local", "yrd.workdir", join(root, "queues")])
   mkdirSync(join(host, "tools"))
   if (launcher) {
-    const says = "console.log(JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }))\n"
-    writeFileSync(join(host, "tools", "yrd-runtime.mjs"), says)
+    const says = "{ cwd: process.cwd(), workdir: process.env.YRD_WORKDIR, argv: process.argv.slice(2) }"
+    writeFileSync(join(host, "tools", "yrd-runtime.mjs"), `console.log(JSON.stringify(${says}))\n`)
   }
   writeFileSync(join(root, "seat.gitconfig"), REFUSING)
   vi.stubEnv("GIT_CONFIG_GLOBAL", join(root, "seat.gitconfig"))
@@ -77,6 +77,8 @@ it.each(["withdraw", "drop", "submit"] as const)(
   "a bare %s that only the launcher can do prints the call that works, and a shell runs it as printed",
   async (command) => {
     const { root, checkout, tip, run } = await world(true)
+    const workdir = command === "drop" ? join(root, "queues") : undefined
+    vi.stubEnv("YRD_WORKDIR", workdir)
     const argv = {
       withdraw: [...withdraw, "--queue", `https://${SIGN_IN}github.com/example/checkout.git#main`],
       drop: ["drop", "task/change", "--local", "--tip", tip, "--submitter", "fixture", "--reason", REASON],
@@ -90,10 +92,11 @@ it.each(["withdraw", "drop", "submit"] as const)(
         : /refused: git fetch origin \["refs\/heads\/main".+ in .+/u,
     )
     const printed = said.split("The same call with the launcher:\n")[1] ?? "exit 9"
-    const shell = spawnSync("sh", ["-c", printed], { cwd: root, encoding: "utf8" })
+    vi.stubEnv("YRD_WORKDIR", undefined)
+    const shell = spawnSync("sh", ["-c", printed], { cwd: root, encoding: "utf8", env: process.env })
     expect(shell.status, said + shell.stderr).toBe(0)
     const without = argv.map((part) => part.replace(SIGN_IN, ""))
-    expect(JSON.parse(shell.stdout)).toEqual({ cwd: checkout, argv: ["yrd", ...without] })
+    expect(JSON.parse(shell.stdout)).toEqual({ cwd: checkout, workdir, argv: ["yrd", ...without] })
     expect(said).not.toContain(SIGN_IN)
   },
 )
