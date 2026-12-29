@@ -212,6 +212,7 @@ import {
   notifyPostMergeAbandoned,
   notifyCloseOpenRows,
   notifyOutbox,
+  appendPendingNotify,
   drainPendingNotifies,
   drainSweptAt,
   notifyDrainLogPath,
@@ -2453,6 +2454,17 @@ export async function coreQueueCommand(
         io.stderr(
           `yrd: local submit request ${file} for ${intent.branch}@${intent.head} failed: ${reason}; receipt ${receipt}; inspect the queue before retrying\n`,
         )
+        const endingId = `submit-refused:${basename(file, ".json")}:${intent.at}`
+        const notice: NotifyRecord = {
+          record: "submit-refused",
+          change: `${intent.branch}@${intent.head}`,
+          endingId,
+          endedAt: at,
+          submitter: intent.submitter,
+          ...(intent.issue === undefined ? {} : { issue: intent.issue }),
+          reason,
+          log: receipt,
+        }
         try {
           const deliveries = await dispatchNotifications(
             {
@@ -2463,26 +2475,27 @@ export async function coreQueueCommand(
               notify: declared.config.notify,
               env: env ?? process.env,
             },
-            "submit-refused",
-            [
-              {
-                record: "submit-refused",
-                change: `${intent.branch}@${intent.head}`,
-                endingId: `submit-refused:${basename(file, ".json")}:${intent.at}`,
-                endedAt: at,
-                submitter: intent.submitter,
-                ...(intent.issue === undefined ? {} : { issue: intent.issue }),
-                reason,
-                log: receipt,
-              },
-            ],
+            notice.record,
+            [notice],
           )
           for (const delivery of deliveries) {
-            if (delivery.delivery !== "sent") {
-              io.stderr(
-                `yrd: submit-refused ${file} notification ${delivery.name} ${delivery.delivery}: ${delivery.failure ?? "no target notify entry declared"}; receipt ${receipt}\n`,
-              )
+            if (delivery.delivery === "sent") continue
+            const kept = delivery.delivery === "failed" && delivery.refused === undefined
+            if (kept) {
+              appendPendingNotify(workdir, {
+                key: `${endingId}:${delivery.name}`,
+                state: "queued",
+                branch: intent.branch,
+                targetSha: declared.oid,
+                eventId: endingId,
+                entry: delivery.name,
+                notice,
+                queuedAt: at,
+              })
             }
+            io.stderr(
+              `yrd: submit-refused ${file} notification ${delivery.name} ${delivery.delivery}: ${delivery.failure ?? "no target notify entry declared"}; ${kept ? "the notify drain sends it again; " : ""}receipt ${receipt}\n`,
+            )
           }
         } catch (notificationCause) {
           io.stderr(

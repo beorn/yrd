@@ -1,5 +1,6 @@
 /**
- * Deliver the merged notices a round queued instead of paying for them (#41244).
+ * Deliver the merged notices a round queued instead of paying for them (#41244), and a refused submit's notice whose
+ * first send failed (#47736).
  *
  * One drain runs at a time: it takes `<workdir>/notify-drain.lock` and skips when another holds it, so a sweep at
  * round end and one at service start never deliver the same row twice. Rows are delivered in journal order, one
@@ -7,8 +8,8 @@
  * row still `queued` (only a settled row is written) and the next sweep retries it — once, because the row it retries
  * is the one row it finds.
  *
- * A change to this path also runs the slow and boundary files that drive a whole merged round, which the package's
- * focused files do not: `packages/yrd-cli/tests/queue-core-watch.test.ts`, `tests/boundary/uri-queue.test.ts`,
+ * A change to this path also runs the files that drive a whole merged round, which the package's focused files do not:
+ * `packages/yrd-queue-core/tests/run.test.ts`, `packages/yrd-cli/tests/queue-core-rounds.test.ts`,
  * `tests/boundary/run-and-merge.test.ts` and `tests/boundary/drain-spawn.test.ts` (the one real round whose detached
  * drain delivers). They went red unseen for a day when the notices left the round (2026-12-06).
  */
@@ -299,7 +300,8 @@ export async function drainPendingNotifies(
           }
         }
       }
-      settledRows.push(current)
+      const hasChangeChain = current.notice.record === "merged"
+      if (hasChangeChain) settledRows.push(current)
     }
     const fresh = new Map<string, { cause: string; reason: string; ending: string; rows: number }>()
     // hh #43434: after a credential refusal the sweep's other receipts wait, pending, for the next sweep: each push
@@ -597,9 +599,11 @@ async function deliverRow(context: OutsideRound, row: PendingNotifyRow): Promise
     const failure = error instanceof Error ? error.message : String(error)
     return { ...row, state: "failed", result: "failed", reason: failure, failure }
   }
-  const [handed] = await dispatchNotifications({ ...context, targetSha: row.targetSha, notify: [entry] }, "merged", [
-    row.notice,
-  ])
+  const [handed] = await dispatchNotifications(
+    { ...context, targetSha: row.targetSha, notify: [entry] },
+    row.notice.record,
+    [row.notice],
+  )
   if (handed === undefined) {
     const failure = `notify entry ${row.entry} answered nothing`
     return { ...row, state: "failed", result: "failed", reason: failure, failure }

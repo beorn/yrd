@@ -59,6 +59,7 @@ import {
   stageQueueIntent,
   readQueueIntent,
   listQueueIntents,
+  notifiesAwaitingDrain,
   requestIntentDirectory,
   readLegacyWithdrawIntent,
   type QueueHealthDocument,
@@ -143,7 +144,13 @@ it("consumes a staged local submit before picking and archives a named source re
   const w = await world(
     true,
     `key-check: echo "$YRD_BASE_SHA $YRD_CANDIDATE_SHA" >> "$YRD_REPO/../looked.txt"
-notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}`,
+notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed")}${entry("neither", "merged")}  - flaky:
+      on: [submit-refused]
+      run: test -e "$YRD_TEST_NOTICES.up" && cat >> "$YRD_TEST_NOTICES.flaky"
+  - closed:
+      on: [submit-refused]
+      run: exit 4
+`,
   )
   const notices = join(dirname(w.work), "notifications.jsonl")
   const authorPath = join(dirname(w.work), "author")
@@ -169,15 +176,9 @@ notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed
   stageQueueIntent(filed.file)
   const missing = writeQueueIntent(w.workdir, { ...input, branch: "task/gone", authorPath: join(authorPath, "gone") })
   const run = capture(w.work)
-  expect(
-    await queueCommand(
-      w.work,
-      run.io,
-      { command: "run" },
-      { workdir: w.workdir, populateReference: true, env: { ...process.env, YRD_TEST_NOTICES: notices } },
-    ),
-    run.stderr(),
-  ).toBe(0)
+  const env = { ...process.env, YRD_TEST_NOTICES: notices }
+  const options = { workdir: w.workdir, populateReference: true, env, spawnDrain: () => {} }
+  expect(await queueCommand(w.work, run.io, { command: "run" }, options), run.stderr()).toBe(0)
   expect(listQueueIntents(w.workdir)).toEqual([])
   expect(readQueueIntent(join(dirname(filed.file), ".settled", basename(filed.file)))).toMatchObject({
     intent: "submit",
@@ -207,6 +208,13 @@ notify:\n${entry("both", "submit-refused, failed")}${entry("failedonly", "failed
       reason: expect.stringContaining("not found at"),
     }),
   ])
+  expect(heard("flaky")).toEqual([])
+  expect(notifiesAwaitingDrain(w.workdir).map((row) => row.entry)).toEqual(["flaky", "neither"])
+  writeFileSync(`${notices}.up`, "")
+  const drain = capture(w.work)
+  expect(await queueCommand(w.work, drain.io, { command: "drain-notify" }, options)).toBe(0)
+  expect(drain.stderr()).toBe("")
+  expect(heard("flaky")).toEqual(notifications)
   expect((await w.git(["for-each-ref", "--format=%(refname)", changesRef("main", "task/gone")])).trim()).toBe("")
   const state = await readStatus(createEventStore(w.work, "origin", selectionFor(w.git)), "main", input.branch)
   expect(state.status).toBe("merged")
