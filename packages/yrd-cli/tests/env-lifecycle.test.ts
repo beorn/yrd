@@ -2756,7 +2756,7 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     ["a branch that moves and returns during the close", "would-delete", "its log doesn't show only the commit"],
     ["a component's own commit", "would-delete", "a component had a commit of its own"],
     ["a component's second checkout", "would-delete", "doesn't say whether a component"],
-    ["a component the main checkout lacks", "would-delete", "doesn't say whether a component"],
+    ["a component it had for a while", "would-delete", "doesn't say whether a component"],
   ] as const)("env close, environment with %s: %s, kept because: %s (31855)", async (held, preview, because) => {
     const w = await world(":")
     if (held.includes("component")) await addMaterializedDependency(w)
@@ -2797,7 +2797,15 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
       await component(["commit", "--quiet", "--allow-empty", "-m", "only this folder has it"])
       await component(["checkout", "--quiet", "--detach", pin])
     }
-    if (held === "a component the main checkout lacks") rmSync(join(w.work, "vendor/dependency/.git"))
+    if (held === "a component it had for a while") {
+      const { gitDirectory } = await inspectCheckoutGitMetadata(path)
+      const store = join(gitDirectory, "modules/vendor/tried")
+      cpSync(join(gitDirectory, "modules/vendor/dependency"), store, { recursive: true })
+      const git = gitIn(w.work)
+      const tree = (await git(["--git-dir", store, "rev-parse", "HEAD^{tree}"])).trim()
+      const work = (await git(["--git-dir", store, "commit-tree", tree, "-m", "only this folder has it"])).trim()
+      await git(["--git-dir", store, "update-ref", "refs/heads/side", work])
+    }
     let tip = (await w.git(["rev-parse", ref])).trim()
     const looked = capture(w.work)
     const closed = capture(w.work)
@@ -2858,7 +2866,7 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     })
   })
 
-  it("keeps an unused branch when the removal says nothing about the components (31855)", async () => {
+  it("keeps an unused branch when its queue isn't main's, or the removal says nothing of components (31855)", async () => {
     const w = await world(":")
     await addMaterializedDependency(w)
     await birthEventQueue(w.work, "main", { localStore: false })
@@ -2879,6 +2887,10 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     expect(await runYrdProcess(open, opened.io), opened.stderr()).toBe(0)
     const { path, branch } = JSON.parse(opened.stdout()) as { path: string; branch: string }
     const output = capture(w.work)
+    await w.git(["push", "--quiet", "origin", "main:release"])
+    await w.git(["remote", "set-head", "origin", "release"])
+    expect(await publicCli.prepareAuthorRelease(path, output.io)).toMatchObject({ kind: "none" })
+    await w.git(["remote", "set-head", "origin", "main"])
     const prepared = await publicCli.prepareAuthorRelease(path, output.io)
     if (prepared.kind !== "eligible") throw new Error(JSON.stringify(prepared))
     using handle = prepared.handle

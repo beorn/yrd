@@ -2412,7 +2412,7 @@ async function madeBesides(git: Git, checkout: string, tip: string): Promise<str
 
 /** Undefined when the removal doesn't tell of all of them. Its certificate has them; the proof is handed over before. */
 async function commitsOnlyComponentsHad(
-  repo: string,
+  commonDirectory: string,
   git: Git,
   tip: string,
   proof: WorktreeRemovalProof | undefined,
@@ -2423,13 +2423,14 @@ async function commitsOnlyComponentsHad(
   }
   const retention = retentionOf(proof)
   if (retention?.kind !== "retained") return undefined
-  const { commits, nestedCheckouts, path, repositories } = JSON.parse(
+  const { commits, files, nestedCheckouts } = JSON.parse(
     readFileSync(retention.manifest, "utf8"),
-  ) as WorktreeRemovalProof
-  // Its list leaves out a component's second checkout, and a component the main checkout lacks: only the copy has that.
-  const complete =
-    !nestedCheckouts?.length && repositories.every((one) => existsSync(join(repo, relative(path, one), ".git")))
-  return complete ? commits?.kept : undefined
+  ) as WorktreeRemovalProof & Readonly<{ files: Readonly<Record<string, string>> }>
+  // Its list leaves out a component's second checkout, and any store without one at the same place in the main repository.
+  const compared = Object.keys(files).every(
+    (file) => !file.endsWith("/HEAD") || existsSync(join(commonDirectory, "modules", file)),
+  )
+  return compared && !nestedCheckouts?.length ? commits?.kept : undefined
 }
 
 /** Retires a branch that never held more than its binding, unless the closed folder had work in a component. */
@@ -2445,10 +2446,11 @@ async function retireUnusedBranch(
     io: YrdCliIO
     log: LocalBranchRetirement["log"]
     env?: RefDeleteEnvLink
+    metadata: Readonly<{ commonDirectory: string }>
     proof: WorktreeRemovalProof | undefined
   }>,
 ): Promise<LocalBranchRetirementResult> {
-  const { repo, git, branch, tip, issue, target, actor, io, log, env, proof } = input
+  const { repo, git, branch, tip, issue, target, actor, io, log, env, metadata, proof } = input
   return retireLocalBranch({
     repo,
     git,
@@ -2461,7 +2463,7 @@ async function retireUnusedBranch(
     ...(env === undefined ? {} : { queueRefDelete: { env } }),
     protections: async () => {
       try {
-        const own = await commitsOnlyComponentsHad(repo, git, tip, proof)
+        const own = await commitsOnlyComponentsHad(metadata.commonDirectory, git, tip, proof)
         const work = own?.map((one) => `a component had a commit of its own, ${one.commit} in ${one.repository}`) ?? [
           "the removal doesn't say whether a component had commits of its own",
         ]
@@ -2805,7 +2807,8 @@ async function captureAuthorRelease(
     }
   }
   // Measured against its own parent: that asks the branch's log alone. The target is read only for a branch that may go.
-  const boundTo = change === undefined ? await onlyBoundTo(input.git, `${tip}^`, branch, tip) : undefined
+  const boundTo =
+    change === undefined && queue === "main" ? await onlyBoundTo(input.git, `${tip}^`, branch, tip) : undefined
   if (change === undefined && boundTo === undefined) return none
   const besides = change === undefined ? await madeBesides(input.git, input.checkout, tip) : undefined
   if (besides !== undefined) return { kind: "none", reason: besides }

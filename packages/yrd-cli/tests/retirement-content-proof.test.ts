@@ -214,6 +214,7 @@ it.each([
   ["nothing but its binding", "31855"],
   ["a commit that was reset away", undefined],
   ["a commit by hand with the binding's words", undefined],
+  ["a binding whose commit names another issue", undefined],
   ["a binding that changes a file", undefined],
   ["a binding on another commit than its first", undefined],
   ["a first commit the target lacks", undefined],
@@ -222,8 +223,9 @@ it.each([
 ] as const)("a branch with %s was only bound to: %s (31855)", async (held, issue) => {
   const { root, git } = await equivalenceFixture("only-bound")
   const main = await commitFiles(root, git, { "r.txt": "r\n" }, "root")
+  const named = held === "a binding whose commit names another issue" ? "31856" : "31855"
   const commit = async (files: string, parent: string) =>
-    (await git(["commit-tree", files, "-p", parent, "-m", "Bind work to 31855"])).trim()
+    (await git(["commit-tree", files, "-p", parent, "-m", `Bind work to ${named}\n\nRefs: ${named}`])).trim()
   const other = await commit(`${main}^{tree}`, main)
   const first = held === "a first commit the target lacks" ? other : main
   await git(["branch", "unused", first])

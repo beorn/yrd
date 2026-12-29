@@ -9,26 +9,27 @@
  */
 import type { Git } from "./git.ts"
 
+const REFS = "%(trailers:key=Refs,valueonly,separator=%x2C)"
+
 /**
  * The issue `branch` was bound to, when the branch never held anything else (31855). Its own log has to say so: made on
- * a commit the target has, then moved once, by `yrd env open`, to `tip`, which keeps that commit's files. The log says
- * who made the commit; its message proves nothing, anybody can write one like it. With a longer log (work that was reset
- * away), another one or none the answer is undefined.
+ * a commit the target has, then moved once, by `yrd env open`, to `tip`, which keeps that commit's files and names the
+ * same issue. The log says who made the commit; its message alone proves nothing, anybody can write one like it. With a
+ * longer log (work that was reset away), another one or none the answer is undefined.
  */
 export async function onlyBoundTo(git: Git, target: string, branch: string, tip: string): Promise<string | undefined> {
   const [bound, made, ...more] = (
-    await git(["reflog", "show", "--format=%H%x09%T%x09%P%x09%gs", `refs/heads/${branch}`, "--"])
+    await git(["reflog", "show", `--format=%H%x09%T%x09%P%x09${REFS}%x09%gs`, `refs/heads/${branch}`, "--"])
   )
     .split("\n")
     .filter((line) => line !== "")
     .map((line) => line.split("\t"))
   if (bound === undefined || made === undefined || more.length > 0) return undefined
-  const [commit, files, parents, ...said] = bound
+  const [commit, files, parents, refs, ...said] = bound
   const [base, baseFiles] = made
   const issue = /^yrd env open: bind (\S.*)$/u.exec(said.join("\t"))?.[1]
-  if (issue === undefined || base === undefined || commit !== tip || parents !== base || files !== baseFiles) {
-    return undefined
-  }
+  if (issue === undefined || refs !== issue || commit !== tip) return undefined
+  if (base === undefined || parents !== base || files !== baseFiles) return undefined
   return (await git(["rev-list", "--max-count=1", base, "--not", target])).trim() === "" ? issue : undefined
 }
 
