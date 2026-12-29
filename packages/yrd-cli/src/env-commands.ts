@@ -55,6 +55,7 @@ import {
   preflightQueueGitConfig,
   preflightGitProcess,
   isAncestor,
+  mergeBase,
   reconstructibleFromMain,
   refAt,
   remoteUrl,
@@ -379,11 +380,12 @@ async function implicitIssueName(
     sameIssue: SameIssue
     /** hh #43243: the opening seat's declared name; a branch another seat holds is refused, never adopted. */
     seat?: string
+    stderr: (text: string) => void
   }>,
   /** Recorded keys the store gave no usable answer for (hh #42029): named loudly, never fatal. */
   unread: string[],
 ): Promise<string> {
-  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue, seat } = input
+  const { root, git, issue, base, originUnreachable, compareAlias, primeAliases, sameIssue, seat, stderr } = input
   const prefix = "refs/heads/task/"
   const trackingPrefix = "refs/remotes/origin/task/"
   const local = createLocalEventStore(root, git.selection)
@@ -406,6 +408,35 @@ async function implicitIssueName(
         throw new Error(`yrd env open: origin branch ${ref} moved during issue binding lookup; retry the open`)
       }
       branches.set(ref, head)
+    }
+  }
+  const strays = new Set<string>()
+  // A shallow clone hides where histories meet, so nothing in it is shown to come from another repository.
+  const shallow = (await git(["rev-parse", "--is-shallow-repository"])).trim() === "true"
+  if (branches.size > 0 && !shallow) {
+    const beyond = [...new Set(branches.values()), `^${base}`]
+    const roots = (await git(["rev-list", "--max-parents=0", ...beyond])).split("\n").filter((root) => root !== "")
+    const foreign =
+      roots.length === 0 ? "" : await git(["rev-list", ...roots.map((root) => `--ancestry-path=${root}`), ...beyond])
+    const reachesForeignRoot = new Set(foreign.split("\n"))
+    // A commit that shares none with the base came from another repository, and so did the issues it names.
+    const isForeign = async (head: string): Promise<boolean> => (await mergeBase(git, head, base)) === undefined
+    for (const [ref, head] of branches) {
+      if (!reachesForeignRoot.has(head) || !(await isForeign(head))) continue
+      const name = ref.slice(prefix.length)
+      // Every head of that name counts, here and at origin: a foreign one that hides our own stays, and is refused when read.
+      const tracked = tracking.get(`${trackingPrefix}${name}`) ?? head
+      let atOrigin = remote.get(ref) ?? head
+      if (atOrigin !== head && atOrigin !== tracked) {
+        atOrigin = (await readRemoteCommits(git, "origin", [ref])).get(ref) ?? head
+      }
+      if (!(await isForeign(tracked)) || !(await isForeign(atOrigin))) continue
+      branches.delete(ref)
+      strays.add(ref)
+      stderr(
+        `yrd: env open: passed over task/${name}: it shares no commit with ${base.slice(0, 12)}, so it came ` +
+          `from another repository; its owner should remove it here\n`,
+      )
     }
   }
   if (branches.size > 0) {
@@ -486,7 +517,14 @@ async function implicitIssueName(
     }
   }
   // Preserve the old full-path branch if one predates explicit bindings.
-  return branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
+  const name = branches.has(`${prefix}${issue}`) ? issue : (issue.split("/").at(-1) ?? issue)
+  if (strays.has(`${prefix}${name}`)) {
+    throw new Error(
+      `yrd env open: task/${name} is a branch of another repository, so nothing was opened; ` +
+        `take another name with --bay <name> --issue ${issue}`,
+    )
+  }
+  return name
 }
 
 /**
@@ -1146,6 +1184,7 @@ export async function openEnvironment(options: EnvOpenOptions, io: EnvironmentCo
             ...(canResolveAliases ? { compareAlias: sameIssue.forBranchOpen, primeAliases: sameIssue.prime } : {}),
             sameIssue,
             ...(declaredIdentity === undefined ? {} : { seat: declaredIdentity.name }),
+            stderr: (text) => io.stderr(text),
           },
           skippedIssueKeys,
         )) ??
