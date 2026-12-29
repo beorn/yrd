@@ -182,16 +182,19 @@ function keysResolution(raw: string, keys: readonly string[]): Resolution {
 }
 
 /**
- * The provider's answer without a key. It says "no issue at all" only when it plainly missed every word that can be an
- * issue's name: one with a digit, a slash or a hyphen.
+ * Whether the provider's answer says that `raw` names no issue at all: it plainly missed every word that can be an
+ * issue's name, one with a digit, a slash or a hyphen.
  */
-function missResolution(raw: string, lines: readonly string[]): Resolution {
+export function saysNoIssue(raw: string, lines: readonly string[]): boolean {
   const missing = lines.map((line) => PLAIN_MISS.exec(line)?.[1])
   const names = raw.split(/[\s,]+/u).filter((word) => /[\d/-]/u.test(word))
-  const absent = lines.length > 0 && !missing.includes(undefined) && names.every((word) => missing.includes(word))
+  return lines.length > 0 && !missing.includes(undefined) && names.every((word) => missing.includes(word))
+}
+
+function missResolution(raw: string, lines: readonly string[]): Resolution {
   return {
     why: `${raw} does not resolve; the provider said: ${lines.join("; ")}`,
-    ...(absent ? { absent: true as const } : {}),
+    ...(saysNoIssue(raw, lines) ? { absent: true as const } : {}),
   }
 }
 

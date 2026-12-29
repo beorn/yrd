@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { atomicWriteFileSync } from "@bearly/durable-file"
 import {
@@ -29,6 +29,7 @@ import {
 import { treeDiffRows, type TreeDiffRow } from "@yrd/queue-core/git"
 import { ISSUES_CODES, ISSUES_DECLARATION_PATH, parseIssuesDeclaration } from "./issues/declaration.ts"
 import { runIssuesVerb, type IssuesCommandOutcome } from "./issues/run.ts"
+import { saysNoIssue } from "./issue-sameness.ts"
 import {
   issueEventEvidencePath,
   issueEventOperationId,
@@ -139,6 +140,15 @@ const ISSUE_ALREADY_ENDED = /is already (?:closed|done)\b/iu
 /** The provider left the issue open because its own rows are open: its owner settles them, so no retry can help. */
 const ISSUE_OPEN_ROWS = /\(OPEN_ROWS\): owner ([^,;]+)[^;]*; (\d+) open\b/u
 
+/** Yrd's own word that the merge's commits hold no closing trailer Git reads. */
+const NO_CLOSING_TRAILER = /^\S+: closer did not run: /u
+
+/** The provider's words on a closing trailer it did not resolve. */
+const RESOLVE_REFUSED = new RegExp(
+  `^${ISSUES_CODES.providerFailed}: resolve .*: provider ended with exit \\d+: (.+)$`,
+  "u",
+)
+
 /** A close the provider refused because the issue's own rows are open. */
 export type CloseWithOpenRows = Readonly<{
   branch: string
@@ -224,6 +234,32 @@ export function heldBranches(
       own.every((action) => typeof action.diagnostic === "string" && STATE_WRITER_STOPPED.test(action.diagnostic))
     )
   })
+}
+
+/**
+ * The merges of `branch` that no later try can close: every close of theirs that failed in this attempt failed for a
+ * cause that stays. One that can pass, such as a stopped km, leaves the merge to later starts.
+ */
+export function unclosableMerges(
+  branch: string,
+  actions: ReadonlyArray<
+    Readonly<{ status: string; branch: string; mergedEvent: string; raw?: unknown; diagnostic?: unknown }>
+  >,
+): readonly string[] {
+  const failed = actions.filter(
+    (action) =>
+      action.branch === branch && action.mergedEvent !== "" && failingStatus(action.status) && !isEventRow(action),
+  )
+  return [...Map.groupBy(failed, ({ mergedEvent }) => mergedEvent)]
+    .filter(([, closes]) => closes.every(neverCloses))
+    .map(([mergedEvent]) => mergedEvent)
+}
+
+/** An issue that moved, or that the close itself did not find, is not lost: the next resolve can name it again. */
+function neverCloses(close: Readonly<{ raw?: unknown; diagnostic?: unknown }>): boolean {
+  const diagnostic = String(close.diagnostic)
+  const answer = RESOLVE_REFUSED.exec(diagnostic)?.[1]
+  return NO_CLOSING_TRAILER.test(diagnostic) || (answer !== undefined && saysNoIssue(String(close.raw), [answer]))
 }
 
 type Context = Readonly<{
@@ -817,6 +853,8 @@ async function orphanClosingLines(
 async function closeMergedIssues(
   input: Readonly<{
     branches: readonly string[]
+    /** The merged events whose closes no later try can change, as the attempts that gave up on them found. */
+    givenUp: ReadonlySet<string>
     staleCloses?: readonly StaleClose[]
     queue: string
     store: QueueLocation
@@ -878,6 +916,18 @@ async function closeMergedIssues(
         const mergeSha = segment.state.merge
         if (mergedEvent === undefined || mergeSha === undefined) {
           throw new Error(`${branch}: merged segment ${segment.opened} has no actual merged event or merge SHA`)
+        }
+        if (input.givenUp.has(mergedEvent.id)) {
+          outcomes.push({
+            branch,
+            mergedEvent: mergedEvent.id,
+            mergeSha,
+            // An id of its own, so the list of failed closes goes on naming this one: its issue is still open.
+            providerId: "given-up",
+            status: "skipped",
+            reason: "given up on: no later try can close it",
+          })
+          continue
         }
         const entries = [...(staleByEvent.get(mergedEvent.id) ?? []), ...resumeWhole]
         const selected = new Set(entries.map(({ providerId }) => providerId))
@@ -1873,6 +1923,15 @@ export function createPostMerge<C extends Context>(
           for (const [identity, row] of stale) if (row.branch === raw.branch) stale.delete(identity)
           attempts.delete(raw.branch)
           since.delete(raw.branch)
+          const last = join(directory, basename(raw.evidence))
+          if (existsSync(last)) {
+            const { actions } = readPostMergeAttempt(last)
+            for (const mergedEvent of unclosableMerges(raw.branch, actions)) givenUp.add(mergedEvent)
+          } else {
+            options.report(
+              `post-merge evidence missing at ${last}: the closes ${raw.branch} was given up on are tried again`,
+            )
+          }
           continue
         }
         const { value: previous, actions } = readPostMergeAttempt(path)
@@ -1889,6 +1948,7 @@ export function createPostMerge<C extends Context>(
           )
         }
         for (const action of actions) {
+          if (givenUp.has(action.mergedEvent)) continue
           const identity = issueActionIdentity(action)
           // hh 41228: a close planned for a branch the pass never reached names no event yet, so the next start resumes
           // every merged segment of its branch, exactly as 41156's aborted resolve does. One row per branch, stable
@@ -1986,6 +2046,8 @@ export function createPostMerge<C extends Context>(
   let carried: Readonly<{ context: C; bases: ReadonlyArray<string | undefined> }> | undefined
   /** Failed attempts per merged branch since its last settled one (37513). */
   const failures = new Map<string, number>()
+  /** The merged events whose closes no later try can change, read from the give-up markers at the start. */
+  const givenUp = new Set<string>()
   /** Every close carried after a failure, by branch (hh 41733): health states it until it settles or is given up on. */
   const open = new Map<string, OpenClose>()
   const openClose = (branch: string, merge: string, error: string, firstFailed: string): void => {
@@ -2239,6 +2301,7 @@ export function createPostMerge<C extends Context>(
         const eventActor = actorOf(context)
         const closed = await closeMergedIssues({
           branches: context.merged,
+          givenUp,
           staleCloses: context.staleCloses?.filter(({ branch }) => !eventBranches(context).includes(branch)),
           queue: context.queueBranch,
           store: options.store,

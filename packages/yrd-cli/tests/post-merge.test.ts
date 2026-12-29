@@ -6,12 +6,14 @@
  * @testonly none
  */
 import {
+  copyFileSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   writeFileSync,
   existsSync,
+  renameSync,
   rmSync,
   unlinkSync,
 } from "node:fs"
@@ -27,6 +29,7 @@ import {
   mergesWithoutFollowUp,
   readPostMergeIssueDiagnostics,
   settlePlanned,
+  unclosableMerges,
 } from "../src/post-merge.ts"
 import { coreQueueCommand, readEventListing } from "../src/queue-core-commands.ts"
 import { type IssueEventLaunch, type IssueEventLaunchInput } from "../src/issue-event-edge.ts"
@@ -2664,6 +2667,111 @@ it("a close that fails on three starts is given up on by name, and no later star
   expect(existsSync(fixture.calls), "no start closed the issue").toBe(false)
 }, 120000)
 
+/** km's answer for a path whose issue has moved since: the number still names it. */
+const MOVED_41938 =
+  'no item matches path "@hh/tooling/41938"; #41938 is @hh/inbox/41938-typecheck-names-say-bun-check.md'
+
+it("a close given up on because no try can succeed is tried no more, and its branch's other merge is (48160)", async () => {
+  const tried = join(world(), "tried")
+  const fixture = await closeAcrossStarts("issue-moved", {
+    event: undefined,
+    resolve: [
+      "sh",
+      "-c",
+      `echo "$1" >> ${tried}; echo "no item matches path \\"$1\\"" >&2; exit 1`,
+      "resolve",
+      "<raw>",
+    ],
+  })
+  const { git, repo, branch, workdir } = fixture
+  const records = join(workdir, "post-merge")
+  const triedFirst = () => readFileSync(tried, "utf8").split("\n").filter(Boolean).length
+  const triedSecond = () => fixture.diagnostics.join("").split("closer did not run").length
+  await fixture.start("fail")
+  await fixture.start("fail")
+  // An attempt the fixture's stop cut off would make the next one start over with every merge of the branch.
+  for (const name of readdirSync(records).filter((each) => each.endsWith(".json"))) {
+    if (attemptAt(join(records, name)).status !== "failed") rmSync(join(records, name))
+  }
+  // The branch merges once more, and the service dies before it writes anything down about that merge's closes.
+  renameSync(records, `${records}-kept`)
+  await git(["fetch", "--quiet", "origin"])
+  await git(["checkout", "--quiet", "-B", branch, "origin/main"])
+  writeFileSync(join(repo, "again.txt"), "once more")
+  await git(["add", "again.txt"])
+  await git(["commit", "--quiet", "-m", "land again\n\nCloses #48160"])
+  const target = { remote: "origin", branch: "main" }
+  await submit(git, "origin", { branch, issue: "issue-moved", submitter: "fixture", target })
+  await git(["checkout", "--quiet", "main"])
+  await fixture.start("fail")
+  rmSync(records, { recursive: true })
+  renameSync(`${records}-kept`, records)
+  const environment = join(workdir, "environments", "issue-moved")
+  await git(["worktree", "add", "--quiet", "--lock", environment, branch])
+
+  const landed = triedSecond()
+  await fixture.start("fail", () => expect(fixture.abandonedRecords()).toHaveLength(1))
+  expect(triedSecond(), "the last try was at the first merge alone").toBe(landed)
+  const first = triedFirst()
+  await fixture.start("fail")
+  expect(triedFirst(), "the first merge is tried no more").toBe(first)
+  expect(triedSecond(), "the second one never was, so it is now").toBeGreaterThan(landed)
+  for (let n = 0; n < 2; n += 1) await fixture.start("fail")
+  expect(fixture.abandonedRecords(), "until it is given up on as well").toHaveLength(2)
+  const second = triedSecond()
+  await git(["worktree", "unlock", environment])
+  await fixture.start("fail", () => expect(existsSync(environment), "it is still cleaned up").toBe(false))
+  expect([triedFirst(), triedSecond()]).toEqual([first, second])
+  const named = readPostMergeIssueDiagnostics(workdir).map(({ diagnostic }) => diagnostic)
+  expect(named, "and the list of failed closes goes on naming both").toEqual([
+    expect.stringContaining("no item matches path"),
+    expect.stringContaining("has no colon"),
+  ])
+
+  // An earlier Yrd went on trying after it gave up, and wrote those tries down as well.
+  const { evidence } = JSON.parse(readFileSync(join(records, fixture.abandonedRecords()[0]!), "utf8")) as {
+    evidence: string
+  }
+  copyFileSync(evidence, join(records, `${new Date().toISOString().replaceAll(":", "-")}-later.json`))
+  const reports: string[] = []
+  await using next = createPostMerge({
+    workdir,
+    git,
+    store: fixture.store,
+    cwd: repo,
+    launchEvent: testLauncher,
+    report: (message) => reports.push(message),
+    cleanup: async () => {},
+  })
+  expect(next.recover(), "nothing is owed any more").toEqual([])
+  rmSync(evidence)
+  next.recover()
+  expect(reports.join("\n")).toContain(`post-merge evidence missing at ${evidence}`)
+}, 240000)
+
+it("a close given up on for a cause that can pass is tried again while its environment stands (48160)", async () => {
+  const [key, closed] = [join(world(), "key"), join(world(), "closed")]
+  writeFileSync(key, "@hh/tooling/41938")
+  const { git, workdir, branch, start, abandonedRecords } = await closeAcrossStarts("issue-renamed", {
+    resolve: ["sh", "-c", `printf '{"keys":["%s"]}' "$(cat ${key})"`, "resolve", "<raw>"],
+    close: [
+      "sh",
+      "-c",
+      `case "$1" in @hh/tooling/*) echo '${MOVED_41938}' >&2; exit 1 ;; esac; echo "$1" > ${closed}; echo '{"applied":true}'`,
+      "close",
+      "<key>",
+      "<reason>",
+      "<id>",
+    ],
+  })
+  await git(["worktree", "add", "--quiet", "--lock", join(workdir, "environments", "issue-renamed"), branch])
+  for (let n = 0; n < 3; n += 1) await start("fail")
+  expect(abandonedRecords()).toHaveLength(1)
+  writeFileSync(key, "@hh/inbox/41938-typecheck-names-say-bun-check.md")
+  await start("close")
+  expect(readFileSync(closed, "utf8")).toContain("@hh/inbox/41938-typecheck-names-say-bun-check.md")
+}, 120000)
+
 /**
  * @failure Yrd paged "gave up closing" for dev #44456 at 18:02 and again at 18:18 although its submitter had closed it
  *   by hand at 18:08 (hh 44543): the give-up never asked whether the issue still owed a close. An issue the provider
@@ -4005,6 +4113,36 @@ it("holds only the branches whose own failing closes km refused as state-writer-
   expect(heldBranches(["task/held"], [{ branch: "task/held", status: "failed", diagnostic: quoted }], false)).toEqual(
     [],
   )
+})
+
+it("ends only a branch's own merges whose every failed close can never succeed (48160)", () => {
+  const km = "yrd-issues-provider-failed: resolve km bd resolve <raw> --json: provider ended with exit 1: "
+  const raw = "@i/hightea-every-component-from/a-strict-copy-refuses-a-default-schema"
+  const gone = `${km}no item matches path "${raw}"`
+  const colonless =
+    "task/a@8cf4f153: closer did not run: Closes 48792 at 8cf4f153 has no colon, so Git reads no trailer"
+  const down = `${km}km daemon is not running`
+  const row = (mergedEvent: string, diagnostic: string, other: object = {}) => ({
+    branch: "task/a",
+    mergedEvent,
+    status: "failed",
+    raw,
+    diagnostic,
+    ...other,
+  })
+  const actions = [
+    row("", gone),
+    row("path-gone", gone),
+    row("path-gone", down, { verb: "event" }),
+    row("no-colon", colonless),
+    row("one-may-pass", gone),
+    row("one-may-pass", down),
+    row("moved-since", km + MOVED_41938, { raw: "@hh/tooling/41938" }),
+    row("found-but-not-closed", gone.replace("resolve km bd resolve <raw>", "close km bd close <key>")),
+    row("number-is-known", `${km}no item matches "by-hand"`, { raw: "#41938 by-hand" }),
+    row("of-another", gone, { branch: "task/b" }),
+  ]
+  expect(unclosableMerges("task/a", actions)).toEqual(["path-gone", "no-colon"])
 })
 
 /** @failure A status listing opened every post-merge attempt ever written — 38 MB on a queue holding 13,917 (#38870).

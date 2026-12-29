@@ -57,6 +57,11 @@
   - `@yrd/queue-core` no longer exports `programRootCheck`, `holdQueueNotifyTree`, `assertPlainEventQueueConfig`,
     `resolveRemote`, `AdmissionOutcome` and `AdmissionVerdict`.
 
+- A merge whose issues Yrd can never close, because its closing line has no colon or names no issue the store knows, is no
+  longer tried again at every start of the queue once Yrd has given up on it (hh #48160). `yrd queue list` goes on naming
+  it. A close that failed for a cause that can pass, such as a stopped km or an issue that moved meanwhile, is tried again
+  at a start as before.
+
 - When git-super can't make a worktree, `yrd check` and the queue show git-super's own reason and remedy (hh #47804).
   They used to show its last progress line, such as a wait for a lock, and to advise putting git-super on PATH, where Yrd
   never looks. Only when another operation held the writer lock for the whole wait do they say to run the same command
