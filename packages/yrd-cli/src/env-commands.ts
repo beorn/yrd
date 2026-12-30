@@ -2249,6 +2249,8 @@ interface AdmissibleGitlink {
 
 interface EnvironmentCloseState {
   readonly dirty: readonly string[]
+  /** How many `dirty` entries name a component that a later read, or its own landing, can clear. */
+  readonly componentDirt: number
   readonly discarded: readonly DiscardedCommit[]
   readonly admissibleGitlinks: readonly AdmissibleGitlink[]
   /**
@@ -2328,6 +2330,7 @@ async function inspectEnvironmentCloseState(
   const superGit = createGit(adaptProcessGit(process, { env }), gitTransportEnvironment(env), 30_000)
   const status = await statusWithGit({ repo: path }, superGit, 30_000)
   const dirty: string[] = []
+  let componentDirt = status.submoduleProblems.length
   const admittedRemovedSubmodules: string[] = []
   let rootAheadContent = 0
   const unbornComponents: { path: string; reason: string }[] = []
@@ -2365,6 +2368,7 @@ async function inspectEnvironmentCloseState(
         const off = removalProof.offRemote?.find((entry) => entry.record === line)
         if (off !== undefined) {
           dirty.push(`${line} (${off.reason})`)
+          componentDirt++
           continue
         }
       }
@@ -2491,14 +2495,22 @@ async function inspectEnvironmentCloseState(
       })
     } else {
       dirty.push(offMainDirt(repo.path, subHead, check.reason))
+      componentDirt++
     }
   }
   let heldOn: EnvironmentCloseState["heldOn"]
   if (detached) {
     const originMain = await refAt(treeGit, "refs/remotes/origin/main")
-    if (originMain !== undefined) {
-      // 34744: one HEAD read, so the ahead list, the diff and the replay judge the same commit.
-      const head = (await treeGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
+    // 34744: one HEAD read, so the ahead list, the diff and the replay judge the same commit.
+    const head = (await treeGit(["rev-parse", "--verify", "HEAD^{commit}"])).trim()
+    if (originMain === undefined) {
+      // No main to compare with: the commit must have a name of its own, or the close would lose it.
+      const names = ["--branches", "--remotes", "--tags", "--glob=refs/archive/*"]
+      if ((await treeGit(["rev-list", "--max-count=1", head, "--not", ...names])).trim() !== "") {
+        dirty.push(`commit ${head} is on no branch, tag or archive name`)
+        rootAheadContent++
+      }
+    } else {
       const aheadLog = (await treeGit(["log", "--format=%H\t%s", `${originMain}..${head}`])).trim()
       // 33555: content ahead is judged against every ref a person keeps work on: branches, remote-tracking refs and
       // tags. A remote-tracking ref means "on the remote as of the last fetch"; no fetch is done here. Yrd's and
@@ -2600,6 +2612,7 @@ async function inspectEnvironmentCloseState(
               const offMainMsg = offMainDirt(gitlinkPath, newOid, check.reason)
               if (!dirty.includes(offMainMsg)) {
                 dirty.push(offMainMsg)
+                componentDirt++
               }
               continue
             }
@@ -2630,6 +2643,7 @@ async function inspectEnvironmentCloseState(
   }
   return {
     dirty,
+    componentDirt,
     discarded,
     admissibleGitlinks,
     unbornComponents,
@@ -2680,6 +2694,11 @@ async function droppedIssueRoutes(path: string, treeGit: Git, head: string, root
   )
 }
 
+/** An environment kept for unsaved changes, or for a commit no name keeps. */
+export class DirtyEnvironmentError extends Error {
+  override readonly name = "DirtyEnvironmentError"
+}
+
 /** Refuse a dirty tree before anything is removed: it is work, not garbage. */
 async function requireCleanState(
   state: EnvironmentCloseState,
@@ -2703,13 +2722,12 @@ async function requireCleanState(
     // not dirt). Never offered when a component or uncommitted entry is also dirty: a branch keeps neither.
     const rootOnly = detached && state.rootAheadContent > 0 && state.rootAheadContent === state.dirty.length
     const hint = rootOnly
-      ? ` — the only dirt is root commits ahead of origin/main, so a branch keeps them: name one (git -C ${shellQuote(path)} switch -c task/<issue>), then run yrd env close ${shellQuote(path)} again, which keeps them on that branch${await dropped()}`
+      ? ` — the only dirt is root commits, so a branch keeps them: name one (git -C ${shellQuote(path)} switch -c task/<issue>), then run yrd env close ${shellQuote(path)} again, which keeps them on that branch${await dropped()}`
       : detached
         ? ` — or attach a branch first (git switch -c task/<issue>, then --preserve) to keep this exact state in a durable ref${await dropped()}`
         : " — or re-run with --preserve to keep this exact state in a durable ref first"
-    throw new Error(
-      `environment ${path} is dirty; preserve or commit these changes before continuing${hint}:\n${state.dirty.join("\n")}`,
-    )
+    const message = `environment ${path} is dirty; preserve or commit these changes before continuing${hint}:\n${state.dirty.join("\n")}`
+    throw state.componentDirt > 0 ? new Error(message) : new DirtyEnvironmentError(message)
   }
 }
 

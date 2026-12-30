@@ -1025,8 +1025,12 @@ it("leaves the general sweep's recorded reason in place when the terminal filing
   writeFileSync(join(w.env, "untracked.txt"), "dirty\n")
   await runRound(w, "round-1-sweep-records-dirty")
   const statePath = join(w.workdir, "state", "yrd", "environment-cleanup.json")
-  const afterSweep = JSON.parse(readFileSync(statePath, "utf8")) as { reported: Record<string, string> }
+  const afterSweep = JSON.parse(readFileSync(statePath, "utf8")) as {
+    reported: Record<string, string>
+    resting: Record<string, { kind: string }>
+  }
   expect(afterSweep.reported[w.env]).toContain("dirty root/components")
+  expect(afterSweep.resting[w.env]?.kind).toBe("unsaved changes")
 
   const reqEnv = join(w.repo, ".bays", "z-req-env")
   await w.git(["worktree", "add", "--quiet", "--detach", reqEnv, "HEAD"])

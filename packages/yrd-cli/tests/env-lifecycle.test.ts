@@ -39,7 +39,13 @@ import { runYrdProcess } from "../src/cli.ts"
 import { useFixtureService } from "./support/yrd-entry.ts"
 import { createProcess } from "@yrd/process"
 import { readBranchProtections, retentionOf, type WorktreeRemovalProof } from "../src/branch-retirement.ts"
-import { closeEnvironment, retainedBudgetSeconds, retainedDeadlineAt, seededOrder } from "../src/env-commands.ts"
+import {
+  closeEnvironment,
+  DirtyEnvironmentError,
+  retainedBudgetSeconds,
+  retainedDeadlineAt,
+  seededOrder,
+} from "../src/env-commands.ts"
 import { censusRetainedStores } from "../src/retained-census.ts"
 import * as publicCli from "../src/index.ts"
 import {
@@ -860,6 +866,7 @@ it.each([
 it.each([
   "released",
   "rebuilt",
+  "rebuilt, no name to keep",
   "other",
   "second",
   "notified",
@@ -892,7 +899,10 @@ it.each([
     const author = (JSON.parse(opened.stdout()) as { path: string }).path
     const authorGit = gitIn(author)
     const branch = "task/release-retirement"
-    if (mode === "rebuilt") {
+    const rebuiltLanding = mode === "rebuilt" || mode === "rebuilt, no name to keep"
+    const goes = mode === "released" || mode === "rebuilt"
+    const keptName = `refs/yrd-local/main/dropped/${branch}`
+    if (rebuiltLanding) {
       writeFileSync(join(author, "change"), "landed under another number\n")
       await authorGit(["add", "change"])
     }
@@ -949,7 +959,7 @@ it.each([
       expect(preview.stderr()).toContain("queue targets other")
       expect(JSON.parse(preview.stdout())).toMatchObject({ branchDecision: { outcome: "unknown" } })
     }
-    if (mode === "rebuilt") {
+    if (rebuiltLanding) {
       const rebuilt = join(dirname(w.work), "rebuilt.git")
       await w.git(["init", "--bare", "--initial-branch=main", rebuilt])
       const other = (await authorGit(["commit-tree", `${head}^{tree}`, "-p", `${head}^`, "-m", "rebuilt"])).trim()
@@ -975,16 +985,16 @@ it.each([
       await w.git(["worktree", "add", "--quiet", "--detach", second, head])
       await gitIn(second)(["switch", "--ignore-other-worktrees", branch])
     }
-    if (mode === "released" || mode === "rebuilt" || mode === "held" || mode === "second") {
+    // A ref below the kept name leaves no room for it, so the commit can't be kept there.
+    if (mode === "rebuilt, no name to keep") await w.git(["update-ref", `${keptName}/taken`, head])
+    if (goes || mode === "held" || mode === "second") {
       await w.git(["fetch", "--quiet", "origin", "refs/yrd/*:refs/yrd/*", "+refs/heads/main:refs/remotes/origin/main"])
       await w.git(["remote", "set-head", "origin", "main"])
       const preview = await previewBranch()
       expect(JSON.parse(preview.stdout())).toMatchObject({
-        branchDecision: { branch, tip: head, outcome: mode === "released" ? "would-delete" : "would-keep" },
+        branchDecision: { branch, tip: head, outcome: goes ? "would-delete" : "would-keep" },
       })
-      expect(preview.stderr()).toContain(
-        `would ${mode === "released" ? "also delete the local" : "keep the"} branch ${branch}`,
-      )
+      expect(preview.stderr()).toContain(`would ${goes ? "also delete the local" : "keep the"} branch ${branch}`)
       expect(preview.stderr()).toContain("by the local copy of main from ")
       expect(preview.stderr()).toContain("The real close asks again")
     }
@@ -1079,22 +1089,23 @@ it.each([
     expect(exit, closed.stderr()).toBe(mode === "failed" ? 2 : mode === "reopened" || mode === "resubmitted" ? 1 : 0)
     expect(existsSync(author)).toBe(mode === "failed")
     expect((await w.git(["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`])).trim()).toBe(
-      mode === "released" || mode === "notified" || mode === "inside" ? "" : expectedHead,
+      goes || mode === "notified" || mode === "inside" ? "" : expectedHead,
     )
     if (mode === "inside") {
       expect(closed.stderr()).not.toContain("Unable to read current working directory")
       expect(JSON.parse(closed.stdout())).not.toHaveProperty("retirement")
     }
-    if (mode === "released" || mode === "rebuilt" || mode === "held" || mode === "second") {
+    if (goes || mode === "rebuilt, no name to keep" || mode === "held" || mode === "second") {
       expect(JSON.parse(closed.stdout())).toMatchObject({
-        branchDecision: { branch, tip: head, outcome: mode === "released" ? "removed" : "kept" },
+        branchDecision: { branch, tip: head, outcome: goes ? "removed" : "kept" },
       })
       expect(closed.stderr()).toContain(
-        mode === "released"
-          ? `also deletes the local branch ${branch} (${head}, on main)`
+        goes
+          ? `also deletes the local branch ${branch} (${head}, ${mode === "released" ? "on main" : `the same changes are on main, under other numbers; ${keptName} keeps the commit`})`
           : `keeps the branch ${branch}`,
       )
-      if (mode === "rebuilt") expect(closed.stderr()).toContain("the same changes are on main, under other numbers")
+      if (mode === "rebuilt") expect((await w.git(["rev-parse", `${keptName}^1`])).trim()).toBe(head)
+      if (mode === "rebuilt, no name to keep") expect(closed.stderr()).toContain(`could not hold ${head}`)
     }
     if (mode === "notified") {
       expect(closed.stderr()).not.toContain("terminal history changed or reopened before root retirement")
@@ -4279,6 +4290,32 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(readFileSync(userWork, "utf8")).toBe("user edits\n")
   })
 
+  it.each([
+    ["no name", 2],
+    ["an archive name", 0],
+  ] as const)(
+    "without origin/main, closes a detached commit that has %s with exit %i",
+    async (named, exit) => {
+      const w = await world(":")
+      const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+      const envGit = gitIn(path)
+      writeFileSync(join(path, "ahead.txt"), "work no ref holds\n")
+      await envGit(["add", "ahead.txt"])
+      await envGit(["-c", "user.email=env@yrd.test", "-c", "user.name=yrd", "commit", "--quiet", "-m", "unique work"])
+      const head = (await envGit(["rev-parse", "HEAD"])).trim()
+      await w.git(["update-ref", "-d", "refs/remotes/origin/main"])
+      if (named === "an archive name") await w.git(["update-ref", "refs/archive/kept/ahead", head])
+      const run = capture(w.work)
+      expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], run.io), run.stderr()).toBe(exit)
+      expect(existsSync(path)).toBe(exit === 2)
+      if (exit === 2) {
+        expect(run.stderr()).toContain(`commit ${head} is on no branch, tag or archive name`)
+        expect(run.stderr()).toContain("switch -c task/<issue>")
+      }
+    },
+    60_000,
+  )
+
   /**
    * @failure 33555 (@cto 5a8ec5a1): a detached HEAD whose content commit ahead of origin/main is already on another
    *          branch loses nothing on close, yet close judged it against origin/main alone and refused, so the owner
@@ -4426,7 +4463,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     const refused = capture(w.work)
     expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], refused.io)).toBe(2)
     expect(existsSync(path)).toBe(true)
-    expect(refused.stderr()).toContain("the only dirt is root commits ahead of origin/main, so a branch keeps them")
+    expect(refused.stderr()).toContain("the only dirt is root commits, so a branch keeps them")
     expect(refused.stderr()).toContain('issue "33555-down" state unreadable')
     expect(refused.stderr()).not.toContain("was dropped")
   }, 60_000)
@@ -4725,6 +4762,15 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       const { path } = await openEnvironment(w.work, selected)
       const envGit = gitIn(path)
       const subGit = gitIn(join(path, "vendor/dependency"))
+      const refusedByQueue = async (): Promise<unknown> =>
+        await closeEnvironment(
+          path,
+          { json: true, componentCustody: { primaryRoot: w.work, targetBranch: "main" } },
+          capture(w.work).io,
+        ).catch((cause: unknown) => cause)
+      writeFileSync(join(path, "own.txt"), "not committed\n")
+      expect(await refusedByQueue(), "the folder's own change").toBeInstanceOf(DirtyEnvironmentError)
+      rmSync(join(path, "own.txt"))
       writeFileSync(join(path, "vendor/dependency/READY"), "unpushed submodule commit committed in root\n")
       await subGit(["add", "READY"])
       await subGit([
@@ -4749,6 +4795,9 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
         "-m",
         "chore(dependency): pin unpushed submodule",
       ])
+      const byComponent = await refusedByQueue()
+      expect(String(byComponent)).toContain("is dirty; preserve or commit")
+      expect(byComponent, "a component's landing can clear this one").not.toBeInstanceOf(DirtyEnvironmentError)
 
       // 34787 (@cto 34787-component-retention-ruling): remote ancestry alone no longer blocks an owner's close. The
       // clean component at its own gitlink is retained by git-super's copy, the removal proof names that copy, and the
@@ -4799,7 +4848,7 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
       expect(await runYrdProcess(["bun", "yrd", "env", "close", path, "--json"], refused.io)).toBe(2)
       expect(refused.stderr()).toContain("detached HEAD is ahead of origin/main with content changes")
       // 34764: the component pin is on its origin/main, so the root commit is the only dirt and a branch keeps it.
-      expect(refused.stderr()).toContain("the only dirt is root commits ahead of origin/main, so a branch keeps them")
+      expect(refused.stderr()).toContain("the only dirt is root commits, so a branch keeps them")
       expect(refused.stderr()).not.toContain("then --preserve")
       expect(refused.stderr()).not.toContain("re-run with --preserve")
       expect(existsSync(path)).toBe(true)

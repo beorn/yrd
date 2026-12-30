@@ -32,6 +32,7 @@ import {
   assertNoPrivateStore,
   createLocalGitWorktreeStore,
   createGitWorktreeStore,
+  IgnoredPayloadError,
   PrivateStoreRefusalError,
   type ComponentCustodyFreshness,
 } from "git-super/worktree"
@@ -45,6 +46,7 @@ import {
   validateLiveEnvironmentUses,
 } from "./env-close-holders.ts"
 import {
+  DirtyEnvironmentError,
   IncompleteCensusError,
   PrivateCheckoutRefusalError,
   closeEnvironment,
@@ -158,6 +160,21 @@ export type PersistedCustodyRefusal = Readonly<{
   recordedAt: string
 }>
 
+/** How long an environment refused for its own content is left alone while its commit and branch stay the same. */
+const CONTENT_REST_MS = 24 * 60 * 60_000
+
+type ContentRest = Readonly<{
+  head: string
+  branch?: string
+  /** The branch's ending this try was made for; the general sweep has none. */
+  ending?: string
+  /** The queue's `derivable:` at that try. */
+  derivable: string
+  kind: "ignored files" | "unsaved changes"
+  why: string
+  since: string
+}>
+
 type CleanupProgress = {
   cursor: number
   hint: string | undefined
@@ -177,6 +194,8 @@ type CleanupProgress = {
    * proof, or `status: "unknown"` falls through to the full removal proof. Bounded to live `inventory.rows`.
    */
   custodyRefusals: Map<string, PersistedCustodyRefusal>
+  /** Environments whose own content refused the queue's close, by path. Only the queue rests; an owner's close runs. */
+  resting: Map<string, ContentRest>
 }
 
 /** Where the hint lives: the run's existing state dir, not a new config key. */
@@ -246,6 +265,78 @@ function custodyRefusalsFromState(parsed: unknown): Map<string, PersistedCustody
     })
   }
   return refusals
+}
+
+function restingFromState(parsed: unknown): Map<string, ContentRest> {
+  const field = (parsed as { resting?: unknown }).resting
+  if (field === undefined) return new Map()
+  if (typeof field !== "object" || field === null || Array.isArray(field)) {
+    throw new Error("resting state is not a map of environment path to refusal")
+  }
+  return new Map(
+    Object.entries(field as Record<string, Partial<ContentRest> | null>).map(([path, rest]) => {
+      if (
+        typeof rest?.head !== "string" ||
+        (rest.branch !== undefined && typeof rest.branch !== "string") ||
+        (rest.ending !== undefined && typeof rest.ending !== "string") ||
+        typeof rest.derivable !== "string" ||
+        (rest.kind !== "ignored files" && rest.kind !== "unsaved changes") ||
+        typeof rest.why !== "string" ||
+        typeof rest.since !== "string" ||
+        Number.isNaN(Date.parse(rest.since))
+      ) {
+        throw new Error(`resting state for ${JSON.stringify(path)} has an invalid shape`)
+      }
+      return [path, rest as ContentRest]
+    }),
+  )
+}
+
+/** The rest a refusal for the environment's own content earns, or undefined for any other cause. */
+function contentRest(
+  cause: unknown,
+  row: Readonly<{ head?: string; branch?: string }>,
+  derivable: QueueConfig["derivable"],
+  ending?: string,
+): ContentRest | undefined {
+  if (row.head === undefined) return undefined
+  for (let at: unknown = cause; at instanceof Error; at = at.cause) {
+    const ignored = at instanceof IgnoredPayloadError
+    if (!ignored && !(at instanceof DirtyEnvironmentError)) continue
+    return {
+      head: row.head,
+      ...(row.branch === undefined ? {} : { branch: row.branch }),
+      ...(ending === undefined ? {} : { ending }),
+      derivable: JSON.stringify(derivable ?? null),
+      kind: ignored ? "ignored files" : "unsaved changes",
+      why: reasonText(cause),
+      since: new Date().toISOString(),
+    }
+  }
+  return undefined
+}
+
+/** Why this environment still rests, or undefined once its commit, branch, ending or rules changed or its day is over. */
+function restingReason(
+  resting: Map<string, ContentRest>,
+  row: Readonly<{ path: string; head?: string; branch?: string }>,
+  derivable: QueueConfig["derivable"],
+  ending?: string,
+): string | undefined {
+  const rest = resting.get(row.path)
+  if (rest === undefined) return undefined
+  const until = Date.parse(rest.since) + CONTENT_REST_MS
+  if (
+    rest.head !== row.head ||
+    rest.branch !== row.branch ||
+    (ending !== undefined && rest.ending !== ending) ||
+    rest.derivable !== JSON.stringify(derivable ?? null) ||
+    Date.now() >= until
+  ) {
+    resting.delete(row.path)
+    return undefined
+  }
+  return `${rest.kind}: left alone until its commit or branch changes, at most until ${new Date(until).toISOString()}; ${rest.why}`
 }
 
 function extractComponentCustody(parsed: unknown): Readonly<Record<string, unknown>> | undefined {
@@ -355,6 +446,7 @@ async function consumeCloseRequests(
     primaryRoot: string
     targetBranch: string
     custodyRefusals: Map<string, PersistedCustodyRefusal>
+    resting: Map<string, ContentRest>
     /** The round's `derivable:`, handed to every close this pass makes. */
     derivable?: QueueConfig["derivable"]
     worktrees: Git
@@ -867,35 +959,17 @@ async function consumeCloseRequests(
       })
     } catch (cause) {
       if (cause instanceof IncompleteCensusError) {
-        const attempts = Math.min(request.coverageAttempts ?? 0, MAX_COVERAGE_ATTEMPTS - 1) + 1
-        const retired = { ...request, coverageAttempts: attempts }
-        // #37455-A (@cto 66909a0f): an EACCES on a same-UID pid read is usually a process mid-exec
-        // that clears on a later read. Retiring the request at the bound preserved the environment
-        // with nothing left to retry it, which is how merged trees collect. The request stands,
-        // keeps naming the unreadable pid, and the first round whose census certifies removes it.
-        if (attempts >= MAX_COVERAGE_ATTEMPTS) {
-          journal(
-            file,
-            retired,
-            request.path,
-            "kept",
-            `coverage refused at the ${MAX_COVERAGE_ATTEMPTS}-round bound; the request stands and is retried every round until the census certifies coverage or a person closes it; last: ${cause.refusal} (${censusReaderLine(cause.census)}); ${closeRemedy(request.options)}`,
-            fingerprint,
-            timing,
-          )
-          restoreCloseRequest(staged, file, MAX_COVERAGE_ATTEMPTS)
-        } else {
-          journal(
-            file,
-            retired,
-            request.path,
-            "kept",
-            `coverage refused ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; retried next round: ${cause.refusal} (${censusReaderLine(cause.census)})`,
-            fingerprint,
-            timing,
-          )
-          restoreCloseRequest(staged, file, attempts)
-        }
+        // An unreadable pid usually clears on a later read, so the request stands and spends none of the refusal bound.
+        journal(
+          file,
+          request,
+          request.path,
+          "kept",
+          `coverage refused; the request stands and is retried every round until the census certifies coverage or a person closes it; last: ${cause.refusal} (${censusReaderLine(cause.census)}); ${closeRemedy(request.options)}`,
+          fingerprint,
+          timing,
+        )
+        restoreCloseRequest(staged, file, request.coverageAttempts ?? 0)
         continue
       }
       // 28661 C4 / 27120 (@dev/review2 P2): a close refused to protect a declared-private submodule store is
@@ -905,39 +979,31 @@ async function consumeCloseRequests(
       // operator's cure is done once and the next round closes it - bounded exactly like the coverage refusal,
       // so it is named and never nagged. Dropping it as "retired" would erase who asked for the close.
       if (privateRefusalIn(cause) !== undefined) {
-        const attempts = (request.coverageAttempts ?? 0) + 1
-        const refused = { ...request, coverageAttempts: attempts }
         // The CLASS and the real route, read from the refusal's own structured payload — never from prose.
         const named = namedPrivateStoreRefusal(cause, request.path) ?? String(cause)
-        if (attempts >= MAX_COVERAGE_ATTEMPTS) {
-          journal(
-            file,
-            refused,
-            request.path,
-            "retired",
-            `a private submodule store refused the close in ${attempts} rounds (bound ${MAX_COVERAGE_ATTEMPTS}); pending request retired; last: ${named}`,
-            fingerprint,
-            timing,
-          )
-          dropCloseRequest(staged)
-        } else {
-          journal(
-            file,
-            refused,
-            request.path,
-            "kept",
-            `a private submodule store refused the close ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; retried next round: ${named}`,
-            fingerprint,
-            timing,
-          )
-          restoreCloseRequest(staged, file, attempts)
-        }
+        keepRefusedClose(`a private submodule store refused the close: ${named}`)
         continue
       }
       if (cause instanceof StaleCloseEnding) {
         // The ending moved: the request can never validate as recorded, so it retires now with its reason.
         input.custodyRefusals.delete(request.path)
         journal(file, request, request.path, "retired", reasonText(cause), fingerprint, timing)
+        dropCloseRequest(staged)
+        continue
+      }
+      // The queue asked by itself, so a folder refused for its own content rests; an owner's request is tried again.
+      const rest = ending === undefined ? undefined : contentRest(cause, current, input.derivable, ending.event)
+      if (rest !== undefined) {
+        input.resting.set(request.path, rest)
+        journal(
+          file,
+          request,
+          request.path,
+          "retired",
+          restingReason(input.resting, current, input.derivable) ?? rest.why,
+          fingerprint,
+          timing,
+        )
         dropCloseRequest(staged)
         continue
       }
@@ -1162,6 +1228,8 @@ async function fileTerminalCloseRequests(
     selection: GitSelection
     env?: NodeJS.ProcessEnv
     custodyRefusals: Map<string, PersistedCustodyRefusal>
+    resting: Map<string, ContentRest>
+    derivable?: QueueConfig["derivable"]
     suppressed: Set<string>
     inspectCustodyFreshness: (
       path: string,
@@ -1193,6 +1261,12 @@ async function fileTerminalCloseRequests(
       if (row.head !== head) {
         input.custodyRefusals.delete(row.path)
         input.record(row.path, "kept", `terminal ${row.branch}@${head}; environment advanced to ${row.head}`)
+        continue
+      }
+      const rests = restingReason(input.resting, row, input.derivable, ending.event)
+      if (rests !== undefined) {
+        input.suppressed.add(row.path)
+        input.preserve(row.path, rests)
         continue
       }
       const gitDir = (
@@ -1327,6 +1401,7 @@ export function createEnvironmentCleanup() {
     loaded: false,
     reported: new Map(),
     custodyRefusals: new Map(),
+    resting: new Map(),
   }
   return (input: Parameters<typeof cleanupEnvironments>[0]) => {
     const io = { ...input.io, commandEnv: input.env ?? globalThis.process.env }
@@ -1376,7 +1451,9 @@ async function proveEnvironmentRemovable(input: {
     gitProcess: adaptProcessGit(process, { env }),
     env: gitTransportEnvironment({ ...env, GIT_NO_LAZY_FETCH: "1" }),
   }).inspectRemoval(input.path)
-  if (inspection.records.length > 0) throw new Error(`dirty root/components: ${inspection.records.join("; ")}`)
+  if (inspection.records.length > 0) {
+    throw new DirtyEnvironmentError(`dirty root/components: ${inspection.records.join("; ")}`)
+  }
   if (inspection.notCompared.length > 0) {
     throw new Error(`repository coverage unproven: ${JSON.stringify(inspection.notCompared)}`)
   }
@@ -1877,6 +1954,7 @@ async function cleanupEnvironments(
       // document is named and the sweep reprints once, never silently forgets.
       progress.reported = reportedFromState(parsed)
       progress.custodyRefusals = custodyRefusalsFromState(parsed)
+      progress.resting = restingFromState(parsed)
       const index = inventory.rows.findIndex((row) => row.name === hint)
       if (index < 0) {
         record(
@@ -1891,6 +1969,7 @@ async function cleanupEnvironments(
       progress.cursor = 0
       progress.reported = new Map()
       progress.custodyRefusals = new Map()
+      progress.resting = new Map()
       const reason = missing
         ? "absent (first run), starting at index 0"
         : "unreadable (" + String(cause) + "), starting at index 0"
@@ -1907,6 +1986,7 @@ async function cleanupEnvironments(
     const live = new Set(inventory.rows.map((row) => row.path))
     progress.reported = new Map([...progress.reported].filter(([path]) => live.has(path)))
     progress.custodyRefusals = new Map([...progress.custodyRefusals].filter(([path]) => live.has(path)))
+    progress.resting = new Map([...progress.resting].filter(([path]) => live.has(path)))
     // The retained cursor outlives the registry that set it: a round stops its batch at the registry's
     // last row and closes an environment, so the NEXT, smaller registry has no row at that index. The
     // batch re-normalizes the cursor only at its END, and the early verdicts — the withdrawal return and
@@ -1934,6 +2014,7 @@ async function cleanupEnvironments(
           at: new Date().toISOString(),
           reported: Object.fromEntries(progress.reported),
           custodyRefusals: Object.fromEntries(progress.custodyRefusals),
+          resting: Object.fromEntries(progress.resting),
         }) + "\n",
       )
     } catch (cause) {
@@ -1955,6 +2036,8 @@ async function cleanupEnvironments(
     selection: input.selection,
     env: input.env,
     custodyRefusals: progress.custodyRefusals,
+    resting: progress.resting,
+    ...(config.derivable === undefined ? {} : { derivable: config.derivable }),
     suppressed: startupSuppressed,
     inspectCustodyFreshness: async (path, targetBranch, component) => {
       if (resolvedPrimaryRoot === undefined) {
@@ -2054,6 +2137,7 @@ async function cleanupEnvironments(
     primaryRoot,
     targetBranch: config.target.branch,
     custodyRefusals: progress.custodyRefusals,
+    resting: progress.resting,
     ...(config.derivable === undefined ? {} : { derivable: config.derivable }),
     worktrees: registryGit,
     io,
@@ -2130,6 +2214,11 @@ async function cleanupEnvironments(
         closed++
         const kept = retained === undefined ? "" : `, submodule stores kept in ${retained}`
         record(row.path, "already-removed", `${row.path} is gone; registration dropped${kept}`)
+        continue
+      }
+      const rests = restingReason(progress.resting, row, config.derivable)
+      if (rests !== undefined) {
+        preserve(row.path, rests)
         continue
       }
       const holder = busy(row.path, snapshot)
@@ -2329,6 +2418,8 @@ async function cleanupEnvironments(
         preserve(row.path, output.trim(), timing)
       } else throw new Error(`unproven close result ${output}`)
     } catch (cause) {
+      const rest = contentRest(cause, row, config.derivable)
+      if (rest !== undefined) progress.resting.set(row.path, rest)
       preserve(row.path, namedPrivateStoreRefusal(cause, row.path) ?? reasonText(cause), closeTiming)
     }
   }
@@ -2348,6 +2439,12 @@ async function cleanupEnvironments(
       kept,
       consumer: { attempted: requests.attempted, closed: requests.closed },
       sweep: { attempted: sweepAttempted, closed: closed - requests.closed },
+      resting: Object.fromEntries(
+        (["ignored files", "unsaved changes"] as const).map((kind) => [
+          kind,
+          [...progress.resting.values()].filter((rest) => rest.kind === kind).length,
+        ]),
+      ),
       charged,
       deferred: ordered.length - charged,
       remaining: inventory.rows.length - closed,

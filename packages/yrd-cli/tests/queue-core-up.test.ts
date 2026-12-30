@@ -1199,7 +1199,7 @@ describe("yrd queue up, the service", () => {
     }
   }, 120_000)
 
-  it("re-proves a dirty environment every round and still keeps it", async () => {
+  it("leaves a dirty environment alone until its commit changes, and still keeps it then", async () => {
     const w = await world()
     await w.git(["config", "yrd.workdir", w.workdir])
     await redeclare(w, "setup: ':'\n")
@@ -1234,7 +1234,6 @@ describe("yrd queue up, the service", () => {
     const stop = new AbortController()
     const run = capture(w.work)
     let rounds = 0
-    let seenAtIdle = 0
     try {
       expect(
         await queueCommand(
@@ -1247,9 +1246,9 @@ describe("yrd queue up, the service", () => {
             afterRound: async () => {
               rounds++
               if (rounds === 2) {
-                expect(inspections, "an unchanged idle pass re-proves removal").toBeGreaterThan(1)
-                seenAtIdle = inspections
-                await gitIn(environment.path)(["add", "dirty.txt"])
+                expect(inspections, "an unchanged folder is asked once").toBe(1)
+                const inside = gitIn(environment.path)
+                await inside(["commit", "--quiet", "--allow-empty", "-m", "more work"])
               }
               if (rounds === 3) stop.abort()
             },
@@ -1259,7 +1258,7 @@ describe("yrd queue up, the service", () => {
         run.stderr(),
       ).toBe(0)
       expect(rounds).toBe(3)
-      expect(inspections).toBeGreaterThan(seenAtIdle)
+      expect(inspections, "its new commit is asked about").toBe(2)
       expect(existsSync(environment.path)).toBe(true)
     } finally {
       stop.abort()
@@ -1640,25 +1639,18 @@ describe("yrd queue up, the service", () => {
       expect(rows.length, JSON.stringify(rows)).toBeGreaterThanOrEqual(3)
       expect(rows.filter((row) => row.result === "kept").length, JSON.stringify(rows)).toBe(rows.length)
       expect(rows.filter((row) => row.result === "retired").length, JSON.stringify(rows)).toBe(0)
-      const attempts = rows.map((row) => (row.request as { coverageAttempts?: number }).coverageAttempts)
-      expect([...attempts].sort((left, right) => (left ?? 0) - (right ?? 0))).toEqual(
-        rows.map((_, index) => Math.min(index + 1, 3)),
-      )
+      expect((JSON.parse(readFileSync(file, "utf8")) as { coverageAttempts?: number }).coverageAttempts).toBe(0)
       expect(existsSync(environment.path), run.stderr()).toBe(true)
       expect(existsSync(file), run.stderr()).toBe(true)
       // The request pass refuses rather than delegating, so no second request
       // file is ever written into the slot it just staged away: the standing
       // request is the same file, restored in place.
       expect(listCloseRequests(workdir), run.stderr()).toEqual([file])
-      for (const row of rows) {
-        expect((row.request as { coverageAttempts?: number }).coverageAttempts).toBeLessThanOrEqual(3)
-      }
       // @cto 13:21 PST (@hh/var/@cto/do-20261114T1623/34329-retirement-diagnostic-ruling.md): the row
       // names the requested operation, the bound, the standing request's fate and the close's own
       // recorded options, and it carries no routing owner (ADR 0007).
-      const capped = rows.find((row) => String(row.why).includes("bound"))
-      const retirement = String(capped?.why)
-      expect(retirement).toContain("coverage refused at the 3-round bound")
+      const retirement = String(rows.at(-1)?.why)
+      expect(retirement).toContain("coverage refused")
       expect(retirement).toContain("the request stands and is retried every round")
       expect(retirement).toContain("EACCES")
       expect(retirement).toContain("re-file the same close --no-rehome")

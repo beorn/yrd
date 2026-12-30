@@ -31,6 +31,7 @@ import {
   createLocalEventStore,
   gitIn,
   isAncestor,
+  localCustodyRef,
   issueBindingsOf,
   issueOf,
   keptLinkAdmits,
@@ -2296,12 +2297,18 @@ function notifiedOnlySince(
   return index !== -1 && events.slice(index + 1).every((event) => event.type === "notified")
 }
 
-function offMainReason(tip: string, withdrawn: boolean, rebuilt: boolean): string {
-  if (rebuilt) return "the same changes are on main, under other numbers"
+const REBUILT = "the same changes are on main, under other numbers"
+
+function offMainReason(tip: string, withdrawn: boolean): string {
   return `${withdrawn ? "the change was withdrawn and " : ""}${tip} is not on main`
 }
 
 /** Both landing and successful native release use the same root retirement caller. */
+async function contentProof(git: Git, queue: string) {
+  const commonDirectory = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
+  return { kind: "content" as const, via: "patch-id" as const, keep: { commonDirectory, queue } }
+}
+
 export async function retireMergedRootAuthor(
   input: Readonly<{
     repo: string
@@ -2331,13 +2338,13 @@ export async function retireMergedRootAuthor(
   // lacks from the tip has a patch-equivalent commit in its history (34265). A commit with no patch — an empty
   // or graph-only one — and a multi-commit squash are not proved by per-commit matches, so both still keep here.
   const rebuilt = !ancestry && !withdrawn && (await patchEquivalentOffTarget(git, input.target, tip))
-  if (!ancestry && (input.closeBranch !== undefined || (!withdrawn && !rebuilt))) {
+  if (!ancestry && !rebuilt && (input.closeBranch !== undefined || !withdrawn)) {
     const result = {
       outcome: "kept",
       reason: "unreached",
       detail:
         input.closeBranch !== undefined
-          ? offMainReason(tip, withdrawn, rebuilt)
+          ? offMainReason(tip, withdrawn)
           : `exact author head ${tip} is not an ancestor of ${input.target} and no target commit carries its patches; kept for owner review; branch kept`,
     } as const
     log.write({
@@ -2355,13 +2362,14 @@ export async function retireMergedRootAuthor(
     if (input.closeBranch === undefined) input.io.stderr(`yrd: ${branch}@${tip} kept: ${result.detail}\n`)
     return result
   }
+  const byContent = rebuilt ? await contentProof(git, input.queue) : undefined
   let disposition: LocalBranchRetirement["disposition"] =
     change.componentAuthors === undefined && ancestry
       ? { kind: "merged", base: input.base, target: input.target }
       : {
           kind: "landed",
           target: input.target,
-          proof: ancestry ? { kind: "ancestry" } : { kind: "content", via: "patch-id" },
+          proof: byContent ?? { kind: "ancestry" },
         }
   if (withdrawn) {
     disposition = ancestry
@@ -2379,7 +2387,9 @@ export async function retireMergedRootAuthor(
     issue: change.issue,
     reason: withdrawn ? "withdrawn" : ancestry ? "merged" : "merged by content (patch-id)",
     log,
-    ...(input.env === undefined ? {} : { queueRefDelete: { env: input.env } }),
+    ...(input.env === undefined
+      ? {}
+      : { queueRefDelete: byContent === undefined ? { env: input.env } : { hold: byContent.keep } }),
     protections: async () => {
       const history = await readValidatedChangeHistory(input.store, input.queue, branch)
       const current = history.state
@@ -2723,7 +2733,7 @@ export async function previewCloseBranch(
     if (input.preserve) return keep("the close would preserve work")
     const issue = change ? change.issue : await onlyBoundTo(git, main, branch, tip)
     if (!change && issue === undefined) {
-      if (!(await isAncestor(git, tip, main))) return keep(offMainReason(tip, false, false))
+      if (!(await isAncestor(git, tip, main))) return keep(offMainReason(tip, false))
       return unknown("No local submission history.")
     }
     const besides = change ? undefined : await madeBesides(git, input.checkout, tip)
@@ -2738,12 +2748,17 @@ export async function previewCloseBranch(
         return keep(`${operation.operation} holds the branch at ${row.path}`)
       }
     }
-    if (change && !(await isAncestor(local, tip, main))) {
-      return keep(offMainReason(tip, withdrawn, !withdrawn && (await patchEquivalentOffTarget(local, main, tip))))
+    const rebuilt = change !== undefined && !(await isAncestor(local, tip, main))
+    if (rebuilt && (withdrawn || !(await patchEquivalentOffTarget(local, main, tip)))) {
+      return keep(offMainReason(tip, withdrawn))
     }
     const holds = await readBranchProtections(io, { repo, branch, tip, issue }, input.budget)
     if (holds.protections.length) return keep(holds.protections.join(", "))
-    const reason = change ? "on main" : ONLY_BOUND
+    const reason = rebuilt
+      ? `${REBUILT}; ${localCustodyRef(queue, branch)} keeps the commit`
+      : change
+        ? "on main"
+        : ONLY_BOUND
     const unless = change ? "" : ", unless a component has commits of its own"
     io.stderr(
       `yrd: would also delete the local branch ${branch} (${tip}, ${reason})${reading()}${unless}. The real close asks again.\n`,
@@ -2905,8 +2920,8 @@ async function captureAuthorRelease(
               const kept =
                 root.event !== undefined
                   ? `tip kept in ${root.event.ref} (event ${root.event.tip.slice(0, 12)})`
-                  : root.archiveRef !== undefined
-                    ? `tip kept in ${root.archiveRef}`
+                  : (root.held ?? root.archiveRef) !== undefined
+                    ? `tip kept in ${root.held ?? root.archiveRef}`
                     : change === undefined
                       ? "there was nothing to keep"
                       : `tip is on ${queue} at ${freshTarget.slice(0, 12)}`
@@ -2928,7 +2943,15 @@ async function captureAuthorRelease(
             }
             const rootIncomplete = root.outcome === "failed"
             const receipt = input.closeBranch
-              ? { root: change && root.outcome === "removed" ? { ...root, reason: "on main" } : root }
+              ? {
+                  root:
+                    change && root.outcome === "removed"
+                      ? {
+                          ...root,
+                          reason: root.held === undefined ? "on main" : `${REBUILT}; ${root.held} keeps the commit`,
+                        }
+                      : root,
+                }
               : {}
             if (componentResult.incomplete.length > 0 || rootIncomplete) {
               return {
@@ -3339,10 +3362,12 @@ export function createLandedBranchRetirement(
     // or graph-only one — and a multi-commit squash are not proved by per-commit matches, so both stay unique;
     // tree equality alone never licenses a retirement (29450).
     const component = store.queue === undefined
-    const rebuilt = !ancestry && !component && (await patchEquivalentOffTarget(git, target, candidate.tip))
-    const custody = ancestry || rebuilt ? target : undefined
-    const proof = ancestry ? { kind: "ancestry" as const } : { kind: "content" as const, via: "patch-id" as const }
-    if (custody === undefined) {
+    const proof = ancestry
+      ? { kind: "ancestry" as const }
+      : store.queue !== undefined && (await patchEquivalentOffTarget(git, target, candidate.tip))
+        ? await contentProof(git, store.queue)
+        : undefined
+    if (proof === undefined) {
       return {
         outcome: "kept",
         reason: "unreached",
@@ -3356,7 +3381,7 @@ export function createLandedBranchRetirement(
           repo,
           git,
           reason: reason ?? landedNote,
-          disposition: { kind: "landed", target: custody, proof },
+          disposition: { kind: "landed", target, proof },
         })
       : {
           outcome: candidate.dryRun ? ("eligible" as const) : ("removed" as const),

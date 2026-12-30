@@ -36,10 +36,10 @@ import { afterAll, expect, it, vi } from "vitest"
 import * as removely from "removely"
 import type { QueueConfig } from "@yrd/queue-core"
 import { remoteUrl } from "@yrd/queue-core"
-import { createLocalGitWorktreeStore } from "git-super/worktree"
+import { createLocalGitWorktreeStore, IgnoredPayloadError } from "git-super/worktree"
 import { createEnvironmentCleanup } from "../src/env-cleanup.ts"
-import { closeEnvironment } from "../src/env-commands.ts"
-import { listCloseRequests, stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
+import { closeEnvironment, DirtyEnvironmentError, IncompleteCensusError } from "../src/env-commands.ts"
+import { closeRequestFile, listCloseRequests, stageCloseRequest, writeCloseRequest } from "../src/env-close-requests.ts"
 import { writeEnvOpenRecord } from "../src/env-open-record.ts"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 
@@ -221,71 +221,84 @@ it.each([
   { route: "sweep", ignored: false, derivable: false },
   { route: "request", ignored: true, derivable: true },
   { route: "sweep", ignored: true, derivable: true },
-])("checks ignored payload on the $route path (ignored=$ignored, derivable=$derivable)", async ({ route, ignored, derivable }) => {
-  const w = await world(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString())
-  const real = await vi.importActual<typeof import("../src/env-commands.ts")>("../src/env-commands.ts")
-  const realCensus = await vi.importActual<typeof import("removely")>("removely")
-  const projected = await realCensus.inspectProcessCensus({
-    scope: "same-uid",
-    sources: ["cwd", "fd"],
-    deadlineMs: 2000,
-  })
-  const census = vi.mocked(removely.inspectProcessCensus)
-  census.mockResolvedValue({
-    ...projected,
-    rows: [],
-    coverage: { ...projected.coverage, complete: true, unreadable: [] },
-  })
-  const closer = vi.mocked(closeEnvironment)
-  closer.mockImplementation(real.closeEnvironment)
-  try {
-    const relative = "generated/nested/notes.txt"
-    const note = join(w.env, relative)
-    if (ignored) {
-      writeFileSync(join(w.repo, ".git", "info", "exclude"), "/generated/\n")
-      mkdirSync(join(w.env, "generated", "nested"), { recursive: true })
-      writeFileSync(note, "authored bytes\n")
-    }
-    if (route === "request") {
-      const uid = process.getuid?.()
-      if (uid === undefined) throw new Error("the close request requires a Unix uid")
-      writeCloseRequest(w.workdir, {
-        name: "env-fresh",
-        path: w.env,
-        requester: "@dev/4",
-        uid,
-        at: new Date().toISOString(),
-        intent: "close",
-        predicate: "direct-admission",
-        options: { noRehome: true },
-        head: w.head,
-      })
-    }
-    const rows = await runRound(
-      w,
-      createEnvironmentCleanup(),
-      `ignored-${route}`,
-      [],
-      derivable ? { dirs: ["generated"] } : undefined,
-    )
-    const kept = ignored && !derivable
-    const result = rows.find((row) => row.path === w.env && row.result === (kept ? "kept" : "closed"))
-    expect(result, JSON.stringify(rows)).toBeDefined()
-    if (kept) {
-      expect(result?.why).toContain(`ignored payload at ${JSON.stringify(relative)}`)
-      expect(readFileSync(note, "utf8")).toBe("authored bytes\n")
-      expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${w.env}\n`)
-    } else {
-      expect(existsSync(w.env)).toBe(false)
-    }
-  } finally {
-    closer.mockImplementation(async (path, _options, io) => {
-      io.stdout(JSON.stringify({ closed: path }))
-      return 0
+])(
+  "checks ignored payload on the $route path (ignored=$ignored, derivable=$derivable)",
+  async ({ route, ignored, derivable }) => {
+    const w = await world(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString())
+    const real = await vi.importActual<typeof import("../src/env-commands.ts")>("../src/env-commands.ts")
+    const realCensus = await vi.importActual<typeof import("removely")>("removely")
+    const projected = await realCensus.inspectProcessCensus({
+      scope: "same-uid",
+      sources: ["cwd", "fd"],
+      deadlineMs: 2000,
     })
-    census.mockImplementation(realCensus.inspectProcessCensus)
-  }
-})
+    const census = vi.mocked(removely.inspectProcessCensus)
+    census.mockResolvedValue({
+      ...projected,
+      rows: [],
+      coverage: { ...projected.coverage, complete: true, unreadable: [] },
+    })
+    const closer = vi.mocked(closeEnvironment)
+    closer.mockImplementation(real.closeEnvironment)
+    try {
+      const relative = "generated/nested/notes.txt"
+      const note = join(w.env, relative)
+      if (ignored) {
+        writeFileSync(join(w.repo, ".git", "info", "exclude"), "/generated/\n")
+        mkdirSync(join(w.env, "generated", "nested"), { recursive: true })
+        writeFileSync(note, "authored bytes\n")
+      }
+      if (route === "request") {
+        const uid = process.getuid?.()
+        if (uid === undefined) throw new Error("the close request requires a Unix uid")
+        writeCloseRequest(w.workdir, {
+          name: "env-fresh",
+          path: w.env,
+          requester: "@dev/4",
+          uid,
+          at: new Date().toISOString(),
+          intent: "close",
+          predicate: "direct-admission",
+          options: { noRehome: true },
+          head: w.head,
+        })
+      }
+      const rows = await runRound(
+        w,
+        createEnvironmentCleanup(),
+        `ignored-${route}`,
+        [],
+        derivable ? { dirs: ["generated"] } : undefined,
+      )
+      const kept = ignored && !derivable
+      const result = rows.find((row) => row.path === w.env && row.result === (kept ? "kept" : "closed"))
+      expect(result, JSON.stringify(rows)).toBeDefined()
+      // The queue's own try leaves the folder alone from here on; a request somebody made does not.
+      expect(rows.find((row) => "resting" in row)?.resting).toEqual({
+        "ignored files": kept && route === "sweep" ? 1 : 0,
+        "unsaved changes": 0,
+      })
+      if (kept) {
+        expect(result?.why).toContain(`ignored payload at ${JSON.stringify(relative)}`)
+        expect(readFileSync(note, "utf8")).toBe("authored bytes\n")
+        expect(await w.git(["worktree", "list", "--porcelain"])).toContain(`worktree ${w.env}\n`)
+        if (route === "sweep") {
+          const asked = closer.mock.calls.length
+          await runRound(w, createEnvironmentCleanup(), "ignored-again", [])
+          expect(closer.mock.calls.length, "the next start's sweep leaves it alone").toBe(asked)
+        }
+      } else {
+        expect(existsSync(w.env)).toBe(false)
+      }
+    } finally {
+      closer.mockImplementation(async (path, _options, io) => {
+        io.stdout(JSON.stringify({ closed: path }))
+        return 0
+      })
+      census.mockImplementation(realCensus.inspectProcessCensus)
+    }
+  },
+)
 
 it("writes a refused registry once across fresh processes, with the environments still protected", async () => {
   const at = new Date().toISOString()
@@ -702,6 +715,106 @@ it.each(["unknown", "blocked", "native-exit", "malformed", "unproven"] as const)
     }
   },
 )
+
+it.each(["ignored files", "unsaved changes"] as const)(
+  "leaves a folder refused for %s alone until its commit or branch changes or a day has passed",
+  async (kind) => {
+    const w = await world(new Date().toISOString())
+    const close = vi.mocked(closeEnvironment)
+    const calls = close.mock.calls.length
+    const cause =
+      kind === "ignored files" ? new IgnoredPayloadError("ignored payload at x") : new DirtyEnvironmentError("dirty: x")
+    const refuse = () => close.mockRejectedValueOnce(new Error("environment could not close", { cause }))
+    const stateFile = join(w.workdir, "state", "yrd", "environment-cleanup.json")
+    const state = () =>
+      JSON.parse(readFileSync(stateFile, "utf8")) as { resting: Record<string, Record<string, string>> }
+
+    refuse()
+    const first = await runRound(w, createEnvironmentCleanup(), "rest-1", [w.branch])
+    expect(close.mock.calls.length - calls, JSON.stringify(first)).toBe(1)
+    expect(first.find((row) => "resting" in row)?.resting).toMatchObject({ [kind]: 1 })
+
+    // Another service start, the same folder: nobody asks it.
+    const second = await runRound(w, createEnvironmentCleanup(), "rest-2", [w.branch])
+    expect(close.mock.calls.length - calls, JSON.stringify(second)).toBe(1)
+    expect(second.find((row) => row.path === w.env && row.result === "kept")?.why).toContain(
+      `${kind}: left alone until`,
+    )
+
+    // Its owner asks: that runs at once.
+    const uid = process.getuid?.()
+    if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+    writeCloseRequest(w.workdir, {
+      name: "env-fresh",
+      path: w.env,
+      requester: "@dev/4",
+      uid,
+      at: new Date().toISOString(),
+      intent: "close",
+      predicate: "direct-admission",
+      options: {},
+      head: w.head,
+    })
+    refuse()
+    await runRound(w, createEnvironmentCleanup(), "rest-owner", [])
+    expect(close.mock.calls.length - calls, "an owner's request is not left alone").toBe(2)
+    rmSync(closeRequestFile(w.workdir, w.env))
+
+    // A day later, and after a change, the queue asks once more; for a branch that merged since, too.
+    for (const [round, change] of [
+      ["day", { since: new Date(Date.now() - 25 * 60 * 60_000).toISOString() }],
+      ["commit", { head: "0".repeat(40) }],
+      ["branch", { branch: "task/before" }],
+      ["ending", { ending: undefined }],
+      ["rules", { derivable: '{"dirs":["generated"]}' }],
+    ] as const) {
+      const before = state()
+      before.resting[w.env] = { ...before.resting[w.env], ...change } as Record<string, string>
+      writeFileSync(stateFile, JSON.stringify(before))
+      const asked = close.mock.calls.length
+      refuse()
+      const rows = await runRound(w, createEnvironmentCleanup(), `rest-${round}`, [w.branch])
+      expect(close.mock.calls.length - asked, `${round}: ${JSON.stringify(rows)}`).toBe(1)
+    }
+  },
+)
+
+it("counts no unreadable census against the bound for refused closes", async () => {
+  const w = await world(new Date().toISOString())
+  const uid = process.getuid?.()
+  if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
+  const { file } = writeCloseRequest(w.workdir, {
+    name: "env-fresh",
+    path: w.env,
+    requester: "@dev/4",
+    uid,
+    at: new Date().toISOString(),
+    intent: "close",
+    predicate: "direct-admission",
+    options: {},
+    head: w.head,
+  })
+  const receipt = {
+    mechanism: "proc",
+    complete: false,
+    rows: 0,
+    unreadable: 1,
+    uncleared: 1,
+    reader: { pid: 1, uid },
+    observed_at: new Date().toISOString(),
+    elapsed_ms: 1,
+  }
+  for (const round of [1, 2, 3]) {
+    vi.mocked(closeEnvironment).mockRejectedValueOnce(
+      new IncompleteCensusError("pid 7 unread", receipt, "pid 7 unread"),
+    )
+    await runRound(w, createEnvironmentCleanup(), `census-${round}`, [])
+  }
+  vi.mocked(closeEnvironment).mockRejectedValueOnce(new Error("borrowed"))
+  const rows = await runRound(w, createEnvironmentCleanup(), "census-then-refused", [])
+  expect(rows.find((row) => row.path === w.env)?.why).toContain("close refused 1 of 3")
+  expect(existsSync(file), JSON.stringify(rows)).toBe(true)
+})
 
 // #42304 / #42288: a custody proof that could not be MADE (`status: "unknown"`) is neither a held component nor a
 // refusal round. Retiring the request at the bound without a suppression record makes the next census re-file the

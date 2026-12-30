@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Yrd no longer asks a folder again and again to close when its own content refused it, and closing loses no commit
+  (hh #49288). A folder kept for an ignored file or for unsaved changes was asked again at every start of the queue's
+  service. Now the queue leaves it alone until its commit or branch changes, its branch ends or the queue's `derivable:`
+  changes, at most for a day; an owner's own close always runs at once. A component that can't be read, or isn't on its
+  main yet, never starts such a rest. The round's last line says how many rest and why, and each folder's line says until when. A
+  process list that can't be read no longer uses up the three tries that count refused closes.
+  A detached environment in a repository without `origin/main` closed even when its commit was on no branch, tag or
+  archive name. Now it stays, and the refusal names the commit and the command that gives it a branch.
+  A branch whose changes are on main under other commit numbers now also goes at an owner's close. In every route its own
+  commit first keeps a name, `refs/yrd-local/<queue>/dropped/<branch>`, read back before the branch goes. If that name
+  can't be written, the branch stays and the line says why. `yrd env close --dry-run` says the same as the real close.
+
 - Closing an environment that nobody used takes its branch along (hh #31855). `yrd env open --issue` puts one empty
   commit on a new branch, which ties it to its issue, and that commit is never on main, so every such branch stayed for
   good. Now it goes when its own log shows nothing but that commit on top of a commit main has, the environment made no

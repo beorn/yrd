@@ -15,6 +15,7 @@ import {
   changesRef,
   createEventQueue,
   createEventStore,
+  localCustodyRef,
   readConfig,
   readEventQueue,
   readStatus,
@@ -200,6 +201,7 @@ describe("automatic retirement is licensed by exact-head ancestry", () => {
     const retired = await retire(repo, branch, idle)
     expect(retired.result).toMatchObject({ outcome: "removed" })
     expect(retired.result.reason).toContain("patch-id")
+    expect((await git(["rev-parse", `${localCustodyRef("main", branch)}^1`])).trim()).toBe(tip)
     expect((await git(["for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`])).trim()).toBe("")
   })
 

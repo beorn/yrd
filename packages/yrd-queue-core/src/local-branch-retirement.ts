@@ -78,7 +78,9 @@ export type LocalBranchRetirement = Readonly<{
         /** Observed origin commit retaining this tip; a root gitlink alone is not custody. */
         target: string
         /** How custody was proven: ancestry, or a rebuilt landing whose patches the target already carries (34265). */
-        proof: { kind: "ancestry" } | { kind: "content"; via: "patch-id" }
+        proof:
+          | { kind: "ancestry" }
+          | { kind: "content"; via: "patch-id"; keep: Readonly<{ commonDirectory: string; queue: string }> }
       }>
     | Readonly<{
         /** Never held more than the commit that bound it: nothing to keep, so no archive and no event. */
@@ -91,7 +93,7 @@ export type LocalBranchRetirementResult = Readonly<{
   /** `queued`: the delete is filed for the shared-main updater at `request`; the branch still exists. */
   outcome: "removed" | "kept" | "failed" | "eligible" | "queued"
   request?: string
-  /** A queued delete's holder: the dropped ref that keeps the tip while the updater deletes the name. */
+  /** The dropped ref that keeps the tip: a queued delete's holder, or a content-proved branch's kept name. */
   held?: string
   archiveRef?: string
   archiveLocation?: "local"
@@ -136,6 +138,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
   let writtenArchive: string | undefined
   let archiveLocation: "local" | undefined
   let custody: Dropped | undefined
+  let held: string | undefined
   let decision: LogRecord | undefined
   const protection = async (): Promise<Kept | undefined> => {
     const firstRead = firstProtectionRead
@@ -293,6 +296,26 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         },
       })
     }
+    if (
+      kept === undefined &&
+      !input.dryRun &&
+      !completedOnTarget &&
+      disposition.kind === "landed" &&
+      disposition.proof.kind === "content"
+    ) {
+      try {
+        held = await holdDroppedTip(git, disposition.proof.keep.commonDirectory, {
+          queue: disposition.proof.keep.queue,
+          branch,
+          tip,
+          actor,
+          ...(issue === undefined ? {} : { issue }),
+          reason,
+        })
+      } catch (cause) {
+        throw new RetirementKept({ code: "held", detail: cause instanceof Error ? cause.message : String(cause) })
+      }
+    }
     if (kept === undefined && !input.dryRun && disposition.kind === "discarded") {
       try {
         decision = input.log.write({
@@ -355,8 +378,17 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         ...(input.queueRefDelete === undefined ? {} : { deferral: refDeleteDeferral(input, input.queueRefDelete) }),
         beforeRemove: async () => {
           // An unused branch is proved by its log, which can grow and still come back to the same tip.
-          const held = (await protection()) ?? (disposition.kind === "unused" ? await reachability() : undefined)
-          if (held !== undefined) throw new RetirementKept(held)
+          const refusal = (await protection()) ?? (disposition.kind === "unused" ? await reachability() : undefined)
+          if (refusal !== undefined) throw new RetirementKept(refusal)
+          if (held !== undefined) {
+            const holder = await refAt(git, held)
+            if (holder === undefined || !(await isAncestor(git, tip, holder))) {
+              throw new RetirementKept({
+                code: "moved",
+                detail: `${held} reads ${holder ?? "absent"} and does not keep ${tip}`,
+              })
+            }
+          }
           if (disposition.kind === "discarded") {
             try {
               const rows = readRunLog(dirname(disposition.log.path), disposition.log.id)
@@ -416,6 +448,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
             }
           : {
               outcome: "removed",
+              ...(held === undefined ? {} : { held }),
               ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
               ...(archiveLocation === undefined ? {} : { archiveLocation }),
               reason,
