@@ -1082,7 +1082,7 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
+    .option("--cto-verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
     .option(
       "--pass <message-id>",
       "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
@@ -1777,7 +1777,7 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "include the CTO’s exact-head Tribe verdict in the local request")
+    .option("--cto-verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
     .option(
       "--pass <message-id>",
       "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
@@ -2631,10 +2631,15 @@ async function judgeCitedVerdict(
       kind: "refuse" as const,
       reason: `does not approve the exact submitted head ${head} (it names ${approved}), and a change that touches no review-gated path proves no carry; ask for a GO of ${head}`,
     }),
-    async () => {
-      // Only a delegated GO asks, and its author proof reads the target's landing, which this path does not build.
-      throw new Error("a delegated GO's author proof is read only for a review-gated change")
-    },
+    // No landing is built here, so the head's own author stands for the change's.
+    async () => [
+      {
+        repository: ".",
+        commit: head,
+        author: (await git(["log", "-1", "--format=%an", head])).trim(),
+        actorSessions: [],
+      },
+    ],
     { gitDir, submitted: head, base: head, candidate: head },
     ...(verdictSeat === undefined ? [] : [verdictSeat]),
   )

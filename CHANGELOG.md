@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A target may let several readers approve its protected paths (hh #49313). The refusal of a change without a verdict no
+  longer names the CTO but the readers the target's settings name. The host's verdict reader now gets the head's author
+  also at a submit that touches no protected path, so it can refuse a GO from the change's own author there too. The
+  unused "delegated" verdict is gone from the reader's answer and from the merge log.
+
 - Yrd no longer asks a folder again and again to close when its own content refused it, and closing loses no commit
   (hh #49288). A folder kept for an ignored file or for unsaved changes was asked again at every start of the queue's
   service. Now the queue leaves it alone until its commit or branch changes, its branch ends or the queue's `derivable:`

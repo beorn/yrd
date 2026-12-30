@@ -290,7 +290,7 @@ it("refuses a protected component change before publishing any target ref", asyn
   })
   expect(outcome).toMatchObject({ exitCode: 1, merged: [], failed: [branch] })
   expect((await readStatus(eventStore(w), "main", branch)).reason).toContain(
-    "@gate/yrd-cto-verdict submodule/lib.txt requires an exact-head CTO GO",
+    "@gate/yrd-cto-verdict submodule/lib.txt needs a GO for this exact head",
   )
   expect(await remoteTip(w.git, "refs/heads/main")).toBe(rootBefore)
   expect(await submoduleMain(w)).toBe(childBefore)

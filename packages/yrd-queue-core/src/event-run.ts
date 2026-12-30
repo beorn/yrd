@@ -1839,8 +1839,8 @@ async function eventQueueRound(
           : readFixesMainMark(options.workdir, queue) !== undefined
             ? "a fixes-main mark stands"
             : options.closeRequestsStanding?.() === true
-                ? "a standing env-close request"
-                : undefined
+              ? "a standing env-close request"
+              : undefined
     if (owed === undefined) {
       await stopOrphanedCheckGroups()
       log.write({
@@ -2585,11 +2585,7 @@ async function eventQueueRound(
     if (mark !== undefined) {
       const marked = mark
       const waiting = remaining.find((change) => change.branch === marked.branch)
-      const decision = decideFixesMainMark(
-        marked,
-        changes.get(marked.branch),
-        waiting !== undefined,
-      )
+      const decision = decideFixesMainMark(marked, changes.get(marked.branch), waiting !== undefined)
       const said = { branch: marked.branch, head: marked.head, by: marked.by, cures: marked.cures, markedAt: marked.at }
       if (decision.kind === "apply" && waiting !== undefined) {
         // A change already merging keeps its place ahead of the mark.
@@ -2916,10 +2912,6 @@ async function eventQueueRound(
     head: string,
     review: Extract<NonNullable<Awaited<ReturnType<typeof reviewPublication>>>, { kind: "go" }>,
   ): void => {
-    const authority =
-      review.delegation === undefined
-        ? "verified CTO verdict"
-        : `verified delegated CTO verdict by ${review.delegation.reviewer} under ${review.delegation.verdictId}`
     const equivalence =
       review.approvedHead === head
         ? ""
@@ -2931,7 +2923,7 @@ async function eventQueueRound(
       head,
       approvedHead: review.approvedHead,
       verdictId: review.receipt,
-      reason: `${authority} ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
+      reason: `verified verdict ${review.receipt} from ${review.journalPath}${equivalence}${review.readerRevision === undefined ? "" : ` (gate reader at ${review.readerRevision})`}`,
     })
   }
   /** Reached only after this queue's own judgement or for a marker it already tried here, so an attempt row proves passed checks. */
@@ -3884,8 +3876,12 @@ async function eventQueueRound(
               const withdrawn = new AbortController()
               const watch = setInterval(() => {
                 try {
-                  if (withdrawn.signal.aborted || !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs))
+                  if (
+                    withdrawn.signal.aborted ||
+                    !withdrawnSince(options.workdir, queue, branch, head, roundStartedMs)
+                  ) {
                     return
+                  }
                   stoppedByWithdraw = true
                   withdrawn.abort()
                   log.write({ kind: "warning", subject: "withdrawn-mid-check", branch, head, check: check.name })
@@ -3955,7 +3951,12 @@ async function eventQueueRound(
         }
         decisionResults = results.slice(startOfAttempt)
         if (setupDecision !== undefined) {
-          if (attempt === 1 && !stoppedByWithdraw && setupDecision.kind === "stuck" && setupDecision.fault !== undefined) {
+          if (
+            attempt === 1 &&
+            !stoppedByWithdraw &&
+            setupDecision.kind === "stuck" &&
+            setupDecision.fault !== undefined
+          ) {
             attemptedRetry = true
             log.write({
               kind: "warning",

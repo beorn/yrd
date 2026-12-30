@@ -214,7 +214,7 @@ describe("a component the diff removed (#41039)", () => {
     )
     expect(verdict).toEqual({
       kind: "refuse",
-      reason: expect.stringMatching(/^vendor\/terminfo\.dev requires an exact-head CTO GO/u),
+      reason: expect.stringMatching(/^vendor\/terminfo\.dev needs a GO for this exact head/u),
     })
   })
 
@@ -226,7 +226,7 @@ describe("a component the diff removed (#41039)", () => {
     )
     expect(verdict).toEqual({
       kind: "refuse",
-      reason: expect.stringMatching(/^vendor\/terminfo\.dev\/ requires an exact-head CTO GO/u),
+      reason: expect.stringMatching(/^vendor\/terminfo\.dev\/ needs a GO for this exact head/u),
     })
   })
 
@@ -276,7 +276,7 @@ describe("reviewPublication", () => {
     )
     expect(verdict).toEqual({
       kind: "refuse",
-      reason: expect.stringMatching(/^docs\/locked\.md requires an exact-head CTO GO/u),
+      reason: expect.stringMatching(/^docs\/locked\.md needs a GO for this exact head/u),
     })
     expect(verdict).toEqual({ kind: "refuse", reason: expect.stringMatching(/--cto-verdict/u) })
   })
@@ -326,8 +326,9 @@ describe("reviewPublication", () => {
     const git: Git = async (args) => {
       if (args[0] === "merge-base") return `${BASE}\n`
       if (args.join(" ") === "rev-parse --absolute-git-dir") return "/repo/.git\n"
-      if (args.includes("super"))
+      if (args.includes("super")) {
         return JSON.stringify({ paths: [".yrd.yml"], notCompared: [], consultedRepositories: [{ path: "." }] })
+      }
       if (args.includes("log")) {
         // The change's own range, read with the root's trailers, never a second repository.
         expect(args).toContain(`^${TARGET}`)
@@ -369,7 +370,7 @@ describe("reviewPublication", () => {
     expect(await reviewPublication(scopeGit(["docs/readme.md"]), declared, change())).toEqual({
       kind: "refuse",
       reason:
-        "docs/readme.md requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>",
+        "docs/readme.md needs a GO for this exact head from a reader the target's .yrd.yml names beside its path list; submit with --cto-verdict <message-id>",
     })
     expect(
       await reviewPublication(

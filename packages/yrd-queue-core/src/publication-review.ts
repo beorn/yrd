@@ -562,7 +562,7 @@ async function publicationScope(git: Git, paths: readonly string[], change: Omit
 
 /** The gate's own words for a protected path that arrives with no verdict; submit says the same, earlier. */
 export const missingVerdictReason = (path: string): string =>
-  `${path} requires an exact-head CTO GO or a GO for a proven equivalent; submit with --cto-verdict <message-id>`
+  `${path} needs a GO for this exact head from a reader the target's .yrd.yml names beside its path list; submit with --cto-verdict <message-id>`
 
 /**
  * The first protected path a head's OWN change touches, read at submit before any candidate exists (hh 41086).

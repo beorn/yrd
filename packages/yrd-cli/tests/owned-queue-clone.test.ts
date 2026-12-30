@@ -141,7 +141,7 @@ describe("local submit request (hh 40878)", () => {
     expect(refused.exitCode, refused.stderr).not.toBe(0)
     expect(refused.stderr).toContain(uncertain)
     expect(refused.stderr).toContain("submit goes on, because this host has no queue clone")
-    expect(refused.stderr).toContain("gated.ts requires an exact-head CTO GO")
+    expect(refused.stderr).toContain("gated.ts needs a GO for this exact head")
     expect(refused.stderr).toContain(`this host has no queue clone at ${join(w.workdir, "repo")}`)
 
     // The queue's own clone, whose origin/main already carries the parent (its store, not the author's).

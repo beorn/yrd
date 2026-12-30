@@ -98,7 +98,6 @@ const CHANGES = queueRefPrefix("main")
  */
 it.each([
   { case: "exact GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
-  { case: "delegated GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
   { case: "equivalent GO", file: "protected.txt", receipt: true, refusal: undefined, reads: 1, merges: true },
   { case: "changed tree", file: "protected.txt", receipt: true, refusal: "different tree", reads: 1, merges: false },
   { case: "NO-GO", file: "protected.txt", receipt: true, refusal: "CTO NO-GO", reads: 1, merges: false },
@@ -128,15 +127,7 @@ it.each([
     : head
   const readPublicationVerdict = vi.fn<NonNullable<QueueRunOptions["readPublicationVerdict"]>>(
     async (_id, _head, proveEquivalent, readAuthorship) => {
-      if (scenario.case === "delegated GO") {
-        expect(await readAuthorship()).toEqual([expect.objectContaining({ repository: ".", commit: head })])
-        return {
-          kind: "go",
-          journalPath,
-          approvedHead,
-          delegation: { reviewer: "@cpo/plat", verdictId: "fixture-delegation" },
-        }
-      }
+      expect(await readAuthorship()).toEqual([expect.objectContaining({ repository: ".", commit: head })])
       if (proveCarrier) {
         const proof = await proveEquivalent(approvedHead.slice(0, 12))
         if (proof.kind === "refuse") return proof
@@ -158,33 +149,23 @@ it.each([
   expect(readPublicationVerdict).toHaveBeenCalledTimes(scenario.reads)
   // #41679: the fourth argument is plain shas and the git dir, so a host reader in a child proves equivalence itself.
   if (scenario.reads > 0) {
-    expect(readPublicationVerdict).toHaveBeenCalledWith(
-      verdict,
-      head,
-      expect.any(Function),
-      expect.any(Function),
-      {
-        gitDir: expect.stringMatching(/\.git$/u),
-        submitted: head,
-        base: expect.stringMatching(/^[0-9a-f]{40}$/u),
-        candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
-      },
-    )
+    expect(readPublicationVerdict).toHaveBeenCalledWith(verdict, head, expect.any(Function), expect.any(Function), {
+      gitDir: expect.stringMatching(/\.git$/u),
+      submitted: head,
+      base: expect.stringMatching(/^[0-9a-f]{40}$/u),
+      candidate: expect.stringMatching(/^[0-9a-f]{40}$/u),
+    })
   }
   const records = logRecords(outcome)
   const proof = records.findIndex((record) => record.subject === "publication-cto-verdict")
-  if (scenario.case === "exact GO" || scenario.case === "equivalent GO" || scenario.case === "delegated GO") {
-    const authority =
-      scenario.case === "delegated GO"
-        ? "verified delegated CTO verdict by @cpo/plat under fixture-delegation"
-        : "verified CTO verdict"
+  if (scenario.case === "exact GO" || scenario.case === "equivalent GO") {
     expect(records[proof]).toMatchObject({
       kind: "observation",
       branch,
       head,
       approvedHead,
       verdictId: verdict,
-      reason: expect.stringContaining(`${authority} ${verdict} from ${journalPath}`),
+      reason: expect.stringContaining(`verified verdict ${verdict} from ${journalPath}`),
     })
     if (proveCarrier) {
       expect(records[proof]?.reason).toContain(
@@ -1415,7 +1396,9 @@ it("keeps explicit cancellations terminal and silent when another branch lands t
       told.push({ branch, head: at, origin: await refAt(gitIn(w.remote), `refs/heads/${withdrawn}`) })
     },
   })
-  expect(told, "the stop is told before the origin branch is retired").toEqual([{ branch: withdrawn, head, origin: head }])
+  expect(told, "the stop is told before the origin branch is retired").toEqual([
+    { branch: withdrawn, head, origin: head },
+  ])
   const cancelled = ["task/dropped-event", peer, withdrawn]
   const endings = new Map(
     await Promise.all(
@@ -4398,7 +4381,7 @@ it("lands verdict-paths members as one batch after reading each member's own ver
 }, 60_000)
 
 it.each([
-  ["has no verdict", undefined, "requires an exact-head CTO GO"],
+  ["has no verdict", undefined, "needs a GO for this exact head"],
   ["has a verdict the reader refuses", "0d0f3f5e-41c6-4a55-9a52-0c9b1a6f2b11", "a later NO-GO revokes it"],
 ])(
   "stops the batch when a verdict-paths member %s, lands the member before it and fails that one by name",

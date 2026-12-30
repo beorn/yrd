@@ -38,8 +38,8 @@ const OTHER_GO_ID = "0c0c0c0c-0000-4000-8000-000000000000"
  * The merge gate's own reader, standing in with the shapes tools/yrd-cto-verdict.ts answers: a non-GO summary is a
  * refusal that names the verdict and its text; a GO names the head it approved.
  */
-function verdictReader(head: string) {
-  return async (id: string, submitted: string) => {
+function verdictReader(head: string): NonNullable<YrdCliIO["readPublicationVerdict"]> {
+  return async (id, submitted, _proveEquivalent, readAuthorship) => {
     if (id === ANSWER_ID) {
       return {
         kind: "refuse" as const,
@@ -51,7 +51,8 @@ function verdictReader(head: string) {
     if (id === OTHER_GO_ID) {
       return { kind: "go" as const, journalPath: "/test/tribe.db", approvedHead: "f".repeat(40) }
     }
-    return { kind: "go" as const, journalPath: "/test/tribe.db", approvedHead: submitted === head ? head : head }
+    expect(await readAuthorship()).toEqual([{ repository: ".", commit: submitted, author: "yrd", actorSessions: [] }])
+    return { kind: "go" as const, journalPath: "/test/tribe.db", approvedHead: head }
   }
 }
 
