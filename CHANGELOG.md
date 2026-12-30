@@ -21,6 +21,12 @@
   again (hh #48754). The older request ends as refused, replaced by the newer one; the log names both, and the round
   goes on.
 
+- `yrd list` and `yrd watch` no longer read every archived change in full (hh #30637). A listing shows open changes and
+  the endings of the last 24 hours, and chooses them by each history's last event. An archive entry didn't count as an
+  ending there, so every archived history was read each time, up to 18,000 of them. Now the ending and its time come from
+  the archive entry itself. When an entry lacks either, or gives it in any form but the archiver's own, the history is
+  still read in full. `--all` reads everything, as before.
+
 - A bare `yrd` that needs its host's launcher says what to run instead (hh #48129). Where a seat's own Git may not reach
   GitHub, or git-super is missing, every command ends with the same call through `tools/yrd-runtime.mjs`, its folder and
   arguments quoted, ready to paste. A refused read also names its remote, refs and folder, never the sign-in in an

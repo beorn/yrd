@@ -14,6 +14,7 @@ import { listRefs, openEvents } from "gitomic/events"
 import { createMemBackend } from "gitomic/mem"
 import { Conflict, open, PublicationRejected } from "gitomic"
 import type { GitomicBackend, RefUpdate } from "gitomic"
+import { createProcess } from "@yrd/process"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { outsideRepositoryRoot } from "../../../tests/support/outside-repository.ts"
 import { retireOriginBranch } from "../src/origin-branch-retirement.ts"
@@ -1807,6 +1808,56 @@ describe("the queue-format boundary", () => {
     await expect(
       readEventQueueWithChanges(store, "lab", undefined, unavailable, { openIssueIds, git }),
     ).rejects.toThrow(missing)
+  })
+
+  it("30637: a listing reads an archived change only if it ended lately or its archive entry can't say", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "yrd-listed-archive-"))
+    expect(spawnSync("git", ["init", "--quiet", "--initial-branch=lab", repo]).status).toBe(0)
+    const git = gitIn(repo)
+    const store = { repo, backend: git.backend, selection: git.selection }
+    const who = ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+    await git([...who, "commit", "--allow-empty", "-m", "work"])
+    const commit = (await git(["rev-parse", "HEAD"])).trim()
+    const old = new Date("2026-09-22T14:00:00.000Z")
+    const lately = new Date("2026-10-07T12:00:00.000Z")
+    const at = new Date("2026-10-15T12:00:00.000Z")
+    const queueTip = await seedEventQueue(store, "lab", commit, old)
+    const write = async (ref: string, ended: Date, ...entry: EventInput[]) => {
+      const opened = changeInput("opened", { queueTip, at: ended, commit, by: "@dev/3" })
+      const merged = changeInput("merged", { queueTip, at: ended, commit })
+      await (await openEvents({ ...store, ref })).append([opened, merged, ...entry], { expect: null })
+    }
+    await write(changesRef("lab", "old"), old)
+    await write(changesRef("lab", "lately"), lately)
+    const moved = await archiveQueue({ ...store, remote: repo }, "lab", { dryRun: false, at, by: "@dev/3" })
+    expect(moved.archived).toHaveLength(2)
+    const [state, ended] = [["Archive-State", "merged"] as const, ["Archive-EndedAt", old.toISOString()] as const]
+    const damaged = {
+      "no-state": [ended],
+      "no-time": [state],
+      "odd-state": [["Archive-State", "failed"], ended],
+      "odd-time": [state, ["Archive-EndedAt", "2026-09-22"]],
+      "two-times": [state, ended, ended],
+    } as const
+    for (const [name, details] of Object.entries(damaged)) {
+      const props = [["Time", at.toISOString()] as const, ...details]
+      await write(`${archivedChangesPrefix("lab")}${name}`, old, { type: "archived", props })
+    }
+
+    await using owner = createProcess({ cwd: repo })
+    const listed = await readEventQueueWithChanges(store, "lab", {
+      process: owner,
+      selection: git.selection,
+      env: process.env,
+      maxBytes: 1 << 20,
+      timeoutMs: 30_000,
+      since: lately.getTime(),
+    })
+    expect([...listed.histories].map(([branch, { state }]) => [branch, state.status, state.endedAt])).toEqual([
+      ["lately", "merged", lately],
+    ])
+    expect([...listed.invalid.keys()].toSorted()).toEqual(Object.keys(damaged))
+    expect([...(await readEventQueueWithChanges(store, "lab")).histories.keys()].toSorted()).toEqual(["lately", "old"])
   })
 
   /** @failure 27957: archive only old merged/cancelled chains, preserving protected states and neutral audit history.

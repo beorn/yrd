@@ -157,11 +157,19 @@ async function recentEventRefs(
     const values = commit.trailers.filter(([name]) => name === key)
     return values.length === 1 ? values[0]?.[1] : undefined
   }
+  // An archive entry names the ending it moved. In any form but the archiver's own it says nothing, so all is read.
+  const archivedEnding = (commit: CommitMeta): Ending | undefined => {
+    const [kind, time] = [unique(commit, "Archive-State"), unique(commit, "Archive-EndedAt")]
+    const at = Date.parse(time ?? "")
+    const readable = Number.isFinite(at) && new Date(at).toISOString() === time
+    return readable && (kind === "merged" || kind === "cancelled") ? { kind, time, for: undefined } : undefined
+  }
   // One read per population: Gitomic plans the native batches, so 9,215 tips cost two git processes, not 72 (28925).
   const read = async (ids: readonly Oid[]): Promise<void> => {
     if (ids.length === 0) return
     for (const [id, commit] of await readEventCommitMetadata(repo, ids, options)) {
-      metadata.set(id, { kind: unique(commit, "Event"), time: unique(commit, "Time"), for: unique(commit, "For") })
+      const own = { kind: unique(commit, "Event"), time: unique(commit, "Time"), for: unique(commit, "For") }
+      metadata.set(id, own.kind === "archived" ? (archivedEnding(commit) ?? own) : own)
     }
   }
   await read([...new Set(refs.values())])
