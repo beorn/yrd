@@ -23,7 +23,7 @@ yrd queue resume [--reason <text>] [--notify <name>]
 yrd queue withdraw <branch> [--reason <text>] [--notify <name>]
     end the open change, keep its commit in the ending event, then delete the unchanged remote branch
 yrd queue list [filter...] [--latest] [--watch]     the line, once; plain text when piped; also `yrd list`
-yrd watch [filter...]                               the same list, printed again every 5 seconds; with a filter it ends with that change: exit 0 merged, 1 failed or withdrawn, 2 stuck
+yrd watch [filter...]                               the same list, printed again every 5 seconds; with a filter it ends with that change: exit 0 merged, 1 failed, refused or withdrawn, 2 stuck or nothing matches. It follows a submit from its request on this host, before the list shows the change
 yrd queue stats [--since 3h|<time>|<sha>] [--by submitter|branch]
     merged, failed, same-head retries, re-pushed branches, drafts, submit-to-merge latency
 yrd queue show <branch>                             where that branch stands, in the first line; then its changes, newest first, each with its events and ending
@@ -102,6 +102,7 @@ A change can name an issue, from `--issue` or from a trailer in the branch's com
 - The ending event keeps the submitted commit as a Git parent before the unchanged remote branch is deleted. Withdrawal writes no `refs/archive/*` ref.
 - For unmerged work, the command prints a recovery command that fetches the event chain and restores the branch. Submitting it again re-opens the change.
 - If retirement fails after the ending event is published, the withdrawal still stands and the error is named.
+- A change that merged first stays on the queue branch. The command names its merge commit; to take it back out, submit a revert. It exits 1, or 0 if it also took back a submit that still waited.
 - A withdrawal sends no cancellation notice. `--notify <name>` only records a recipient on the cancellation.
 
 ## Cleaning up branches: `yrd drop`

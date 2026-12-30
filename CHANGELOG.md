@@ -9,6 +9,14 @@
   isn't so or can't be read, the branch stays. `yrd env close --dry-run` says which, and the close names the commit it
   removed.
 
+- A withdrawal after the merge names the commit on main, and `yrd watch` knows a submit before the queue shows it
+  (hh #49129). `yrd withdraw` used to name an event, which reads like a commit. Now it names the merge commit and says to
+  submit a revert of it. When something else writes to the change in the same moment, it says so and asks to be run again.
+  Right after a submit `yrd watch <branch>` said that nothing matched, or ended with the branch's earlier result, because
+  the queue's own copy shows a change only after the round that took it in. Now `yrd watch` and `yrd list <branch>` print
+  the request, its refusal too. A refusal stands until something newer is submitted, also when an older commit of the
+  branch merges later. A watch whose filter matches nothing always exits 2, never 0.
+
 - A submit or retire request that a dead round left behind no longer stops the queue when the same branch was asked for
   again (hh #48754). The older request ends as refused, replaced by the newer one; the log names both, and the round
   goes on.

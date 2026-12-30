@@ -100,6 +100,7 @@ import {
   submitRequestFor,
   submitRequestIsNewer,
   submitRequestLine,
+  type SubmitRequestReading,
   checksOf,
   claimWorktrees,
   directMergeLine,
@@ -3934,15 +3935,17 @@ export async function coreQueueCommand(
               withdrawn: [],
               settledRequests: [{ branch: request.branch, request: waiting }],
             },
-            `settled submit request ${waiting} for ${request.branch}; no queued change`,
+            `settled submit request ${waiting} for ${request.branch}; ${error.merge === undefined ? "no queued change" : error.message}`,
           )
           return 0
         }
         if (error instanceof NothingToWithdraw) {
           const remedy =
-            error.ended === true
-              ? `; retire it with: ${formatQueueCommand(io, formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))), ["drop", request.branch, "--retire", "--tip", "<observed-full-oid>", "--reason", "<why>"])}`
-              : ""
+            error.merge !== undefined
+              ? "; to take it back out, submit a revert of that commit"
+              : error.ended === true
+                ? `; retire it with: ${formatQueueCommand(io, formatStoredQueueAddress(queueName(config.target, await remoteUrl(git, config.target.remote))), ["drop", request.branch, "--retire", "--tip", "<observed-full-oid>", "--reason", "<why>"])}`
+                : ""
           const importing = submitRequestFor(workdir, config.target.branch, request.branch)
           const busy =
             importing !== undefined && basename(dirname(importing.file)) === ".processing"
@@ -6094,6 +6097,8 @@ export async function coreQueueCommand(
         drafts?: Readonly<{ unread: readonly string[]; older: number }>
         /** This host's standing submit requests, which no round has imported yet (the intake, not the published queue). */
         requested: number
+        /** Submit requests that match the filter and say where their branch stands, because the rows don't yet. */
+        requests: readonly (SubmitRequestReading & { branch: string })[]
       }>
       async function round(declared: CapturedDeclaration): Promise<ListingRound> {
         const request = listingRequest
@@ -6106,6 +6111,7 @@ export async function coreQueueCommand(
         ) {
           await refuseMissingEventMarker(declared.config.target.remote, declared.config.target.branch)
         }
+        if (localStatus !== undefined) statusAsOf = mirrorReadInstant(repo)?.toISOString()
         const reading = await readEventListing(git, declared.config, repo, workdir, declared.oid, selectedStore, {
           onIssueDiagnosticsUnavailable: (message) => io.stderr("yrd: " + message + "\n"),
           all: request.all,
@@ -6115,13 +6121,24 @@ export async function coreQueueCommand(
           onRetry: (message) => io.stderr(message),
         })
         const { journals, all, drafts, observation } = reading
+        const wanted = (request.terms ?? [])
+          .map((term) => term.trim().toLocaleLowerCase())
+          .filter((term) => term !== "")
+        const lastDay = wanted.length === 0 ? undefined : new Date(Date.now() - READ_HORIZON_MS)
+        const asked = standingSubmitRequests(workdir, config.target.branch, lastDay).requested
         // 47524: a standing request is no published row, so the line counts it beside the waiting changes (`yrd ls` names them).
-        const requested = standingSubmitRequests(workdir, config.target.branch).requested.length
+        const requested = asked.filter((one) => one.outcome === undefined).length
         // current head of each branch in both output formats; JSON expands
         // that head by run unless --latest selects its single row.
         const unfiltered = watchRows(all, { journals, perRun: options.json === true })
         const listed = watchRows(all, { journals, perRun: options.json === true, latest: request.latest })
         const changes = filterRows(listed, request.terms ?? []).filter((item) => item.row.state !== "draft")
+        const requests = asked.filter((one) => {
+          const named = wanted.some((term) => one.branch.toLocaleLowerCase().includes(term))
+          if (!named && (wanted.length === 0 || !changes.some((item) => item.row.branch === one.branch))) return false
+          const latest = all.find((row) => row.branch === one.branch && row.state !== "draft")
+          return !(latest?.state === "merged" && latest.head === one.head) && submitRequestIsNewer(one, latest)
+        })
         const rows = filterRows(watchRows(all, { journals }), request.terms ?? [])
         // The published lens: the event projection only, never a journal overlay.
         // Runs are carried once, in execution, so `--json` no longer duplicates a
@@ -6241,6 +6258,7 @@ export async function coreQueueCommand(
               ...localRunnerFacts,
               ...(projectionFallback === undefined ? {} : { projectionFallbackReport: projectionFallback }),
             }),
+            ...(wanted.length === 0 ? {} : { requested: requests.map((one) => localValue(one)) }),
             observation,
             scope,
           },
@@ -6257,6 +6275,7 @@ export async function coreQueueCommand(
           stopped,
           overrides,
           requested,
+          requests,
           ...(drafts === undefined
             ? {}
             : {
@@ -6372,6 +6391,11 @@ export async function coreQueueCommand(
           ...[...recordedWarningBranches].map(
             (branch) => `Inspect matching rows: ${formatCommand(["queue", "list", "--all", "--json", branch])}`,
           ),
+          ...one.requests.map(
+            (asked) =>
+              `${asked.branch}: ${submitRequestLine(asked)}` +
+              (asked.outcome?.kind === "submitted" ? "; this copy doesn't show it yet" : ""),
+          ),
         ].join("\n")
       }
 
@@ -6400,7 +6424,6 @@ export async function coreQueueCommand(
       const selected = request.terms !== undefined && request.terms.length > 0
       const interval = Math.max(1, request.intervalSeconds ?? 5) * 1000
       const stopped = (): boolean => request.stop?.aborted === true
-      let first = true
       let declared = captured
       /** Wait out one interval, then re-read the declaration the next tick reads. */
       const pauseAndRefresh = async (): Promise<YrdCliExitCode | undefined> => {
@@ -6438,13 +6461,17 @@ export async function coreQueueCommand(
         // A selector that matches nothing would otherwise wait forever for a
         // change that is not there. It is refused loudly, with what was asked
         // for and where it was looked for.
-        if (first && selectedNothing(request.terms, one.changes)) {
+        if (one.requests.length === 0 && selectedNothing(request.terms, one.changes)) {
           const elsewhere = await inOtherQueues(request.terms ?? [])
           io.stderr(missedSelector(request.terms ?? [], one.queue, one.changes.length, elsewhere))
           return 2
         }
-        first = false
-        const ending = selected ? endingCode(one.changes.map((row) => row.row.state)) : undefined
+        const ending = selected
+          ? endingCode([
+              ...one.changes.map((row) => row.row.state),
+              ...one.requests.map((asked) => (asked.outcome?.kind === "refused" ? "failed" : "queued")),
+            ])
+          : undefined
         if (options.json === true) emit(io, true, one.data, "")
         else {
           const text = stampRound(await page(one), shownQueueAddress(one.queue), new Date())
@@ -8179,7 +8206,8 @@ function selectedNothing(terms: readonly string[] | undefined, rows: readonly Wa
 function missedSelector(terms: readonly string[], queue: string, matched: number, elsewhere = ""): string {
   return (
     `yrd: nothing in ${queue} matches ${terms.join(" or ")}. The queue read holds ${String(matched)} ` +
-    `matching change(s); ended changes older than 24 h are not read; --all reads them.${elsewhere}\n`
+    `matching change(s), and no submit request of the last 24 h on this host names such a branch; ended ` +
+    `changes older than that are not read; --all reads them.${elsewhere}\n`
   )
 }
 

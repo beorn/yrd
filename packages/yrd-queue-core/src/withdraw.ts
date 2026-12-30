@@ -3,6 +3,7 @@ import { shellQuote } from "git-super/shell-command"
 import { changeInput, changesRef, decide, isOpen, project, queueFormat, queueRef, readEventQueue } from "./events.ts"
 import { readEventChain } from "./event-read.ts"
 import {
+  Conflict,
   createEventStore,
   isAncestor,
   openEvents,
@@ -41,6 +42,8 @@ export class NothingToWithdraw extends Error {
   constructor(
     message?: string,
     readonly ended?: true,
+    /** The commit that put the change on the queue's branch, when it ended by merging. */
+    readonly merge?: string,
   ) {
     super(message)
   }
@@ -75,9 +78,12 @@ export async function withdraw(git: Git, remote: string, request: WithdrawReques
   const state = project(history, ref, root)
   if (!isOpen(state.status)) {
     // Withdrawal ends open work; terminal retirement preserves its existing ending.
+    const event = state.ending?.id ?? tip
+    const merge = state.status === "merged" ? state.merge : undefined
     throw new NothingToWithdraw(
-      `${request.branch} on ${queue}: already ended ${state.status} at ${state.ending?.id ?? tip}`,
+      `${request.branch} on ${queue}: already ${merge === undefined ? `ended ${state.status} at ${event}` : `merged at ${merge} (event ${event})`}`,
       true,
+      merge,
     )
   }
   if (state.status === "merging") {
@@ -116,10 +122,20 @@ export async function withdraw(git: Git, remote: string, request: WithdrawReques
     title: `${request.by} withdrew ${request.branch} from ${queue}`,
     ...(request.reason === undefined ? {} : { content: request.reason }),
   })
-  const result = await chain.append(decide(history, input), {
-    expect: tip,
-    also: [{ ref: branchRef, expect: head, oid: head }],
-  })
+  let result
+  try {
+    result = await chain.append(decide(history, input), {
+      expect: tip,
+      also: [{ ref: branchRef, expect: head, oid: head }],
+    })
+  } catch (cause) {
+    if (!(cause instanceof Conflict)) throw cause
+    // Not deferred: an old request that names no commit would come back next round and end a newer submit.
+    throw new Error(
+      `${request.branch} on ${queue}: this change or its branch was written to in the same moment; run it again`,
+      { cause },
+    )
+  }
   const record = result.events.findLast((event) => event.type === "cancelled")?.id
   if (record === undefined) throw new Error(`${ref} in ${root}: withdrawal published no cancelled event`)
   await request.onCancelled?.(request.branch, head)
