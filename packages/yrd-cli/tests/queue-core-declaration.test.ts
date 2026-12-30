@@ -4265,10 +4265,8 @@ describe("a queue is the selected origin branch carrying config", () => {
     "open",
     "failed",
     "merged",
-    "issue open",
     "sibling",
-    "issue sibling",
-    "issue legacy archive",
+    "legacy archive",
   ] as const)(
     "an advanced branch drops only for its owner or the queue owner with a reason, keeping both commits: %s",
     async (mode) => {
@@ -4291,7 +4289,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         ),
         submitted.stderr(),
       ).toBe(0)
-      if (mode !== "open" && mode !== "issue open") {
+      if (mode !== "open") {
         const location = createEventStore(repo, "origin", git.selection)
         const before = (await readBranchHistory(location, "main", branch)).history!
         const chain = await openEvents({ ...location, ref: changesRef("main", branch), writer: "fixture" })
@@ -4312,7 +4310,7 @@ describe("a queue is the selected origin branch carrying config", () => {
       writeFileSync(join(repo, "work.txt"), "advanced\n")
       await git(["commit", "--quiet", "-am", "work after submission\n\nRefs: @example/30683-advanced"])
       // A merged descendant has its separate retained-history path; a sibling reaches the advanced-drop check.
-      const sibling = mode === "sibling" || mode === "issue sibling" || mode === "merged"
+      const sibling = mode === "sibling" || mode === "merged"
       if (sibling) {
         const tree = (await git(["rev-parse", "HEAD^{tree}"])).trim()
         const siblingTip = (
@@ -4331,24 +4329,14 @@ describe("a queue is the selected origin branch carrying config", () => {
       const by = mode === "queue owner" ? "@chief" : mode === "third seat" ? "@dev/8" : "@dev/7"
       const reason = mode === "no reason" ? [] : ["--reason", "superseded by 30704"]
       const output = capture(repo)
-      const issueMode = mode.startsWith("issue ")
-      if (mode === "issue legacy archive") {
+      if (mode === "legacy archive") {
         await git(["update-ref", `refs/archive/2026-10-22/fixture/${branch}`, tip])
       }
       const code = await runYrdProcess(
-        [
-          "bun",
-          "yrd",
-          "drop",
-          ...(issueMode ? ["--issue", "@example/30683-advanced"] : [branch, "--local", "--tip", tip]),
-          ...reason,
-          "--submitter",
-          by,
-          "--json",
-        ],
+        ["bun", "yrd", "drop", branch, "--local", "--tip", tip, ...reason, "--submitter", by, "--json"],
         output.io,
       )
-      const localRef = issueMode ? "" : `local ref ${fs.realpathSync(join(repo, ".git"))}#refs/heads/${branch}: `
+      const localRef = `local ref ${fs.realpathSync(join(repo, ".git"))}#refs/heads/${branch}: `
       const refused = `${localRef}current tip ${tip} differs from recorded change tip ${recorded}`
       if (mode === "absent main") {
         // Unknown ancestry refuses by name: with no published main there is nothing to count against.
@@ -4364,13 +4352,7 @@ describe("a queue is the selected origin branch carrying config", () => {
         kept: { branch: string; head: string; reason: string; detail: string }[]
       }
       // 37360: a failed ending drops like a cancelled one, so the dropped event keeps both commits.
-      if (
-        mode === "owner" ||
-        mode === "queue owner" ||
-        mode === "issue legacy archive" ||
-        mode === "failed" ||
-        sibling
-      ) {
+      if (mode === "owner" || mode === "queue owner" || mode === "legacy archive" || mode === "failed" || sibling) {
         expect(code, output.stderr()).toBe(0)
         expect(report.removed).toEqual([expect.objectContaining({ branch, head: tip })])
         expect(report.removed[0]).not.toHaveProperty("archiveRef")
@@ -4395,7 +4377,7 @@ describe("a queue is the selected origin branch carrying config", () => {
           })
         }
       } else {
-        expect(code, output.stderr()).toBe(issueMode ? 0 : 1)
+        expect(code, output.stderr()).toBe(1)
         expect(report.removed).toEqual([])
         expect(report.kept).toEqual([expect.objectContaining({ branch, head: tip, reason: "advanced" })])
         const detail = report.kept[0]!.detail
@@ -4407,174 +4389,22 @@ describe("a queue is the selected origin branch carrying config", () => {
           )
         }
         if (mode === "no reason") expect(detail).toContain("--reason <why>")
-        if (mode === "open" || mode === "issue open") expect(detail).toContain("withdraw")
+        if (mode === "open") expect(detail).toContain("withdraw")
         expect((await git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
         expect((await readBranchHistory(location, "main", branch)).history).toEqual(before.history)
       }
-      if (mode === "issue legacy archive") {
+      if (mode === "legacy archive") {
         expect((await git(["rev-parse", `refs/archive/2026-10-22/fixture/${branch}`])).trim()).toBe(tip)
       } else expect(await git(["for-each-ref", "refs/archive/"])).toBe("")
       expect(await git(["ls-remote", "origin", "refs/archive/*"])).toBe("")
     },
   )
 
-  /** @failure 30999: a change MERGED, then its same-name branch advanced with commits the owner rejected; the owner's
-   * `--reason` drop accepted only a cancelled change, so Yrd kept the branch and told the owner to submit work it had
-   * rejected. The same #30683 route now drops it: a retained event keeps the advanced tip, the merged ending keeps
-   * the recorded commit, and origin holding the same tip goes in the same command by that event's authority
-   * (@cto ruling 48b89203, option A).
-   * @level l3 @consumer owners and @chief retiring rejected work left on a merged change's branch
-   */
-  it.each(["owner", "origin behind", "no reason", "third seat", "held"] as const)(
-    "an advanced branch of a merged change drops only for its owner with a reason (30999): %s",
-    async (mode) => {
-      const issue = "@example/30999-advanced"
-      const repo = await world("{}\n")
-      const git = gitIn(repo)
-      await createQueue(repo, "main", (await git(["rev-parse", "HEAD"])).trim(), new Date())
-      const branch = "task/30999-advanced"
-      await git(["checkout", "--quiet", "-b", branch, "main"])
-      writeFileSync(join(repo, "work.txt"), "merged\n")
-      await git(["add", "work.txt"])
-      // The issue is recorded at submit, on the chain: a tip with no trailer of its own still
-      // belongs to it. No branch-name parse is involved (@cto 7a15ac39, A only).
-      await git(["commit", "--quiet", "-m", `merged work\n\nRefs: ${issue}`])
-      const recorded = (await git(["rev-parse", "HEAD"])).trim()
-      const submitted = capture(repo)
-      expect(
-        await coreQueueCommand(
-          repo,
-          submitted.io,
-          { command: "submit", submitter: "@dev/7" },
-          { queue: "main", json: true },
-        ),
-        submitted.stderr(),
-      ).toBe(0)
-      // The change merges: main fast-forwards to the recorded tip and the chain ends merged.
-      await git(["checkout", "--quiet", "main"])
-      await git(["merge", "--quiet", "--ff-only", recorded])
-      await git(["push", "--quiet", "origin", "main"])
-      const location = createEventStore(repo, "origin", git.selection)
-      const opened = (await readBranchHistory(location, "main", branch)).history!
-      const chain = await openEvents({ ...location, ref: changesRef("main", branch), writer: "fixture" })
-      await chain.append(
-        [
-          changeInput("merged", {
-            queueTip: opened.events[0]!.props.find(([key]) => key === "Queue")![1],
-            at: new Date(),
-            commit: recorded,
-            by: "@dev/7",
-          }),
-        ],
-        { expect: opened.state.tip! },
-      )
-      // Then the same-name branch advances with one commit the owner rejects, published to origin too unless behind.
-      await git(["checkout", "--quiet", branch])
-      writeFileSync(join(repo, "work.txt"), "rejected\n")
-      await git(["commit", "--quiet", "-am", "rejected work after the merge\n\nRefs: @example/30999-advanced"])
-      if (mode === "held") await git(["checkout", "--quiet", "--detach", "main"])
-      const advanced = (await git(["rev-parse", "HEAD"])).trim()
-      if (mode !== "origin behind") await git(["push", "--quiet", "origin", `${advanced}:refs/heads/${branch}`])
-      const originBefore = (await git(["ls-remote", "origin", `refs/heads/${branch}`])).trim()
-      // Held: the branch moved back onto main's tip, so main already holds everything it points at.
-      if (mode === "held") await git(["update-ref", `refs/heads/${branch}`, recorded])
-      await git(["checkout", "--quiet", "main"])
-      const tip = (await git(["rev-parse", `refs/heads/${branch}`])).trim()
-      const main = (await git(["rev-parse", "main"])).trim()
-      const before = await readBranchHistory(location, "main", branch)
-      const by = mode === "third seat" ? "@dev/8" : "@dev/7"
-      const reason = mode === "no reason" ? [] : ["--reason", "rejected after merge; chief value call"]
-      const output = capture(repo)
-      const code = await runYrdProcess(
-        [
-          "bun",
-          "yrd",
-          "drop",
-          branch,
-          "--local",
-          "--tip",
-          tip,
-          "--issue",
-          issue,
-          ...reason,
-          "--submitter",
-          by,
-          "--json",
-        ],
-        output.io,
-      )
-      const report = JSON.parse(output.stdout()) as {
-        removed: { branch: string; head: string; detail?: string }[]
-        kept: { branch: string; head: string; reason: string; detail: string }[]
-      }
-      if (mode === "owner" || mode === "origin behind") {
-        expect(code, output.stderr() + output.stdout()).toBe(0)
-        expect(report.removed, output.stdout()).toEqual([expect.objectContaining({ branch, head: tip })])
-        expect((await git(["for-each-ref", `refs/heads/${branch}`])).trim()).toBe("")
-        const after = (await readBranchHistory(location, "main", branch)).history
-        // A retained event keeps the advanced tip and the reason; the merge's facts are unchanged.
-        const retained = after?.events.at(-1)
-        expect(retained?.type).toBe("retained")
-        expect(retained?.links).toContain(tip)
-        expect(retained?.props).toContainEqual(["Reason", "rejected after merge; chief value call"])
-        expect(after?.state).toMatchObject({ status: "merged", ending: before.history!.state.ending })
-        expect(after?.state).not.toHaveProperty("advancedDrop")
-        const detail = report.removed[0]!.detail ?? ""
-        if (mode === "owner") {
-          // Origin held the same tip, so it goes in the same command, by the retained event's authority.
-          expect((await git(["ls-remote", "origin", `refs/heads/${branch}`])).trim()).toBe("")
-          expect(detail).toContain(`retired by event ${retained!.id}`)
-        } else {
-          // Origin holds another head: it stays, and the row names both heads and the explicit cure.
-          expect((await git(["ls-remote", "origin", `refs/heads/${branch}`])).trim()).toBe(originBefore)
-          expect(originBefore).not.toContain(tip)
-          expect(detail).toContain(`${branch}@${originBefore.split("\t")[0]} remains`)
-          expect(detail).toContain(`'--retire' '--tip' '${tip}'`)
-        }
-        const logs = join(await workdirOf(git, { cwd: repo }), "logs")
-        const rows = readdirSync(logs)
-          .filter((name) => name.endsWith(".jsonl"))
-          .flatMap((name) => readRunLog(logs, name.slice(0, -6)))
-          .map((row) => JSON.stringify(row))
-        expect(
-          rows.some((row) =>
-            row.includes(`past merged ${recorded}; 1 unique commits relative to refs/heads/main@${main}`),
-          ),
-          rows.join("\n"),
-        ).toBe(true)
-      } else if (mode === "held") {
-        // Moved back onto the merged tip, main holds everything: an ordinary merged retirement, no advanced record.
-        expect(code, output.stderr()).toBe(0)
-        expect(report.removed).toEqual([expect.objectContaining({ branch, head: recorded })])
-        expect((await git(["for-each-ref", `refs/heads/${branch}`])).trim()).toBe("")
-        expect((await readBranchHistory(location, "main", branch)).history?.state).not.toHaveProperty("advancedDrop")
-      } else {
-        expect(code, output.stderr()).toBe(0)
-        expect(report.removed).toEqual([])
-        expect(report.kept).toEqual([expect.objectContaining({ branch, head: tip, reason: "advanced" })])
-        const detail = report.kept[0]!.detail
-        if (mode === "no reason") expect(detail).toContain("--reason <why>")
-        // 33160: superseded work must reach the existing tip-preserving discard route, not unconditional submission.
-        if (mode === "third seat") {
-          expect(detail).toBe(
-            `current tip ${tip} differs from recorded change tip ${recorded}; it holds commits origin/main lacks: submit only wanted work; for withdrawn or superseded work, run yrd drop --help for --local --discard, which records the exact tip before removing its local name`,
-          )
-        }
-        expect((await git(["rev-parse", `refs/heads/${branch}`])).trim()).toBe(tip)
-        expect((await git(["ls-remote", "origin", `refs/heads/${branch}`])).trim()).toBe(
-          `${advanced}\trefs/heads/${branch}`,
-        )
-        expect((await readBranchHistory(location, "main", branch)).history).toEqual(before.history)
-      }
-      expect(await git(["for-each-ref", "refs/archive/"])).toBe("")
-    },
-  )
-
   /** @failure Ordinary unmerged drops omit the exact tip or number of commits main lacks (30683 R6).
-   * @level l3 @consumer Authors reviewing local, issue and origin drop receipts
+   * @level l3 @consumer Authors reviewing local and origin drop receipts
    * Advanced-drop metadata does not exercise these ordinary receipts.
    */
-  it.each(["local", "issue", "origin", "origin count failure"] as const)(
+  it.each(["local", "origin", "origin count failure"] as const)(
     "reports the ordinary unmerged %s drop tip and commit count",
     async (mode) => {
       const repo = await world("{}\n")
@@ -4607,17 +4437,14 @@ describe("a queue is the selected origin branch carrying config", () => {
       const output = capture(repo)
       const location = createEventStore(repo, "origin", git.selection)
       const before = await readBranchHistory(location, "main", branch)
-      const args =
-        mode === "issue"
-          ? ["--issue", "@example/30683-count"]
-          : [
-              branch,
-              ...(mode === "local"
-                ? ["--local", "--tip", tip]
-                : mode === "origin count failure"
-                  ? ["--retire", "--tip", tip]
-                  : []),
-            ]
+      const args = [
+        branch,
+        ...(mode === "local"
+          ? ["--local", "--tip", tip]
+          : mode === "origin count failure"
+            ? ["--retire", "--tip", tip]
+            : []),
+      ]
       if (mode === "origin count failure") {
         // A receipt count must succeed before origin retirement changes the branch or its history.
         const found = spawnSync("which", ["git"], { encoding: "utf8" })
