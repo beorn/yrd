@@ -52,6 +52,7 @@ import {
   readConfig,
   readRemoteCommit,
   readRemoteCommits,
+  REFUSED_TRANSPORT,
   preflightQueueGitConfig,
   preflightGitProcess,
   isAncestor,
@@ -341,10 +342,18 @@ async function resolveBaseSha(
     // the strict form: it is only as new as this checkout's last fetch.
     const fallback = await refAt(git, tracking)
     if (fallback !== undefined) {
-      io.stderr(
-        `yrd env open: origin did not answer for ${branchRef} (${originFailure}); cutting from ${tracking} instead — ` +
-          `it is only as new as this checkout's last fetch, so a merge that already landed on origin may be missing\n`,
-      )
+      if (REFUSED_TRANSPORT.test(originFailure)) {
+        const committed = await git(["log", "-1", "--format=%cd", "--date=format-local:%b %d %H:%M %Z", fallback])
+        io.stderr(
+          `yrd env open: this run can't ask GitHub, so it starts from the ${target} stored here: ` +
+            `${fallback.slice(0, 12)}, committed ${committed.trim()}\n`,
+        )
+      } else {
+        io.stderr(
+          `yrd env open: origin did not answer for ${branchRef} (${originFailure}); cutting from ${tracking} instead — ` +
+            `it is only as new as this checkout's last fetch, so a merge that already landed on origin may be missing\n`,
+        )
+      }
       return { sha: fallback, baseSource: "tracking", originUnreachable: true }
     }
     const local = await refAt(git, target)

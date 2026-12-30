@@ -333,6 +333,24 @@ describe("yrd env open prepares the retained environment", () => {
     expect(run.stderr()).toContain("was not adopted")
   })
 
+  it("says in one plain line which main it starts from where a seat's shell may not ask GitHub", async () => {
+    const w = await world(":")
+    await w.git(["remote", "set-head", "origin", "-a"])
+    const tracked = (await w.git(["rev-parse", "refs/remotes/origin/main"])).trim()
+    await w.git(["remote", "set-url", "origin", "https://github.com/acme/widgets.git"])
+    await w.git(["config", "url.github-refused-use-yrd-or-hallo-app://.insteadOf", "https://github.com/"])
+    const run = capture(w.work)
+
+    expect(
+      await runYrdProcess(["bun", "yrd", "env", "open", "--bay", "refused-here", "--expires", "1d"], run.io),
+      run.stderr(),
+    ).toBe(0)
+    expect(run.stderr()).toMatch(
+      new RegExp(`this run can't ask GitHub, .* main stored here: ${tracked.slice(0, 12)}, committed \\w{3} \\d\\d \\d\\d:\\d\\d `, "u"),
+    )
+    expect(run.stderr()).not.toMatch(/fatal|is not a git command|did not answer/u)
+  })
+
   /**
    * @failure The origin-failure fact and the base-source fact are distinct: when origin ANSWERS but
    *          has no target branch, the base still comes from the tracking ref, and folding that into
