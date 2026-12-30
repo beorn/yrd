@@ -2426,10 +2426,9 @@ async function commitsOnlyComponentsHad(
   tip: string,
   proof: WorktreeRemovalProof | undefined,
 ): Promise<NonNullable<WorktreeRemovalProof["commits"]>["kept"] | undefined> {
-  if (proof === undefined) {
-    // Git removes a folder without components by itself, so then there is no proof and nothing to ask.
-    return (await git(["ls-tree", tip, "--", ".gitmodules"])).trim() === "" ? [] : undefined
-  }
+  const noComponents = (await git(["ls-tree", tip, "--", ".gitmodules"])).trim() === ""
+  // Git removes a folder without components by itself, so then there is no proof and nothing to ask.
+  if (proof === undefined) return noComponents ? [] : undefined
   const retention = retentionOf(proof)
   if (retention?.kind !== "retained") return undefined
   const { commits, files, nestedCheckouts } = JSON.parse(
@@ -2437,7 +2436,8 @@ async function commitsOnlyComponentsHad(
   ) as WorktreeRemovalProof & Readonly<{ files: Readonly<Record<string, string>> }>
   // Its list leaves out a component's second checkout, and any store without one at the same place in the main repository.
   const heads = Object.keys(files).filter((file) => file.endsWith("/HEAD"))
-  const compared = heads.length > 0 && heads.every((file) => existsSync(join(commonDirectory, "modules", file)))
+  const compared =
+    (heads.length > 0 || noComponents) && heads.every((file) => existsSync(join(commonDirectory, "modules", file)))
   return compared && !nestedCheckouts?.length ? commits?.kept : undefined
 }
 
