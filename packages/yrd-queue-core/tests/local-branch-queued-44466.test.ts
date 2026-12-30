@@ -155,3 +155,36 @@ describe.skipIf(process.getuid?.() === 0)(
     })
   },
 )
+
+it.each(["is an alias of the branch itself", "goes after its last read"])(
+  "keeps a branch whose kept name %s",
+  async (how) => {
+    const { work, git, branch, tip, input } = await deniedLockRepository()
+    const gitDir = join(work, ".git")
+    chmodSync(gitDir, 0o755)
+    const dropped = `refs/yrd-local/main/dropped/${branch}`
+    const alias = how.startsWith("is an alias")
+    if (alias) await git(["symbolic-ref", dropped, `refs/heads/${branch}`])
+    let gone = false
+    const racing = Object.assign(async (args: readonly string[], stdin?: string) => {
+      if (!alias && args.includes("symbolic-ref") && args.includes(`refs/heads/${branch}`)) {
+        await git(["update-ref", "-d", dropped])
+        gone = true
+      }
+      return await git(args, stdin)
+    }, git)
+    const keep = { commonDirectory: gitDir, queue: "main" }
+    const disposition = {
+      kind: "landed" as const,
+      target: tip,
+      proof: { kind: "content" as const, via: "patch-id" as const, keep },
+    }
+    const result = await retireLocalBranch({ ...input, git: racing, disposition })
+    input.log.finish()
+
+    expect(result.outcome, JSON.stringify(result)).toBe(alias ? "kept" : "failed")
+    expect(`${result.reason} ${result.detail}`).toContain(alias ? "is an alias of" : dropped)
+    expect(gone).toBe(!alias)
+    expect(await refAt(git, `refs/heads/${branch}`)).toBe(tip)
+  },
+)

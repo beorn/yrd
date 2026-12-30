@@ -31,6 +31,7 @@ import {
   createLocalEventStore,
   gitIn,
   isAncestor,
+  droppedRefRefusal,
   localCustodyRef,
   issueBindingsOf,
   issueOf,
@@ -2752,6 +2753,8 @@ export async function previewCloseBranch(
     if (rebuilt && (withdrawn || !(await patchEquivalentOffTarget(local, main, tip)))) {
       return keep(offMainReason(tip, withdrawn))
     }
+    const noName = rebuilt ? await droppedRefRefusal(git, queue, branch) : undefined
+    if (noName !== undefined) return keep(noName)
     const holds = await readBranchProtections(io, { repo, branch, tip, issue }, input.budget)
     if (holds.protections.length) return keep(holds.protections.join(", "))
     const reason = rebuilt

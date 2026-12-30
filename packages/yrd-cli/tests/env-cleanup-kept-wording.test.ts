@@ -744,17 +744,19 @@ it.each(["ignored files", "unsaved changes"] as const)(
     // Its owner asks: that runs at once.
     const uid = process.getuid?.()
     if (uid === undefined) throw new Error("this close-request case needs a real unix uid")
-    writeCloseRequest(w.workdir, {
-      name: "env-fresh",
-      path: w.env,
-      requester: "@dev/4",
-      uid,
-      at: new Date().toISOString(),
-      intent: "close",
-      predicate: "direct-admission",
-      options: {},
-      head: w.head,
-    })
+    const ownerAsks = () =>
+      writeCloseRequest(w.workdir, {
+        name: "env-fresh",
+        path: w.env,
+        requester: "@dev/4",
+        uid,
+        at: new Date().toISOString(),
+        intent: "close",
+        predicate: "direct-admission",
+        options: {},
+        head: w.head,
+      })
+    ownerAsks()
     refuse()
     await runRound(w, createEnvironmentCleanup(), "rest-owner", [])
     expect(close.mock.calls.length - calls, "an owner's request is not left alone").toBe(2)
@@ -776,6 +778,17 @@ it.each(["ignored files", "unsaved changes"] as const)(
       const rows = await runRound(w, createEnvironmentCleanup(), `rest-${round}`, [w.branch])
       expect(close.mock.calls.length - asked, `${round}: ${JSON.stringify(rows)}`).toBe(1)
     }
+
+    expect(state().resting[w.env]).toBeDefined()
+    ownerAsks()
+    close.mockImplementationOnce(async (path, _options, io) => {
+      await w.git(["worktree", "remove", "--force", path])
+      io.stdout(JSON.stringify({ closed: path }))
+      return 0
+    })
+    const done = await runRound(w, createEnvironmentCleanup(), "rest-over", [])
+    expect(done.find((row) => "resting" in row)?.resting).toMatchObject({ [kind]: 0 })
+    expect(state().resting).toEqual({})
   },
 )
 
@@ -921,6 +934,28 @@ async function attachAlphaSubmodule(
     head,
   }
 }
+
+it("asks again for a folder whose component isn't on its main yet, and leaves one with changes of its own alone", async () => {
+  const w0 = await world(new Date(Date.now() - 40 * 24 * 60 * 60_000).toISOString())
+  const sub = await attachAlphaSubmodule(w0)
+  const w = { ...w0, head: sub.head }
+  const resting = () =>
+    (
+      JSON.parse(readFileSync(join(w.workdir, "state", "yrd", "environment-cleanup.json"), "utf8")) as {
+        resting: object
+      }
+    ).resting
+  const alpha = gitIn(sub.alphaEnv)
+  await alpha(["-c", "user.email=a@yrd.test", "-c", "user.name=a", "commit", "--quiet", "--allow-empty", "-m", "ahead"])
+  const ahead = await runRound(w, createEnvironmentCleanup(), "sweep-component", [])
+  expect(String(ahead.find((row) => row.path === w.env)?.why), JSON.stringify(ahead)).toContain("dirty root/components")
+  expect(resting()).toEqual({})
+
+  await w.git(["-C", w.env, "-c", "protocol.file.allow=always", "submodule", "update", "--force", "--recursive"])
+  writeFileSync(join(w.env, "own.txt"), "not committed\n")
+  const own = await runRound(w, createEnvironmentCleanup(), "sweep-own", [])
+  expect(resting(), JSON.stringify(own)).toMatchObject({ [w.env]: { kind: "unsaved changes" } })
+})
 
 it("suppresses startup refiling of an unchanged blocked component-custody refusal across service starts while ignoring W(C') advances in other primary components, and recovers on W(C) publication, component change, v1 record, HEAD change, pending request, or fresh terminal work", async () => {
   const openedAt = new Date().toISOString()

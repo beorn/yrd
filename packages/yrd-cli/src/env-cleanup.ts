@@ -1024,6 +1024,7 @@ async function consumeCloseRequests(
     }
     if (typeof parsed === "object" && parsed !== null && "closed" in parsed && parsed.closed === request.path) {
       input.custodyRefusals.delete(request.path)
+      input.resting.delete(request.path)
       journal(
         file,
         request,
@@ -1452,7 +1453,9 @@ async function proveEnvironmentRemovable(input: {
     env: gitTransportEnvironment({ ...env, GIT_NO_LAZY_FETCH: "1" }),
   }).inspectRemoval(input.path)
   if (inspection.records.length > 0) {
-    throw new DirtyEnvironmentError(`dirty root/components: ${inspection.records.join("; ")}`)
+    const why = `dirty root/components: ${inspection.records.join("; ")}`
+    const ownOnly = inspection.offRemote === undefined && inspection.notCompared.length === 0
+    throw ownOnly ? new DirtyEnvironmentError(why) : new Error(why)
   }
   if (inspection.notCompared.length > 0) {
     throw new Error(`repository coverage unproven: ${JSON.stringify(inspection.notCompared)}`)

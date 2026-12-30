@@ -15,7 +15,7 @@ import {
   type Dropped,
   type QueueLocation,
 } from "./events.ts"
-import { isAncestor, refAt, seamProcess, type Git } from "./git.ts"
+import { aliasAt, isAncestor, refAt, seamProcess, type Git } from "./git.ts"
 import { readRunLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { onlyBoundTo } from "./retirement-content-proof.ts"
 
@@ -138,7 +138,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
   let writtenArchive: string | undefined
   let archiveLocation: "local" | undefined
   let custody: Dropped | undefined
-  let held: string | undefined
+  let held: Readonly<{ ref: string; oid: string }> | undefined
   let decision: LogRecord | undefined
   const protection = async (): Promise<Kept | undefined> => {
     const firstRead = firstProtectionRead
@@ -374,6 +374,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
       const removal = await store.removeBranch({
         branch,
         tip,
+        ...(held === undefined ? {} : { verify: held }),
         ...(input.retainedCheckout === undefined ? {} : { retainedCheckout: input.retainedCheckout }),
         ...(input.queueRefDelete === undefined ? {} : { deferral: refDeleteDeferral(input, input.queueRefDelete) }),
         beforeRemove: async () => {
@@ -381,11 +382,12 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
           const refusal = (await protection()) ?? (disposition.kind === "unused" ? await reachability() : undefined)
           if (refusal !== undefined) throw new RetirementKept(refusal)
           if (held !== undefined) {
-            const holder = await refAt(git, held)
-            if (holder === undefined || !(await isAncestor(git, tip, holder))) {
+            const alias = await aliasAt(git, held.ref)
+            const holder = alias === undefined ? await refAt(git, held.ref) : `an alias of ${alias}`
+            if (holder !== held.oid) {
               throw new RetirementKept({
                 code: "moved",
-                detail: `${held} reads ${holder ?? "absent"} and does not keep ${tip}`,
+                detail: `${held.ref} reads ${holder ?? "absent"}, not the ${held.oid} that keeps ${tip}`,
               })
             }
           }
@@ -448,7 +450,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
             }
           : {
               outcome: "removed",
-              ...(held === undefined ? {} : { held }),
+              ...(held === undefined ? {} : { held: held.ref }),
               ...(custody === undefined ? {} : { event: { ref: custody.ref, tip: custody.event } }),
               ...(archiveLocation === undefined ? {} : { archiveLocation }),
               reason,
@@ -534,6 +536,7 @@ async function writeLocalCustody(
   await git([
     ...at,
     "update-ref",
+    "--no-deref",
     "--create-reflog",
     "-m",
     `yrd local drop ${event.branch} by ${event.actor}: ${event.reason}`,
@@ -552,7 +555,23 @@ function refDeleteDeferral(
   const { git, branch, tip, actor, issue, reason } = input
   if ("env" in queue) return { requester: actor, reason, env: queue.env }
   const event = { queue: queue.hold.queue, branch, tip, actor, ...(issue === undefined ? {} : { issue }), reason }
-  return { requester: actor, reason, hold: () => holdDroppedTip(git, queue.hold.commonDirectory, event) }
+  return {
+    requester: actor,
+    reason,
+    hold: async () => (await holdDroppedTip(git, queue.hold.commonDirectory, event)).ref,
+  }
+}
+
+/** Why this branch's dropped ref can't keep a commit: it is an alias, or a dropped ref above or below takes its place. */
+export async function droppedRefRefusal(git: Git, queue: string, branch: string): Promise<string | undefined> {
+  const ref = localCustodyRef(queue, branch)
+  const alias = await aliasAt(git, ref)
+  if (alias !== undefined) return `${ref} is an alias of ${alias} and keeps no commit itself`
+  const parts = branch.split("/")
+  const above = parts.slice(1).map((_, end) => localCustodyRef(queue, parts.slice(0, end + 1).join("/")))
+  const names = (await git(["for-each-ref", "--format=%(refname)", ref, ...above])).split("\n")
+  const taken = names.find((name) => above.includes(name) || name.startsWith(`${ref}/`))
+  return taken === undefined ? undefined : `${taken} leaves no room for ${ref}`
 }
 
 /**
@@ -565,13 +584,15 @@ async function holdDroppedTip(
   git: Git,
   commonDirectory: string,
   event: Readonly<{ queue: string; branch: string; tip: string; actor: string; issue?: string; reason: string }>,
-): Promise<string> {
+): Promise<Readonly<{ ref: string; oid: string }>> {
   const ref = localCustodyRef(event.queue, event.branch)
   try {
+    const refusal = await droppedRefRefusal(git, event.queue, event.branch)
+    if (refusal !== undefined) throw new Error(refusal)
     // The exact ref, as the updater reads it: for-each-ref would also match a dropped ref below this name.
     const held = await refAt(git, ref)
-    if (held !== undefined && (await isAncestor(git, event.tip, held))) return ref
-    return (await writeLocalCustody(git, commonDirectory, event)).ref
+    if (held !== undefined && (await isAncestor(git, event.tip, held))) return { ref, oid: held }
+    return { ref, oid: (await writeLocalCustody(git, commonDirectory, event)).event }
   } catch (cause) {
     throw new Error(
       `could not hold ${event.tip} at ${join(commonDirectory, ref)}: ` +

@@ -987,7 +987,7 @@ it.each([
     }
     // A ref below the kept name leaves no room for it, so the commit can't be kept there.
     if (mode === "rebuilt, no name to keep") await w.git(["update-ref", `${keptName}/taken`, head])
-    if (goes || mode === "held" || mode === "second") {
+    if (goes || mode === "rebuilt, no name to keep" || mode === "held" || mode === "second") {
       await w.git(["fetch", "--quiet", "origin", "refs/yrd/*:refs/yrd/*", "+refs/heads/main:refs/remotes/origin/main"])
       await w.git(["remote", "set-head", "origin", "main"])
       const preview = await previewBranch()

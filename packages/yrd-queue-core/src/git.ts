@@ -1375,6 +1375,16 @@ export async function refAt(
   }
 }
 
+/** The ref this name is a symbolic alias of, or undefined when it holds a commit of its own or doesn't exist. */
+export async function aliasAt(git: Git, ref: string): Promise<string | undefined> {
+  try {
+    return (await git(["symbolic-ref", "--quiet", "--no-recurse", ref])).trim()
+  } catch (error) {
+    if (isExit(error, 1)) return undefined
+    throw error
+  }
+}
+
 /** Fetch one remote commit through Gitomic's private namespace. */
 export async function readRemoteCommit(git: Git, remote: string, ref: string): Promise<string | undefined> {
   const { repo, fetchRefs } = await remoteRefReader(git, remote, ref)
