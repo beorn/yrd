@@ -623,13 +623,19 @@ async function carriedReviewClass(
   }
 }
 
+/** The target's lists of protected paths. A round must be handed both: leaving one out is a type error, never "none". */
+export type DeclaredReviewPaths = Readonly<{
+  /** Paths whose publication requires a review by the host authority. */
+  publicationReviewPaths: readonly string[] | undefined
+  /** Paths that need the same verdict but may land in a batch (`verdict-paths`). */
+  verdictPaths: readonly string[] | undefined
+}>
+
 /**
  * Every path whose publication needs the verdict: `publication-review-paths` (which also lands alone) and
  * `verdict-paths` (which may land in a batch). Undefined when the target declares neither.
  */
-export function verdictGatedPaths(
-  declared: Pick<QueueRunOptions, "publicationReviewPaths" | "verdictPaths">,
-): readonly string[] | undefined {
+export function verdictGatedPaths(declared: Partial<DeclaredReviewPaths>): readonly string[] | undefined {
   if (declared.publicationReviewPaths === undefined && declared.verdictPaths === undefined) return undefined
   return [...new Set([...(declared.publicationReviewPaths ?? []), ...(declared.verdictPaths ?? [])])]
 }
@@ -773,15 +779,8 @@ function verdictReview(
 /** Judge a protected publication and retain the authority used to approve it. */
 export async function reviewPublication(
   git: Git,
-  options: Pick<
-    QueueRunOptions,
-    | "publicationReviewPaths"
-    | "verdictPaths"
-    | "verdictSeat"
-    | "readPublicationVerdict"
-    | "readLatestVerdict"
-    | "deriveRootPaths"
-  >,
+  options: Partial<DeclaredReviewPaths> &
+    Pick<QueueRunOptions, "verdictSeat" | "readPublicationVerdict" | "readLatestVerdict" | "deriveRootPaths">,
   change: ReviewInput,
 ): Promise<PublicationReview | undefined> {
   const paths = verdictGatedPaths(options)

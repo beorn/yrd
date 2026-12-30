@@ -7729,8 +7729,8 @@ function runOptions(
   const { config, oid } = declared
   return {
     checks: config.checks,
-    ...(config.publicationReviewPaths === undefined ? {} : { publicationReviewPaths: config.publicationReviewPaths }),
-    ...(config.verdictPaths === undefined ? {} : { verdictPaths: config.verdictPaths }),
+    publicationReviewPaths: config.publicationReviewPaths,
+    verdictPaths: config.verdictPaths,
     ...(config.verdictSeat === undefined ? {} : { verdictSeat: config.verdictSeat }),
     configBlob: config.blob,
     env,

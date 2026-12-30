@@ -202,6 +202,8 @@ export async function world(
         },
       ],
       configBlob: "test-config",
+      publicationReviewPaths: undefined,
+      verdictPaths: undefined,
       env: {
         ...process.env,
         FAKE_EVERYWHERE: check.everywhere === true ? "1" : "0",

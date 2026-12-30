@@ -429,6 +429,8 @@ describe("derive: the compose regenerates what the merged gitlinks decide", () =
       target,
       targetSha: w.target,
       configBlob: config.blob,
+      publicationReviewPaths: config.publicationReviewPaths,
+      verdictPaths: config.verdictPaths,
       workdir: join(w.root, "queue"),
       tempRoot: join(w.root, "queue", "tmp"),
       git: w.git,

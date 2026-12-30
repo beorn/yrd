@@ -2877,7 +2877,10 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     })
   })
 
-  it("keeps an unused branch when its queue isn't main's, or the removal says nothing of components (31855)", async () => {
+  it.each([
+    ["says nothing of components", undefined],
+    ["compared no component's store", { files: {}, commits: { kept: [] } }],
+  ])("keeps an unused branch when its queue isn't main's, or the removal %s (31855)", async (_, manifest) => {
     const w = await world(":")
     await addMaterializedDependency(w)
     await birthEventQueue(w.work, "main", { localStore: false })
@@ -2906,7 +2909,12 @@ process.exit(exitOverride === "" ? 0 : Number(exitOverride))
     if (prepared.kind !== "eligible") throw new Error(JSON.stringify(prepared))
     using handle = prepared.handle
     await w.git(["worktree", "remove", "--force", path])
-    await handle.retireAfterRelease()
+    const written = join(dirname(w.work), "manifest.json")
+    writeFileSync(written, JSON.stringify(manifest ?? {}))
+    const retention = { kind: "retained" as const, manifest: written, retainUntil: "2027-01-01T00:00:00Z" }
+    await handle.retireAfterRelease(
+      manifest && ({ path, retention } as unknown as Parameters<typeof handle.retireAfterRelease>[0]),
+    )
     expect((await w.git(["for-each-ref", "--format=%(refname:short)", `refs/heads/${branch}`])).trim()).toBe(branch)
     expect(output.stderr()).toContain("the removal doesn't say whether a component had commits of its own; branch kept")
   })

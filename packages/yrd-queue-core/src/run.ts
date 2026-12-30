@@ -20,6 +20,7 @@ import { removeEmptyWorktreeRunDirectory } from "./worktree.ts"
 import { openLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { overrideLine, type OverrideEntry, type OverrideTable } from "./override.ts"
 import type { PauseRecord } from "./pause.ts"
+import type { DeclaredReviewPaths } from "./publication-review.ts"
 import { BEYOND_REFRESH_LIMIT, remoteCallsClosingRecord, traceRemoteCalls } from "./remote-calls.ts"
 import { remoteUrl, type GitAuthCure } from "./remote.ts"
 import type { Change } from "./refs.ts"
@@ -64,10 +65,6 @@ export type QueueRunOptions = Readonly<{
   train?: number
   /** The checks the target declares, read from the target commit by the caller. A check with no `on` runs at merge. */
   checks: readonly CheckSpec[]
-  /** Target-declared paths whose publication requires a review by the host authority. */
-  publicationReviewPaths?: readonly string[]
-  /** Target-declared paths that need the same verdict but may land in a batch (`verdict-paths`). */
-  verdictPaths?: readonly string[]
   /** The target's `verdict-seat:` (@cto d22c6eab), handed to the verdict reader; absent, @cto alone. */
   verdictSeat?: string
   readPublicationVerdict?: (
@@ -195,7 +192,8 @@ export type QueueRunOptions = Readonly<{
    * never carry a stop that the round in force has already seen lifted.
    */
   onLineStop?: (stop: PauseRecord | undefined) => void | Promise<void>
-}>
+}> &
+  DeclaredReviewPaths
 
 /** What a round read of its line, for the service's stall judgement (25669). */
 export type RoundLine = Readonly<{

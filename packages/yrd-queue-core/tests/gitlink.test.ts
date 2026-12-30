@@ -170,6 +170,8 @@ async function world(plan: Readonly<{ notifyNames?: readonly string[] }> = {}): 
       return {
         checks: check === undefined ? [] : [{ name: "submodule-check", on: check.on, run: check.run }],
         configBlob: "test-config",
+        publicationReviewPaths: undefined,
+        verdictPaths: undefined,
         env: { ...process.env, PATH: `${gitSuperBin}:${process.env.PATH ?? ""}` },
         repo: work,
         target: { branch: "main", remote: "origin" },

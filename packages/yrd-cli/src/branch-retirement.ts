@@ -2436,9 +2436,8 @@ async function commitsOnlyComponentsHad(
     readFileSync(retention.manifest, "utf8"),
   ) as WorktreeRemovalProof & Readonly<{ files: Readonly<Record<string, string>> }>
   // Its list leaves out a component's second checkout, and any store without one at the same place in the main repository.
-  const compared = Object.keys(files).every(
-    (file) => !file.endsWith("/HEAD") || existsSync(join(commonDirectory, "modules", file)),
-  )
+  const heads = Object.keys(files).filter((file) => file.endsWith("/HEAD"))
+  const compared = heads.length > 0 && heads.every((file) => existsSync(join(commonDirectory, "modules", file)))
   return compared && !nestedCheckouts?.length ? commits?.kept : undefined
 }
 
