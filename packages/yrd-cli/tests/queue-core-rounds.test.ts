@@ -324,6 +324,14 @@ async function submitTask(w: World, branch: string, file: string): Promise<strin
   return head
 }
 
+/** A submit request as the command files it on the service's host, until the next round takes it in. */
+function fileSubmit(w: World, branch: string, head: string, authorPath = w.work): string {
+  const at = new Date().toISOString()
+  const [uid, submitter] = [process.getuid!(), "@dev/2"]
+  return writeQueueIntent(w.workdir, { intent: "submit", queue: "main", branch, head, authorPath, submitter, uid, at })
+    .file
+}
+
 /** @failure #43240: a hand `yrd queue run` merged changes while the line was paused (@cto 9043a868).
  * @level l2 @consumer queue operator draining by hand under a pause
  * The pause tests drive `up` (which honored the pause) or resume before running; none ran a bare foreground round.
@@ -5080,19 +5088,8 @@ it("settles the branch's waiting submit request when it is withdrawn, with or wi
   const w = await world()
   const queued = "task/queued-and-waiting"
   const head = await submitTask(w, queued, "queued.txt")
-  const request = (branch: string) =>
-    writeQueueIntent(w.workdir, {
-      intent: "submit",
-      queue: "main",
-      branch,
-      head,
-      authorPath: w.work,
-      submitter: "@dev/2",
-      uid: process.getuid!(),
-      at: new Date().toISOString(),
-    }).file
   for (const branch of [queued, "task/only-waiting"]) {
-    const file = request(branch)
+    const file = fileSubmit(w, branch, head)
     const withdrawn = capture(w.work)
     expect(
       await queueCommand(
@@ -5117,7 +5114,7 @@ it("settles the branch's waiting submit request when it is withdrawn, with or wi
   }
   const store = createEventStore(w.work, "origin", selectionFor(w.git))
   expect((await readStatus(store, "main", queued))?.status).toBe("cancelled")
-  const importing = stageQueueIntent(request("task/being-imported"))
+  const importing = stageQueueIntent(fileSubmit(w, "task/being-imported", head))
   const busy = capture(w.work)
   expect(
     await queueCommand(
@@ -5131,6 +5128,139 @@ it("settles the branch's waiting submit request when it is withdrawn, with or wi
     `the queue is importing submit request ${basename(importing, ".json")}: withdraw again once it shows in the queue`,
   )
 }, 120_000)
+
+describe("a watch on a branch that has a submit request (49129)", () => {
+  const upRound = async (w: World): Promise<void> => {
+    const run = capture(w.work)
+    const stop = new AbortController()
+    const request = {
+      command: "up",
+      intervalSeconds: 120,
+      stop: stop.signal,
+      afterRound: () => stop.abort(),
+    } as const
+    const options = { workdir: w.workdir, populateReference: true, spawnDrain: () => {} }
+    expect(await queueCommand(w.work, run.io, request, options), run.stderr()).toBe(0)
+  }
+  const watch = async (w: World, term: string, says: string, json = false) => {
+    const run = capture(w.work)
+    const transport = (await w.git(["remote", "get-url", "origin"])).trim()
+    const options = { json, workdir: w.workdir, localStatusStore: { path: join(w.workdir, "repo"), transport } }
+    const request = { command: "list", watch: true, terms: [term], intervalSeconds: 1 } as const
+    const code = queueCommand(w.work, run.io, request, options)
+    const said = (words: string) =>
+      vi.waitFor(() => expect(run.stdout(), run.stderr()).toContain(words), { timeout: 20_000, interval: 100 })
+    await said(says)
+    return { run, code, said }
+  }
+  const readings = ({ run }: Awaited<ReturnType<typeof watch>>) =>
+    run
+      .stdout()
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { asOf: string; requested: unknown[] })
+
+  it("follows it from the request to the merge, or to its failure", async () => {
+    const w = await world()
+    const release = join(dirname(w.work), "release")
+    const held = [...waitingFor(`test ! -e ${shellQuote(release)}`, "the check was never released"), "test ! -e fails"]
+    await redeclare(
+      w,
+      `checks:\n  - hold:\n      on: [submit]\n      run: |\n${held.map((line) => `        ${line}\n`).join("")}`,
+    )
+    await upRound(w)
+    const authorPath = join(dirname(w.work), "author")
+    await w.git(["clone", "--quiet", (await w.git(["remote", "get-url", "origin"])).trim(), authorPath])
+    const author = gitIn(authorPath)
+    await identity(author)
+    const requested = async (branch: string, json = false) => {
+      await author(["checkout", "--quiet", "-b", branch])
+      await author(["commit", "--quiet", "--allow-empty", "-m", "watched"])
+      fileSubmit(w, branch, (await author(["rev-parse", "HEAD"])).trim(), authorPath)
+      return watch(w, branch, json ? '"requested":[{' : "the queue's next round imports it", json)
+    }
+
+    const watched = await requested("task/watched-from-its-request")
+    const round = upRound(w)
+    await watched.said("this copy doesn't show it yet")
+    expect(watched.run.stdout().split("\nupdated ").at(-1)).not.toContain("not yet taken in")
+    writeFileSync(release, "")
+    await round
+    expect(await watched.code, watched.run.stderr()).toBe(0)
+    expect(watched.run.stdout()).toContain("✓ merged")
+    expect(watched.run.stderr()).not.toContain("nothing in")
+
+    writeFileSync(join(authorPath, "fails"), "")
+    await author(["add", "fails"])
+    const failing = await requested("task/watched-and-fails", true)
+    await upRound(w)
+    expect(await failing.code, failing.run.stderr()).toBe(1)
+    const [first, last] = [readings(failing)[0]!, readings(failing).at(-1)!]
+    expect(last.requested).toEqual([])
+    expect(Date.parse(last.asOf)).toBeGreaterThan(Date.parse(first.asOf))
+  }, 90_000)
+
+  it("ends with what became of the request, not with the branch's earlier merge", async () => {
+    const w = await world()
+    const branch = "task/merged-before"
+    const nowhere = join(dirname(w.work), "nowhere")
+    const merged = await submitTask(w, branch, "before.txt")
+    await upRound(w)
+    const repeated = fileSubmit(w, branch, merged, nowhere)
+    const again = await watch(w, branch, "✓ merged")
+    expect(await again.code, again.run.stderr()).toBe(0)
+    unlinkSync(repeated)
+
+    fileSubmit(w, branch, "b".repeat(40), nowhere)
+    const whole = capture(w.work)
+    expect(await queueCommand(w.work, whole.io, { command: "list" }, { workdir: w.workdir }), whole.stderr()).toBe(0)
+    expect(whole.stdout()).toContain(branch)
+    expect(whole.stdout()).not.toContain("the queue's next round imports it")
+    await submitTask(w, "task/older-lands", "older.txt")
+    fileSubmit(w, "task/older-lands", "b".repeat(40), nowhere)
+    const terms = ["Merged-Before", "before.txt"]
+    const watches = await Promise.all(terms.map((term) => watch(w, term, '"requested":[{', true)))
+    await upRound(w)
+    for (const watched of watches) {
+      expect(await watched.code, watched.run.stderr()).toBe(1)
+      expect(readings(watched).at(-1)?.requested).toMatchObject([{ value: { branch, outcome: { kind: "refused" } } }])
+    }
+
+    const older = await watch(w, "older-lands", "✓ merged")
+    expect(await older.code, older.run.stdout()).toBe(1)
+    expect(older.run.stdout()).toContain("submit refused at")
+
+    const request = fileSubmit(w, "task/vanishes", merged, nowhere)
+    const vanished = await watch(w, "Task/Vanishes", "the queue's next round imports it")
+    unlinkSync(request)
+    expect(await vanished.code).toBe(2)
+    expect(vanished.run.stderr()).toContain("matches Task/Vanishes")
+  }, 90_000)
+})
+
+it("tells a withdrawal after the merge which commit is on main, and to submit a revert", async () => {
+  const w = await world()
+  const branch = "task/merged-before-its-withdrawal"
+  await submitTask(w, branch, "merged.txt")
+  const round = capture(w.work)
+  expect(await queueCommand(w.work, round.io, { command: "run" }, { workdir: w.workdir }), round.stderr()).toBe(0)
+  const merge = (await w.git(["ls-remote", "--refs", "origin", "refs/heads/main"])).split("\t")[0]!
+  const late = capture(w.work)
+  expect(
+    await queueCommand(w.work, late.io, { command: "withdraw", branch, by: "@dev/2" }, { workdir: w.workdir }),
+  ).toBe(1)
+  expect(late.stderr()).toContain(`${branch} on main: already merged at ${merge} (event `)
+  expect(late.stderr()).toContain("submit a revert")
+  expect(late.stderr()).not.toContain("--retire")
+  const next = fileSubmit(w, branch, "b".repeat(40))
+  const early = capture(w.work)
+  expect(
+    await queueCommand(w.work, early.io, { command: "withdraw", branch, by: "@dev/2" }, { workdir: w.workdir }),
+    early.stderr(),
+  ).toBe(0)
+  expect(existsSync(next)).toBe(false)
+  expect(early.stdout()).toContain(`already merged at ${merge} (event `)
+}, 60_000)
 
 it("stops the running check of a change withdrawn mid-check and discards it, instead of judging it to the end", async () => {
   const w = await world()

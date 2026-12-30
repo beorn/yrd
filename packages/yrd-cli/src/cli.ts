@@ -317,8 +317,8 @@ function buildProgram(
     "reports whether Yrd removed the remote branch. After withdrawal, resubmitting the branch re-opens it. " +
     "Withdrawing the change a stuck stop names lifts that stop, and the line behind it runs again. The " +
     "submitter can also replace the branch with a head that clears the stuck reason. Resubmitting the same " +
-    "content sticks on the same ground. On a queue the installed Yrd service runs, the request is filed for the " +
-    "queue's next round (as a local submit is) and says 'retire requested locally'."
+    "content sticks on the same ground. A change that has merged stays: the answer names its merge commit, and a " +
+    "revert is a new change."
   const withdrawOptions = <T extends { option: (flags: string, description: string) => T }>(command: T): T =>
     command
       .option("--json", "emit stable JSON")
@@ -1553,7 +1553,8 @@ function buildProgram(
     "the change under a check, every change in line, the ended newest first, then the drafts; filters are case-insensitive OR terms"
   // The legend, one line per state from the one word table (watch-words.ts), read when the program is built.
   const STATES_HELP = legendLines().join("\n")
-  const WATCH_FLAG_HELP = "refresh until the selected change ends: exit 0 merged, 1 failed or withdrawn, 2 stuck"
+  const WATCH_FLAG_HELP =
+    "refresh until the selected change ends: exit 0 merged, 1 failed, refused or withdrawn, 2 stuck or nothing matches"
   const queueList = async (filters: readonly string[] | undefined, options: unknown): Promise<void> => {
     const { interval, json, latest, status, watch, queue, requireMatch, all, drafts, fresh } = options as {
       interval?: number

@@ -477,20 +477,24 @@ export function deferLegacyWithdrawIntent(
   return { file: settledQueueIntentFile(staged), attempts, standing: false }
 }
 
-/** Every standing intent, in a stable order, ignoring the consumer's own `.processing` staging. */
-export function listQueueIntents(workdir: string): readonly string[] {
-  const directory = requestIntentDirectory(workdir)
+/** The request files of one directory, in a stable order; one that nobody made yet holds none. */
+function intentFilesIn(what: string, directory: string): readonly string[] {
   let names: string[]
   try {
     names = readdirSync(directory)
   } catch (cause) {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return []
-    throw new Error(`request intent directory ${directory} could not be read: ${String(cause)}`, { cause })
+    throw new Error(`${what} directory ${directory} could not be read: ${String(cause)}`, { cause })
   }
   return names
     .filter((name) => name.endsWith(".json"))
     .sort()
     .map((name) => join(directory, name))
+}
+
+/** Every standing intent, in a stable order, ignoring the consumer's own `.processing` staging. */
+export function listQueueIntents(workdir: string): readonly string[] {
+  return intentFilesIn("request intent", requestIntentDirectory(workdir))
 }
 
 /**
@@ -807,15 +811,22 @@ export interface StandingSubmitRequests {
  * Every submit request standing or being imported for `queue`, in request order: `yrd ls` names them (hh 42589).
  * One corrupt or half-written file must not hide the rest or fail the listing, so it becomes an `unreadable` row
  * naming the file and the parse error. A file consumed between listing and reading (ENOENT) is simply gone.
+ * With `since`, also what became of each request settled after it, unless a new one stands for the same branch.
  */
-export function standingSubmitRequests(workdir: string, queue: string): StandingSubmitRequests {
+export function standingSubmitRequests(workdir: string, queue: string, since?: Date): StandingSubmitRequests {
   const timed: { row: SubmitRequestReading & { branch: string }; ms: number; staged: boolean }[] = []
   const unreadable: UnreadableQueueRequest[] = []
-  const files = [
-    ...listQueueIntents(workdir).map((file) => ({ file, staged: false })),
-    ...listStagedQueueIntents(workdir).map((file) => ({ file, staged: true })),
-  ]
-  for (const { file, staged } of files) {
+  // A request moves on while it is looked for, so the next directory is listed only after this one is read.
+  function* files() {
+    for (const file of listQueueIntents(workdir)) yield { file, staged: false }
+    for (const file of listStagedQueueIntents(workdir)) yield { file, staged: true }
+    if (since === undefined) return
+    for (const file of intentFilesIn("settled request", join(requestIntentDirectory(workdir), ".settled"))) {
+      const written = statSync(file, { throwIfNoEntry: false })?.mtimeMs
+      if (written !== undefined && written > since.getTime()) yield { file, staged: true }
+    }
+  }
+  for (const { file, staged } of files()) {
     let intent: StoredQueueIntent | undefined
     try {
       intent = readQueueIntent(file)
@@ -831,6 +842,8 @@ export function standingSubmitRequests(workdir: string, queue: string): Standing
       continue
     }
     if (intent === undefined || intent.intent !== "submit" || intent.queue !== queue) continue
+    const { branch, at, outcome } = intent
+    if (timed.some(({ row }) => row.branch === branch && (outcome !== undefined || row.requestedAt === at))) continue
     const ms = Date.parse(intent.at)
     if (Number.isNaN(ms)) {
       unreadable.push({ file, reason: `queue intent ${file} records no readable request time (at: ${intent.at})` })
@@ -850,7 +863,11 @@ export function submitRequestLine(reading: SubmitRequestReading): string {
   const id = `(request ${reading.id})`
   const outcome = reading.outcome
   if (outcome === undefined) {
-    return `submit requested at ${reading.requestedAt} by ${reading.submitter} for ${reading.head} ${id}; the queue's next round imports it`
+    const next =
+      basename(dirname(reading.file)) === ".processing"
+        ? "the queue is importing it now"
+        : "the queue's next round imports it"
+    return `submit requested at ${reading.requestedAt} by ${reading.submitter} for ${reading.head} ${id}; ${next}`
   }
   switch (outcome.kind) {
     case "submitted":
@@ -862,10 +879,11 @@ export function submitRequestLine(reading: SubmitRequestReading): string {
 
 /**
  * Whether a submit request is newer than the branch's latest change, so it and not the change says where the branch
- * stands: it waits, it was refused since, or the change that holds it isn't in this copy yet. The queue writes nothing
- * for a head that already waits in it, so that change can be older than the request. A notice after a change's end says
- * nothing new about it: only its opening and its end count. A branch dropped after its change ended records that drop
- * alone, and a history nobody can read records no time at all.
+ * stands: it waits, it was refused and nothing was submitted since, or the change that holds it isn't in this copy yet.
+ * An older commit that merges after the refusal doesn't undo it. The queue writes nothing for a head that already waits
+ * in it, so that change can be older than the request. A notice after a change's end says nothing new about it: only
+ * its opening and its end count. A branch dropped after its change ended records that drop alone, and a history nobody
+ * can read records no time at all.
  */
 export function submitRequestIsNewer(
   reading: SubmitRequestReading,
@@ -875,9 +893,9 @@ export function submitRequestIsNewer(
   if (outcome === undefined || change === undefined) return true
   const ended = change.endedAt?.getTime()
   const opened = change.since?.getTime() ?? ended
-  if (opened === undefined) return outcome.kind === "refused"
-  if (Math.max(opened, ended ?? opened) > Date.parse(outcome.at)) return false
-  if (outcome.kind === "refused" || outcome.head !== change.head) return true
+  if (outcome.kind === "refused") return opened === undefined || opened <= Date.parse(outcome.at)
+  if (opened === undefined || Math.max(opened, ended ?? opened) > Date.parse(outcome.at)) return false
+  if (outcome.head !== change.head) return true
   return ended !== undefined && opened < Date.parse(reading.requestedAt)
 }
 
@@ -918,18 +936,7 @@ export function stageQueueIntent(file: string): string {
 
 /** Every intent a dead round left staged, in a stable order: nothing stages silently. */
 export function listStagedQueueIntents(workdir: string): readonly string[] {
-  const directory = join(requestIntentDirectory(workdir), ".processing")
-  let names: string[]
-  try {
-    names = readdirSync(directory)
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") return []
-    throw new Error(`staged request intent directory ${directory} could not be read: ${String(cause)}`, { cause })
-  }
-  return names
-    .filter((name) => name.endsWith(".json"))
-    .sort()
-    .map((name) => join(directory, name))
+  return intentFilesIn("staged request intent", join(requestIntentDirectory(workdir), ".processing"))
 }
 
 /** Move a staged intent back to its own name; false when a newer intent already occupies the slot. */

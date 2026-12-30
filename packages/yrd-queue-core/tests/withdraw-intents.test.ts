@@ -7,9 +7,9 @@
  * @reach fs-walk <fixture-only: reads the temporary queue workdir this test creates>
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { afterAll, describe, expect, it } from "vitest"
 import {
   listQueueIntents,
@@ -24,7 +24,9 @@ import {
   stageQueueIntent,
   standingSubmitRequests,
   submitIntentFile,
+  submitRequestFor,
   submitRequestIsNewer,
+  submitRequestLine,
   unstageQueueIntent,
   writeQueueIntent,
   type RetireIntent,
@@ -100,11 +102,39 @@ it("a submit request says where a branch stands only while its latest change doe
     ["another head, submitted since", submitted, change(other, 6), false],
     ["refused since the merge", refused, change(other, 1, 2), true],
     ["refused while an older head waits", refused, change(other, 1), true],
-    ["that older head merged since", refused, change(other, 1, 6), false],
+    ["refused, and that older head merged since", refused, change(other, 1, 6), true],
     ["submitted another way since", refused, change(head, 6), false],
   ] as const) {
     expect(submitRequestIsNewer(request, latest), what).toBe(newer)
   }
+})
+
+it("finds a request while it waits, while it is imported and after it was settled, one per branch (49129)", () => {
+  const dir = workdir()
+  const at = (minute: number) => `2026-12-05T12:0${minute}:00.000Z`
+  const file = (branch: string, minute = 1) => writeQueueIntent(dir, submit({ branch, at: at(minute) })).file
+  const since = new Date(Date.now() - 60_000)
+  const found = (from?: Date) =>
+    standingSubmitRequests(dir, "main", from).requested.map((one) => [one.branch, one.outcome?.kind ?? "stands"])
+  const settle = (branch: string) =>
+    settleQueueIntent(stageQueueIntent(file(branch)), { kind: "submitted", head: "a".repeat(40), at: at(2) })
+
+  const waits = file("task/waits")
+  const staged = stageQueueIntent(file("task/imported"))
+  copyFileSync(waits, join(dirname(staged), basename(waits)))
+  settle("task/taken-in")
+  utimesSync(settle("task/taken-in-long-ago"), new Date(0), new Date(0))
+  settle("task/again")
+  file("task/again", 3)
+  const standing = [
+    ["task/waits", "stands"],
+    ["task/again", "stands"],
+    ["task/imported", "stands"],
+  ]
+  expect(found()).toEqual(standing)
+  expect(found(since)).toEqual([...standing, ["task/taken-in", "submitted"]])
+  const imported = submitRequestFor(dir, "main", "task/imported")
+  expect(submitRequestLine(imported!)).toContain("the queue is importing it now")
 })
 
 describe("queue request intents", () => {

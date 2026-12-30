@@ -31,6 +31,7 @@ import {
   submit,
   trailer,
   withdraw,
+  WithdrawDeferred,
   writeQueueEvent,
   writeQueueOverride,
 } from "../src/index.ts"
@@ -166,6 +167,28 @@ it("leaves out a member withdrawn while its train lands one by one, and lands th
 
   expect(outcome).toMatchObject({ exitCode: 0, merged: [first, last], failed: [], stuck: [] })
   expect((await readStatus(store, "main", withdrawn)).status).toBe("cancelled")
+}, 60_000)
+
+it("asks to run a withdrawal again when the queue writes to the change in the same moment (49129)", async () => {
+  const w = await world()
+  const store = createEventStore(w.work, "origin", gitIn(w.work).selection)
+  await createWorldEventQueue(w)
+  const branch = "task/withdrawn-beside-verifying"
+  const commit = await submitCommit(w, branch, "beside.txt")
+  const queueTip = (await readEventQueue(store, "main")).tip
+  let writes = 1
+  using _publish = beforeGitomicPublish(async (_repo, updates) => {
+    if (!updates.some(({ ref }) => ref === changesRef("main", branch)) || writes-- !== 1) return
+    const chain = await openEvents({ ...store, ref: changesRef("main", branch), writer: "yrd" })
+    await chain.append([changeInput("verifying", { queueTip, at: new Date(), commit })], { expect: await chain.head() })
+  })
+  const request = { branch, by: "@dev/2", target: { branch: "main", remote: "origin" } }
+  const said = await withdraw(gitIn(w.work), "origin", request).catch((cause: unknown) => cause)
+  expect(String(said)).toContain("in the same moment; run it again")
+  expect(said).not.toBeInstanceOf(WithdrawDeferred)
+  expect((await readStatus(store, "main", branch)).status).toBe("verifying")
+  await withdraw(gitIn(w.work), "origin", request)
+  expect((await readStatus(store, "main", branch)).status).toBe("cancelled")
 }, 60_000)
 
 // #40878 B3 (@cto 5c2f8c30): the queue hands its runner an env the process does not have (its credential policy), so
