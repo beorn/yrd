@@ -985,12 +985,14 @@ describe("event submit", () => {
       issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
+      commits: [binding],
     })
     expect(await issueOf(w.git, "task/renamed", head, target, "canonical-issue")).toEqual({
       issue: "canonical-issue",
       issues: ["canonical-issue"],
       source: "binding",
       commit: binding,
+      commits: [binding],
     })
     expect(await issueOf(w.git, "task/plain", target, target)).toBeUndefined()
     expect(await issueOf(w.git, "task/123-label", target, target)).toBeUndefined()
@@ -1044,6 +1046,7 @@ describe("event submit", () => {
       issues: ["26335"],
       source: "binding",
       commit: head,
+      commits: [head],
     })
     const submitted = await submit(w.git, "origin", {
       branch: "task/fixer-ladder-fails",
@@ -1069,6 +1072,7 @@ describe("event submit", () => {
       issues: ["#26691"],
       source: "binding",
       commit: head1,
+      commits: [head1],
     })
 
     // 2. Prose line starting with 'resolves without a word...' plus real 'Refs: 27041' binds 27041 and does not refuse
@@ -1087,6 +1091,7 @@ describe("event submit", () => {
       issues: ["27041"],
       source: "binding",
       commit: head2,
+      commits: [head2],
     })
 
     // 3. Subject starting with 'Resolves ...' or 'Refs ...' does not bind or refuse
@@ -1099,6 +1104,7 @@ describe("event submit", () => {
       issues: ["27041"],
       source: "binding",
       commit: head3,
+      commits: [head3],
     })
 
     // 4. Prose starting with 'Refs and tags both move here' does not bind
@@ -1124,6 +1130,7 @@ describe("event submit", () => {
       issues: ["colonless-binding"],
       source: "binding",
       commit: head5,
+      commits: [head5],
     })
     await w.git([
       "commit",
@@ -1303,13 +1310,15 @@ describe("event submit", () => {
     ])
     await w.git(["commit", "--quiet", "--allow-empty", "-m", `work\n\nRefs: ${path}`])
     const head = (await w.git(["rev-parse", "HEAD"])).trim()
+    const first = (await w.git(["rev-parse", "HEAD~1"])).trim()
     // #41245 (one commit names one issue): the env-open bind commit and the later commit are two commits, so this is
     // a stack of two issues — the queue carries both, closes both, and the first spelling stays the row's issue.
     expect(await issueOf(w.git, "task/env-open-split", head, w.target)).toEqual({
       issue: "29731-status-truth-turn-marker",
       issues: ["29731-status-truth-turn-marker", path],
       source: "binding",
-      commit: expect.any(String),
+      commit: first,
+      commits: [first, head],
     })
     // The durable row carries the same flattened stack, and `--issue` may name any key of it (#41245).
     await submit(w.git, "origin", {
@@ -1350,6 +1359,7 @@ describe("event submit", () => {
       issues: ["26585"],
       source: "binding",
       commit: bind,
+      commits: [bind],
     })
     // A declared spelling the provider also resolves to that issue is admitted against the binding.
     expect(await issueOf(w.git, "task/one-issue-two-spellings", head, w.target, path, sameIssue)).toEqual({
@@ -1357,6 +1367,7 @@ describe("event submit", () => {
       issues: ["26585"],
       source: "binding",
       commit: bind,
+      commits: [bind],
     })
     // The provider is asked only where two raw strings differ.
     expect(asked.length).toBeGreaterThan(0)
@@ -1372,7 +1383,7 @@ describe("event submit", () => {
         same: false,
         resolved: true,
       })),
-    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind, commits: [bind, head] })
     // A declared key the provider names as another issue than the (one) binding.
     const other = "@hh/tooling/99999-other-issue"
     const declaredDifferent = await refusal(sameIssue, other)
@@ -1385,7 +1396,7 @@ describe("event submit", () => {
         resolved: false,
         why,
       })),
-    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind })
+    ).toEqual({ issue: "26585", issues: ["26585", path], source: "binding", commit: bind, commits: [bind, head] })
     const declaredUnresolved = await refusal(
       async (a, b) => ((await sameIssue(a, b)).same ? { same: true } : { same: false, resolved: false, why }),
       other,
@@ -1444,6 +1455,7 @@ describe("event submit", () => {
         issues: [`@yrd/29962-${slug}`],
         source: "binding",
         commit: headColon,
+        commits: [headColon],
       })
     },
   )
