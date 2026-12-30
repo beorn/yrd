@@ -204,7 +204,7 @@ async function idleCensus(): Promise<ProcessCensus<"same-uid">> {
 }
 
 it.runIf(process.platform === "linux").each([false, true])(
-  "refuses close for a visible file beside a denied descriptor (another closed %s, #49198)",
+  "keeps a visible file beside a denied descriptor (#49198, another handle closed = %s)",
   async (closed) => {
     const path = mkdtempSync(join(tmpdir(), "yrd-partial-fd-"))
     roots.push(path)
@@ -212,13 +212,35 @@ it.runIf(process.platform === "linux").each([false, true])(
     writeFileSync(target, "held")
     const pid = 9_000_005
     const issues = [
-      { source: "fd", resource: "fd/3", reason: "denied", code: "EACCES" } as const,
+      { source: "fd", resource: "/fixture/fd/3", reason: "denied", code: "EACCES" } as const,
       ...(closed ? [{ source: "fd", resource: "/fixture/fd/4", reason: "missing", code: "ENOENT" } as const] : []),
     ]
-    const unreadable = [{ pid, uid: process.getuid!(), comm: "sshd-session", denied: ["fd"] as const, issues }]
+    const owner = { pid, uid: process.getuid!(), comm: "sshd-session", issues }
+    const noGaps = { denied: 0, missing: 0, unanswered: 0, ambiguous: 0, exited: 0 }
     const admission = admitEnvironmentClose(path, capture(path).io, async () => ({
-      rows: [{ pid, issues, sources: { fd: { availability: "denied", value: [{ name: "5", target }], issues } } }],
-      coverage: { complete: false, unreadable } as ProcessCensus<"same-uid">["coverage"],
+      rows: [{ ...owner, sources: { fd: { availability: "denied", value: [{ name: "5", target }], issues } } }],
+      coverage: {
+        platform: "linux",
+        scope: "same-uid",
+        procRoot: "/fixture",
+        complete: false,
+        unreadable: [{ ...owner, denied: ["fd"] }],
+        processes: {
+          enumerated: 1,
+          sameUid: 1,
+          otherUid: 0,
+          admitted: 1,
+          inspected: 1,
+          excluded: 0,
+          zombie: 0,
+          sourceDenied: 1,
+          sourceMissing: Number(closed),
+          sourceUnanswered: 0,
+          sourceAmbiguous: 0,
+          unavailable: noGaps,
+        },
+        sources: { fd: { readable: 0, notApplicable: 0, unavailable: { ...noGaps, denied: 1 } } },
+      },
     }))
     await expect(admission).rejects.toThrow(`process ${pid} holds ${target} open`)
   },
