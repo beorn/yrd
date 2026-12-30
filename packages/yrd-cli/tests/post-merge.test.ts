@@ -2704,7 +2704,7 @@ it("a close given up on because no try can succeed is tried no more, and its bra
   await submit(git, "origin", { branch, issue: "issue-moved", submitter: "fixture", target })
   await git(["checkout", "--quiet", "main"])
   await fixture.start("fail")
-  rmSync(records, { recursive: true })
+  renameSync(records, `${records}-lost`)
   renameSync(`${records}-kept`, records)
   const environment = join(workdir, "environments", "issue-moved")
   await git(["worktree", "add", "--quiet", "--lock", environment, branch])
