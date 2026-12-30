@@ -572,8 +572,8 @@ export async function readRunnerFacts(workdir: string, now: Date = new Date()): 
     const path = join(journalDir, `${candidate}.jsonl`)
     const projection = readJournalProjection(journalDir, candidate, { detail: "omit" })
     const read = readRunHeader(path, projection.kind === "projection" ? projection.runnerRecords : undefined)
-    // Standalone CLI commands (`drop --local`, `drop --local --release-checkout`,
-    // `drop --retire`, `drop --issue`, `withdraw`, `author release`) share
+    // Standalone CLI commands (`drop --local`, `drop --retire`,
+    // `withdraw`, `author release`) share
     // `<workdir>/logs/` and name their command on the run header. They are not
     // queue rounds, so the runner's row and projection fallback skip them and
     // read the newest queue round instead (30401).

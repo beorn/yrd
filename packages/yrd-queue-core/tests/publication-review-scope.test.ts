@@ -278,7 +278,7 @@ describe("reviewPublication", () => {
       kind: "refuse",
       reason: expect.stringMatching(/^docs\/locked\.md needs a GO for this exact head/u),
     })
-    expect(verdict).toEqual({ kind: "refuse", reason: expect.stringMatching(/--cto-verdict/u) })
+    expect(verdict).toEqual({ kind: "refuse", reason: expect.stringMatching(/--verdict/u) })
   })
 
   it("passes a protected path to the verdict reader and keeps its go", async () => {
@@ -370,7 +370,7 @@ describe("reviewPublication", () => {
     expect(await reviewPublication(scopeGit(["docs/readme.md"]), declared, change())).toEqual({
       kind: "refuse",
       reason:
-        "docs/readme.md needs a GO for this exact head from a reader the target's .yrd.yml names beside its path list; submit with --cto-verdict <message-id>",
+        "docs/readme.md needs a GO for this exact head from a reader the target's .yrd.yml names beside its path list; submit with --verdict <message-id>",
     })
     expect(
       await reviewPublication(

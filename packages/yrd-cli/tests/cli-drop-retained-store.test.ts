@@ -204,39 +204,6 @@ it("exits 1 when a nested retained store keeps the branch", async () => {
   expect((await gitIn(world.store)(["rev-parse", `refs/heads/${world.branch}`])).trim()).toBe(world.tip)
 })
 
-it("names the store, never the enclosing root, when --release-checkout aims at a retained store", async () => {
-  const world = await nestedRetainedWorld()
-  const observed = capture(world.store)
-  const code = await runYrdProcess(
-    [
-      "bun",
-      "yrd",
-      "drop",
-      world.branch,
-      "--local",
-      "--tip",
-      world.tip,
-      "--submitter",
-      "fixture",
-      "--issue",
-      "@yrd/30094",
-      "--reason",
-      "fixture",
-      "--release-checkout",
-    ],
-    observed.io,
-  )
-  expect(code).toBe(2)
-  expect(observed.stderr()).toContain(world.store)
-  expect(observed.stderr()).not.toContain(`cd '${world.enclosing}'`)
-  // The cure is the exact command, not just the path (peer review, 2026-10-19).
-  expect(observed.stderr()).toContain(
-    `cd '${world.store}' && yrd 'drop' '${world.branch}' '--local' '--tip' '${world.tip}'`,
-  )
-  expect(observed.stderr()).toContain(`'--issue' '@yrd/30094'`)
-  expect(observed.stderr()).not.toContain("--release-checkout\n")
-})
-
 it("a refused retirement reattaches the store HEAD to the branch it found", async () => {
   const world = await nestedRetainedWorld(false)
   const storeGit = gitIn(world.store)

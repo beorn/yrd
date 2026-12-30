@@ -4,7 +4,7 @@
  *          never read the citation because the change touched no review-gated path, so the request carried it as
  *          `review` and nothing refused it.
  * @level   l2 (the public CLI submit against real local repositories and a real service root)
- * @consumer every submit that passes --cto-verdict; the merge gate keeps its own judge for gated changes
+ * @consumer every submit that passes --verdict; the merge gate keeps its own judge for gated changes
  * @reach   fs-walk <fixture-only: submit runs against temporary local repositories and a service root>
  * @testonly none
  */
@@ -109,7 +109,7 @@ async function fixture(options: { pushTarget: boolean }) {
         "@dev/7",
         "--queue",
         "main",
-        "--cto-verdict",
+        "--verdict",
         ctoVerdict,
       ],
       io,

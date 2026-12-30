@@ -205,7 +205,7 @@ describe("local submit request (hh 40878)", () => {
       })
       const filed = await w.run("submit", "task/local-submit", "--cto-verdict", review)
       expect(filed.exitCode, filed.stderr).toBe(0)
-      expect(filed.stderr).toContain(`--cto-verdict ${review} is a GO for ${head.slice(0, 12)}, checked at submit`)
+      expect(filed.stderr).toContain(`--verdict ${review} is a GO for ${head.slice(0, 12)}, checked at submit`)
       expect(asked).toEqual([review])
 
       w.useReader(async (id) => ({ kind: "refuse", reason: `Tribe verdict ${id} is an answer, not a GO` }))
@@ -430,7 +430,7 @@ describe("local submit request (hh 40878)", () => {
     expect(invalidTarget.stderr).toContain("bad..target")
     const invalidReview = await w.run("submit", "--cto-verdict", "short", "--dry-run")
     expect(invalidReview.exitCode).toBe(2)
-    expect(invalidReview.stderr).toContain("--cto-verdict requires a full Tribe message ID")
+    expect(invalidReview.stderr).toContain("--verdict requires a full Tribe message ID")
     git(w.clone, "remote", "set-head", "origin", "-d")
     const missingTarget = await w.run("submit", "--dry-run")
     expect(missingTarget.exitCode).toBe(2)

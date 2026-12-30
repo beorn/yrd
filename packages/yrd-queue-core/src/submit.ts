@@ -330,6 +330,8 @@ export type IssueResolution = Readonly<{
   source: "binding" | "declared"
   /** The first explicit binding's carrying commit, when source is binding. */
   commit?: string
+  /** Each of `issues`' own carrying commit, in the same order, when source is binding. */
+  commits?: readonly string[]
 }>
 
 export type Submitted = Readonly<{
@@ -1626,7 +1628,7 @@ export async function issuesOf(
     }
   }
   const stack: string[] = []
-  let firstCommit: string | undefined
+  const commits: string[] = []
   for (const row of perCommit) {
     const key = row.keys[0]
     if (key === undefined) continue
@@ -1639,8 +1641,9 @@ export async function issuesOf(
     }
     if (known) continue
     stack.push(key)
-    firstCommit ??= row.commit
+    commits.push(row.commit)
   }
+  const firstCommit = commits[0]
   if (stack.length > 0) {
     const first = stack[0] ?? ""
     if (declared !== undefined) {
@@ -1666,7 +1669,7 @@ export async function issuesOf(
         )
       }
     }
-    return { issue: first, issues: stack, source: "binding", commit: firstCommit }
+    return { issue: first, issues: stack, source: "binding", commit: firstCommit, commits }
   }
   if (declared !== undefined) return { issue: declared, issues: [declared], source: "declared" }
   return undefined
@@ -1862,14 +1865,15 @@ export function refuseUntargetableBinding(
   isTarget: (key: string) => boolean = (key) => !/[,\s]/u.test(key),
 ): void {
   if (resolution === undefined) return
-  for (const key of resolution.issues) {
+  for (const [index, key] of resolution.issues.entries()) {
     if (isTarget(key)) continue
+    const commit = resolution.commits?.[index] ?? resolution.commit
     throw new Error(
       resolution.source === "declared"
         ? `declared issue ${JSON.stringify(key)} in ${branch} is not one issue target; Yrd records one key for the ` +
             `change's timeline, so pass exactly one issue id to --issue (for example #44544), and put any note in ` +
             `the commit body`
-        : `issue binding ${JSON.stringify(key)} at ${resolution.commit ?? "an unrecorded commit"} in ${branch} is ` +
+        : `issue binding ${JSON.stringify(key)} at ${commit ?? "an unrecorded commit"} in ${branch} is ` +
             `not one issue target; the event Yrd writes after the merge names one issue id per trailer, so write ` +
             `"Closes: <id>" (or "Refs: <id>") with exactly one id, one issue per commit, and keep a prose ` +
             `follow-up on a plain "Follow-up:" line`,

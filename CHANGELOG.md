@@ -2,8 +2,19 @@
 
 ## Unreleased
 
-- Closing an environment keeps its unused branch when the removal's certificate names no component store at all: an empty
-  list no longer counts as "everything compared" (hh #49313).
+- `yrd drop --issue <id>` without a branch, `--local --release-checkout`, and the no-op flags `--apply` and `--submodules`
+  are gone (hh #49313). `yrd drop <branch> --local --tip <commit>` drops one branch. For a branch a folder still has
+  checked out, run `git switch --detach` in that folder first. `--issue` beside a branch still names the issue the caller
+  reviewed. The queue's round no longer serves release requests; a leftover request file is reported and left in place.
+
+- `yrd submit --verdict <message-id>` is the name of the option that names the reader's GO; `--cto-verdict` keeps working
+  (hh #49313).
+
+- A submit refused for an issue line that isn't one issue now names the commit that carries that line, also when an
+  earlier commit names a good one (hh #49313).
+
+- Closing an environment keeps its unused branch when the removal's certificate names no component store at all: in a
+  repository with components, an empty list no longer counts as "everything compared" (hh #49313).
 
 - A round must be handed the target's lists of protected paths, `publication-review-paths` and `verdict-paths`. Code that
   leaves one out no longer passes the type check; "the target declares none" is said with `undefined` (hh #49313).

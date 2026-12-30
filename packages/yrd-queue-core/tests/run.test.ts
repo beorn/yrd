@@ -109,7 +109,7 @@ it.each([
     reads: 1,
     merges: false,
   },
-  { case: "no flag", file: "protected.txt", receipt: false, refusal: "--cto-verdict", reads: 0, merges: false },
+  { case: "no flag", file: "protected.txt", receipt: false, refusal: "--verdict", reads: 0, merges: false },
   { case: "unrelated path", file: "ordinary.txt", receipt: false, refusal: undefined, reads: 0, merges: true },
 ])("applies CTO publication review with $case", async (scenario) => {
   const w = await world()

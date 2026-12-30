@@ -32,16 +32,13 @@ import {
 import { repositoryHere } from "./declaration.ts"
 import { cleanupRegistry, createEnvironmentCleanup, listPendingCloses, type ClosedEnvironment } from "./env-cleanup.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
-import { ENV_CLOSE_QUEUED_EXIT, environmentInventory } from "./env-commands.ts"
+import { environmentInventory } from "./env-commands.ts"
 import { processTerminate, type TerminatePort } from "./terminate.ts"
 import {
   captureMergedComponentAuthors,
-  componentRetirementOwner,
   retireMergedComponentAuthors,
   retireMergedRootAuthor,
-  releaseRetainedCheckouts,
   retireComponentBranch,
-  retireIssueBranches,
   readBranchProtections,
   advancedDrop,
   dropCommitCount,
@@ -639,24 +636,10 @@ export type CoreQueueCommand =
       retire?: Readonly<{ tip: string; discard?: boolean; issue?: string; supersededBy?: string; dryRun?: true }>
     }>
   | Readonly<{
-      command: "drop-issue"
-      issue: string
-      by: string
-      reason?: string
-      recipient?: string
-      submodules?: boolean
-      dryRun?: boolean
-      apply?: boolean
-    }>
-  | Readonly<{
       command: "drop-local"
       discard?: boolean
       /** With discard: the full commit that superseded the discarded tip (@cto 44e1fa74). */
       supersededBy?: string
-      releaseCheckout?: boolean
-      submodules?: boolean
-      dryRun?: boolean
-      apply?: boolean
       branch: string
       tip: string
       issue?: string
@@ -815,7 +798,6 @@ const NAMED: Readonly<Record<CoreQueueCommand["command"], string>> = {
   archive: "queue archive",
   drop: "drop",
   "drain-notify": "queue drain-notify",
-  "drop-issue": "drop --issue",
   "drop-local": "drop --local",
   ignore: "ignore",
   ls: "queue ls",
@@ -918,70 +900,12 @@ export async function coreQueueCommand(
    * produce the identical call. The cure below is worded to hold for both.
    */
   const noQueueOnTarget = async (ref: string): Promise<YrdCliExitCode> => {
-    let cleanup = ""
-    if (request.command === "drop-local" || request.command === "drop-issue") {
-      const store = retainedComponentStoreHere(io.cwd)
-      cleanup =
-        store === undefined
-          ? "For retained-checkout cleanup, run from the superproject that vendors it.\n"
-          : request.command === "drop-local"
-            ? `This is a cold retained store with no live checkout, so there is nothing to release. Retire the branch from the store itself:\n` +
-              `cd ${shellQuote(store)} && yrd ${[
-                "drop",
-                request.branch,
-                "--local",
-                "--tip",
-                request.tip,
-                ...(request.issue === undefined ? [] : ["--issue", request.issue]),
-                ...(request.reason === undefined ? [] : ["--reason", request.reason]),
-              ]
-                .map(shellQuote)
-                .join(" ")}\n`
-            : `This is a cold retained store with no live checkout: run the issue-scoped local drop from ${store}.\n`
-      const authorRepo = store === undefined ? repositoryHere(io.cwd) : undefined
-      if (authorRepo !== undefined) {
-        let owner: string | undefined
-        try {
-          const authorGit = gitIn(authorRepo, undefined, selection, { env })
-          owner = (await authorGit(["rev-parse", "--show-superproject-working-tree"])).trim()
-        } catch (cause) {
-          cleanup =
-            `For retained-checkout cleanup, cannot read the author superproject at ${authorRepo}: ${cause instanceof Error ? cause.message : String(cause)}. ` +
-            "Run from the superproject that vendors it.\n"
-        }
-        if (owner !== undefined) {
-          const root = owner === "" ? authorRepo : owner
-          const ownBranch = owner === "" && request.command === "drop-local"
-          const command = formatYrdCommand(
-            io,
-            [
-              "drop",
-              ownBranch ? request.branch : "<root-branch>",
-              "--local",
-              "--tip",
-              ownBranch ? request.tip : "<root-tip>",
-              "--issue",
-              request.issue ?? "<issue>",
-              "--reason",
-              request.reason ?? "<why>",
-              "--release-checkout",
-              "--submodules",
-            ],
-            root,
-          )
-          cleanup =
-            `For retained-checkout cleanup, preview from the author repository's owning root: ${command}\n` +
-            "Use the root branch and its exact tip, review the receipt, then repeat with --apply.\n"
-        }
-      }
-    }
     io.stderr(
       `yrd: ${NAMED[request.command]} needs a queue, and ${ref} carries no .yrd.yml. ` +
         "The queue's config lives on the queue branch itself. Point at a different one with " +
         "--queue <repo>#<branch>, or, if this repository is a submodule with none of its own, " +
         "the superproject that vendors it gates the change instead, by checking the gitlink, " +
-        `not a declaration here. Repository: ${repo}.\n` +
-        cleanup,
+        `not a declaration here. Repository: ${repo}.\n`,
     )
     return 2
   }
@@ -1215,10 +1139,7 @@ export async function coreQueueCommand(
     return { config: declared, oid, ...(fetched === undefined ? {} : { fetched }) }
   }
   const captured = await withRemoteSeam("declaration", declaration)
-  if (
-    (request.command === "drop-local" && !request.releaseCheckout) ||
-    (request.command === "drop" && request.retire !== undefined)
-  ) {
+  if (request.command === "drop-local" || (request.command === "drop" && request.retire !== undefined)) {
     const tip = request.command === "drop-local" ? request.tip : request.retire?.tip
     if (tip !== undefined) {
       // 388xx: --repo names the author store; the branch lives in the checkout that names it, not in the queue clone.
@@ -1309,93 +1230,6 @@ export async function coreQueueCommand(
           ].join("\n"),
         )
         return report.failed.length === 0 && (report.kept.length === 0 || report.removed.length > 0) ? 0 : 1
-      }
-    }
-  }
-  if (request.command === "drop-local" && request.releaseCheckout && retainedComponentStoreHere(io.cwd) === undefined) {
-    const authorRepo = repositoryHere(io.cwd)
-    if (authorRepo !== undefined) {
-      const authorGit = gitIn(authorRepo, undefined, selection, { env })
-      const inTreeOwner =
-        captured === undefined
-          ? await authorGit(["rev-parse", "--show-superproject-working-tree"]).then(
-              (out) => out.trim(),
-              () => undefined,
-            )
-          : ""
-      const componentParent =
-        inTreeOwner === ""
-          ? await componentRetirementOwner({
-              repo: authorRepo,
-              git: authorGit,
-              selection,
-              env,
-              targetDeclared: captured !== undefined,
-            })
-          : undefined
-      if (componentParent !== undefined) {
-        const targetBranch = await remoteHead(authorGit, "origin")
-        if (
-          !request.issue?.trim() ||
-          !request.reason?.trim() ||
-          !request.by.trim() ||
-          request.branch === targetBranch ||
-          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.tip)
-        ) {
-          throw new Error(
-            "drop --release-checkout requires a non-target branch, exact full tip, actor, issue and reason",
-          )
-        }
-        if (request.apply && request.dryRun) throw new Error("choose --dry-run or --apply")
-        const ownerWorkdir =
-          options.workdir ?? (await workdirOf(componentParent.ownerGit, { cwd: componentParent.owner, env }))
-        const log = openLog(componentParent.logDirectory ?? join(ownerWorkdir, "logs"))
-        log.write({
-          kind: "run",
-          command: "drop --local --release-checkout",
-          target: `origin/${componentParent.queue}`,
-          ...(componentParent.config === undefined ? {} : { config: componentParent.config.blob }),
-        })
-        log.write({ kind: "queue", queue: `origin/${componentParent.queue}` })
-        try {
-          const report = await releaseRetainedCheckouts({
-            repo: authorRepo,
-            git: authorGit,
-            selection,
-            env,
-            io,
-            log,
-            queue: targetBranch,
-            remote: "origin",
-            sameIssue: issueComparer({
-              projectRoot: authorRepo,
-              cwd: authorRepo,
-              ...(env === undefined ? {} : { env }),
-              stderr: (text) => io.stderr(text),
-            }),
-            workdir: ownerWorkdir,
-            componentStore: true,
-            request: { ...request, issue: request.issue, reason: request.reason },
-          })
-          emit(
-            io,
-            options.json,
-            report,
-            `checkout release in ${authorRepo}: eligible ${report.eligible.length}, retired ${report.removed.length}, already retired ${report.alreadyRetired.length}, kept ${report.kept.length}, queued ${report.delegated.length}, failed ${report.failed.length}; ${report.apply ? "applied" : "preview; use --apply"}\n` +
-              [...report.eligible, ...report.removed, ...report.kept, ...report.delegated, ...report.failed]
-                .map(
-                  (row) =>
-                    `${row.repo} ${row.branch}: ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`,
-                )
-                .join("\n"),
-          )
-          if (report.failed.length > 0) return 1
-          if (report.delegated.length > 0) return ENV_CLOSE_QUEUED_EXIT
-          if (report.needsDelegation.length > 0) return 1
-          return report.apply && report.kept.length > 0 ? 1 : 0
-        } finally {
-          log.finish()
-        }
       }
     }
   }
@@ -1503,8 +1337,7 @@ export async function coreQueueCommand(
     request.command === "resume" ||
     request.command === "withdraw" ||
     (request.command === "drop" && request.retire?.dryRun !== true) ||
-    (request.command === "drop-issue" && request.dryRun !== true) ||
-    (request.command === "drop-local" && (!request.releaseCheckout || request.apply)) ||
+    request.command === "drop-local" ||
     request.command === "ignore" ||
     request.command === "unignore" ||
     (request.command === "submit" && request.dryRun !== true) ||
@@ -1751,35 +1584,6 @@ export async function coreQueueCommand(
           ...(yieldTo === undefined ? {} : { yieldTo }),
           ...(onYielded === undefined ? {} : { onYielded }),
           onEnvironmentClosed: teller,
-          // 29772: the round reruns a delegated release itself, --apply, under the same admission.
-          releaseCheckout: async (filed) => {
-            const filedGit = gitIn(filed.path, undefined, selection, { env })
-            const componentParent = await componentRetirementOwner({
-              repo: filed.path,
-              git: filedGit,
-              selection,
-              env,
-              targetDeclared: true,
-            })
-            return releaseRetainedCheckouts({
-              repo: filed.path,
-              git: filedGit,
-              selection,
-              env,
-              io,
-              log: retirementLog,
-              queue: componentParent !== undefined ? await remoteHead(filedGit, "origin") : config.target.branch,
-              remote: componentParent !== undefined ? "origin" : config.target.remote,
-              sameIssue: issueComparer({
-                projectRoot: filed.path,
-                cwd: filed.path,
-                ...(env === undefined ? {} : { env }),
-                stderr: (text) => io.stderr(text),
-              }),
-              componentStore: componentParent !== undefined,
-              request: { ...filed.release, apply: true },
-            })
-          },
         })
       } finally {
         await teller.flush()
@@ -2911,13 +2715,10 @@ export async function coreQueueCommand(
       )
       return 0
     }
-    case "drop-local":
-    case "drop-issue": {
+    case "drop-local": {
       // 388xx: --repo names the author store, so the branch is resolved in the checkout that owns it, not in the
       // queue s clone or in whatever directory the caller happened to stand in.
-      const named =
-        request.command === "drop-local" && request.authorRepo !== undefined ? resolve(request.authorRepo) : undefined
-      const authorRepo = named ?? repositoryHere(io.cwd)
+      const authorRepo = request.authorRepo === undefined ? repositoryHere(io.cwd) : resolve(request.authorRepo)
       if (authorRepo === undefined) {
         throw new Error(
           `${NAMED[request.command]} requires the authoring repository as cwd, or name it with --repo <path>`,
@@ -2931,118 +2732,11 @@ export async function coreQueueCommand(
         stderr: (text) => io.stderr(text),
       })
       const mode =
-        request.command === "drop-issue"
-          ? "Issue cleanup inspects the author store and its own component checkouts, plus any other component this issue names. Another worktree's copy is not searched; yrd env close retires an environment's own branches. --dry-run previews. --apply and --submodules are accepted compatibility flags."
-          : "Local branch cleanup keeps the exact tip in an event or on the target before deleting its local name."
-      if (request.command === "drop-local" && request.releaseCheckout) {
-        if (
-          !request.issue?.trim() ||
-          !request.reason?.trim() ||
-          !request.by.trim() ||
-          request.branch === config.target.branch ||
-          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(request.tip)
-        ) {
-          throw new Error(
-            "drop --release-checkout requires a non-target branch, exact full tip, actor, issue and reason",
-          )
-        }
-        if (request.apply && request.dryRun) throw new Error("choose --dry-run or --apply")
-        const log = openLog(join(workdir, "logs"))
-        log.write({ kind: "run", command: "drop --local --release-checkout", target: targetLabel, config: config.blob })
-        log.write({ kind: "queue", queue: targetLabel })
-        try {
-          const report = await releaseRetainedCheckouts({
-            repo: authorRepo,
-            git: authorGit,
-            selection,
-            env,
-            io,
-            log,
-            queue: config.target.branch,
-            remote: config.target.remote,
-            sameIssue,
-            workdir,
-            request: { ...request, issue: request.issue, reason: request.reason },
-          })
-          emit(
-            io,
-            options.json,
-            report,
-            `checkout release in ${authorRepo}: eligible ${report.eligible.length}, retired ${report.removed.length}, already retired ${report.alreadyRetired.length}, kept ${report.kept.length}, queued ${report.delegated.length}, failed ${report.failed.length}; ${report.apply ? "applied" : "preview; use --apply"}\n` +
-              [...report.eligible, ...report.removed, ...report.kept, ...report.delegated, ...report.failed]
-                .map(
-                  (row) =>
-                    `${row.repo} ${row.branch}: ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`,
-                )
-                .join("\n"),
-          )
-          // 29772 (@cto c8d7113d): a hold this caller cannot certify never exits 0. Queued is 4, as env close;
-          // an uncertified preview is 1, and its detail names --apply as the cure. An --apply that kept any
-          // row did not do what was asked: 1 (@cto 585d1eac); a preview reporting the same hold stays 0.
-          if (report.failed.length > 0) return 1
-          if (report.delegated.length > 0) return ENV_CLOSE_QUEUED_EXIT
-          if (report.needsDelegation.length > 0) return 1
-          return report.apply && report.kept.length > 0 ? 1 : 0
-        } finally {
-          log.finish()
-        }
-      }
-      if (request.command === "drop-issue") {
-        const report = await retireIssueBranches({
-          authorRepo,
-          git: authorGit,
-          remote: await remoteUrl(git, config.target.remote),
-          selection,
-          env,
-          io,
-          request: { ...request, apply: request.dryRun !== true },
-          config,
-          workdir,
-          mode,
-          targetLabel,
-          command: NAMED[request.command],
-          sameIssue,
-        })
-        emit(
-          io,
-          options.json,
-          report,
-          `issue ${report.issue}: inspected ${report.counts.inspected} repositories in ${authorRepo}, ${report.counts.notMaterialized} not materialized; eligible ${report.eligible.length}, retired ${report.removed.length}, kept ${report.kept.length}, failed ${report.failed.length}, gone ${report.gone.length}\n${report.mode}` +
-            report.notMaterialized
-              .map((row) => `\nSkipped ${row.repo}: not materialized (checkout Git pointer and private store absent)`)
-              .join("") +
-            report.gone
-              .map((row) =>
-                row.adminDirectoryExists
-                  ? `\n${row.path}: gone (worktree admin directory ${row.adminDirectory} still exists; module stores were not inspected)`
-                  : `\n${row.path}: gone (no admin directory under ${row.adminParent} points at it; module stores were not inspected)`,
-              )
-              .join("") +
-            report.excluded
-              .map(
-                (row) =>
-                  `\n${row.repo}: excluded ${row.target} target, ${row.unrelated} unrelated, ${row.unnumbered} unnumbered${row.unnumbered > 0 ? " (named below)" : ""}`,
-              )
-              .join("") +
-            report.unnumbered
-              .map(
-                (row) =>
-                  `\n${row.repo} ${row.branch}: unnumbered (${row.head}, last author ${row.lastAuthor ?? "unread"}; ${row.detail})`,
-              )
-              .join("") +
-            [...report.eligible, ...report.removed, ...report.kept, ...report.failed]
-              .map(
-                (row) =>
-                  `\n${row.repo} ${row.branch}: ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`,
-              )
-              .join(""),
-        )
-        return report.failed.length === 0 ? 0 : 1
-      }
+        "Local branch cleanup keeps the exact tip in an event or on the target before deleting its local name."
       const issue = request.issue
       // 33188: this store declares a queue, so the dropped event below keeps the exact tip and the local name is
       // all that goes. The explicit decision is still asked for in full, and its reason is what the event records.
-      if (request.command === "drop-local" && request.discard === true) {
+      if (request.discard === true) {
         if ((request.reason ?? "").trim() === "") {
           throw new Error(
             "drop --local --discard requires --reason <why>: the dropped event records why the withdrawn tip is worthless",
@@ -3119,7 +2813,8 @@ export async function coreQueueCommand(
         // #42849: a host wrapper ran Yrd in authorRepo while the caller stood in another checkout that holds the
         // branch (@in main from /hh/hightea). That is a drop aimed at the wrong repository, not a retry: name the
         // checkout read and the one holding the branch, and fail.
-        const callerRepo = named === undefined && io.callerCwd !== undefined ? repositoryHere(io.callerCwd) : undefined
+        const callerRepo =
+          request.authorRepo === undefined && io.callerCwd !== undefined ? repositoryHere(io.callerCwd) : undefined
         if (callerRepo !== undefined && callerRepo !== authorRepo) {
           const callerHeads = await listRefs("refs/heads/", createLocalEventStore(callerRepo, selection))
           if (callerHeads.has(`refs/heads/${request.branch}`)) {
@@ -3338,7 +3033,6 @@ export async function coreQueueCommand(
             issue: rebound === undefined ? bound : rebound.to,
             reason: notes.length === 0 ? reason : `${reason} (${notes.join("; ")})`,
             ...(supersededBy === undefined ? {} : { supersededBy }),
-            dryRun: false,
             log,
             ...(updaterDrainsStore
               ? { queueRefDelete: { hold: { commonDirectory, queue: config.target.branch } } }
@@ -3402,8 +3096,7 @@ export async function coreQueueCommand(
                   }
                 : {}),
           }
-          if (result.outcome === "eligible") eligible.push(output)
-          else if (result.outcome === "removed") removed.push(output)
+          if (result.outcome === "removed") removed.push(output)
           else if (result.outcome === "failed") failed.push({ ...output, reason: "failed", detail: result.reason })
           else if (result.outcome === "queued" && result.held !== undefined && result.request !== undefined) {
             queued.push({ ...output, reason: "queued", request: result.request, held: result.held })

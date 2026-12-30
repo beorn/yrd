@@ -1983,6 +1983,12 @@ describe("an issue target that is not one issue refuses at submit (hh 44544)", (
     expect(() =>
       refuseUntargetableBinding({ issue: "#1, #2", issues: ["#1, #2"], source: "binding", commit: "abc123" }, "task/x"),
     ).toThrow('issue binding "#1, #2" at abc123 in task/x is not one issue target')
+    expect(() =>
+      refuseUntargetableBinding(
+        { issue: "#1", issues: ["#1", "#2, #3"], source: "binding", commit: "abc123", commits: ["abc123", "def456"] },
+        "task/x",
+      ),
+    ).toThrow('issue binding "#2, #3" at def456 in task/x is not one issue target')
     expect(() => refuseUntargetableBinding({ issue: "#1 #2", issues: ["#1 #2"], source: "binding" }, "task/x")).toThrow(
       "at an unrecorded commit in task/x",
     )

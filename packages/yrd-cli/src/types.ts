@@ -112,7 +112,6 @@ export type YrdCliIO = {
   ) => Promise<void>
   /** Fresh host holds, leases and live/dirty work associated with this exact local branch.
    * Rejections preserve the branch. null explicitly selects a standalone repository with no host holds.
-   * Explicit retained-checkout release requires the callback and records its non-blocking evidence.
    * `discard` is present only on an explicit reviewed `drop --discard` (origin, or a queue-backed root's local
    * drop) and carries its supplied --issue,
    * so a host may tell an exact-binding discard from a bare drop; Yrd still checks the exact-tip binding itself.
@@ -126,7 +125,6 @@ export type YrdCliIO = {
           branch: string
           tip: string
           issue?: string
-          retainedCheckout?: string
           discard?: Readonly<{ issue?: string }>
           rebind?: Readonly<{ issue: string }>
         }>,

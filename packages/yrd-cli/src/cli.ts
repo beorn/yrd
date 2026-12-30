@@ -137,6 +137,8 @@ type SubmitOptions = Readonly<{
   submitter?: string
   notify?: string
   issue?: string
+  verdict?: string
+  /** The older name of `verdict`; queueSubmit reads either into this one. */
   ctoVerdict?: string
   pass?: string
   dryRun?: boolean
@@ -332,13 +334,10 @@ function buildProgram(
       issue?: string
       local?: boolean
       discard?: boolean
-      releaseCheckout?: boolean
       retire?: boolean
       tip?: string
       supersededBy?: string
-      submodules?: boolean
       dryRun?: boolean
-      apply?: boolean
       repo?: string
     },
     command: "withdraw" | "drop",
@@ -349,23 +348,14 @@ function buildProgram(
         (!options.local && !options.retire) ||
         (options.local && options.retire) ||
         branch === undefined ||
-        options.tip === undefined ||
-        (options.releaseCheckout && !options.local))
+        options.tip === undefined)
     ) {
-      throw new Error(
-        "--discard requires drop <branch> (--local | --retire) --tip <full-commit>; --release-checkout requires --local",
-      )
+      throw new Error("--discard requires drop <branch> (--local | --retire) --tip <full-commit>")
     }
     if (options.supersededBy !== undefined) {
       // @cto rulings (task/incident-clear-body, 44e1fa74): the undo pointer rides only on a reviewed discard, whose
       // retirement row it joins; anywhere else no row would carry it, so it is refused rather than ignored.
-      if (
-        command !== "drop" ||
-        !options.discard ||
-        (!options.retire && !options.local) ||
-        options.releaseCheckout ||
-        branch === undefined
-      ) {
+      if (command !== "drop" || !options.discard || (!options.retire && !options.local) || branch === undefined) {
         throw new Error(
           "--superseded-by requires drop <branch> (--local | --retire) --discard --tip <full-commit> --issue <id> --reason <why>; " +
             "it records the commit that superseded the discarded tip on that retirement row",
@@ -379,34 +369,25 @@ function buildProgram(
     }
     if (
       command === "drop" &&
-      (options.retire || options.releaseCheckout) &&
+      options.retire &&
       (options.tip === "<root-tip>" || options.tip === "<observed-full-oid>")
     ) {
       throw new Error(`replace --tip ${options.tip} with the branch's exact full commit`)
     }
-    if (command === "drop" && options.reason?.trim() === "<why>" && (options.retire || options.releaseCheckout)) {
+    if (command === "drop" && options.reason?.trim() === "<why>" && options.retire) {
       throw new Error("replace --reason <why> with the reason for this retirement")
     }
     // 38941: `drop <branch> --issue <id>` declares the issue that now owns a branch whose recorded binding names no
     // bead. Yrd compares the two and refuses a binding that resolves and differs, so this is a declaration, never a
     // way to retire someone else's branch quietly.
-    const declaresRebind = command === "drop" && branch !== undefined && options.issue !== undefined
-    if (
-      options.local !== true &&
-      !declaresRebind &&
-      !(options.retire && options.discard && branch !== undefined) &&
-      (branch === undefined) === (options.issue === undefined)
-    ) {
-      throw new Error("drop needs exactly one branch or --issue <id>")
-    }
-    if (options.local === true && (branch === undefined || options.tip === undefined)) {
+    if (branch === undefined) throw new Error(`${command} needs a branch`)
+    if (options.local === true && options.tip === undefined) {
       throw new Error("drop --local needs a branch and --tip <expected-commit>")
     }
     if (
       options.retire &&
       (command !== "drop" ||
         options.local ||
-        branch === undefined ||
         options.tip === undefined ||
         (!options.discard && !options.reason?.trim()))
     ) {
@@ -439,14 +420,7 @@ function buildProgram(
     if (options.tip !== undefined && options.local !== true && options.retire !== true) {
       throw new Error("--tip requires drop --local or --retire")
     }
-    if (
-      command === "drop" &&
-      options.local &&
-      !options.releaseCheckout &&
-      options.dryRun &&
-      branch !== undefined &&
-      options.tip !== undefined
-    ) {
+    if (command === "drop" && options.local && options.dryRun && options.tip !== undefined) {
       const argv = ["drop", branch, "--local", "--tip", options.tip]
       for (const [flag, value] of [
         ["--issue", options.issue],
@@ -478,60 +452,32 @@ function buildProgram(
           `To apply: ${apply}`,
       )
     }
-    if (
-      (options.submodules || (options.dryRun && !options.retire) || options.apply) &&
-      (command !== "drop" || options.issue === undefined || (options.local && !options.releaseCheckout))
-    ) {
-      throw new Error(
-        options.local && !options.releaseCheckout
-          ? "--submodules, --dry-run and --apply belong to drop --issue <id>, not the branch form; " +
-              "drop <branch> --local --tip needs no issue binding (30106)"
-          : "--submodules, --dry-run and --apply require drop --issue <id>",
-      )
-    }
-    if (options.local && options.dryRun && options.apply) throw new Error("choose --dry-run or --apply")
-    if (
-      options.releaseCheckout &&
-      (command !== "drop" || !options.local || !options.issue?.trim() || !options.reason?.trim())
-    ) {
-      throw new Error(
-        "--release-checkout requires drop --local <branch> --tip <full-commit> --issue <id> --reason <why>",
-      )
-    }
+    if (options.dryRun && !options.retire) throw new Error("--dry-run previews drop --retire only")
     let subject:
       | {
           command: "withdraw" | "drop"
           branch: string
           retire?: Readonly<{ tip: string; discard?: boolean; issue?: string; supersededBy?: string; dryRun?: true }>
         }
-      | { command: "drop-issue"; issue: string; submodules?: boolean; apply?: boolean; dryRun?: boolean }
       | {
           command: "drop-local"
           branch: string
           tip: string
           issue?: string
-          releaseCheckout?: boolean
           discard?: boolean
           supersededBy?: string
-          submodules?: boolean
-          dryRun?: boolean
-          apply?: boolean
         }
-    if (command === "drop" && options.local === true && branch !== undefined && options.tip !== undefined) {
+    if (command === "drop" && options.local === true && options.tip !== undefined) {
       subject = {
         command: "drop-local",
         ...(options.repo === undefined ? {} : { authorRepo: options.repo }),
         discard: options.discard,
         ...(options.supersededBy === undefined ? {} : { supersededBy: options.supersededBy }),
-        releaseCheckout: options.releaseCheckout,
-        submodules: options.submodules,
-        dryRun: options.dryRun,
-        apply: options.apply,
         branch,
         tip: options.tip,
         ...(options.issue === undefined ? {} : { issue: options.issue }),
       }
-    } else if (branch !== undefined) {
+    } else {
       subject = {
         command,
         branch,
@@ -547,15 +493,7 @@ function buildProgram(
             }
           : {}),
       }
-    } else if (command === "drop" && options.issue !== undefined) {
-      subject = {
-        command: "drop-issue",
-        issue: options.issue,
-        submodules: options.submodules,
-        apply: options.apply,
-        dryRun: options.dryRun,
-      }
-    } else throw new Error("withdraw needs a branch")
+    }
     // A cold retained component store is a bare Git directory, so a queue cannot be
     // resolved from it; the drop is aimed at the store itself (30094).
     const retainedStore =
@@ -741,7 +679,11 @@ function buildProgram(
     )
   }
 
-  const queueSubmit = async (branch: string | undefined, options: SubmitOptions): Promise<void> => {
+  const queueSubmit = async (branch: string | undefined, given: SubmitOptions): Promise<void> => {
+    if (given.verdict !== undefined && given.ctoVerdict !== undefined && given.verdict !== given.ctoVerdict) {
+      throw new Error("--verdict and --cto-verdict are one option and name two messages; pass --verdict alone")
+    }
+    const options = { ...given, ctoVerdict: given.verdict ?? given.ctoVerdict }
     if (options.prepare === true || (options.gitlink?.length ?? 0) > 0) {
       throw new Error(
         "--prepare/--gitlink are gone: commit the gitlink locally (git super), then yrd submit <branch>; the queue publishes the child commits.",
@@ -749,7 +691,7 @@ function buildProgram(
     }
     if (options.ctoVerdict !== undefined) {
       if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.ctoVerdict)) {
-        throw new Error(`--cto-verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
+        throw new Error(`--verdict requires a full Tribe message ID, got ${JSON.stringify(options.ctoVerdict)}`)
       }
     }
     if (options.pass !== undefined && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(options.pass)) {
@@ -803,7 +745,7 @@ function buildProgram(
                 requestedBranch,
                 ...(options.submitter === undefined ? [] : ["--submitter", options.submitter]),
                 ...(options.issue === undefined ? [] : ["--issue", options.issue]),
-                ...(options.ctoVerdict === undefined ? [] : ["--cto-verdict", options.ctoVerdict]),
+                ...(options.ctoVerdict === undefined ? [] : ["--verdict", options.ctoVerdict]),
               ],
               callerRepo,
             )}`,
@@ -912,7 +854,7 @@ function buildProgram(
         // now; only a GO for the submitted head keeps it.
         await judgeCitedVerdict(io, git, options.ctoVerdict, head, declared?.verdictSeat)
         io.stderr(
-          `yrd: --cto-verdict ${options.ctoVerdict} is a GO for ${head.slice(0, 12)}, checked at submit; the merge gate reads a verdict only for a change that hits ${
+          `yrd: --verdict ${options.ctoVerdict} is a GO for ${head.slice(0, 12)}, checked at submit; the merge gate reads a verdict only for a change that hits ${
             paths === undefined
               ? `the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares no review-gated paths`
               : `this change touches none of the review-gated paths the queue's .yrd.yml at ${declaredAt.slice(0, 12)} declares`
@@ -1082,7 +1024,8 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
+    .option("--verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
+    .addOption(new Option("--cto-verdict <message-id>", "the older name of --verdict").hideHelp())
     .option(
       "--pass <message-id>",
       "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
@@ -1777,7 +1720,8 @@ function buildProgram(
     .option("--submitter <agent>", SUBMITTER_HELP)
     .option("--notify <seat>", NOTIFY_HELP)
     .option("--issue <id>", ISSUE_HELP)
-    .option("--cto-verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
+    .option("--verdict <message-id>", "include the reader’s exact-head GO, a Tribe verdict, in the local request")
+    .addOption(new Option("--cto-verdict <message-id>", "the older name of --verdict").hideHelp())
     .option(
       "--pass <message-id>",
       "a colleague’s PASS verdict for this exact head, required where the queue declares pass-required",
@@ -1933,18 +1877,12 @@ function buildProgram(
   // table that names neither --submitter (@dev/11 27262 HOLD fba7572b).
   withdrawOptions(
     program
-      .command("drop [branch]")
-      .description(
-        "end a change, or retire issue branches in the author store and the components that issue names; --dry-run previews",
-      )
+      .command("drop <branch>")
+      .description("end a change, or retire one branch in the author store or at origin")
       .option("--local", "keep the exact tip in an event or on main, then retire its local branch; requires --tip")
       .option(
         "--discard",
         "with --local and --tip, end a withdrawn branch whose content will never be submitted; a component author checkout logs the decision, reads it back and loses that content, while a queue-backed root branch records a dropped event that keeps the exact tip; requires --reason <why> and --submitter <agent> (or YRD_DEFAULT_SUBMITTER), else the branch is kept",
-      )
-      .option(
-        "--release-checkout",
-        "retain checkout bytes and detach its exact branch; requires --local, --tip, --issue and --reason; preview unless --apply",
       )
       .option(
         "--retire",
@@ -1956,25 +1894,17 @@ function buildProgram(
         "with --local --discard or --retire --discard, the full commit that superseded the discarded tip; recorded beside that tip on the retirement rows (and a root dropped event) so a wrong discard can be undone before gc",
       )
       .option("--repo <path>", REPO_HELP)
-      .option(
-        "--issue <id>",
-        "retire issue-bound refs in the author store and the components that issue names; with --local or --retire --discard, carry the reviewed issue identity",
-      )
-      .option(
-        "--submodules",
-        "compatibility flag for issue cleanup; every registered component store is included by default",
-      )
-      .option("--dry-run", "preview issue cleanup without writing events or deleting branches")
-      .option("--apply", "compatibility flag for issue cleanup; it applies unless --dry-run previews"),
+      .option("--issue <id>", "with --local or --retire --discard, carry the reviewed issue identity")
+      .option("--dry-run", "with --retire, preview without writing events or deleting branches"),
   )
     .addHelpText(
       "after",
       "\nFor a component branch, run from its component author checkout:\n" +
         "  yrd drop <branch> --local --tip <full-oid>\n" +
         "Plain --local has no preview: it writes the event that keeps the tip at origin, then deletes the local branch.\n" +
-        "For a cancelled change whose local tip advanced, its owner or the queue owner may use --reason <why>; open changes must be withdrawn first. This also applies to local branches selected by --issue.\n" +
+        "For a cancelled change whose local tip advanced, its owner or the queue owner may use --reason <why>; open changes must be withdrawn first.\n" +
         "For a withdrawn root branch whose content will never be submitted, --discard --reason <why> records the withdrawal in a dropped event that keeps the exact tip, then deletes the local name.\n" +
-        "To keep the tip with that event and detach the branch while keeping checkout bytes: yrd drop <branch> --local --release-checkout --tip <full-oid> --issue <id> --reason <why> [--apply]\n" +
+        "For a branch a folder still has checked out: git switch --detach in that folder first; its files stay.\n" +
         "For a queue-backed draft, --retire writes an ending event that keeps the exact tip as a Git parent; it creates no separate branch archive under refs/archive/. The event chain is retained, including after a manual move to refs/yrd-archive.\n",
     )
     .action(async (branch, options) =>
@@ -2618,7 +2548,7 @@ async function judgeCitedVerdict(
 ): Promise<void> {
   if (io.readPublicationVerdict === undefined) {
     throw new Error(
-      `--cto-verdict ${receipt} cannot be read here: this host provides no verdict reader; nothing was submitted`,
+      `--verdict ${receipt} cannot be read here: this host provides no verdict reader; nothing was submitted`,
     )
   }
   const gitDir = (await git(["rev-parse", "--absolute-git-dir"])).trim()
@@ -2657,7 +2587,7 @@ async function judgeCitedVerdict(
  * record, and a mark on another branch never names a different seat than the one that filed it.
  */
 /**
- * hh 42762 (@cto 7be111d9): a --cto-verdict on a gated change is judged at submit by the merge gate's own judge,
+ * hh 42762 (@cto 7be111d9): a --verdict on a gated change is judged at submit by the merge gate's own judge,
  * `reviewPublication` with this host's `readPublicationVerdict`, never a second copy, so what the merge would refuse
  * (a NO-GO, a later NO-GO, a GO for another head that does not prove, a different tree, a component commit the
  * judge cannot read) refuses here and spends no queue slot. The landing it judges is the head merged onto the local
@@ -2679,7 +2609,7 @@ async function judgeSubmittedVerdict(
   const conflicted = [...merged.files, ...merged.gitlinks]
   if (conflicted.length > 0) {
     io.stderr(
-      `yrd: ${head.slice(0, 12)} does not merge cleanly onto ${target.slice(0, 12)} here (${conflicted.join(", ")}), so --cto-verdict ${receipt} is judged at merge\n`,
+      `yrd: ${head.slice(0, 12)} does not merge cleanly onto ${target.slice(0, 12)} here (${conflicted.join(", ")}), so --verdict ${receipt} is judged at merge\n`,
     )
     return
   }
@@ -2742,7 +2672,7 @@ async function refuseUnreadableCarry(
   if (await isAncestor(git, approved, head)) return
   if (!existsSync(queue.clone)) {
     throw new Error(
-      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history, and this host has no queue clone at ${queue.clone} to show the merge can read it; nothing was submitted. Cure: ask for a GO of the exact head ${head}`,
+      `--verdict ${receipt} approved ${approved}, which is not in ${head}'s history, and this host has no queue clone at ${queue.clone} to show the merge can read it; nothing was submitted. Cure: ask for a GO of the exact head ${head}`,
     )
   }
   try {
@@ -2750,7 +2680,7 @@ async function refuseUnreadableCarry(
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause)
     throw new Error(
-      `--cto-verdict ${receipt} approved ${approved}, which is not in ${head}'s history and not readable in this host's queue clone ${queue.clone}. Nothing was submitted.\n${detail}\nAsk for a GO for the exact head ${head}.`,
+      `--verdict ${receipt} approved ${approved}, which is not in ${head}'s history and not readable in this host's queue clone ${queue.clone}. Nothing was submitted.\n${detail}\nAsk for a GO for the exact head ${head}.`,
       { cause },
     )
   }

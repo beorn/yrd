@@ -1,29 +1,15 @@
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  openSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  statSync,
-} from "node:fs"
-import { createHash } from "node:crypto"
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs"
 import { readCommitSubmodules } from "git-super/commit-graph"
-import { resolveSubmoduleOrigin } from "git-super/submodule-origin"
 import { shellQuote } from "git-super/shell-command"
 import type { RefDeleteEnvLink } from "git-super/ref-delete-requests"
-import { createGitWorktreeStore, worktreeOperationBranch } from "git-super/worktree"
+import { worktreeOperationBranch } from "git-super/worktree"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { inspectCheckoutGitMetadata, verifyRetainedCopy } from "git-super"
 import type { GitWorktreeStore } from "git-super/worktree"
 import {
   collectMovedGitlinks,
-  drop,
   changesRef,
   normalizedRemote,
-  enumerateChangeSegments,
   queueRef,
   seamProcess,
   createEventStore,
@@ -34,28 +20,20 @@ import {
   droppedRefRefusal,
   localCustodyRef,
   issueBindingsOf,
-  issueOf,
-  keptLinkAdmits,
-  listRefs,
   openLog,
   onlyBoundTo,
   patchEquivalentOffTarget,
   readRunLog,
   readBranchHistory,
   readEventQueue,
-  readEventQueueWithChanges,
-  initial,
-  evolve,
   isOpen,
   readConfig,
   resolveGitSelection,
   readRemoteCommit,
-  readRemoteCommits,
   refAt,
   registeredWorktrees,
   retireLocalBranch,
   retireOriginBranch,
-  publicText,
   remoteHead,
   remoteUrl,
   yrdQueueRunnerDeclarations,
@@ -67,24 +45,17 @@ import {
   type LogRecord,
   type EventChange,
   type QueueLocation,
-  type QueueConfig,
   type SameIssue,
 } from "@yrd/queue-core"
 import { environmentProvenance } from "./env-cleanup-provenance.ts"
 import { readEnvOpenRecord } from "./env-open-record.ts"
 import { samenessDetail } from "./issue-sameness.ts"
-import { gitTransportEnvironment, type Process } from "@yrd/process"
+import { type Process } from "@yrd/process"
 import type { CloseExecutionBudget, LocalBranchProtectionResult, YrdCliIO } from "./types.ts"
 import { originHead, retainedComponentStoreHere } from "./queue-location.ts"
 import { workdirOf } from "./workdir.ts"
-import {
-  admitEnvironmentClose,
-  censusReaderLine,
-  closeWorkRemaining,
-  validateLiveEnvironmentUses,
-} from "./env-close-holders.ts"
+import { closeWorkRemaining } from "./env-close-holders.ts"
 import { formatYrdCommand } from "./command-format.ts"
-import { ENV_CLOSE_PREDICATE, requesterOf, writeReleaseRequest } from "./env-close-requests.ts"
 
 /** Ordinary cleanup permits an explicitly standalone host; missing wiring is not that declaration. */
 export async function readBranchProtections(
@@ -164,63 +135,6 @@ export function componentDropHint(
   )
 }
 
-/**
- * Git's admin directory for one linked checkout (`<common>/worktrees/<name>`).
- * This reads that directory's `gitdir` pointer only. It does not open the checkout or its module stores.
- */
-function linkedWorktreeAdmin(
-  commonDirectory: string,
-  checkoutPath: string,
-): { adminDirectory: string | null; adminDirectoryExists: boolean; adminParent: string } {
-  const parent = join(commonDirectory, "worktrees")
-  let names: string[]
-  try {
-    names = readdirSync(parent)
-  } catch (cause) {
-    if ((cause as NodeJS.ErrnoException).code === "ENOENT") {
-      return { adminDirectory: null, adminDirectoryExists: false, adminParent: parent }
-    }
-    throw cause
-  }
-  const needle = join(checkoutPath, ".git")
-  for (const name of names) {
-    const adminDirectory = join(parent, name)
-    let pointed: string
-    try {
-      pointed = readFileSync(join(adminDirectory, "gitdir"), "utf8").trim()
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === "ENOENT") continue
-      throw cause
-    }
-    if (pointed === needle) return { adminDirectory, adminDirectoryExists: true, adminParent: parent }
-  }
-  return { adminDirectory: null, adminDirectoryExists: false, adminParent: parent }
-}
-
-type GoneCheckout = {
-  path: string
-  adminDirectory: string | null
-  adminDirectoryExists: boolean
-  adminParent: string
-}
-
-type CheckoutDiscovery = {
-  selection: GitSelection
-  env: NodeJS.ProcessEnv | undefined
-  failed: { repo: string; path: string; branch: string; head: string; reason: string; detail?: string }[]
-  notMaterialized: { repo: string; path: string; reason: "not-materialized" }[]
-  seenStores: Set<string>
-  seenCheckouts: Set<string>
-  stores: { repository: string; path: string; git: Git; commonDirectory: string; commit: string }[]
-  gone: GoneCheckout[]
-  authorCommon: string
-}
-
-function absoluteGitPath(repo: string, raw: string): string {
-  if (isAbsolute(raw)) return raw
-  return join(repo, raw)
-}
-
 function pathMissing(path: string): boolean {
   try {
     lstatSync(path)
@@ -229,803 +143,6 @@ function pathMissing(path: string): boolean {
     if ((cause as NodeJS.ErrnoException).code === "ENOENT") return true
     throw cause
   }
-}
-
-function rememberGone(walk: CheckoutDiscovery, checkoutPath: string): void {
-  if (walk.gone.some((row) => row.path === checkoutPath)) return
-  walk.gone.push({ path: checkoutPath, ...linkedWorktreeAdmin(walk.authorCommon, checkoutPath) })
-}
-
-/** One registered checkout. A vanished root is gone; damage inside a root that is still there stays unreadable. */
-async function visitIssueCheckout(
-  walk: CheckoutDiscovery,
-  repository: string,
-  path: string,
-  commit: string,
-  moduleStore: string | undefined,
-  registeredRoot: string,
-  descend: boolean,
-): Promise<void> {
-  try {
-    // Prunable is not enough. Git also sets it when the directory remains and only its git pointer is gone.
-    if (repository === registeredRoot && pathMissing(repository)) {
-      rememberGone(walk, repository)
-      return
-    }
-    if (pathMissing(join(repository, ".git"))) {
-      if (moduleStore !== undefined && pathMissing(moduleStore)) {
-        walk.notMaterialized.push({ repo: repository, path, reason: "not-materialized" })
-        return
-      }
-      throw new Error(
-        `${repository}: checkout Git pointer is absent${moduleStore === undefined ? "" : `; existing module store ${moduleStore} cannot be inspected through it`}`,
-      )
-    }
-    const canonical = realpathSync(repository)
-    if (walk.seenCheckouts.has(canonical)) return
-    const childGit = gitIn(repository, undefined, walk.selection, { env: walk.env })
-    if (realpathSync((await childGit(["rev-parse", "--show-toplevel"])).trim()) !== canonical) {
-      throw new Error(`registered repository ${repository} is not materialized at its named path`)
-    }
-    const metadata = await inspectCheckoutGitMetadata(repository)
-    walk.seenCheckouts.add(canonical)
-    if (!walk.seenStores.has(metadata.commonDirectory)) {
-      walk.seenStores.add(metadata.commonDirectory)
-      walk.stores.push({ repository, path, git: childGit, commonDirectory: metadata.commonDirectory, commit })
-    }
-    if (!descend) return
-    for (const child of await readCommitSubmodules(seamProcess(childGit, repository), repository, commit)) {
-      await visitIssueCheckout(
-        walk,
-        join(repository, child.path),
-        path === "" ? child.path : `${path}/${child.path}`,
-        child.target,
-        join(metadata.gitDirectory, "modules", child.name),
-        registeredRoot,
-        false,
-      )
-    }
-  } catch (cause) {
-    if (pathMissing(registeredRoot)) {
-      rememberGone(walk, registeredRoot)
-      return
-    }
-    walk.failed.push({
-      repo: repository,
-      path,
-      branch: "",
-      head: commit,
-      reason: "unreadable",
-      detail: String(cause),
-    })
-  }
-}
-
-/** The existing issue retirement walk, coordinated with component author stores before root removal. */
-export async function retireIssueBranches(
-  input: Readonly<{
-    authorRepo: string
-    git: Git
-    remote: string
-    selection: GitSelection
-    env?: NodeJS.ProcessEnv
-    io: YrdCliIO
-    config: QueueConfig
-    request: Readonly<{ issue: string; by: string; reason?: string; apply?: boolean }>
-    workdir: string
-    mode: string
-    targetLabel: string
-    command: string
-    sameIssue: SameIssue
-  }>,
-) {
-  const {
-    authorRepo,
-    git: authorGit,
-    selection,
-    env,
-    io,
-    config,
-    request,
-    workdir,
-    mode,
-    targetLabel,
-    sameIssue,
-  } = input
-  const issue = request.issue
-  const comparisons = new Map<string, ReturnType<SameIssue>>()
-  const matchedKeys = new Set([issue])
-  const compareIssue = async (bound: string): ReturnType<SameIssue> => {
-    if (matchedKeys.has(bound)) return { same: true }
-    let comparison = comparisons.get(bound)
-    if (comparison === undefined) {
-      comparison = sameIssue(bound, issue)
-      comparisons.set(bound, comparison)
-    }
-    const result = await comparison
-    if (result.same) matchedKeys.add(bound)
-    return result
-  }
-
-  const eventStore = createEventStore(authorRepo, input.remote, selection)
-  type Row = {
-    repo: string
-    path: string
-    branch: string
-    head: string
-    reason: string
-    detail?: string
-    archiveRef?: string
-    custody?: Readonly<{ kind: "published-main" | "event"; ref: string; tip: string; archive?: string }>
-  }
-  const eligible: Row[] = []
-  const removed: Row[] = []
-  const kept: Row[] = []
-  const failed: Row[] = []
-  const unreadBindings: Row[] = []
-  const inspected: string[] = []
-  const excluded: { repo: string; target: number; unrelated: number; unnumbered: number }[] = []
-  const unnumbered: { repo: string; branch: string; head: string; lastAuthor: string | null; detail: string }[] = []
-  const log = openLog(join(workdir, "logs"))
-  // THE HEADER FIRST, before the walk writes any retirement record. A journal
-  // whose first record is not a run or Git row is one the projection reader
-  // refuses (`invalid record before run header`) and every reader older than
-  // it refuses with it — one record then denies the whole queue its positions
-  // (28791 learned this for the sibling drop path; this path wrote records
-  // with no header at all). The queue row marks the preamble complete so the
-  // journal never reads as a run that died in it (24470).
-  log.write({
-    command: input.command,
-    config: config.blob,
-    kind: "run",
-    target: targetLabel,
-  })
-  log.write({ kind: "queue", queue: `${eventStore.remote}#${config.target.branch}` })
-  type Candidate = {
-    repo: string
-    path: string
-    git: Git
-    branch: string
-    head: string
-    local: boolean
-    originHead?: string
-    /** The advertised origin tip even when it differs from this arm's head; report and custody facts only. */
-    originAnyTip?: string
-    remote: string
-    commonDirectory: string
-  }
-  const candidates: Candidate[] = []
-  const stores: { repository: string; path: string; git: Git; commonDirectory: string; commit: string }[] = []
-  const seenStores = new Set<string>()
-  const seenCheckouts = new Set<string>()
-  const notMaterialized: { repo: string; path: string; reason: "not-materialized" }[] = []
-  const origins = new Map<string, Promise<ReadonlyMap<string, string>>>()
-  const defaults = new Map<string, Promise<string>>()
-  const targets = new Map<string, Promise<{ target: string; targetRef: string; ownQueue: boolean }>>()
-  const componentBindings = new Map<string, Set<string>>()
-  const recordedAuthorBranches = new Set<string>()
-  const defaultBranch = (git: Git, remote: string): Promise<string> => {
-    let reading = defaults.get(remote)
-    if (reading === undefined) {
-      reading = remoteHead(git, remote)
-      defaults.set(remote, reading)
-    }
-    return reading
-  }
-  const collect = async (
-    repository: string,
-    path: string,
-    childGit: Git,
-    commonDirectory: string,
-    reading: Awaited<ReturnType<typeof readEventQueueWithChanges>>,
-  ): Promise<void> => {
-    const heads = await listRefs("refs/heads/", createLocalEventStore(repository, selection))
-    // Resolve a local transport relative to its checkout before sharing its advertisement.
-    const remote = resolveSubmoduleOrigin(
-      repository,
-      repository,
-      await remoteUrl(childGit, path === "" ? eventStore.remote : "origin"),
-    )
-    let advertisement = origins.get(remote)
-    if (advertisement === undefined) {
-      advertisement = listRefs("refs/heads/", createEventStore(repository, remote, selection))
-      origins.set(remote, advertisement)
-    }
-    const remoteHeads = await advertisement
-    const targetBranch = path === "" ? config.target.branch : await defaultBranch(childGit, remote)
-    const remoteRefs = [...remoteHeads].flatMap(([ref, head]) =>
-      ref !== `refs/heads/${targetBranch}` && heads.get(ref) !== head ? [ref] : [],
-    )
-    const remoteObjects = remoteRefs.length > 0 ? await readRemoteCommits(childGit, remote, remoteRefs) : new Map()
-    const counts = { repo: repository, target: 0, unrelated: 0, unnumbered: 0 }
-    excluded.push(counts)
-    const storeCandidates: Candidate[] = []
-    const storeUnbound: typeof unnumbered = []
-    const reportUnbound = async (branch: string, head: string, detail: string): Promise<void> => {
-      counts.unnumbered++
-      let lastAuthor: string | null = null
-      try {
-        const author = (await childGit(["show", "-s", "--format=%an", head])).trim()
-        if (author !== "") lastAuthor = author
-        else detail += "; last author was empty"
-      } catch (cause) {
-        detail += `; last author unread: ${String(cause)}`
-      }
-      storeUnbound.push({ repo: repository, branch, head, lastAuthor, detail })
-    }
-    const readRef = async ([ref, head]: readonly [string, string]): Promise<void> => {
-      const branch = ref.slice("refs/heads/".length)
-      if (branch === targetBranch) {
-        counts.target++
-        return
-      }
-      const local = heads.has(ref)
-      const originTip = remoteHeads.get(ref)
-      if (!local && remoteObjects.get(ref) !== head) {
-        await reportUnbound(branch, head, "origin moved before its pinned tip could be read")
-        return
-      }
-      // The local arm and origin arm need evidence for their own tips. A different
-      // advertised origin tip cannot borrow the locally selected binding.
-      const candidate: Candidate = {
-        repo: repository,
-        path,
-        git: childGit,
-        commonDirectory,
-        branch,
-        head,
-        local,
-        ...(originTip === head ? { originHead: originTip } : {}),
-        ...(originTip === undefined ? {} : { originAnyTip: originTip }),
-        remote,
-      }
-      if (originTip !== undefined && originTip !== head) {
-        const detail =
-          remoteObjects.get(ref) === originTip
-            ? `origin tip differs from local ${head}; no shared binding proven`
-            : "origin moved before its pinned tip could be read"
-        await reportUnbound(branch, originTip, detail)
-      }
-      try {
-        const history = path === "" ? reading.histories.get(branch) : undefined
-        const invalid = path === "" ? reading.invalid.get(branch) : undefined
-        const diagnostic =
-          invalid === undefined ? history?.state.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`
-        // A stack binds several keys (#41245): the candidate names ONE of them, and the reporter must route it by the
-        // key the candidate names, never by whichever key happens to be first.
-        const readTipIssue = async () => {
-          const keys =
-            // oxlint-disable-next-line typescript/no-deprecated -- #41245: the index keeps this alias for branch-retirement until it moves to issuesOf
-            (await issueOf(childGit, branch, head, (await targetFor(candidate)).target, undefined, sameIssue))
-              ?.issues ?? []
-          for (const key of keys) if ((await compareIssue(key)).same) return key
-          return keys[0]
-        }
-        if (diagnostic !== undefined) {
-          // Read a binding only to route a corrupt chain's diagnostic. The chain
-          // cannot establish custody, even if the pinned Git history names this issue.
-          const detail = `issue binding unread: ${diagnostic}`
-          const reportedKey = await readTipIssue()
-          if (reportedKey !== undefined && (await compareIssue(reportedKey)).same) {
-            unreadBindings.push({ repo: repository, path, branch, head, reason: "unreadable", detail })
-          }
-          await reportUnbound(branch, head, detail)
-          return
-        }
-        const bindings = new Set<string>()
-        let descendantOfMerged = false
-        if (history !== undefined) {
-          for (const segment of enumerateChangeSegments(
-            history.events,
-            changesRef(config.target.branch, branch),
-            repository,
-          )) {
-            const recorded = segment.state.issue
-            if (recorded === undefined) continue
-            if (segment.head === head) bindings.add(recorded)
-            else if (segment.state.status === "merged" && (await isAncestor(childGit, segment.head, head))) {
-              // A descendant of a merged head is admitted only by its verified retention
-              // link (30432); an archive or a name cannot admit it.
-              descendantOfMerged = true
-              if (
-                await keptLinkAdmits(
-                  childGit,
-                  head,
-                  segment.events.flatMap((event) => event.links),
-                )
-              ) {
-                bindings.add(recorded)
-              }
-            }
-          }
-        } else if (path !== "") {
-          for (const bound of componentBindings.get(`${path}\0${head}`) ?? []) bindings.add(bound)
-        }
-        if (bindings.size > 1) throw new Error(`conflicting recorded issue bindings ${[...bindings].join(", ")}`)
-        // @cto 7a15ac39 (A): a tip with no trailer of its own still belongs to the issue Yrd
-        // recorded on its change chain at submit. The trailer stays authoritative when it
-        // exists; the recorded chain binding is the fallback, never a branch-name parse.
-        // A landed descendant still needs its admitted link (30432). One that carries
-        // commits beyond the target is never removed, so its chain may name it.
-        const landedDescendantNeedsAdmission = async () =>
-          descendantOfMerged && (await isAncestor(childGit, head, (await targetFor(candidate)).target))
-        const bound =
-          bindings.values().next().value ??
-          (await readTipIssue()) ??
-          // @cto 7a15ac39 (A): a sibling or unrelated tip carries no trailer of its own,
-          // so its chain's recorded binding names it; the fallback never overrides the
-          // admitted-link guard above.
-          ((await landedDescendantNeedsAdmission()) ? undefined : history?.state.issue)
-        if (bound === undefined) {
-          await reportUnbound(branch, head, "no recorded issue binding for the pinned tip")
-          return
-        }
-        const same = await compareIssue(bound)
-        const publishedButNeverSubmitted =
-          same.same &&
-          path !== "" &&
-          originTip === head &&
-          !recordedAuthorBranches.has(`${path}\0${branch}\0${head}`) &&
-          (await isAncestor(childGit, head, (await targetFor(candidate)).target))
-        if (publishedButNeverSubmitted) {
-          await reportUnbound(
-            branch,
-            head,
-            `stands on a landed commit of ${bound}, but no submit recorded it as that work's branch`,
-          )
-        } else if (same.same) storeCandidates.push(candidate)
-        else if (same.resolved) counts.unrelated++
-        else await reportUnbound(branch, head, `cannot compare recorded issue ${bound} with ${issue}: ${same.why}`)
-      } catch (cause) {
-        await reportUnbound(branch, head, `issue binding unread: ${String(cause)}`)
-      }
-    }
-    // These pinned reads can overlap, including configured issue resolution.
-    // Restore discovery order before entering the sequential retirement walk.
-    const refs = [...new Map([...remoteHeads, ...heads])]
-    const order = new Map(refs.map(([ref], index) => [ref.slice("refs/heads/".length), index]))
-    const concurrency = 4
-    for (let index = 0; index < refs.length; index += concurrency) {
-      await Promise.all(refs.slice(index, index + concurrency).map(readRef))
-    }
-    const compareOrder = (a: { branch: string }, b: { branch: string }) =>
-      (order.get(a.branch) ?? 0) - (order.get(b.branch) ?? 0)
-    candidates.push(...storeCandidates.sort(compareOrder))
-    unnumbered.push(...storeUnbound.sort(compareOrder))
-  }
-  const gone: GoneCheckout[] = []
-  const discovery: CheckoutDiscovery = {
-    selection,
-    env,
-    failed,
-    notMaterialized,
-    seenStores,
-    seenCheckouts,
-    stores,
-    gone,
-    authorCommon: absoluteGitPath(authorRepo, (await authorGit(["rev-parse", "--git-common-dir"])).trim()),
-  }
-  const targetFor = (candidate: Candidate) => {
-    const key = `${candidate.commonDirectory}\0${candidate.remote}`
-    let target = targets.get(key)
-    if (target === undefined) {
-      target = (async () => {
-        const branch =
-          candidate.path === "" ? config.target.branch : await defaultBranch(candidate.git, candidate.remote)
-        const targetRef = `refs/heads/${branch}`
-        const tip = await readRemoteCommit(candidate.git, candidate.remote, targetRef)
-        if (tip === undefined) throw new Error(`${candidate.repo}: published ${candidate.remote}#${branch} is absent`)
-        return {
-          target: tip,
-          targetRef,
-          ownQueue:
-            candidate.path !== "" &&
-            (await readConfig(candidate.git, tip, { remote: candidate.remote, branch })) !== undefined,
-        }
-      })()
-      targets.set(key, target)
-    }
-    return target
-  }
-  try {
-    const authorHead = (await authorGit(["rev-parse", "HEAD"])).trim()
-    await visitIssueCheckout(discovery, authorRepo, "", authorHead, undefined, authorRepo, true)
-    const reading = await readEventQueueWithChanges(eventStore, config.target.branch)
-    const authorStore = stores.find((store) => store.path === "" && store.repository === authorRepo)
-    if (authorStore === undefined) throw new Error(`${authorRepo}: author store was not registered`)
-    inspected.push(authorStore.repository)
-    await collect(authorStore.repository, authorStore.path, authorStore.git, authorStore.commonDirectory, reading)
-    const named = new Set<string>()
-    const extraPaths = new Map<string, Set<string>>()
-    const inspectedPaths = new Set(stores.map((store) => store.path))
-    for (const history of reading.histories.values()) {
-      let state = initial
-      for (const event of history.events) {
-        state = evolve(state, event)
-        if (event.type === "merged" && state.issue !== undefined) {
-          for (const author of state.componentAuthors ?? []) {
-            recordedAuthorBranches.add(`${author.path}\0${author.branch}\0${author.tip}`)
-          }
-          for (const pin of state.landedGitlinks ?? []) {
-            const key = `${pin.path}\0${pin.target}`
-            const bindings = componentBindings.get(key) ?? new Set<string>()
-            bindings.add(state.issue)
-            componentBindings.set(key, bindings)
-            if (matchedKeys.has(state.issue)) named.add(pin.path)
-            else if (!inspectedPaths.has(pin.path) && existsSync(join(authorRepo, pin.path, ".git"))) {
-              const keys = extraPaths.get(pin.path) ?? new Set<string>()
-              keys.add(state.issue)
-              extraPaths.set(pin.path, keys)
-            }
-          }
-        }
-      }
-    }
-    for (const [path, keys] of extraPaths) {
-      if (named.has(path)) continue
-      for (const key of keys) {
-        if (!(await compareIssue(key)).same) continue
-        named.add(path)
-        break
-      }
-    }
-    const targetTip = (await authorGit(["rev-parse", `${config.target.remote}/${config.target.branch}`])).trim()
-    for (const candidate of candidates) {
-      if (candidate.path !== "") continue
-      const base = (await authorGit(["merge-base", candidate.head, targetTip])).trim()
-      // -z and --no-renames match queue-core/worktree.ts: a path may contain anything,
-      // and a rename is a delete plus an add so each record has exactly one path.
-      const raw = await authorGit(["diff", "--raw", "--no-renames", "-z", base, candidate.head])
-      const fields = raw.split("\0")
-      for (let index = 0; index < fields.length; index += 1) {
-        const meta = fields[index]
-        if (meta === undefined || !meta.startsWith(":")) continue
-        const path = fields[index + 1]
-        if (path === undefined || path === "") continue
-        index += 1
-        const modes = meta.slice(1).split(" ")
-        if (modes[0] !== "160000" && modes[1] !== "160000") continue
-        named.add(path)
-      }
-    }
-    for (const path of named) {
-      await visitIssueCheckout(discovery, join(authorRepo, path), path, authorHead, undefined, authorRepo, false)
-    }
-    io.stderr(
-      `yrd: issue cleanup will inspect ${stores.length} repository stores; ${notMaterialized.length} not materialized. Inspecting the author store, its own component checkouts, and any other component this issue names. Another worktree's copy is not searched. yrd env close retires an environment's own branches.\n`,
-    )
-    const landings = [...reading.histories.values()].flatMap(({ events }) => {
-      let state = initial
-      const pins: { event: string; path: string; tip: string }[] = []
-      for (const event of events) {
-        state = evolve(state, event)
-        if (event.type === "merged") {
-          for (const pin of state.landedGitlinks ?? []) pins.push({ event: event.id, path: pin.path, tip: pin.target })
-        }
-      }
-      return pins
-    })
-    for (const store of stores) {
-      if (store.path === "" && store.repository === authorRepo) continue
-      inspected.push(store.repository)
-      try {
-        await collect(store.repository, store.path, store.git, store.commonDirectory, reading)
-      } catch (cause) {
-        failed.push({
-          repo: store.repository,
-          path: store.path,
-          branch: "",
-          head: store.commit,
-          reason: "unreadable",
-          detail: String(cause),
-        })
-      }
-    }
-    // Prefer a native local author store for a shared origin arm; inspect every store before removal.
-    const originOwners = new Map<string, Candidate>()
-    const key = (row: Candidate) => `${row.remote}\0${row.branch}`
-    for (const candidate of candidates) {
-      if (candidate.originHead === undefined) continue
-      const prior = originOwners.get(key(candidate))
-      if (prior === undefined || (!prior.local && candidate.local)) originOwners.set(key(candidate), candidate)
-    }
-    candidates.sort(
-      (a, b) => Number(a.path === "") - Number(b.path === "") || b.path.split("/").length - a.path.split("/").length,
-    )
-    const discoveryFailure = failed[0]
-    let retirementFailure: Row | undefined
-    for (const candidate of candidates) {
-      const origin = originOwners.get(key(candidate)) === candidate
-      if (!candidate.local && !origin) continue
-      const { repo, path, branch, head } = candidate
-      const row = { repo, path, branch, head }
-      const failure = discoveryFailure ?? retirementFailure
-      if (failure !== undefined) {
-        kept.push({
-          ...row,
-          reason: "held",
-          detail: `retirement stopped after ${failure.repo}: ${failure.detail ?? failure.reason}`,
-        })
-        continue
-      }
-      try {
-        const history = path === "" ? reading.histories.get(branch) : undefined
-        const change = history?.state
-        const invalid = path === "" ? reading.invalid.get(branch) : undefined
-        if (invalid !== undefined || change?.diagnostic !== undefined) {
-          failed.push({
-            ...row,
-            reason: "unreadable",
-            detail: invalid === undefined ? change?.diagnostic : `${invalid.ref}@${invalid.tip}: ${invalid.error}`,
-          })
-          continue
-        }
-        const custody = await targetFor(candidate)
-        const mergedOnTarget =
-          path === "" && change?.status === "merged" && (await isAncestor(candidate.git, head, custody.target))
-        let advanced: AdvancedRecord | undefined
-        if (
-          path === "" &&
-          history !== undefined &&
-          change?.commit !== undefined &&
-          change.commit !== head &&
-          !mergedOnTarget
-        ) {
-          const unlocked = await advancedDrop(candidate.git, {
-            repo,
-            branch,
-            head,
-            history,
-            queue: config.target.branch,
-            target: custody.target,
-            targetLabel,
-            by: request.by,
-            reason: request.reason,
-          })
-          if (!candidate.local || "detail" in unlocked) {
-            kept.push({
-              ...row,
-              reason: "advanced",
-              detail:
-                `current tip ${head} differs from recorded change tip ${change.commit}` +
-                ("detail" in unlocked ? unlocked.detail : "; advanced abandonment selects only a local branch"),
-            })
-            continue
-          }
-          advanced = unlocked.advanced
-        }
-        if (custody.ownQueue || (change !== undefined && isOpen(change.status))) {
-          kept.push({
-            ...row,
-            reason: path === "" ? "active" : "held",
-            detail: custody.ownQueue
-              ? `component owns a queue at ${candidate.remote}#${custody.targetRef}; its ending event must authorize retirement`
-              : "root change is still open",
-          })
-          continue
-        }
-        const arm =
-          path === "" ? (discoveryFailure ?? retirementFailure ?? kept.find((arm) => arm.path !== "")) : undefined
-        if (arm !== undefined) {
-          kept.push({
-            ...row,
-            reason: "held",
-            detail: `${arm.path === "" ? "store" : "child"} ${arm.repo} ${arm.branch}: ${arm.detail ?? arm.reason}; root kept for retry`,
-          })
-          continue
-        }
-        const needsExplicitRetention =
-          path === "" &&
-          candidate.originAnyTip !== undefined &&
-          history !== undefined &&
-          change?.status === "merged" &&
-          !(await keptLinkAdmits(
-            candidate.git,
-            head,
-            history.events.flatMap((event) => event.links),
-          ))
-        // Exact root event custody remains authoritative even when the
-        // submitted head is no longer in main's graph (including adopted history).
-        // A bad branch record is reported independently; only discovery or an
-        // attempted retirement failure stops subsequent mutations.
-        if (
-          path === "" &&
-          candidate.local &&
-          (needsExplicitRetention || !origin || !(await isAncestor(candidate.git, head, custody.target)))
-        ) {
-          const landing =
-            history === undefined
-              ? undefined
-              : enumerateChangeSegments(history.events, changesRef(config.target.branch, branch), repo).find(
-                  (segment) => segment.head === head && segment.state.status === "merged",
-                )
-          let disposition: LocalBranchRetirement["disposition"] | undefined
-          if (landing !== undefined && landing.state.ending === undefined) {
-            failed.push({
-              ...row,
-              reason: "unreadable",
-              detail: `merged segment ${landing.opened} has no ending event`,
-            })
-            continue
-          }
-          // A landed head keeps its report label; cancelled work is kept by its dropped event.
-          const label = landing === undefined ? "closed" : "landed"
-          // An owner's unlocked advanced drop is kept by its own dropped event, merged change or not (30999).
-          if (landing !== undefined || change?.status === "cancelled" || mergedOnTarget || advanced !== undefined) {
-            disposition = {
-              kind: "closed",
-              target: custody.target,
-              store: eventStore,
-              queue: config.target.branch,
-              ...(advanced === undefined ? {} : { advanced }),
-            }
-          } else if (!(await isAncestor(candidate.git, head, custody.target))) {
-            kept.push({
-              ...row,
-              reason: "unreached",
-              detail: "no exact submitted root tip in merged history or cancelled change with event custody",
-            })
-            continue
-          }
-          if (disposition !== undefined) {
-            const uniqueCommits =
-              advanced?.uniqueCommits ?? (await dropCommitCount(candidate.git, head, custody.target))
-            const result = await retireLocalBranch({
-              repo,
-              git: candidate.git,
-              branch,
-              tip: head,
-              actor: request.by,
-              owner: change?.submitter,
-              issue,
-              reason: request.reason ?? label,
-              dryRun: !request.apply,
-              log,
-              protections: async () =>
-                (await readBranchProtections(io, { repo, branch, tip: head, issue })).protections,
-              disposition,
-            })
-            const retireOrigin = formatYrdCommand(
-              io,
-              ["drop", branch, "--retire", "--tip", head, "--reason", "<why>", "--submitter", request.by],
-              repo,
-            )
-            // Origin holding the same merged advanced tip goes in this command, through drop() and the retained
-            // event that now keeps the tip; a differing origin head is left with the explicit cure (30999).
-            let originEnding: Awaited<ReturnType<typeof drop>> | undefined
-            if (
-              origin &&
-              advanced?.ended === "merged" &&
-              result.outcome === "removed" &&
-              candidate.originHead === head
-            ) {
-              try {
-                originEnding = await drop(eventStore, {
-                  queue: config.target.branch,
-                  branch,
-                  by: request.by,
-                  retire: { tip: head },
-                  note: request.reason ?? label,
-                  protections: async () =>
-                    (await readBranchProtections(io, { repo, branch, tip: head, issue })).protections,
-                })
-              } catch (cause) {
-                throw new Error(
-                  `${branch}@${head}: local branch removed, but origin ${candidate.remote}#${branch} was not retired: ` +
-                    `${cause instanceof Error ? cause.message : String(cause)}; retire it with ${retireOrigin}`,
-                )
-              }
-            }
-            // No event records what a merged chain's advanced tip held beyond main, so the run log does (30999).
-            if (advanced?.ended === "merged" && result.outcome === "removed") {
-              log.write({
-                kind: "observation",
-                branch,
-                scope: "branch-retirement",
-                reason:
-                  `${repo}: dropped ${branch}@${head} past merged ${advanced.recorded}; ${advanced.uniqueCommits} unique ` +
-                  `commits relative to ${advanced.target.ref}@${advanced.target.tip}; ` +
-                  (originEnding === undefined
-                    ? `origin ${candidate.remote}#${branch}@${candidate.originHead ?? "absent"} kept`
-                    : `origin retired, kept by event ${originEnding.event}`),
-              })
-            }
-            const custodyDetail =
-              originEnding !== undefined
-                ? `origin ${candidate.remote}#${branch}@${head} retired by event ${originEnding.event}${result.detail === undefined ? "" : `; ${result.detail}`}`
-                : candidate.originAnyTip !== undefined
-                  ? `origin ${candidate.remote}#${branch}@${candidate.originAnyTip} remains; this custody path selects only the local name${result.detail === undefined ? "" : `; ${result.detail}`}` +
-                    (needsExplicitRetention
-                      ? `; retire origin explicitly with ${retireOrigin}; the retained event keeps the exact head`
-                      : "")
-                  : result.detail
-            const detail =
-              result.outcome === "removed" || result.outcome === "eligible"
-                ? `tip ${head}; ${uniqueCommits} unique commits relative to ${targetLabel}@${custody.target}${custodyDetail === undefined ? "" : `; ${custodyDetail}`}`
-                : custodyDetail
-            const output = {
-              ...row,
-              reason: result.outcome === "removed" || result.outcome === "eligible" ? label : result.reason,
-              ...(detail === undefined ? {} : { detail }),
-              ...(result.archiveRef === undefined ? {} : { archiveRef: result.archiveRef }),
-            }
-            if (result.outcome === "eligible") eligible.push(output)
-            else if (result.outcome === "removed") removed.push(output)
-            else if (result.outcome === "failed") {
-              retirementFailure = { ...output, reason: "failed", detail: result.reason }
-              failed.push(retirementFailure)
-            } else kept.push(output)
-            continue
-          }
-        }
-        const retire = createLandedBranchRetirement({
-          repo,
-          git: candidate.git,
-          selection,
-          remote: candidate.remote,
-          target: custody.target,
-          targetRef: custody.targetRef,
-          ...(path === "" ? { queue: config.target.branch } : {}),
-        })
-        const result = await retire({
-          path,
-          landings,
-          branch,
-          tip: head,
-          actor: request.by,
-          issue,
-          reason: request.reason,
-          dryRun: !request.apply,
-          log,
-          local: candidate.local,
-          origin,
-          protections: async () => (await readBranchProtections(io, { repo, branch, tip: head, issue })).protections,
-        })
-        const output = {
-          ...row,
-          reason: result.reason,
-          ...(result.detail === undefined ? {} : { detail: result.detail }),
-          ...(result.archiveRef === undefined ? {} : { archiveRef: result.archiveRef }),
-          ...(result.event === undefined
-            ? result.custody === "main"
-              ? { custody: { kind: "published-main" as const, ref: custody.targetRef, tip: custody.target } }
-              : {}
-            : { custody: { kind: "event" as const, ...result.event } }),
-        }
-        if (result.outcome === "eligible") eligible.push(output)
-        else if (result.outcome === "removed") removed.push(output)
-        else if (result.outcome === "failed") {
-          retirementFailure = { ...output, reason: "failed", detail: result.reason }
-          failed.push(retirementFailure)
-        } else kept.push(output)
-      } catch (cause) {
-        retirementFailure = { ...row, reason: "failed", detail: String(cause) }
-        failed.push(retirementFailure)
-      }
-    }
-  } finally {
-    log.finish()
-  }
-  const report = {
-    issue,
-    repo: authorRepo,
-    apply: request.apply === true,
-    mode:
-      candidates.length === 0 && failed.length === 0
-        ? `${mode} No branches matched issue key ${JSON.stringify(issue)} in the inspected stores.`
-        : mode,
-    inspected,
-    notMaterialized,
-    counts: { inspected: inspected.length, notMaterialized: notMaterialized.length },
-    excluded,
-    unnumbered,
-    eligible,
-    removed,
-    kept,
-    failed: [...failed, ...unreadBindings],
-    gone,
-  }
-  return report
 }
 
 type ComponentRetirementInput = Readonly<{
@@ -1443,31 +560,30 @@ export async function retireComponentBranch(input: ComponentRetirementInput) {
       }
       // A component store has no chain and no ending event: its branch goes only when its published main
       // contains the exact head, so content equality alone keeps and reports it (work.md:110, 30683).
-      const retire = createLandedBranchRetirement({ repo, git, selection, remote, target, targetRef: custody.ref })
-      const result = await retire({
-        path: "",
-        landings: [],
+      const result = await retireContainedOriginBranch({
+        repo,
+        git,
+        selection,
+        remote,
+        target,
+        targetRef: custody.ref,
         branch: request.branch,
         tip: request.tip,
-        actor: request.by,
-        issue: request.issue,
         reason: request.reason,
         log: { write: (record) => log().write(record) },
-        ...(request.dryRun ? { dryRun: true } : {}),
-        local: false,
-        origin: true,
+        dryRun: request.dryRun === true,
         protections,
       })
       const output = {
         ...row,
         reason: result.reason,
         detail: result.detail,
-        ...(!request.dryRun && result.custody === "main" ? { custody } : {}),
+        ...(!request.dryRun && result.outcome === "removed" ? { custody } : {}),
       }
       return {
         removed: result.outcome === "removed" ? [output] : [],
         kept: result.outcome === "kept" ? [output] : [],
-        failed: result.outcome === "failed" ? [output] : [],
+        failed: [],
         ...(request.dryRun ? { dryRun: true as const, eligible: result.outcome === "eligible" ? [output] : [] } : {}),
       }
     }
@@ -1559,717 +675,6 @@ export async function retireComponentBranch(input: ComponentRetirementInput) {
     if (bindingUnresolved !== undefined) io.stderr(`yrd: ${bindingUnresolved}\n`)
     openedLog?.finish()
   }
-}
-
-/** The launcher supplies the environment authority `--release-checkout` needs and
- * the bare `bin/yrd` entry carries none of it (30421). Name the supported entry
- * point, never an internal reader the caller cannot supply.
- */
-const RELEASE_CHECKOUT_NEEDS_LAUNCHER =
-  "release-checkout needs the landing launcher's environment authority; re-run the same drop through " +
-  "tools/yrd-runtime.mjs (the @in <env> -- bun yrd path), not the bare bin/yrd entry"
-
-/** This process's own privilege-bounding facts, from /proc/self/status.
- * That file stays readable when sibling pids do not, so a refusal can name the
- * discriminator between a blind reader and a capable one (30417). A value that
- * cannot be read says how it failed; it is never rendered as a default.
- */
-function readerPrivilegeFacts(): string {
-  let status: string
-  try {
-    status = readFileSync("/proc/self/status", "utf8")
-  } catch (cause) {
-    const reason = cause instanceof Error ? cause.message : String(cause)
-    return `NoNewPrivs=unreadable, CapEff=unreadable (${reason})`
-  }
-  const field = (name: string): string => {
-    const line = status.split("\n").find((entry) => entry.startsWith(`${name}:`))
-    if (line === undefined) return "absent"
-    const value = line.slice(name.length + 1).trim()
-    return value === "" ? "blank" : value
-  }
-  return `NoNewPrivs=${field("NoNewPrivs")}, CapEff=${field("CapEff")}`
-}
-
-/** Explicit exact-tip drop retaining the checkout and its private bytes.
- * The root's dropped event keeps its tip and owns the environment receipt. A component row goes only when
- * its fresh published main contains the exact head; otherwise it is kept and reported (work.md:110, 30683).
- */
-export async function releaseRetainedCheckouts(
-  input: Readonly<{
-    repo: string
-    git: Git
-    selection: GitSelection
-    env?: NodeJS.ProcessEnv
-    io: YrdCliIO
-    log: LocalBranchRetirement["log"] & Partial<{ id: string; path: string }>
-    queue: string
-    remote: string
-    sameIssue: SameIssue
-    /**
-     * The queue workdir a confined caller's `--apply` files its release request under (29772). The queue's
-     * own round passes none: it IS the context the request waits for, so its hold stays a hold.
-     */
-    workdir?: string
-    /** A component store has no queue event chain: its checkout releases only when its fresh published main contains the exact tip (29770). */
-    componentStore?: boolean
-    request: Readonly<{
-      branch: string
-      tip: string
-      issue: string
-      reason: string
-      by: string
-      submodules?: boolean
-      discard?: boolean
-      apply?: boolean
-    }>
-  }>,
-) {
-  const { request, io } = input
-  if (request.discard === true && input.componentStore !== true) {
-    throw new Error(
-      "--discard requires a component author checkout without its own queue declaration; ordinary queue cleanup does not apply discard intent",
-    )
-  }
-  if (request.discard === true && request.submodules === true) {
-    throw new Error("retained-checkout discard selects one exact component; omit --submodules")
-  }
-  type Row = {
-    repo: string
-    path: string
-    branch: string
-    head: string
-    remote: string
-    reason: string
-    detail?: string
-  }
-  const eligible: Row[] = [],
-    removed: Row[] = [],
-    alreadyRetired: Row[] = [],
-    kept: Row[] = [],
-    failed: Row[] = []
-  /** Checkouts whose census this caller could not certify; a separate list so the exit code can name them. */
-  const needsDelegation: Row[] = []
-  /** Releases filed for the queue's own round instead (exit 4: queued, not released yet). */
-  const delegated: (Row & { file: string })[] = []
-  const excluded: { repo: string; path: string; reason: string }[] = []
-  const evidence: LocalBranchProtectionResult["evidence"][number][] = []
-  const rootRow: Row = {
-    repo: input.repo,
-    path: "",
-    branch: request.branch,
-    head: request.tip,
-    remote: publicText(input.remote),
-    reason: publicText(request.reason),
-  }
-  type Candidate = {
-    row: Row
-    /** What keeps the exact head once its name goes: the root's dropped event, or a component's published main. */
-    disposition: LocalBranchRetirement["disposition"]
-    remote: string
-    checkout: string
-    git: Git
-    retired: boolean
-    detached: boolean
-  }
-  const candidates: Candidate[] = []
-  const readGit = (repo: string) => gitIn(repo, undefined, input.selection, { env: input.env })
-  const overlaps = (root: string, path: string) => {
-    const inside = relative(root, path)
-    return inside === "" || (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside))
-  }
-  const protect = async ({ row, checkout }: Candidate): Promise<readonly string[]> => {
-    const admission = await admitEnvironmentClose(checkout, io)
-    if (admission.kind === "needs-delegation") {
-      // A confined caller cannot certify the release, and re-running its own
-      // command from where it stands reaches the same blind census (29772).
-      // The cure it CAN take is the one env close already has: --apply files a
-      // release request, and the queue's own round reruns this release under
-      // the same admission; its census may also be incomplete. The census
-      // receipt and this reader's privilege facts stay in the detail, and the
-      // uncleared pids stay named: an unreadable pid is never treated as absent.
-      // What became of the hold is appended once the delegation is decided.
-      const census = admission.census
-      const detail =
-        `needs-delegation: ${admission.refusal}; census ${census.mechanism}: ${census.rows} readable, ${census.unreadable} unreadable, ${census.uncleared} uncleared (${censusReaderLine(census)}). ` +
-        `This caller cannot certify the release (this reader: ${readerPrivilegeFacts()})`
-      if (!needsDelegation.some((held) => held.repo === row.repo && held.path === row.path)) {
-        needsDelegation.push({ ...row, reason: "needs-delegation", detail: publicText(detail) })
-      }
-      return [detail]
-    }
-    if (io.liveEnvironmentUse === undefined) {
-      throw new Error(RELEASE_CHECKOUT_NEEDS_LAUNCHER)
-    }
-    for (const use of validateLiveEnvironmentUses(await io.liveEnvironmentUse())) {
-      if (overlaps(checkout, use.path)) return [`live use: ${use.reason} (${use.path})`]
-    }
-    if (typeof io.localBranchProtections !== "function") {
-      throw new Error(RELEASE_CHECKOUT_NEEDS_LAUNCHER)
-    }
-    const result = await readBranchProtections(io, {
-      repo: row.repo,
-      branch: row.branch,
-      tip: row.head,
-      issue: request.issue,
-      retainedCheckout: checkout,
-    })
-    for (const item of result.evidence) {
-      const row = { ...item, reason: publicText(item.reason) }
-      if (!evidence.some((seen) => seen.kind === row.kind && seen.path === row.path && seen.reason === row.reason)) {
-        evidence.push(row)
-      }
-    }
-    return result.protections
-  }
-  const hash = (path: string): string | null => {
-    try {
-      return createHash("sha256").update(readFileSync(path)).digest("hex")
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === "ENOENT") return null
-      throw cause
-    }
-  }
-  const receipt = async ({ checkout, git }: Candidate) => {
-    const metadata = await inspectCheckoutGitMetadata(checkout)
-    return {
-      status: await git(["--no-optional-locks", "status", "--porcelain=v2", "-z", "--untracked-files=all"]),
-      head: await refAt(git, "HEAD"),
-      index: hash(join(metadata.gitDirectory, "index")),
-      lease: hash(join(checkout, ".agent-lease.json")),
-      lock: hash(join(metadata.gitDirectory, "locked")),
-    }
-  }
-  type Snapshot = Awaited<ReturnType<typeof receipt>>
-  const receipts: { checkout: string; before: Snapshot; after: Snapshot }[] = []
-  const report = {
-    repo: input.repo,
-    branch: request.branch,
-    issue: request.issue,
-    apply: request.apply === true,
-    eligible,
-    removed,
-    alreadyRetired,
-    kept,
-    failed,
-    needsDelegation,
-    delegated,
-    excluded,
-    evidence,
-    receipts,
-  }
-  const verify = async (candidate: Candidate, before: Awaited<ReturnType<typeof receipt>>) => {
-    const after = await receipt(candidate)
-    if (JSON.stringify(after) !== JSON.stringify(before)) {
-      throw new Error(
-        `${candidate.checkout}: retained checkout receipt changed; inspect status, HEAD, index, lease and lock; checkout preserved`,
-      )
-    }
-    const existing = receipts.find((row) => row.checkout === candidate.checkout)
-    if (existing === undefined) receipts.push({ checkout: candidate.checkout, before, after })
-    else existing.after = after
-    io.stderr(
-      `yrd: retained checkout ${candidate.checkout}: status --porcelain=v2 -z (all untracked), HEAD ${after.head}, index, .agent-lease.json and Git lock unchanged\n`,
-    )
-  }
-  // An uncertified census's outcome is written only after the delegation decision (@cto 585d1eac): the
-  // promise of a filed request stands only beside a filed request, and an --apply that filed nothing
-  // names the hold that stopped it.
-  const describeUndelegated = () => {
-    if (needsDelegation.length === 0 || delegated.length > 0) return
-    const isHeld = (row: Row) =>
-      needsDelegation.some(
-        (held) => held.repo === row.repo && held.path === row.path && row.detail?.startsWith(held.detail ?? "\0"),
-      )
-    const others = [...kept.filter((row) => !isHeld(row)), ...failed]
-    const outcome =
-      request.apply !== true
-        ? // Lead with the command to run: a confined caller (37675: luna3's sandbox) re-running the preview reaches the
-          // same blind census, and --apply is the one cure it can take.
-          "run with --apply; the queue's own round runs the census: --apply files a release request for the queue's own round. That census may also be incomplete; unreadable pids preserve the checkout. The admission there is unchanged: a process holding the checkout still refuses"
-        : input.workdir === undefined
-          ? "this round could not certify it either. The admission there is unchanged: a process holding the checkout still refuses"
-          : `not filed: ${
-              others.length > 0
-                ? others
-                    .map(
-                      (row) => `${row.path || "."} ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`,
-                    )
-                    .join("; ")
-                : "the census became uncertified only after this release began"
-            }; a release request is filed only when an uncertified census is the only hold`
-    for (const held of needsDelegation) {
-      const base = held.detail ?? held.reason
-      const described = publicText(`${base}; ${outcome}`)
-      for (const row of kept) {
-        if (row.repo === held.repo && row.path === held.path && row.detail?.startsWith(base) === true) {
-          row.detail = `${described}${row.detail.slice(base.length)}`
-        }
-      }
-      held.detail = described
-    }
-  }
-  try {
-    for (const reader of ["liveEnvironmentUse", "localBranchProtections"] as const) {
-      if (typeof io[reader] !== "function") throw new Error(RELEASE_CHECKOUT_NEEDS_LAUNCHER)
-    }
-    // #40878 (@cto post-merge review c49c746c): the runner's backend, so this queue-path store uses the queue's env, never process.env.
-    const rootStore = createEventStore(
-      input.repo,
-      await remoteUrl(input.git, input.remote),
-      input.selection,
-      runnerFor(input.git).backend,
-    )
-    rootRow.remote = publicText(rootStore.remote)
-    const actual = await refAt(input.git, `refs/heads/${request.branch}`)
-    if (actual !== undefined && actual !== request.tip) {
-      kept.push({
-        ...rootRow,
-        reason: "moved",
-        detail: `tip moved: expected ${request.tip}, found ${actual ?? "absent"}; branch kept`,
-      })
-      return report
-    }
-    const bound =
-      input.componentStore === true ? undefined : await readBranchHistory(rootStore, input.queue, request.branch)
-    if (bound?.history?.state.diagnostic !== undefined) throw new Error(bound.history.state.diagnostic)
-    const rootQueueBranch = input.componentStore === true ? await remoteHead(input.git, input.remote) : input.queue
-    const rootMain = await readRemoteCommit(input.git, rootStore.remote, `refs/heads/${rootQueueBranch}`)
-    if (rootMain === undefined) throw new Error(`published ${rootQueueBranch} is absent at ${rootStore.remote}`)
-    if (
-      input.componentStore === true &&
-      (await readConfig(input.git, rootMain, { remote: rootStore.remote, branch: rootQueueBranch })) !== undefined
-    ) {
-      throw new Error(`${input.repo}: own origin target declares .yrd.yml; run retirement against that queue`)
-    }
-    const rootKept = bound?.history?.events.some((event) => event.links.includes(request.tip)) === true
-    let recordedIssue = bound?.history?.state.issue
-    if (input.componentStore === true) {
-      const bindings = new Set<string>()
-      for await (const binding of issueBindingsOf(input.git, [`${request.tip}^!`], request.branch)) {
-        bindings.add(binding.issue)
-      }
-      if (bindings.size > 1) {
-        throw new Error(
-          `${input.repo}@${request.tip}: conflicting exact-tip issue bindings: ${[...bindings].join(", ")}`,
-        )
-      }
-      recordedIssue = bindings.values().next().value
-    }
-    if (recordedIssue !== undefined) {
-      const judged = await input.sameIssue(recordedIssue, request.issue)
-      if (!judged.same) {
-        throw new Error(
-          `recorded issue ${recordedIssue} differs from requested ${request.issue}${samenessDetail(recordedIssue, request.issue, judged)}`,
-        )
-      }
-    }
-    let registrations = await registeredWorktrees(input.git)
-    if (input.componentStore === true) {
-      const metadata = await inspectCheckoutGitMetadata(input.repo)
-      const checkout = realpathSync(input.repo)
-      if (
-        metadata.gitDirectory === metadata.commonDirectory &&
-        realpathSync((await input.git(["rev-parse", "--show-toplevel"])).trim()) === checkout
-      ) {
-        registrations = registrations.map((row) =>
-          row.path === metadata.commonDirectory ? { ...row, path: checkout } : row,
-        )
-      }
-    }
-    const attachedRoots = registrations.filter((row) => row.head === request.tip && row.branch === request.branch)
-    const roots =
-      attachedRoots.length > 0
-        ? attachedRoots
-        : registrations.filter((row) => row.head === request.tip && row.branch === undefined)
-    const root = roots[0]
-    if (roots.length !== 1 || root === undefined) {
-      throw new Error(`expected one retained checkout for ${request.branch}@${request.tip}; found ${roots.length}`)
-    }
-    rootRow.repo = root.path
-    const visit = async (repository: string, path: string, commit: string, branch?: string): Promise<void> => {
-      const git = readGit(repository)
-      const metadata = await inspectCheckoutGitMetadata(repository)
-      if (realpathSync((await git(["rev-parse", "--show-toplevel"])).trim()) !== realpathSync(repository)) {
-        throw new Error(`${repository}: pinned repository is not materialized at its named path`)
-      }
-      const registrations = await registeredWorktrees(git)
-      // Git reports a submodule's primary checkout by its admin/common directory.
-      // The existing metadata reader plus exact native toplevel proof above bind that row to this checkout.
-      const attached =
-        registrations.find((row) => resolve(row.path) === realpathSync(repository)) ??
-        (metadata.gitDirectory === metadata.commonDirectory
-          ? registrations.find((row) => resolve(row.path) === metadata.commonDirectory)
-          : undefined)
-      io.stderr(
-        `yrd: release inspection ${repository}@${commit}: attached ${attached?.branch ?? "none"} at ${attached?.head ?? "unreadable"}\n`,
-      )
-      let recordedIssue: string | undefined
-      // Two bindings throw only when one names the requested issue, or this checkout
-      // is the branch's own repository. Any other detached component is excluded (1ac2ecb7).
-      let unrelatedConflict: string | undefined
-      if (branch === undefined) {
-        const bindings = new Set<string>()
-        try {
-          for await (const binding of issueBindingsOf(git, [`${commit}^!`], attached?.branch ?? request.branch)) {
-            bindings.add(binding.issue)
-          }
-        } catch (cause) {
-          throw new Error(`${repository}@${commit}: cannot read exact-tip issue binding: ${String(cause)}`, { cause })
-        }
-        if (bindings.size > 1) {
-          let includesRequested = false
-          for (const name of bindings) {
-            if ((await input.sameIssue(name, request.issue)).same) includesRequested = true
-          }
-          const listed = [...bindings].join(", ")
-          if (includesRequested || path === "") {
-            throw new Error(`${repository}@${commit}: conflicting exact-tip issue bindings: ${listed}`)
-          }
-          unrelatedConflict = `${repository}@${commit}: conflicting exact-tip issue bindings: ${listed}; no current attached branch mapping to the requested issue`
-        } else {
-          recordedIssue = bindings.values().next().value
-        }
-      }
-      const bindingDetail = `${repository}@${commit}: exact-tip issue binding ${recordedIssue ?? "absent"}`
-      const matchesRecordedIssue = async () =>
-        recordedIssue !== undefined && (await input.sameIssue(recordedIssue, request.issue)).same
-      let resumed: string | undefined
-      const detachedBranches: string[] = []
-      if (
-        unrelatedConflict === undefined &&
-        attached !== undefined &&
-        attached.branch === undefined &&
-        branch === undefined
-      ) {
-        const rootNamedTip = await refAt(git, `refs/heads/${request.branch}`)
-        // With no binding, preserve the existing root-name recovery precedence (30683).
-        // Explicit bindings instead resolve actual pinned refs before an absence-only replay fallback (30704).
-        if (recordedIssue === undefined && (rootKept || rootNamedTip === commit)) {
-          resumed = request.branch
-        } else {
-          for (const [ref, tip] of await listRefs("refs/heads/", createLocalEventStore(repository, input.selection))) {
-            const name = ref.slice("refs/heads/".length)
-            if (tip === commit && (await matchesRecordedIssue())) {
-              detachedBranches.push(name)
-            }
-          }
-          if (detachedBranches.length > 1) {
-            throw new Error(`${bindingDetail}; ambiguous detached checkout branches: ${detachedBranches.join(", ")}`)
-          }
-          if (
-            detachedBranches.length === 0 &&
-            rootKept &&
-            rootNamedTip === undefined &&
-            (await matchesRecordedIssue())
-          ) {
-            resumed = request.branch
-          }
-        }
-      }
-      if (unrelatedConflict !== undefined) {
-        excluded.push({ repo: repository, path, reason: unrelatedConflict })
-      } else if (
-        branch !== undefined ||
-        resumed !== undefined ||
-        detachedBranches.length > 0 ||
-        (attached?.branch !== undefined && (await matchesRecordedIssue()))
-      ) {
-        const selectedBranch = branch ?? attached?.branch ?? resumed ?? detachedBranches[0]
-        if (selectedBranch === undefined) throw new Error(`${repository}: selected attached branch became unreadable`)
-        const current = await refAt(git, `refs/heads/${selectedBranch}`)
-        const remote = path === "" ? rootStore.remote : await remoteUrl(git, "origin")
-        // A component store has no chain, so only its fresh published main keeps its head.
-        const main =
-          path === "" ? rootMain : await readRemoteCommit(git, remote, `refs/heads/${await remoteHead(git, "origin")}`)
-        if (main === undefined) throw new Error(`${repository}: published main is absent at ${publicText(remote)}`)
-        const onMain = await isAncestor(git, commit, main)
-        const retired =
-          attached !== undefined &&
-          attached.branch === undefined &&
-          current === undefined &&
-          (onMain || (path === "" && rootKept))
-        const row: Row =
-          path === ""
-            ? rootRow
-            : {
-                repo: repository,
-                path,
-                branch: selectedBranch,
-                head: commit,
-                remote: publicText(remote),
-                reason: publicText(request.reason),
-              }
-        if (
-          attached?.head !== commit ||
-          (!retired && ((attached.branch !== undefined && attached.branch !== selectedBranch) || current !== commit))
-        ) {
-          kept.push({
-            ...row,
-            reason: "moved",
-            detail: `attached checkout does not match exact recorded pin ${commit}; branch kept`,
-          })
-        } else if ((path !== "" || input.componentStore === true) && !onMain && request.discard !== true) {
-          kept.push({
-            ...row,
-            reason: "unreached",
-            detail: `exact branch head ${commit} is not an ancestor of its published main ${main}; kept for owner review (30683, 30704)`,
-          })
-        } else {
-          let disposition: LocalBranchRetirement["disposition"] =
-            path === "" && input.componentStore !== true
-              ? { kind: "closed", target: main, store: rootStore, queue: input.queue }
-              : { kind: "merged", base: main, target: main }
-          if (request.discard === true && !onMain) {
-            if (typeof input.log.id !== "string" || typeof input.log.path !== "string") {
-              throw new Error(`${repository}: explicit discard requires the existing durable run log id and path`)
-            }
-            disposition = {
-              kind: "discarded",
-              target: main,
-              targetRef: `refs/heads/${rootQueueBranch}`,
-              uniqueCommits: await dropCommitCount(git, commit, main),
-              log: { id: input.log.id, path: input.log.path },
-            }
-          }
-          candidates.push({
-            row,
-            disposition,
-            remote,
-            checkout: realpathSync(repository),
-            git,
-            retired,
-            detached: attached.branch === undefined,
-          })
-        }
-      } else {
-        excluded.push({
-          repo: repository,
-          path,
-          reason:
-            attached?.branch !== undefined
-              ? `${bindingDetail}; attached branch ${attached.branch} at ${attached.head ?? "unreadable"} does not map to ${request.issue}; not selected`
-              : `${bindingDetail}; no current attached branch mapping to the requested issue`,
-        })
-      }
-      if (request.submodules) {
-        for (const child of await readCommitSubmodules(seamProcess(git, repository), repository, commit)) {
-          const childRepo = join(repository, child.path)
-          const childPath = path === "" ? child.path : `${path}/${child.path}`
-          let materialized = true
-          try {
-            lstatSync(join(childRepo, ".git"))
-          } catch (cause) {
-            if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause
-            materialized = false
-          }
-          if (!materialized) {
-            excluded.push({
-              repo: childRepo,
-              path: childPath,
-              reason: `recorded pin ${child.target} has no materialized checkout metadata`,
-            })
-            continue
-          }
-          await visit(childRepo, childPath, child.target)
-        }
-      }
-    }
-    await visit(root.path, "", request.tip, request.branch)
-    // Descendants retire before their parent; a partial apply leaves the root addressable.
-    candidates.sort(
-      (a, b) => b.row.path.split("/").length - a.row.path.split("/").length || b.row.path.localeCompare(a.row.path),
-    )
-    const snapshots = new Map<Candidate, Awaited<ReturnType<typeof receipt>>>()
-    for (const candidate of candidates) {
-      const before = await receipt(candidate)
-      snapshots.set(candidate, before)
-      let reasons: readonly string[] = []
-      try {
-        reasons = candidate.retired ? [] : await protect(candidate)
-      } catch (cause) {
-        failed.push({ ...candidate.row, reason: "failed", detail: publicText(String(cause)) })
-      }
-      await verify(candidate, before)
-      if (reasons.length > 0) {
-        const heldDetail = publicText(reasons.join("; "))
-        kept.push({
-          ...candidate.row,
-          reason: "held",
-          detail: `${heldDetail}; branch kept`,
-        })
-      }
-    }
-    if (
-      request.apply === true &&
-      input.workdir !== undefined &&
-      failed.length === 0 &&
-      needsDelegation.length > 0 &&
-      kept.length === needsDelegation.length
-    ) {
-      // Every hold is an uncertified census and nothing else refused: delegate the WHOLE release, never a
-      // part, so the round reruns it from the same exact tip (@cto c8d7113d). A store this caller cannot
-      // write throws here, loudly, and the CLI exits nonzero with the branch and checkout kept.
-      const { file, alreadyStood } = writeReleaseRequest(input.workdir, {
-        intent: "release-checkout",
-        name: basename(input.repo),
-        path: input.repo,
-        requester: requesterOf(input.env ?? globalThis.process.env),
-        uid: typeof globalThis.process.getuid === "function" ? globalThis.process.getuid() : -1,
-        at: new Date().toISOString(),
-        predicate: ENV_CLOSE_PREDICATE,
-        release: {
-          branch: request.branch,
-          tip: request.tip,
-          issue: request.issue,
-          reason: request.reason,
-          by: request.by,
-          submodules: request.submodules === true,
-          ...(request.discard === undefined ? {} : { discard: request.discard }),
-        },
-      })
-      const queued = `${alreadyStood ? "release request already stood" : "queued release request"} ${file} for the queue's own round (exit 4 means queued, not released yet); it journals the outcome under ${join(input.workdir, "logs", "post-merge")}`
-      for (const held of needsDelegation) {
-        delegated.push({ ...held, file, detail: `${held.detail ?? held.reason}; ${queued}` })
-      }
-      kept.length = 0
-      io.stderr(`yrd: drop --release-checkout ${request.branch}: ${queued}\n`)
-      return report
-    }
-    if (kept.length > 0 || failed.length > 0) return report
-    if (!request.apply) {
-      eligible.push(...candidates.filter((candidate) => !candidate.retired).map((candidate) => candidate.row))
-      alreadyRetired.push(...candidates.filter((candidate) => candidate.retired).map((candidate) => candidate.row))
-      return report
-    }
-    const content = [
-      publicText(request.reason),
-      ...[...candidates]
-        .sort((a, b) => a.row.path.localeCompare(b.row.path))
-        .map(({ row }) => `repository ${row.repo}; path ${row.path || "."}; old tip ${row.head}; remote ${row.remote}`),
-    ].join("\n")
-    const endingId = bound?.history?.state.ending?.id
-    if (
-      (endingId !== undefined || input.componentStore === true) &&
-      candidates.every((candidate) => candidate.retired)
-    ) {
-      alreadyRetired.push(...candidates.map((candidate) => candidate.row))
-      return report
-    }
-    for (const candidate of candidates) {
-      const { row } = candidate
-      if (candidate.retired) {
-        alreadyRetired.push(row)
-        continue
-      }
-      const before = snapshots.get(candidate)
-      if (before === undefined) throw new Error(`${candidate.checkout}: expected retained-checkout snapshot is missing`)
-      let original: { branch: string; tip: string } | undefined
-      const reattach = async () => {
-        const restore = original
-        original = undefined
-        if (restore === undefined) return
-        const head = await refAt(candidate.git, "HEAD")
-        if (head !== restore.tip) {
-          throw new Error(
-            `${candidate.checkout}: HEAD advanced to ${head ?? "absent"}; retained without reattachment; expected ${restore.tip}`,
-          )
-        }
-        try {
-          await candidate.git(
-            ["update-ref", "--stdin"],
-            `start\nverify ${restore.branch} ${restore.tip}\nsymref-update HEAD ${restore.branch} oid ${restore.tip}\nprepare\ncommit\n`,
-          )
-        } catch (cause) {
-          const current = await refAt(candidate.git, "HEAD")
-          throw new Error(
-            `${candidate.checkout}: could not reattach ${restore.branch}; HEAD ${current ?? "absent"} preserved; resolve the competing writer and retry the same release command: ${String(cause)}`,
-          )
-        }
-      }
-      try {
-        const reasons = await protect(candidate)
-        await verify(candidate, before)
-        if (reasons.length > 0) {
-          kept.push({ ...row, reason: "held", detail: publicText(reasons.join("; ")) })
-          break
-        }
-        const uniqueCommits = await dropCommitCount(candidate.git, row.head, candidate.disposition.target)
-        if (row.path === "" && endingId === undefined && input.componentStore !== true) {
-          // Descendants are gone by now; the dropped event keeps the root tip and carries the receipt
-          // before the root name goes (30683).
-          await drop(rootStore, {
-            queue: input.queue,
-            branch: request.branch,
-            by: request.by,
-            issue: request.issue,
-            note: content,
-            local: { tip: request.tip },
-          })
-        }
-        const store = createGitWorktreeStore({
-          repo: row.repo,
-          gitProcess: seamProcess(candidate.git, row.repo),
-          env: gitTransportEnvironment(input.env ?? globalThis.process.env),
-        })
-        const retainedCheckout = input.componentStore === true && !candidate.detached ? candidate.checkout : undefined
-        if (!candidate.detached && retainedCheckout === undefined) {
-          original = await store.detachAt(candidate.checkout, row.head, `refs/heads/${row.branch}`)
-        }
-        const result = await retireLocalBranch({
-          repo: row.repo,
-          git: candidate.git,
-          branch: row.branch,
-          tip: row.head,
-          actor: request.by,
-          issue: request.issue,
-          reason: request.reason,
-          log: input.log,
-          ...(retainedCheckout === undefined ? {} : { retainedCheckout }),
-          protections: async () => {
-            const reasons = await protect(candidate)
-            await verify(candidate, before)
-            return reasons
-          },
-          disposition: candidate.disposition,
-        })
-        if (result.outcome !== "removed") {
-          try {
-            await reattach()
-          } catch (cause) {
-            throw new Error(`${result.reason}: ${result.detail ?? result.reason}; ${String(cause)}`, { cause })
-          }
-          const destination = result.outcome === "failed" ? failed : kept
-          destination.push({
-            ...row,
-            reason: publicText(result.reason),
-            detail: publicText(result.detail ?? result.reason),
-          })
-        } else {
-          original = undefined
-          removed.push({
-            ...row,
-            detail: `tip ${row.head}; ${uniqueCommits} unique commits relative to ${candidate.disposition.target}`,
-          })
-        }
-        await verify(candidate, before)
-      } catch (cause) {
-        let detail = String(cause)
-        try {
-          await reattach()
-        } catch (restoreError) {
-          detail += `; ${String(restoreError)}`
-        }
-        failed.push({ ...row, reason: "failed", detail: publicText(detail) })
-      }
-      if (kept.length > 0 || failed.length > 0) break
-    }
-  } catch (cause) {
-    failed.push({ ...rootRow, reason: "failed", detail: publicText(String(cause)) })
-  } finally {
-    describeUndelegated()
-  }
-  return report
 }
 
 async function readValidatedChangeHistory(
@@ -3221,17 +1626,10 @@ export async function retireMergedComponentAuthors(
       }
       const target = await readRemoteCommit(git, author.remote, "refs/heads/main")
       if (target === undefined) throw new Error(`${repo} has no ${author.remote}#main`)
-      const retire = createLandedBranchRetirement({
+      const result = await retireContainedLocalBranch({
         repo,
         git,
-        selection: input.selection,
-        remote: author.remote,
         target,
-        targetRef: "refs/heads/main",
-      })
-      const result = await retire({
-        path: author.path,
-        landings: [],
         branch: author.branch,
         tip: author.tip,
         actor: input.actor,
@@ -3308,133 +1706,81 @@ export async function retireMergedComponentAuthors(
   return { incomplete, failed }
 }
 
-type LandingPin = Readonly<{ event: string; path: string; tip: string }>
-type LandedCandidate = Omit<LocalBranchRetirement, "repo" | "git" | "disposition" | "reason"> &
-  Readonly<{
-    path: string
-    landings: readonly LandingPin[]
-    reason?: string
-    local?: boolean
-    origin?: boolean
-  }>
-
-/** One store's origin-custody judgment, shared by explicit landing candidates and manual issue selection.
- * Selection stays with the caller; this operation never enumerates or guesses author branches.
- * A store without `queue` is a component's: it has no chain and no ending event that keeps the exact commit, so
- * only ancestry lets its branch go, never equal patches (48697).
+/**
+ * A component has no chain and no ending event that keeps the exact commit, so only ancestry on its main lets a branch
+ * go, never equal patches (48697). Undefined when `tip` is on `target`.
  */
-export function createLandedBranchRetirement(
-  store: Readonly<{
+async function offComponentMain(git: Git, tip: string, target: string) {
+  if (await isAncestor(git, tip, target)) return undefined
+  return {
+    outcome: "kept" as const,
+    reason: "unreached",
+    detail: `exact branch head ${tip} is not an ancestor of target ${target}; kept for owner review`,
+  }
+}
+
+async function retireContainedLocalBranch({
+  target,
+  ...retirement
+}: Omit<LocalBranchRetirement, "disposition"> & Readonly<{ target: string }>): Promise<LocalBranchRetirementResult> {
+  return (
+    (await offComponentMain(retirement.git, retirement.tip, target)) ??
+    (await retireLocalBranch({ ...retirement, disposition: { kind: "landed", target, proof: { kind: "ancestry" } } }))
+  )
+}
+
+async function retireContainedOriginBranch(
+  input: Readonly<{
     repo: string
     git: Git
     selection: GitSelection
     remote: string
+    branch: string
+    tip: string
     target: string
     targetRef: string
-    queue?: string
+    reason: string | undefined
+    dryRun: boolean
+    log: LocalBranchRetirement["log"]
+    protections: LocalBranchRetirement["protections"]
   }>,
-) {
-  return async (
-    candidate: LandedCandidate,
-  ): Promise<
-    Omit<LocalBranchRetirementResult, "archiveRef"> & {
-      archiveRef?: string
-      /** What held the tip when it was removed: main (ancestry), or the ending event that keeps it. */
-      custody?: "main" | "event"
-      event?: Readonly<{ ref: string; tip: string }>
-    }
-  > => {
-    const { repo, git, target } = store
-    const { path: _path, landings: _landings, reason, local = true, origin = false, ...retirement } = candidate
-    const remoteTip = origin ? await readRemoteCommit(git, store.remote, `refs/heads/${candidate.branch}`) : undefined
-    if (remoteTip !== undefined && remoteTip !== candidate.tip) {
-      return {
-        outcome: "kept",
-        reason: "moved",
-        detail: `origin branch moved: expected ${candidate.tip}, found ${remoteTip}`,
-      }
-    }
-    if (origin) {
-      const reasons = await candidate.protections()
-      if (reasons.length > 0) return { outcome: "kept", reason: "held", detail: reasons.join("; ") }
-    }
-    const ancestry = await isAncestor(git, candidate.tip, target)
-    // A rebuilt landing (re-landed as its own commits) carries no ancestry link, but every commit the target
-    // lacks from the tip has a patch-equivalent commit in its history (34265). A commit with no patch — an empty
-    // or graph-only one — and a multi-commit squash are not proved by per-commit matches, so both stay unique;
-    // tree equality alone never licenses a retirement (29450).
-    const component = store.queue === undefined
-    const proof = ancestry
-      ? { kind: "ancestry" as const }
-      : store.queue !== undefined && (await patchEquivalentOffTarget(git, target, candidate.tip))
-        ? await contentProof(git, store.queue)
-        : undefined
-    if (proof === undefined) {
-      return {
-        outcome: "kept",
-        reason: "unreached",
-        detail: `exact branch head ${candidate.tip} is not an ancestor of target ${target}${component ? "" : " and no target commit carries its patches"}; kept for owner review`,
-      }
-    }
-    const landedNote = ancestry ? "landed by ancestry" : "landed by content (patch-id)"
-    const landed = local
-      ? await retireLocalBranch({
-          ...retirement,
-          repo,
-          git,
-          reason: reason ?? landedNote,
-          disposition: { kind: "landed", target, proof },
-        })
-      : {
-          outcome: candidate.dryRun ? ("eligible" as const) : ("removed" as const),
-          reason: reason ?? landedNote,
-        }
-    let ending: Awaited<ReturnType<typeof drop>> | undefined
-    if (origin && !candidate.dryRun && landed.outcome === "removed" && remoteTip !== undefined) {
-      // #40878 B3 (@cto 5c2f8c30): the queue's own runner's backend, so the origin retirement uses the queue's env.
-      const eventStore = createEventStore(repo, store.remote, store.selection, runnerFor(store.git).backend)
-      if (store.queue !== undefined) {
-        ending = await drop(eventStore, {
-          queue: store.queue,
-          branch: candidate.branch,
-          by: candidate.actor,
-          retire: { tip: candidate.tip },
-          note: reason ?? landedNote,
-          protections: () => candidate.protections(),
-        })
-      } else {
-        await retireOriginBranch(eventStore, {
-          branch: candidate.branch,
-          head: candidate.tip,
-          authority: { kind: "published-main", ref: store.targetRef, tip: target },
-          protections: () => candidate.protections(),
-        })
-      }
-      candidate.log.write({
-        kind: "observation",
-        branch: candidate.branch,
-        scope: "branch-retirement",
-        reason:
-          ending === undefined
-            ? `${repo}: retired origin ${candidate.branch}@${candidate.tip}; ${store.targetRef}@${target} contains its exact tip`
-            : ending.main === undefined
-              ? `${repo}: retired origin ${candidate.branch}@${candidate.tip}; kept by event ${ending.event}`
-              : `${repo}: retired origin ${candidate.branch}@${candidate.tip}; kept by published main ${ending.main.ref}@${ending.main.tip}; event ${ending.event}`,
-      })
-    }
+): Promise<Readonly<{ outcome: "removed" | "kept" | "eligible"; reason: string; detail?: string }>> {
+  const { repo, git, branch, tip, target, targetRef } = input
+  const remoteTip = await readRemoteCommit(git, input.remote, `refs/heads/${branch}`)
+  if (remoteTip !== undefined && remoteTip !== tip) {
     return {
-      ...landed,
-      ...(origin && !local && remoteTip === undefined && !candidate.dryRun
-        ? { detail: `already retired: origin ${candidate.branch} is absent; this run deleted no ref` }
-        : {}),
-      custody: ending === undefined ? "main" : "event",
-      ...(ending === undefined || store.queue === undefined
-        ? {}
-        : {
-            event: { ref: changesRef(store.queue, candidate.branch), tip: ending.event },
-          }),
+      outcome: "kept",
+      reason: "moved",
+      detail: `origin branch moved: expected ${tip}, found ${remoteTip}`,
     }
   }
+  const reasons = await input.protections()
+  if (reasons.length > 0) return { outcome: "kept", reason: "held", detail: reasons.join("; ") }
+  const kept = await offComponentMain(git, tip, target)
+  if (kept !== undefined) return kept
+  const reason = input.reason ?? "landed by ancestry"
+  if (input.dryRun) return { outcome: "eligible", reason }
+  if (remoteTip === undefined) {
+    return {
+      outcome: "removed",
+      reason,
+      detail: `already retired: origin ${branch} is absent; this run deleted no ref`,
+    }
+  }
+  // #40878 B3 (@cto 5c2f8c30): the queue's own runner's backend, so the origin retirement uses the queue's env.
+  await retireOriginBranch(createEventStore(repo, input.remote, input.selection, runnerFor(git).backend), {
+    branch,
+    head: tip,
+    authority: { kind: "published-main", ref: targetRef, tip: target },
+    protections: () => input.protections(),
+  })
+  input.log.write({
+    kind: "observation",
+    branch,
+    scope: "branch-retirement",
+    reason: `${repo}: retired origin ${branch}@${tip}; ${targetRef}@${target} contains its exact tip`,
+  })
+  return { outcome: "removed", reason }
 }
 
 /** Who may retire a change's tip without an explicit withdrawal call (30683, 30999): its recorded submitter, the

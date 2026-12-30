@@ -1,4 +1,4 @@
-import { closeSync, fsyncSync, openSync, realpathSync } from "node:fs"
+import { closeSync, fsyncSync, openSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { gitTransportEnvironment } from "@yrd/process"
 
@@ -6,7 +6,6 @@ import { findArchiveRefFor } from "git-super/archive-ref"
 import { changedCommitGitlinks } from "git-super/commit-graph"
 import type { RefDeleteEnvLink } from "git-super/ref-delete-requests"
 import { createGitWorktreeStore, worktreeOperationBranch } from "git-super/worktree"
-import { inspectCheckoutGitMetadata } from "git-super"
 import {
   ChainCustodyMismatch,
   drop,
@@ -30,12 +29,8 @@ export type LocalBranchRetirement = Readonly<{
   reason: string
   /** An explicit discard's superseding commit, recorded beside the kept or lost tip so a wrong discard can be undone. */
   supersededBy?: string
-  /** Read the same eligibility and protections without writing custody or deleting a ref. */
-  dryRun?: boolean
   /** A proven worktree-less retained store: its own attached HEAD is not a live checkout (30094). */
   worktreeLess?: boolean
-  /** Exact attached checkout retained by the GitSuper detach/delete/restore operation. */
-  retainedCheckout?: string
   /**
    * hh#44466 part 4: the environment this branch belongs to, read before the environment is removed. With it, a
    * delete git refuses only for the common dir's `packed-refs.lock` (a sandboxed seat) is filed for the shared-main
@@ -91,7 +86,7 @@ export type LocalBranchRetirement = Readonly<{
 
 export type LocalBranchRetirementResult = Readonly<{
   /** `queued`: the delete is filed for the shared-main updater at `request`; the branch still exists. */
-  outcome: "removed" | "kept" | "failed" | "eligible" | "queued"
+  outcome: "removed" | "kept" | "failed" | "queued"
   request?: string
   /** The dropped ref that keeps the tip: a queued delete's holder, or a content-proved branch's kept name. */
   held?: string
@@ -125,8 +120,6 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     gitProcess: seamProcess(git, repo),
     env: gitTransportEnvironment(globalThis.process.env),
   })
-  const retainedMetadata =
-    input.retainedCheckout === undefined ? undefined : await inspectCheckoutGitMetadata(input.retainedCheckout)
   let firstProtectionRead = true
   let completedArchive: string | undefined
   // A tip proven in its target needs no custody of its own (30683): reachability() proves it for a merged or
@@ -179,16 +172,6 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     const self = resolve(repo)
     for (const row of await store.list()) {
       if (input.worktreeLess === true && resolve(row.path) === self) continue
-      if (retainedMetadata !== undefined && row.branch === `refs/heads/${branch}`) {
-        const registered = realpathSync(row.path)
-        if (
-          registered === retainedMetadata.gitDirectory ||
-          (registered !== retainedMetadata.commonDirectory &&
-            (await inspectCheckoutGitMetadata(row.path)).gitDirectory === retainedMetadata.gitDirectory)
-        ) {
-          continue
-        }
-      }
       if (row.branch === `refs/heads/${branch}`) return { code: "held", detail: `branch is checked out at ${row.path}` }
       if (row.branch === undefined) {
         const operation = worktreeOperationBranch(row.path)
@@ -263,13 +246,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     if (kept === undefined) kept = await reachability()
     const alreadyMerged =
       kept === undefined && disposition.kind === "closed" && (await isAncestor(git, tip, disposition.target))
-    if (
-      kept === undefined &&
-      !input.dryRun &&
-      disposition.kind === "closed" &&
-      !alreadyMerged &&
-      disposition.localCustody
-    ) {
+    if (kept === undefined && disposition.kind === "closed" && !alreadyMerged && disposition.localCustody) {
       custody = await writeLocalCustody(git, disposition.localCustody.commonDirectory, {
         queue: disposition.queue,
         branch,
@@ -279,7 +256,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         reason,
         ...(disposition.advanced === undefined ? {} : { recorded: disposition.advanced.recorded }),
       })
-    } else if (kept === undefined && !input.dryRun && disposition.kind === "closed" && !alreadyMerged) {
+    } else if (kept === undefined && disposition.kind === "closed" && !alreadyMerged) {
       // The event that keeps the exact tip is on origin's chain before the local name can go (30683).
       const advanced = disposition.advanced
       custody = await drop(disposition.store, {
@@ -298,7 +275,6 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     }
     if (
       kept === undefined &&
-      !input.dryRun &&
       !completedOnTarget &&
       disposition.kind === "landed" &&
       disposition.proof.kind === "content"
@@ -316,7 +292,7 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         throw new RetirementKept({ code: "held", detail: cause instanceof Error ? cause.message : String(cause) })
       }
     }
-    if (kept === undefined && !input.dryRun && disposition.kind === "discarded") {
+    if (kept === undefined && disposition.kind === "discarded") {
       try {
         decision = input.log.write({
           kind: "local-branch-retirement",
@@ -350,12 +326,6 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
     if (kept === undefined && (completedArchive !== undefined || completedOnTarget)) kept = await reachability()
     if (kept !== undefined) {
       result = formatKept(kept)
-    } else if (input.dryRun) {
-      result = {
-        outcome: "eligible",
-        ...(completedArchive === undefined ? {} : { archiveRef: completedArchive }),
-        reason,
-      }
     } else if (completedOnTarget) {
       result = {
         outcome: "removed",
@@ -375,7 +345,6 @@ export async function retireLocalBranch(input: LocalBranchRetirement): Promise<L
         branch,
         tip,
         ...(held === undefined ? {} : { verify: held }),
-        ...(input.retainedCheckout === undefined ? {} : { retainedCheckout: input.retainedCheckout }),
         ...(input.queueRefDelete === undefined ? {} : { deferral: refDeleteDeferral(input, input.queueRefDelete) }),
         beforeRemove: async () => {
           // An unused branch is proved by its log, which can grow and still come back to the same tip.

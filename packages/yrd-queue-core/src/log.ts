@@ -1591,8 +1591,8 @@ function cachedRunsIn(
       }
     }
   }
-  // Standalone CLI command journals (`drop --local`, `drop --local --release-checkout`,
-  // `drop --retire`, `drop --issue`, `withdraw`, `author release`) share `<workdir>/logs/`
+  // Standalone CLI command journals (`drop --local`, `drop --retire`,
+  // `withdraw`, `author release`) share `<workdir>/logs/`
   // and carry `command` on their `run` header. When scanning `logs/` without an explicit
   // run selection, do not report their absent projection as a queue round fallback (30401).
   if (!explicitRun && commandJournal) {

@@ -60,7 +60,6 @@ import {
   MAX_COVERAGE_ATTEMPTS,
   closeRequestFile,
   dropCloseRequest,
-  envRequestFile,
   listCloseRequests,
   listStagedCloseRequests,
   markCloseRequestNamed,
@@ -73,9 +72,7 @@ import {
   writeCloseRequest,
   type EnvCloseRequest,
   type EnvCloseRequestOptions,
-  type EnvReleaseRequest,
-  type StoredEnvRequest,
-  type StoredReleaseRequest,
+  type StoredCloseRequest,
 } from "./env-close-requests.ts"
 import { environmentProvenance } from "./env-cleanup-provenance.ts"
 import { readEnvIssueState, type EnvIssueState } from "./env-issue-state.ts"
@@ -111,25 +108,6 @@ const SWEEP_INSPECTION_BATCH = 8
 const CLOSE_BUDGET_MS = 10 * 60_000
 // The independent registry sweep still yields after one locked close per round, including a kept result or a throw.
 const CLOSE_ATTEMPTS_PER_ROUTE = 1
-// A delegated release unblocks a seat now; it has its own budget, ahead of the close backlog (29772).
-const RELEASE_ATTEMPTS_PER_ROUND = 1
-
-/** One row of a release receipt, as `releaseRetainedCheckouts` reports it. */
-type ReleaseRoundRow = Readonly<{ repo: string; branch: string; reason: string; detail?: string }>
-
-/**
- * The round's own run of a delegated `drop --release-checkout` (29772): the same release, `--apply`, under the
- * same admission, using the queue round's own census, which may also be incomplete.
- */
-export type ReleaseCheckoutRound = (request: StoredReleaseRequest) => Promise<
-  Readonly<{
-    removed: readonly ReleaseRoundRow[]
-    alreadyRetired: readonly ReleaseRoundRow[]
-    kept: readonly ReleaseRoundRow[]
-    failed: readonly ReleaseRoundRow[]
-    needsDelegation: readonly ReleaseRoundRow[]
-  }>
->
 // Covers opening through the first commit, including time waiting for review, unless the bay's recorded expiry has
 // passed first (34711).
 const FRESH_ENVIRONMENT_GRACE_MS = 24 * 60 * 60 * 1000
@@ -384,20 +362,6 @@ function blockedCustodyRefusalRecord(
 }
 
 /**
- * The remedy for a retired RELEASE request: the direct verb's own invocation, carrying the recorded branch,
- * tip, issue, reason and flags, so re-filing cannot silently become a different operation (@cto 13:21 PST,
- * ruling correction 2). Nothing here claims a capable reader exists.
- */
-function releaseRemedy(release: EnvReleaseRequest["release"]): string {
-  const flags = [
-    release.submodules ? "--submodules" : undefined,
-    release.discard === true ? "--discard" : undefined,
-  ].filter((flag): flag is string => flag !== undefined)
-  const tail = flags.length === 0 ? "" : ` ${flags.join(" ")}`
-  return `re-file the same release from the same repository: yrd drop ${release.branch} --local --release-checkout --tip ${release.tip} --issue ${release.issue} --reason ${JSON.stringify(release.reason)}${tail} (previews unless --apply)`
-}
-
-/**
  * The remedy for a retired CLOSE request: its recorded options, and the one precondition that failed, with no
  * claim that a capable reader is available on this host (@cto 13:21 PST, ruling corrections 2 and 4).
  */
@@ -453,7 +417,6 @@ async function consumeCloseRequests(
     io: YrdCliIO
     outcome: Pick<QueueRunOutcome, "run" | "log">
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
-    releaseCheckout?: ReleaseCheckoutRound
     readTip: (repository: string, branch: string) => Promise<string | undefined>
     /** The round's stop: once aborted, no further locked close starts (#41802). */
     stop?: AbortSignal
@@ -473,7 +436,7 @@ async function consumeCloseRequests(
   let liveUsePrecheckFailure: string | undefined
   const journal = (
     file: string,
-    request: StoredEnvRequest | undefined,
+    request: StoredCloseRequest | undefined,
     path: string,
     result: string,
     why: string,
@@ -484,10 +447,7 @@ async function consumeCloseRequests(
     if (liveUsePrecheckFailure !== undefined) {
       why += `; live-use precheck unavailable: ${liveUsePrecheckFailure}; direct-close recheck retained`
     }
-    const diagnostic =
-      result === "retired"
-        ? `${request?.intent === "release-checkout" ? "release" : "close"} not performed: ${why}`
-        : why
+    const diagnostic = result === "retired" ? `close not performed: ${why}` : why
     appendFileSync(
       outcome.log,
       `${JSON.stringify({
@@ -499,30 +459,19 @@ async function consumeCloseRequests(
         path,
         ...(request === undefined
           ? { requestFile: file }
-          : request.intent === "release-checkout"
-            ? {
-                request: {
-                  intent: request.intent,
-                  requester: request.requester,
-                  at: request.at,
-                  path: request.path,
-                  release: request.release,
-                  ...(request.coverageAttempts === undefined ? {} : { coverageAttempts: request.coverageAttempts }),
-                },
-              }
-            : {
-                request: {
-                  intent: request.intent,
-                  requester: request.requester,
-                  at: request.at,
-                  options: request.options,
-                  path: request.path,
-                  head: request.head,
-                  ...(request.ending === undefined ? {} : { ending: request.ending }),
-                  ...(fingerprint === undefined ? {} : { fingerprint }),
-                  ...(request.coverageAttempts === undefined ? {} : { coverageAttempts: request.coverageAttempts }),
-                },
-              }),
+          : {
+              request: {
+                intent: request.intent,
+                requester: request.requester,
+                at: request.at,
+                options: request.options,
+                path: request.path,
+                head: request.head,
+                ...(request.ending === undefined ? {} : { ending: request.ending }),
+                ...(fingerprint === undefined ? {} : { fingerprint }),
+                ...(request.coverageAttempts === undefined ? {} : { coverageAttempts: request.coverageAttempts }),
+              },
+            }),
         result,
         why: diagnostic,
         ...timing,
@@ -536,7 +485,7 @@ async function consumeCloseRequests(
   // name every staged row, then put it back (its slot free) so this round
   // re-evaluates it existence-first, or drop it when a re-request stands.
   for (const staged of listStagedCloseRequests(workdir)) {
-    let interrupted: StoredEnvRequest | undefined
+    let interrupted: StoredCloseRequest | undefined
     try {
       interrupted = readCloseRequest(staged)
     } catch (cause) {
@@ -545,7 +494,7 @@ async function consumeCloseRequests(
       continue
     }
     if (interrupted === undefined) continue
-    const slot = envRequestFile(workdir, interrupted)
+    const slot = closeRequestFile(workdir, interrupted.path)
     if (!unstageCloseRequest(staged, slot)) {
       journal(
         slot,
@@ -567,7 +516,7 @@ async function consumeCloseRequests(
   }
   // Read cheap intent metadata before choosing the oldest batch; filenames do not encode request age.
   // CLOSE_BUDGET_MS bounds locked closes. Unreadable files are named and left standing without a slot.
-  const readable: Array<{ file: string; request: StoredEnvRequest }> = []
+  const readable: Array<{ file: string; request: StoredCloseRequest }> = []
   for (const file of listCloseRequests(workdir)) {
     try {
       const standing = readCloseRequest(file)
@@ -585,8 +534,7 @@ async function consumeCloseRequests(
     // A seat's own request (no `ending`) goes before the round's automatic filings for ended environments, so a
     // seat waits only behind other seats (31447, @cto 212b4ba9). Writers use UTC ISO times; retries retain the
     // original intent time.
-    // A release request is always a seat's own; only a close carries `ending`.
-    const automatic = (request: StoredEnvRequest) => request.intent === "close" && request.ending !== undefined
+    const automatic = (request: StoredCloseRequest) => request.ending !== undefined
     const seat = Number(automatic(a.request)) - Number(automatic(b.request))
     // #42288 (@cto 5a0b784d): a request a pass already tried and put back waits behind every untried one, so the
     // next pass resumes after it rather than re-spending the budget on the same refused rows at the front.
@@ -595,151 +543,6 @@ async function consumeCloseRequests(
     const age = left === right ? 0 : left < right ? -1 : 1
     return seat || age || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0)
   })
-  const releases = readable.flatMap(({ file, request }) =>
-    request.intent === "release-checkout" ? [{ file, request }] : [],
-  )
-  const closes = readable.flatMap(({ file, request }) => (request.intent === "close" ? [{ file, request }] : []))
-  // 29772 (@cto c8d7113d): releases go first, on their own budget. The tip is read before any census: a moved
-  // or gone branch retires the request as stale-reference, an unreadable one as unreadable, and neither is a
-  // coverage attempt; a held release
-  // (readable holder, live use, a refused protection) retires at once with its reason; only an incomplete
-  // census retries, up to MAX_COVERAGE_ATTEMPTS rounds.
-  let releaseAttempted = 0
-  for (const { file, request } of releases) {
-    if (releaseAttempted >= RELEASE_ATTEMPTS_PER_ROUND) break
-    const { branch, tip } = request.release
-    if (input.releaseCheckout === undefined) {
-      journal(
-        file,
-        request,
-        request.path,
-        "kept",
-        `this round has no release reader; ${releases.length} release request(s) left standing for a round that has one`,
-      )
-      break
-    }
-    let current: string | undefined
-    try {
-      current = await input.readTip(request.path, branch)
-    } catch (cause) {
-      // A tip the round cannot read is not a moved branch (@cto 585d1eac): its own class, cause named.
-      journal(
-        file,
-        request,
-        request.path,
-        "unreadable",
-        `refs/heads/${branch} in ${request.path} cannot be read: ${String(cause)}; nothing applied, the branch and its checkout kept`,
-      )
-      dropCloseRequest(file)
-      continue
-    }
-    if (current !== tip) {
-      journal(
-        file,
-        request,
-        request.path,
-        "stale-reference",
-        `refs/heads/${branch} is ${current ?? "absent"}, not the requested tip ${tip}; nothing applied`,
-      )
-      dropCloseRequest(file)
-      continue
-    }
-    releaseAttempted++
-    const staged = stageCloseRequest(file)
-    const startedAt = Date.now()
-    const timing = { started_at: new Date(startedAt).toISOString(), elapsed_ms: 0 }
-    const rows = (list: readonly ReleaseRoundRow[]): string =>
-      list
-        .map((row) => `${row.repo} ${row.branch}: ${row.reason}${row.detail === undefined ? "" : ` (${row.detail})`}`)
-        .join("; ")
-    let report: Awaited<ReturnType<ReleaseCheckoutRound>>
-    try {
-      report = await input.releaseCheckout(request).finally(() => {
-        timing.elapsed_ms = Date.now() - startedAt
-      })
-    } catch (cause) {
-      journal(file, request, request.path, "retired", `${String(cause)}; branch and checkout kept`, undefined, timing)
-      dropCloseRequest(staged)
-      continue
-    }
-    if (
-      report.failed.length === 0 &&
-      report.needsDelegation.length > 0 &&
-      report.kept.length === report.needsDelegation.length
-    ) {
-      // A standing request never counts past the bound: the row keeps naming the same bound instead of
-      // reading as more retries than a first request would ever get.
-      const attempts = Math.min(request.coverageAttempts ?? 0, MAX_COVERAGE_ATTEMPTS - 1) + 1
-      const retried = { ...request, coverageAttempts: attempts }
-      // #37455-A (@cto 66909a0f): the bound is not a reason to forget the environment. An EACCES on a
-      // same-UID pid read is usually a process mid-exec that clears on a later read, and retiring the
-      // request here preserved the tree with nothing left to retry it — five present /hh/var/wt trees
-      // still carried a retired request. The request stands, keeps naming the unreadable pid on every
-      // round, and the first round whose census certifies coverage removes the environment. The
-      // counter stops at the bound so the row never reads as more retries than were ever attempted.
-      // A release-checkout request keeps the old bound: its remedy is a re-file by its owner, not an
-      // environment the queue must eventually remove.
-      if (attempts >= MAX_COVERAGE_ATTEMPTS && request.intent !== "release-checkout") {
-        journal(
-          file,
-          retried,
-          request.path,
-          "kept",
-          `coverage refused at the ${MAX_COVERAGE_ATTEMPTS}-round bound; the request stands and is retried every round until the census certifies coverage or a person closes it; last: ${rows(report.needsDelegation)}; ${releaseRemedy(request.release)}`,
-          undefined,
-          timing,
-        )
-        restoreCloseRequest(staged, file, MAX_COVERAGE_ATTEMPTS)
-      } else if (attempts >= MAX_COVERAGE_ATTEMPTS) {
-        journal(
-          file,
-          retried,
-          request.path,
-          "retired",
-          `the census could not certify coverage in ${attempts} rounds (bound ${MAX_COVERAGE_ATTEMPTS}); pending request retired; last: ${rows(report.needsDelegation)}; ${releaseRemedy(request.release)}`,
-          undefined,
-          timing,
-        )
-        dropCloseRequest(staged)
-      } else {
-        journal(
-          file,
-          retried,
-          request.path,
-          "kept",
-          `coverage refused ${attempts} of ${MAX_COVERAGE_ATTEMPTS}; retried next round: ${rows(report.needsDelegation)}`,
-          undefined,
-          timing,
-        )
-        restoreCloseRequest(staged, file, attempts)
-      }
-      continue
-    }
-    if (report.failed.length > 0 || report.kept.length > 0) {
-      journal(
-        file,
-        request,
-        request.path,
-        "retired",
-        `held: ${rows([...report.failed, ...report.kept])}; branch kept`,
-        undefined,
-        timing,
-      )
-      dropCloseRequest(staged)
-      continue
-    }
-    journal(
-      file,
-      request,
-      request.path,
-      "released",
-      `${rows([...report.removed, ...report.alreadyRetired])}; checkout bytes kept`,
-      undefined,
-      timing,
-    )
-    dropCloseRequest(staged)
-  }
-  if (closes.length === 0) return { attempted: 0, closed: 0, handled: new Set(), proofs, deferredOnStop: 0 }
   let inventory = await environmentInventory(registry, worktrees, workdir)
   let inventoryStale = false
   const budgetStartedAt = Date.now()
@@ -754,7 +557,7 @@ async function consumeCloseRequests(
   let closed = 0
   let deferredOnStop = 0
   const handled = new Set<string>()
-  for (const { file, request } of closes) {
+  for (const { file, request } of readable) {
     liveUsePrecheckFailure = undefined
     // Cheap dispositions: missing path, absent registration, held registration, or changed HEAD.
     // After admission fills, use the captured inventory; refreshing it would spawn Git for a deferred row.
@@ -1691,8 +1494,6 @@ async function cleanupEnvironments(
     onYielded?: () => void
     /** Told about each environment this run closed; telling never gates the close. */
     onEnvironmentClosed?: (closed: ClosedEnvironment) => Promise<void>
-    /** Runs a delegated `drop --release-checkout` in this round (29772); absent, release requests stay standing. */
-    releaseCheckout?: ReleaseCheckoutRound
   }>,
   progress: CleanupProgress,
 ): Promise<readonly WorktreeRemovalProof[]> {
@@ -2146,7 +1947,6 @@ async function cleanupEnvironments(
     io,
     outcome,
     ...(input.onEnvironmentClosed === undefined ? {} : { onEnvironmentClosed: input.onEnvironmentClosed }),
-    ...(input.releaseCheckout === undefined ? {} : { releaseCheckout: input.releaseCheckout }),
     readTip: (repository, branch) =>
       refAt(gitIn(repository, undefined, input.selection, { env: input.env }), `refs/heads/${branch}`),
   })

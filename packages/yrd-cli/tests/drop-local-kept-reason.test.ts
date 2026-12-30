@@ -109,7 +109,7 @@ it("names --submitter and --reason in the --discard help", async () => {
     help
       .stdout()
       .replace(/\s+/gu, " ")
-      .match(/--discard (.*?) --release-checkout/u)?.[1] ?? ""
+      .match(/--discard (.*?) --retire/u)?.[1] ?? ""
   expect(discardHelp, help.stdout()).toContain("--reason")
   expect(discardHelp).toContain("--submitter")
 })
