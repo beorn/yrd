@@ -7,6 +7,7 @@ import {
   archivedChangesPrefix,
   configValue,
   gitIn,
+  CLONE_KEEPS_OBJECTS,
   populateReferenceStores,
   preflightQueueGitConfig,
   queueName,
@@ -338,6 +339,7 @@ async function ensureOwnedClone(
     mkdirSync(dirname(repo), { recursive: true })
     await gitIn(dirname(repo), undefined, selection, { env })([
       "clone",
+      ...CLONE_KEEPS_OBJECTS,
       "--quiet",
       "--origin",
       "origin",

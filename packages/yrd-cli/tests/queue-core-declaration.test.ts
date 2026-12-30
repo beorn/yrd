@@ -799,6 +799,37 @@ describe("a queue is the selected origin branch carrying config", () => {
     expect(await git(["show", `${published}:plain-check.txt`])).toBe("plain check\n")
   }, 15_000)
 
+  it.each(["publication-review-paths", "verdict-paths"])(
+    "queue run refuses a change to a path .yrd.yml lists under %s when it carries no GO",
+    async (key) => {
+      const repo = await world(`checks: []\n${key}: [locked.txt]\n`)
+      const git = gitIn(repo)
+      const target = (await git(["rev-parse", "HEAD"])).trim()
+      await createQueue(repo, "main", target, new Date("2026-12-30T19:00:00.000Z"))
+      await git(["checkout", "--quiet", "-b", "task/locked"])
+      writeFileSync(join(repo, "locked.txt"), "nobody read this\n")
+      await git(["add", "locked.txt"])
+      await git(["commit", "--quiet", "-m", "a change to the listed file"])
+      const submitted = capture(repo)
+      // Core submit asks for no GO, so the refusal below can only come from the round.
+      expect(
+        await coreQueueCommand(repo, submitted.io, { command: "submit", submitter: "fixture" }, { queue: "main" }),
+        submitted.stderr(),
+      ).toBe(0)
+      const run = capture(repo)
+      const reader = vi.fn<NonNullable<YrdCliIO["readPublicationVerdict"]>>()
+      const io = { ...run.io, readPublicationVerdict: reader }
+      expect(await runYrdProcess(["bun", "yrd", "queue", "run", "--queue", "main", "--json"], io), run.stderr()).toBe(1)
+      const store = createEventStore(repo, "origin", git.selection)
+      expect(await readStatus(store, "main", "task/locked")).toMatchObject({
+        status: "failed",
+        reason: expect.stringContaining("locked.txt needs a GO for this exact head"),
+      })
+      expect((await git(["ls-remote", "--heads", "origin", "main"])).split("\t")[0]).toBe(target)
+    },
+    30_000,
+  )
+
   it.each([
     ["setup:", 'setup: "true"\n'],
     ["notify:", 'notify:\n  - recorder: {on: [merged], run: "true"}\n'],
@@ -7388,6 +7419,8 @@ describe("a queue is the selected origin branch carrying config", () => {
       ),
       pause.stderr(),
     ).toBe(0)
+    const owned = queueDirectory(process.env.YRD_WORKDIR!, parseQueueAddress(`${destination}#main`))
+    expect(await gitIn(owned)(["config", "--local", "--get", "gc.pruneExpire"])).toBe("never\n")
     const preview = capture(repo)
     expect(
       await runYrdProcess(

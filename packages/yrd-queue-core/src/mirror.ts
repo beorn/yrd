@@ -25,7 +25,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { type FlockHandle, tryAcquireFlock } from "@bearly/flock"
-import type { Git } from "./git.ts"
+import { CLONE_KEEPS_OBJECTS, type Git } from "./git.ts"
 import { declaredSubmodules, gitlinksAt, holdsCommit } from "./reference.ts"
 import { archivedChangesPrefix, queueRefPrefix } from "./refs.ts"
 import { transportFaultIn } from "./setup-transport.ts"
@@ -315,6 +315,7 @@ export async function refreshQueueStatusStore(
     try {
       await options.gitIn(dirname(options.storePath))([
         "clone",
+        ...CLONE_KEEPS_OBJECTS,
         "--quiet",
         "--no-checkout",
         "--origin",

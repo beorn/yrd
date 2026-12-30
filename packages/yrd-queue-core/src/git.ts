@@ -856,6 +856,12 @@ const ROUTING_VARIABLES = new Set<string>([
 ])
 
 /**
+ * `git clone` arguments for a store the queue owns. Git's own clean-up may pack there, but it never deletes an object:
+ * without this setting it drops what no ref names after two weeks, and check trees borrow from these stores.
+ */
+export const CLONE_KEEPS_OBJECTS = ["--config", "gc.pruneExpire=never"] as const
+
+/**
  * The caller's environment without its routing variables, plus the queue's own
  * git configuration and its own author and committer identity.
  *

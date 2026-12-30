@@ -143,7 +143,15 @@ export type {
 } from "./events.ts"
 export { eventListRows, eventRows } from "./event-table.ts"
 export { transientPush5xxOf } from "./transient-push.ts"
-export { DIRECT_MERGE, mergedBy, mergedByRun, REFUSED_TRANSPORT, trailer, trailers } from "./git.ts"
+export {
+  CLONE_KEEPS_OBJECTS,
+  DIRECT_MERGE,
+  mergedBy,
+  mergedByRun,
+  REFUSED_TRANSPORT,
+  trailer,
+  trailers,
+} from "./git.ts"
 export { EventRefsAcquireExhausted, EventRefsMoved } from "./event-read.ts"
 export { incidentIn, incidentLine, incidentLines, incidentTrailers } from "./incident.ts"
 export type { Incident } from "./incident.ts"

@@ -31,7 +31,7 @@ import { accessSync, constants, existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { localMainsAtPin } from "git-super/local-main"
 import { ensureCommitObject } from "git-super/objects"
-import { GitExit, gitlinkRows, runnerFor, seamProcess, type Git } from "./git.ts"
+import { CLONE_KEEPS_OBJECTS, GitExit, gitlinkRows, runnerFor, seamProcess, type Git } from "./git.ts"
 import { DERIVE_COMPONENT_MAIN_SEAM, withRemoteSeam } from "./remote-calls.ts"
 import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "./remote.ts"
 
@@ -297,6 +297,7 @@ export async function populateReferenceStores(options: PopulateReference): Promi
               "-c",
               "protocol.file.allow=always",
               "clone",
+              ...CLONE_KEEPS_OBJECTS,
               "--quiet",
               "--no-checkout",
               "--origin",

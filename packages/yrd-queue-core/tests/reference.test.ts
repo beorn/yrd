@@ -198,6 +198,7 @@ describe("populateReferenceStores", () => {
       expect((await gitIn(store)(["rev-parse", "--path-format=absolute", "--show-toplevel"])).trim()).toBe(store)
       expect(await gitIn(store)(["for-each-ref", "--format=%(refname)"])).toContain("refs/remotes/origin/main")
       expect(existsSync(join(store, "objects/info/alternates"))).toBe(false)
+      expect(await gitIn(store)(["config", "--local", "--get", "gc.pruneExpire"])).toBe("never\n")
     }
     expect(created.every(({ ms }) => ms >= 0)).toBe(true)
   }, 60_000)

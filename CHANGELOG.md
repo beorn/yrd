@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Git no longer deletes objects by itself in the stores the queue makes for itself (hh #48698). Its clean-up drops
+  what no ref names after two weeks. The queue's clone, its status store and each component store are now cloned with
+  `gc.pruneExpire=never`: Git still packs there, but keeps every object. A store made before doesn't get the setting by
+  itself: set it there by hand, once.
+
 - A target may let several readers approve its protected paths (hh #49313). The refusal of a change without a verdict no
   longer names the CTO but the readers the target's settings name. The host's verdict reader now gets the head's author
   also at a submit that touches no protected path, so it can refuse a GO from the change's own author there too. The
