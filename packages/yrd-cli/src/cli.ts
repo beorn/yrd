@@ -1904,7 +1904,7 @@ function buildProgram(
         "Plain --local has no preview: it writes the event that keeps the tip at origin, then deletes the local branch.\n" +
         "For a cancelled change whose local tip advanced, its owner or the queue owner may use --reason <why>; open changes must be withdrawn first.\n" +
         "For a withdrawn root branch whose content will never be submitted, --discard --reason <why> records the withdrawal in a dropped event that keeps the exact tip, then deletes the local name.\n" +
-        "For a branch a folder still has checked out: git switch --detach in that folder first; its files stay.\n" +
+        "For a branch a folder still has checked out: git switch --detach in that folder first; its files stay. A folder with unsaved files or a lock still holds the branch.\n" +
         "For a queue-backed draft, --retire writes an ending event that keeps the exact tip as a Git parent; it creates no separate branch archive under refs/archive/. The event chain is retained, including after a manual move to refs/yrd-archive.\n",
     )
     .action(async (branch, options) =>

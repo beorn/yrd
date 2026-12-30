@@ -4,8 +4,9 @@
 
 - `yrd drop --issue <id>` without a branch, `--local --release-checkout`, and the no-op flags `--apply` and `--submodules`
   are gone (hh #49313). `yrd drop <branch> --local --tip <commit>` drops one branch. For a branch a folder still has
-  checked out, run `git switch --detach` in that folder first. `--issue` beside a branch still names the issue the caller
+  checked out, run `git switch --detach` in that folder first; unsaved files or a lock there still hold the branch. `--issue` beside a branch still names the issue the caller
   reviewed. The queue's round no longer serves release requests; a leftover request file is reported and left in place.
+  `yrd drop <branch> --issue <id> --dry-run` is now refused: it passed the check before, and then really dropped.
 
 - `yrd submit --verdict <message-id>` is the name of the option that names the reader's GO; `--cto-verdict` keeps working
   (hh #49313).
