@@ -90,6 +90,13 @@ export function processCwdCoverage(snapshot: ProcessCwdProjection) {
   return { uncleared, cleared, refusal }
 }
 
+function onlyDescriptorsClosed(entry: UnreadableProcess, environment: string): boolean {
+  const denied = entry.issues.filter((issue) => issue.reason === "denied")
+  const closed = entry.issues.filter((issue) => issue.reason === "missing" && /\/fd\/\d+$/u.test(issue.resource))
+  if (closed.length === 0 || denied.length === 0 || closed.length + denied.length !== entry.issues.length) return false
+  return clearedByIdentity({ ...entry, issues: denied }) !== undefined && missingMeansAbsent(entry.pid, environment)
+}
+
 /** Name denial evidence without printing the identity argv, which can contain secrets. */
 function unreadableLabel(entry: UnreadableProcess): string {
   const codes = [...new Set(entry.issues.flatMap((issue) => (issue.code === undefined ? [] : [issue.code])))]
@@ -241,7 +248,7 @@ export type CloseCensusReceipt = Readonly<{
    */
   reader: Readonly<{ pid: number; uid: number }>
   observed_at: string
-  /** What this admission's own walk cost. One close request is one walk here, so this is the whole cost. */
+  /** What the last look's walk cost. */
   elapsed_ms: number
 }>
 
@@ -282,6 +289,7 @@ export async function admitEnvironmentClose(
   io: YrdCliIO,
   censusSource?: () => Promise<ProcessCensus<"same-uid">>,
   budget?: CloseExecutionBudget,
+  look = 1,
 ): Promise<CloseAdmission> {
   const scanAllowance = () => {
     if (budget === undefined) return 2_000
@@ -294,6 +302,7 @@ export async function admitEnvironmentClose(
   const exempt = new Set<number>([process.pid])
   let descriptors: readonly EnvironmentFdRow[] = []
   let fdGapRefusal: string | undefined
+  let unclearedFd: readonly UnreadableProcess[] = []
   let provedGone = 0
   let ancestryAvailable = false
   let unreadableAncestor: number | undefined
@@ -358,7 +367,7 @@ export async function admitEnvironmentClose(
       const identity = unreadableByPid.get(row.pid)
       return [identity ?? { pid: row.pid, uid: row.uid ?? -1, comm: row.comm, denied: [], issues: fd.issues }]
     })
-    const unclearedFd = fdGaps.filter((entry) => clearedByIdentity(entry) === undefined)
+    unclearedFd = fdGaps.filter((entry) => clearedByIdentity(entry) === undefined)
     if (unclearedFd.length > 0) {
       fdGapRefusal = `same-UID process fd census proc could not read ${unclearedFd.map(fdGapLabel).join(", ")}; a holder among them cannot be ruled out`
     }
@@ -392,9 +401,6 @@ export async function admitEnvironmentClose(
     snapshot = await inspectProcessCwds({ deadlineMs, ...(budget === undefined ? {} : { signal: budget.signal }) })
   }
   scanAllowance()
-  // The walk and the projection built from it are this admission's census phase. One close request is
-  // one walk here — @cto declined reusing the round's snapshot across requests (40ms is not worth a
-  // wider window on a seat-requested close) — so this number is the whole cost of the census.
   const censusElapsedMs = Date.now() - censusStartedAt
   const coverage = processCwdCoverage(snapshot)
   io.stderr(
@@ -420,9 +426,14 @@ export async function admitEnvironmentClose(
         `${censusRefusal}; process ${fdHolder.pid} holds ${fdHolder.target} open; environment ${path} was preserved`,
       )
     }
+    const gaps = [...coverage.uncleared, ...unclearedFd]
+    const again = gaps.length > 0 && gaps.every((entry) => onlyDescriptorsClosed(entry, path))
+    if (again && look < 3) return admitEnvironmentClose(path, io, censusSource, budget, look + 1)
     return {
       kind: "needs-delegation",
-      refusal: censusRefusal,
+      refusal: again
+        ? `${censusRefusal}; a descriptor closed during each of ${look} looks; run the same command again`
+        : censusRefusal,
       census: {
         mechanism: snapshot.mechanism,
         complete: snapshot.complete,

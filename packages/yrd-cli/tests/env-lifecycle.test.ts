@@ -3802,6 +3802,77 @@ process.stdout.write(JSON.stringify({ state: "updated", path: args[3], retained:
     expect(existsSync(path)).toBe(true)
   })
 
+  it.runIf(process.platform === "linux")(
+    "looks again, at most twice, only when descriptors closed mid-look",
+    async () => {
+      const w = await world(":")
+      const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+      const observed = await removely.inspectProcessCensus({ scope: "same-uid", sources: ["cwd"], deadlineMs: 2_000 })
+      const held = join(path, "held-in-a-later-look.txt")
+      writeFileSync(held, "x")
+      const issue = (resource: string, reason: string, code?: string) => {
+        return { source: resource.split("/")[0], resource: `/proc/4000011/${resource}`, reason, code }
+      }
+      const closed = issue("fd/42", "missing", "ENOENT")
+      const denied = [issue("cwd", "denied", "EACCES"), issue("fd/0", "denied", "EACCES")]
+      const user = { pid: 4_000_011, argv: ["/usr/lib/systemd/systemd", "--user"] }
+      const look = (issues: readonly ReturnType<typeof issue>[], who = user, open: readonly string[] = []) => {
+        const unread = { uid: process.getuid?.(), comm: "systemd", denied: ["cwd", "fd"], ...who, issues }
+        const gap = (source: string) => ({
+          availability: "denied",
+          issues: issues.filter((one) => one.source === source),
+        })
+        const reader = open.map((target) => ({ name: "4", target }))
+        return {
+          rows: [
+            ...observed.rows,
+            { ...unread, sources: { cwd: gap("cwd"), fd: { ...gap("fd"), value: [] } } },
+            { pid: 4_000_012, sources: { fd: { availability: "readable", value: reader, issues: [] } }, issues: [] },
+          ],
+          coverage: { ...observed.coverage, complete: false, unreadable: [unread] },
+        } as unknown as removely.ProcessCensus<"same-uid">
+      }
+      const close = async (...looks: readonly ReturnType<typeof look>[]) => {
+        let taken = 0
+        const answer = await admitEnvironmentClose(path, capture(w.work).io, async () => looks[taken++]!).then(
+          (admission) => (admission.kind === "admitted" ? "admitted" : admission.refusal),
+          (error: unknown) => String(error),
+        )
+        return { taken, answer }
+      }
+      const once = [...denied, closed]
+      const again = "a descriptor closed during each of 3 looks; run the same command again"
+
+      expect(await close(look(once), look(denied))).toEqual({ taken: 2, answer: "admitted" })
+      expect(await close(look(once), look(once), look(once))).toEqual({
+        taken: 3,
+        answer: expect.stringContaining(again),
+      })
+      expect(await close(look(once), look(once, user, [held]))).toEqual({
+        taken: 2,
+        answer: expect.stringContaining(`process 4000012 holds ${held} open`),
+      })
+
+      const handle = openSync(held, "r")
+      try {
+        const holder = { ...user, pid: process.pid }
+        for (const [name, first] of Object.entries({
+          "unanswered descriptor": look([...once, issue("fd/43", "unanswered")]),
+          "denied process nobody can name": look(once, { ...user, argv: ["bun", "worker.ts"] }),
+          "holder seen when read again": look([closed], holder),
+          "holder seen when read again, beside cleared denials": look(once, holder),
+        })) {
+          expect(await close(first, look(denied)), name).toEqual({
+            taken: 1,
+            answer: expect.stringMatching(/^(?!.*looks).*could not read pid/su),
+          })
+        }
+      } finally {
+        closeSync(handle)
+      }
+    },
+  )
+
   /**
    * @failure 37455-B: the fd arm must not refuse a descriptor that is outside the tree, and must not
    *          read a pipe, socket or deleted entry as a holder.
