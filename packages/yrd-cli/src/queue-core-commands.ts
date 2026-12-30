@@ -6555,6 +6555,12 @@ export async function coreQueueCommand(
             targetSha: captured.oid,
             ...(config.setup === undefined ? {} : { setup: { logDir, run: config.setup, tmpdir: tempRoot } }),
           })
+          if (prepared.tree.base !== captured.oid) {
+            io.stderr(
+              `yrd: HEAD ${head.slice(0, 12)} lacks changes from ${config.target.branch} ${captured.oid.slice(0, 12)}. ` +
+                "This check uses scripts from HEAD and .yrd.yml from the target. The queue checks the merged tree.\n",
+            )
+          }
           for (const spec of specs) {
             const result = await runCheck({
               cwd: prepared.path,
