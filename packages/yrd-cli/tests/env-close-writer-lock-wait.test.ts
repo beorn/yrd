@@ -20,6 +20,7 @@ import { inspectProcessCensus, type ProcessCensus } from "removely"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { closeEnvironment, gitSuperRefusalDetail, isWriterLockWaitFailure } from "../src/env-commands.ts"
+import { admitEnvironmentClose } from "../src/env-close-holders.ts"
 import type { GitAuthCure } from "@yrd/queue-core"
 import { capture } from "./support/capture.ts"
 
@@ -201,6 +202,27 @@ async function idleCensus(): Promise<ProcessCensus<"same-uid">> {
   const observed = await inspectProcessCensus({ scope: "same-uid", sources: ["cwd", "fd"], deadlineMs: 2_000 })
   return { ...observed, rows: [], coverage: { ...observed.coverage, complete: true, unreadable: [] } }
 }
+
+it.runIf(process.platform === "linux").each([false, true])(
+  "refuses close for a visible file beside a denied descriptor (another closed %s, #49198)",
+  async (closed) => {
+    const path = mkdtempSync(join(tmpdir(), "yrd-partial-fd-"))
+    roots.push(path)
+    const target = join(path, "open.txt")
+    writeFileSync(target, "held")
+    const pid = 9_000_005
+    const issues = [
+      { source: "fd", resource: "fd/3", reason: "denied", code: "EACCES" } as const,
+      ...(closed ? [{ source: "fd", resource: "/fixture/fd/4", reason: "missing", code: "ENOENT" } as const] : []),
+    ]
+    const unreadable = [{ pid, uid: process.getuid!(), comm: "sshd-session", denied: ["fd"] as const, issues }]
+    const admission = admitEnvironmentClose(path, capture(path).io, async () => ({
+      rows: [{ pid, issues, sources: { fd: { availability: "denied", value: [{ name: "5", target }], issues } } }],
+      coverage: { complete: false, unreadable } as ProcessCensus<"same-uid">["coverage"],
+    }))
+    await expect(admission).rejects.toThrow(`process ${pid} holds ${target} open`)
+  },
+)
 
 // Existing writer-lock cases have no selected credential policy and cannot
 // detect either a synchronous status bypass or a once-only auth preflight.

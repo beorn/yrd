@@ -341,11 +341,9 @@ export async function admitEnvironmentClose(
     const knownAbsent = (entry: { pid: number; issues: readonly Readonly<{ reason: string; code?: string }>[] }) =>
       vanishedPids.has(entry.pid) || missingAbsent(entry.pid, entry.issues)
     provedGone = vanishedPids.size
-    descriptors = census.rows.flatMap((row) => {
-      const fd = row.sources.fd
-      if (fd?.availability !== "readable" || fd.value === undefined) return []
-      return fd.value.flatMap((descriptor) => [{ pid: row.pid, name: descriptor.name, target: descriptor.target }])
-    })
+    descriptors = census.rows.flatMap(({ pid, sources }) =>
+      (sources.fd?.value ?? []).map(({ name, target }) => ({ pid, name, target })),
+    )
     // An fd source that could not be read is a GAP, never "this process holds nothing" (@cto 37455-B):
     // the same rule the cwd coverage already follows, so a denial refuses or delegates by name.
     const fdGaps = census.rows.flatMap((row) => {
