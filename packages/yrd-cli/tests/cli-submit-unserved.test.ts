@@ -19,7 +19,7 @@ import {
   settleQueueIntent,
   stageQueueIntent,
 } from "@yrd/queue-core"
-import { afterAll, expect, it, vi } from "vitest"
+import { afterAll, expect, it, onTestFinished, vi } from "vitest"
 import { testGitIn as gitIn } from "../../../tests/support/test-git-in.ts"
 import { runYrdProcess } from "../src/cli.ts"
 import { resolveQueueWorkdir } from "../src/queue-location.ts"
@@ -77,26 +77,24 @@ async function submitting(...args: string[]) {
   return { work, run }
 }
 
-/**
- * Every path under the service root that belongs to this test's repository. The root is shared with the other test
- * files of the run, so the rest of it moves; each queue directory is named by its repository's path, and this
- * repository's path holds the test's own temporary directory name.
- */
-function everything(root: string, own: string): readonly string[] {
-  if (!existsSync(root)) return []
-  return (readdirSync(root, { recursive: true }) as string[]).filter((name) => name.includes(own)).sort()
+/** Every path under the service root, which has to be this test's own: a shared one changes while it is read. */
+function everything(root: string): readonly string[] {
+  return existsSync(root) ? (readdirSync(root, { recursive: true }) as string[]).sort() : []
 }
 
 it("refuses a repository whose queue no service has ever run, and writes nothing, the queue directory included", async () => {
   const { work, run } = await submitting()
+  const services = join(dirname(work), "services")
+  vi.stubEnv("YRD_WORKDIR", services)
+  onTestFinished(() => void vi.unstubAllEnvs())
   // The dry run is refused the same way, and it is also what lets the test learn the service root with nothing filed.
   const dry = await run("--dry-run")
   expect(dry.exitCode, dry.stdout + dry.stderr).not.toBe(0)
   expect(dry.stderr).toMatch(/has no queue: no Yrd round has ever run for it/u)
   const { workdir, resolution } = await resolveQueueWorkdir(work, "main", process.env)
-  const own = basename(dirname(work))
-  expect(workdir).toContain(own)
-  expect(everything(resolution.root, own)).toEqual([])
+  expect(resolution.root).toBe(services)
+  expect(workdir).toContain(services)
+  expect(everything(services)).toEqual([])
   expect(existsSync(workdir)).toBe(false)
 
   const refused = await run()
@@ -107,7 +105,7 @@ it("refuses a repository whose queue no service has ever run, and writes nothing
   expect(refused.stderr).toContain("nothing was submitted")
   expect(refused.stderr).toContain(join(workdir, QUEUE_HEALTH_DOCUMENT))
   expect(refused.stderr).toContain(join(workdir, ROUND_LOCK))
-  expect(everything(resolution.root, own)).toEqual([])
+  expect(everything(services)).toEqual([])
   expect(existsSync(workdir)).toBe(false)
 }, 60_000)
 

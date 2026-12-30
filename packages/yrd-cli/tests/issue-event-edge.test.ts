@@ -44,6 +44,8 @@ function queue() {
       const launch = launchIssueEvent({ ...note, ...writer(script) })
       if (!launch.launched) throw new Error(launch.why)
       await launch.exited
+      const ended = Date.now()
+      while (Date.now() === ended) await Bun.sleep(1)
     },
     restart: (script: string) => {
       const report = (line: string, refused = false): void => {
