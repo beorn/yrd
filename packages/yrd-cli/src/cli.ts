@@ -1746,64 +1746,9 @@ function buildProgram(
     env,
     cwd,
     resolveQueueLocation,
-    captureListJson: async (location) => {
-      let captured = ""
-      const captureIo: YrdCliIO = {
-        ...io,
-        stdout: (text) => {
-          captured += text
-        },
-      }
-      const code = await coreQueueCommand(location.repo, captureIo, listRequest([], {}), {
-        selection: location.selection,
-        populateReference: location.owned,
-        queue: location.queue,
-        workdir: location.workdir,
-        json: true,
-        env,
-        localStatusStore: localStatusStore(location),
-        log: log(),
-      })
-      if (code !== 0) {
-        throw new Error(`yrd uri read: queue list exited ${code}`)
-      }
-      return captured.trim()
-    },
-    captureShowJson: async (location, branch) => {
-      let captured = ""
-      const captureIo: YrdCliIO = {
-        ...io,
-        stdout: (text) => {
-          captured += text
-        },
-      }
-      const code = await coreQueueCommand(
-        location.repo,
-        captureIo,
-        { command: "show", branch },
-        {
-          selection: location.selection,
-          populateReference: location.owned,
-          queue: location.queue,
-          workdir: location.workdir,
-          json: true,
-          env,
-          localStatusStore: localStatusStore(location),
-          log: log(),
-        },
-      )
-      if (code !== 0) {
-        throw new Error(`yrd uri read: queue show ${branch} exited ${code}`)
-      }
-      return captured.trim()
-    },
-    runQueueSubmit: async (branch, options) => {
-      await queueSubmit(branch, options)
-    },
     runQueueView: async (filters, options) => {
       await queueList(filters, options)
     },
-    setExit,
   })
 
   const queueMerge = async (branch: string, options: MergeOptions): Promise<void> => {

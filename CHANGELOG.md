@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `yrd uri` keeps only `view`, which `km view yrd://…` runs (hh #35016). `resolve`, `read`, `list`, `watch` and `submit`
+  are gone, no caller was found: use `yrd list`, `yrd watch` and `yrd submit` (hh #49288).
+
 - `yrd drop --issue <id>` without a branch, `--local --release-checkout`, and the no-op flags `--apply` and `--submodules`
   are gone (hh #49313). `yrd drop <branch> --local --tip <commit>` drops one branch. For a branch a folder still has
   checked out, run `git switch --detach` in that folder first; unsaved files or a lock there still hold the branch. `--issue` beside a branch still names the issue the caller

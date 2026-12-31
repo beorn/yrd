@@ -50,13 +50,6 @@ export type YrdChangeUri = Readonly<{
 /** Canonical `yrd://` machine URI (ADR-0036): queue, run (`?run=N`), or change (`?change=<branch>[&head=<40-hex>]`). */
 export type YrdUri = YrdQueueUri | YrdRunUri | YrdChangeUri
 
-export type YrdCopyLink = Readonly<{
-  reference: string
-  uri: string
-  permalink: string | null
-  markdown: string
-}>
-
 const COMMIT_HEX_40 = /^[0-9a-f]{40}$/u
 const POSITIVE_DECIMAL = /^[1-9]\d*$/u
 
@@ -381,49 +374,6 @@ export function parseYrdUri(input: string): YrdUri {
     })
   }
   throw uriRefusal(input, "'head' requires 'change'")
-}
-
-/** Format a parsed `YrdUri` to its canonical RFC 3986 string (`formatYrdUri(parseYrdUri(u)) === u`). */
-export function formatYrdUri(uri: YrdUri): string {
-  const base = `yrd://${formatQueueAddress(uri.queue)}`
-  switch (uri.kind) {
-    case "queue":
-      return base
-    case "run":
-      return `${base}?run=${uri.number}`
-    case "change":
-      return `${base}?change=${encodeRfc3986QueryValue(uri.branch)}${uri.head === null ? "" : `&head=${uri.head}`}`
-  }
-}
-
-/** Produce all four ADR-0036 Copy Link outputs for a `yrd://` URI. */
-export function formatYrdCopyLink(uri: YrdUri): YrdCopyLink {
-  const queueAddr = formatQueueAddress(uri.queue)
-  const shortRepo = uri.queue.path.split("/").at(-1) ?? uri.queue.path
-  const canonical = formatYrdUri(uri)
-  switch (uri.kind) {
-    case "queue":
-      return Object.freeze({
-        reference: queueAddr,
-        uri: canonical,
-        permalink: null,
-        markdown: `[${shortRepo}@${uri.queue.queue}](${canonical})`,
-      })
-    case "run":
-      return Object.freeze({
-        reference: `${queueAddr}#${uri.number}`,
-        uri: canonical,
-        permalink: canonical,
-        markdown: `[${shortRepo}@${uri.queue.queue}#${uri.number}](${canonical})`,
-      })
-    case "change":
-      return Object.freeze({
-        reference: `${uri.branch} on ${queueAddr}`,
-        uri: canonical,
-        permalink: uri.head === null ? null : canonical,
-        markdown: `[${uri.branch}](${canonical})`,
-      })
-  }
 }
 
 /**
