@@ -792,6 +792,23 @@ it.each(["ignored files", "unsaved changes"] as const)(
   },
 )
 
+it("leaves a folder alone after a merge of a branch it wasn't opened for", async () => {
+  const w = await world(new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString())
+  await w.git(["-C", w.env, "switch", "--quiet", "-c", "fix/later"])
+  const close = vi.mocked(closeEnvironment)
+  const calls = close.mock.calls.length
+  close.mockRejectedValueOnce(
+    new Error("environment could not close", { cause: new IgnoredPayloadError("ignored payload at x") }),
+  )
+  const first = await runRound(w, createEnvironmentCleanup(), "other-branch-1", [])
+  expect(close.mock.calls.length - calls, JSON.stringify(first)).toBe(1)
+
+  const second = await runRound(w, createEnvironmentCleanup(), "other-branch-2", ["fix/later"])
+  expect(JSON.stringify(second)).toContain("environment was not opened for that branch")
+  expect(close.mock.calls.length - calls, JSON.stringify(second)).toBe(1)
+  expect(second.find((row) => "resting" in row)?.resting).toMatchObject({ "ignored files": 1 })
+})
+
 it("counts no unreadable census against the bound for refused closes", async () => {
   const w = await world(new Date().toISOString())
   const uid = process.getuid?.()

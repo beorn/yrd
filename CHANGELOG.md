@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A folder resting after a refused close stays at rest when a branch it wasn't opened for merges. Before, each start of the
+  queue forgot that rest and tried the folder again (hh #49288).
+
 - `yrd uri` keeps only `view`, which `km view yrd://…` runs (hh #35016). `resolve`, `read`, `list`, `watch` and `submit`
   are gone, no caller was found: use `yrd list`, `yrd watch` and `yrd submit` (hh #49288).
 

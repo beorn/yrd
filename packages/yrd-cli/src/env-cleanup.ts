@@ -307,13 +307,14 @@ function restingReason(
   if (
     rest.head !== row.head ||
     rest.branch !== row.branch ||
-    (ending !== undefined && rest.ending !== ending) ||
     rest.derivable !== JSON.stringify(derivable ?? null) ||
     Date.now() >= until
   ) {
     resting.delete(row.path)
     return undefined
   }
+  // A new ending gets its own try; the rest stays, since that route may keep the folder without one.
+  if (ending !== undefined && rest.ending !== ending) return undefined
   return `${rest.kind}: left alone until its commit or branch changes, at most until ${new Date(until).toISOString()}; ${rest.why}`
 }
 
