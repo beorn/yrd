@@ -2206,12 +2206,29 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
       const code = await runYrdProcess(["bun", "yrd", "env", "close", path, "--json", ...flags], run.io)
       return { code, out: run.stdout(), said: run.stderr() }
     }
-    const refs = await w.git(["for-each-ref"])
+    const gitFiles = () =>
+      Object.fromEntries(
+        readdirSync(join(w.work, ".git"), { recursive: true, withFileTypes: true })
+          .filter((entry) => entry.isFile())
+          .map((entry) => join(entry.parentPath, entry.name))
+          .map((file) => [file, readFileSync(file).toString("base64")]),
+      )
+    const before = gitFiles()
     const clean = await close("--dry-run")
     expect(clean.code, clean.said).toBe(0)
+    expect(gitFiles()).toEqual(before)
     expect(JSON.parse(clean.out)).toMatchObject({ admitted: true, removal: { state: "unchanged" } })
     expect((JSON.parse(clean.out) as { checked: string[] }).checked).toContain("removal")
 
+    const missing = join(dirname(w.work), "no-such-folder")
+    for (const flags of [["--dry-run"], []]) {
+      const unkept = await close("--retain", missing, ...flags)
+      expect(unkept.code, unkept.said).toBe(2)
+      expect(unkept.said).toContain(missing)
+      expect(existsSync(missing)).toBe(false)
+    }
+
+    const refs = await w.git(["for-each-ref"])
     const { YRD_GIT_SUPER_BIN, YRD_GIT_SUPER_SHA } = process.env
     for (const name of ["YRD_GIT_SUPER_BIN", "YRD_GIT_SUPER_SHA"]) vi.stubEnv(name, undefined)
     for (const flags of [["--dry-run"], []]) {

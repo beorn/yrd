@@ -3658,9 +3658,9 @@ export async function closeEnvironment(
     JSON.stringify(attribution),
   ]
   const rehearseRemoval = async (): Promise<unknown> => {
-    const retain = [retentionRoot, workdir].find((root) => existsSync(root))
+    const retain = options.retain !== undefined || existsSync(retentionRoot) ? retentionRoot : workdir
     if (
-      retain === undefined ||
+      (options.retain === undefined && !existsSync(retain)) ||
       options.preserve === true ||
       closeState.admissibleGitlinks.length > 0 ||
       options.componentCustody !== undefined ||
@@ -3672,7 +3672,7 @@ export async function closeEnvironment(
       return JSON.parse(await git([...removeArguments(retain), "--dry-run"]))
     } catch (error) {
       throw new Error(
-        `environment ${path} would not close; git super worktree remove refuses now: ${error instanceof Error ? error.message : String(error)}${gitSuperRefusalDetail(error)}; nothing was written and the environment was kept`,
+        `environment ${path} would not close; git super worktree remove refuses now: ${error instanceof Error ? error.message : String(error)}${gitSuperRefusalDetail(error)}; the environment was kept`,
         { cause: error },
       )
     }
