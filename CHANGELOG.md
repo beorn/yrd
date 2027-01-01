@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `yrd env close --dry-run` runs git-super's own dry run for an environment with components, so it refuses where the real
+  close would, a `yrd` started without its launcher included. Before, it said yes and the close then refused (hh #47740).
+
 - A folder resting after a refused close stays at rest when a branch it wasn't opened for merges. Before, each start of the
   queue forgot that rest and tried the folder again (hh #49288).
 

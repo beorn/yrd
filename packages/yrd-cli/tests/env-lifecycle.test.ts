@@ -2197,6 +2197,43 @@ describe("yrd env close preserves anything it cannot safely remove", () => {
     expect(await w.git(["worktree", "list", "--porcelain"])).toContain(path)
   })
 
+  it("a dry run of an environment with components refuses for the removal's own reason and writes nothing", async () => {
+    const w = await world(":")
+    await addMaterializedDependency(w)
+    const { path } = await openEnvironment(w.work, (await w.git(["rev-parse", "HEAD"])).trim())
+    const close = async (...flags: string[]) => {
+      const run = capture(w.work)
+      const code = await runYrdProcess(["bun", "yrd", "env", "close", path, "--json", ...flags], run.io)
+      return { code, out: run.stdout(), said: run.stderr() }
+    }
+    const refs = await w.git(["for-each-ref"])
+    const clean = await close("--dry-run")
+    expect(clean.code, clean.said).toBe(0)
+    expect(JSON.parse(clean.out)).toMatchObject({ admitted: true, removal: { state: "unchanged" } })
+    expect((JSON.parse(clean.out) as { checked: string[] }).checked).toContain("removal")
+
+    const { YRD_GIT_SUPER_BIN, YRD_GIT_SUPER_SHA } = process.env
+    for (const name of ["YRD_GIT_SUPER_BIN", "YRD_GIT_SUPER_SHA"]) vi.stubEnv(name, undefined)
+    for (const flags of [["--dry-run"], []]) {
+      const bare = await close(...flags)
+      expect(bare.code, bare.said).toBe(2)
+      expect(bare.said).toContain("no frozen git-super selection")
+    }
+    vi.stubEnv("YRD_GIT_SUPER_BIN", YRD_GIT_SUPER_BIN)
+    vi.stubEnv("YRD_GIT_SUPER_SHA", YRD_GIT_SUPER_SHA)
+
+    const extra = join(dirname(w.work), "extra")
+    await gitIn(join(path, "vendor/dependency"))(["worktree", "add", "--quiet", "-b", "side", extra])
+    writeFileSync(join(extra, "only-here.txt"), "not committed\n")
+    for (const flags of [["--dry-run"], []]) {
+      const held = await close(...flags)
+      expect(held.code, held.said).toBe(2)
+      expect(held.said).toContain("nested component worktree(s) cannot be removed safely")
+    }
+    expect(existsSync(path)).toBe(true)
+    expect(await w.git(["for-each-ref"])).toBe(refs)
+  })
+
   /** @failure Automatic custody is lost on a plain checkout, its keep is mistaken for a removal,
    * or manual/no-rehome closes accidentally acquire the automatic policy.
    * @level l2

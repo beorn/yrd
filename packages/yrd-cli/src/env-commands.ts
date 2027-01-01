@@ -3634,8 +3634,53 @@ export async function closeEnvironment(
     saysUnknownNames(path, "env close", io),
   )
   const derivable = options.derivable ?? config?.derivable
+  const retentionRoot =
+    options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
+  const needsGitSuper = (modules: string): boolean =>
+    modules.trim() !== "" ||
+    closeState.admittedRemovedSubmodules.length > 0 ||
+    options.retain !== undefined ||
+    options.noRehome === true
+  const removeArguments = (retain: string): string[] => [
+    "super",
+    "--json",
+    "worktree",
+    "remove",
+    path,
+    "--retain",
+    retain,
+    ...(options.noRehome === true ? ["--no-rehome"] : []),
+    ...(options.componentCustody === undefined
+      ? []
+      : ["--component-custody", JSON.stringify(options.componentCustody)]),
+    ...preservedRefs.flatMap((ref) => ["--preserved", ref]),
+    "--attribution",
+    JSON.stringify(attribution),
+  ]
+  const rehearseRemoval = async (): Promise<unknown> => {
+    const retain = [retentionRoot, workdir].find((root) => existsSync(root))
+    if (
+      retain === undefined ||
+      options.preserve === true ||
+      closeState.admissibleGitlinks.length > 0 ||
+      options.componentCustody !== undefined ||
+      env.GIT_SUPER_AUTH_POLICY !== undefined
+    ) {
+      return undefined
+    }
+    try {
+      return JSON.parse(await git([...removeArguments(retain), "--dry-run"]))
+    } catch (error) {
+      throw new Error(
+        `environment ${path} would not close; git super worktree remove refuses now: ${error instanceof Error ? error.message : String(error)}${gitSuperRefusalDetail(error)}; nothing was written and the environment was kept`,
+        { cause: error },
+      )
+    }
+  }
   if (options.dryRun === true) {
     const certified = uncertifiedPreview === undefined
+    const removesWithGitSuper = needsGitSuper(await treeGit(["ls-tree", commit, "--", ".gitmodules"]))
+    const removal = certified && removesWithGitSuper ? await rehearseRemoval() : undefined
     // 34777 (@dev/review2 nit 2, @chief cb6a790f): with no host reader wired, assertNoLiveEnvironmentUse checks nothing,
     // so live-use is listed as not checked rather than passed.
     const liveUseChecked = io.liveEnvironmentUse !== undefined
@@ -3666,6 +3711,7 @@ export async function closeEnvironment(
         ...(liveUseChecked ? ["live-use"] : []),
         ...(certified ? ["census"] : []),
         options.preserve === true ? "preserve" : "clean",
+        ...(removal === undefined ? [] : ["removal"]),
       ],
       notChecked: [
         ...(liveUseChecked ? [] : ["live-use"]),
@@ -3673,7 +3719,9 @@ export async function closeEnvironment(
         "component-custody",
         "retention",
         "remote-reread",
+        ...(removesWithGitSuper && removal === undefined ? ["removal"] : []),
       ],
+      ...(removal === undefined ? {} : { removal }),
       ...(uncertifiedPreview === undefined
         ? {}
         : {
@@ -3697,6 +3745,7 @@ export async function closeEnvironment(
               `(${preview.checked.join(", ")}); census, component custody and retention remain unproved.\n`,
       )
       io.stdout(`preserve: ${preview.preserve.requested ? JSON.stringify(preview.preserve.dirty) : "not requested"}\n`)
+      if (removal !== undefined) io.stdout(`removal, git-super's own dry run: ${JSON.stringify(removal)}\n`)
     }
     if (uncertifiedPreview !== undefined) {
       throw uncertified(path, uncertifiedPreview, "in preview; a real close would file a queue close request instead")
@@ -3705,8 +3754,6 @@ export async function closeEnvironment(
   }
   const admittedAt = Date.now()
   const common = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim()
-  const retentionRoot =
-    options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
   const concurrentClose = async (error: unknown): Promise<YrdCliExitCode | false> => {
     const writerWait = isWriterLockWaitFailure(error)
     // Both queue routes use refuse mode; the request pass can omit the typed callback.
@@ -3862,17 +3909,14 @@ export async function closeEnvironment(
   let removalProof: WorktreeRemovalProof | undefined
   const cleanupRemainder: string[] = []
   if (
-    modules.trim() !== "" ||
-    closeState.admittedRemovedSubmodules.length > 0 ||
-    options.retain !== undefined ||
-    options.noRehome === true ||
+    needsGitSuper(modules) ||
     options.preserve === true ||
     options.componentCustody !== undefined ||
     env.GIT_SUPER_AUTH_POLICY !== undefined ||
     context !== undefined ||
     automaticClose
   ) {
-    const retain = options.retain === undefined ? join(workdir, "retained-modules") : resolve(io.cwd, options.retain)
+    const retain = retentionRoot
     // #42853: git-super refuses a retain root that does not exist, so only its owner creates one. The queue's own
     // declared root is ours to create; a --retain the caller named must already exist.
     if (options.retain === undefined) mkdirSync(retain, { recursive: true })
@@ -3980,22 +4024,7 @@ export async function closeEnvironment(
           }
         }
       } else {
-        const removalOutput = await git([
-          "super",
-          "--json",
-          "worktree",
-          "remove",
-          path,
-          "--retain",
-          retain,
-          ...(options.noRehome === true ? ["--no-rehome"] : []),
-          ...(options.componentCustody === undefined
-            ? []
-            : ["--component-custody", JSON.stringify(options.componentCustody)]),
-          ...preservedRefs.flatMap((ref) => ["--preserved", ref]),
-          "--attribution",
-          JSON.stringify(attribution),
-        ])
+        const removalOutput = await git(removeArguments(retain))
         // A successful git() records its result before resolving; failure throws before reaching here.
         // oxlint-disable-next-line typescript/no-non-null-assertion
         const removalStderr = git.lastInvocation!.result!.stderr
