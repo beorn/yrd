@@ -654,8 +654,7 @@ async function eventQueueRound(
   /**
    * One `remote` row for a remote call the round makes outside a timed step (queue-30s phase 0(d)): the calling
    * line's site, when it began and how long it took, `threw` when it ended by throwing. Timed here, at Yrd's own
-   * call, so it holds for every transport: the closing `remote-calls` row counts ssh children from git's trace
-   * and reads 0 on an HTTPS remote, where each call waits seconds on a credential helper that no row named.
+   * call, so it holds for every transport.
    */
   type RemoteTiming = Readonly<{ branch?: string; fetchMs?: number; walkMs?: number }>
   const timedRemote = async <T>(site: string, work: () => T | Promise<T>, about: RemoteTiming = {}): Promise<T> => {
@@ -679,7 +678,7 @@ async function eventQueueRound(
     remoteSeam() === undefined
       ? timedRemote(site, () => labelRemoteSeam(site, work), about)
       : Promise.resolve(labelRemoteSeam(site, work))
-  /** The gap filler of remote-calls.ts, timed: a step's own name and timing win wherever one is current. */
+  /** Fills the gap, timed: a step's own name and timing win wherever one is current. */
   const withRemoteSeamGap = <T>(site: string, work: () => T | Promise<T>): Promise<T> =>
     remoteSeam() === undefined ? timedRemote(site, () => labelRemoteSeam(site, work)) : Promise.resolve(work())
   const plumbing = {

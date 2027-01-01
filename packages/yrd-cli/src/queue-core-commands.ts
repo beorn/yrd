@@ -292,7 +292,6 @@ import {
   type Row,
   type StopFact,
   remoteCallsLine,
-  roundRemoteCallsRow,
   traceRemoteCalls,
   withRemoteSeam,
   openEvents,
@@ -828,14 +827,16 @@ function submitCalls(
 ): Readonly<{ env: NodeJS.ProcessEnv | undefined }> & Disposable {
   if (request.command !== "submit" || request.dryRun === true) return { env, [Symbol.dispose]: () => undefined }
   const directory = mkdtempSync(join(tmpdir(), "yrd-submit-trace2-"))
-  const traced = traceRemoteCalls(directory, { seams: true, refresh: true, ...(env === undefined ? {} : { env }) })
+  const traced = traceRemoteCalls(directory, env)
   return {
     env: { ...(env ?? process.env), ...traced.env },
     [Symbol.dispose]() {
       try {
         const calls = traced.end()
+        if (calls.processes === 0) {
+          throw new Error(`no git process is in the record (${String(calls.unreadable)} unreadable line(s))`)
+        }
         io.stderr(`yrd: submit remote calls: ${remoteCallsLine(calls)}\n`)
-        io.stderr(`yrd: submit remote call detail: ${JSON.stringify(roundRemoteCallsRow(calls))}\n`)
       } catch (error) {
         io.stderr(`yrd: submit remote calls unknown: ${error instanceof Error ? error.message : String(error)}\n`)
       }
@@ -910,7 +911,7 @@ export async function coreQueueCommand(
     return 2
   }
   // A SUBMIT SAYS WHAT IT COST (25570 row 3): every git process from here on, this command's own, Gitomic's and
-  // each moved submodule's, writes git's trace2 log, and one stderr line counts the remote calls and ssh logins
+  // each moved submodule's, writes git's trace2 log, and one stderr line counts the remote calls
   // when the command ends, however it ends. Traced before the first Git below is built, which is when it reads
   // its environment. A dry run pushes nothing and is not counted.
   using traced = submitCalls(request, options.env, io)

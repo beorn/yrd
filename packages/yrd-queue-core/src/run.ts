@@ -21,7 +21,7 @@ import { openLog, type LogRecord, type QueueRunLog } from "./log.ts"
 import { overrideLine, type OverrideEntry, type OverrideTable } from "./override.ts"
 import type { PauseRecord } from "./pause.ts"
 import type { DeclaredReviewPaths } from "./publication-review.ts"
-import { BEYOND_REFRESH_LIMIT, remoteCallsClosingRecord, traceRemoteCalls } from "./remote-calls.ts"
+import { remoteCallsClosingRecord, traceRemoteCalls } from "./remote-calls.ts"
 import { remoteUrl, type GitAuthCure } from "./remote.ts"
 import type { Change } from "./refs.ts"
 import type { PlumbingLog } from "./worktree.ts"
@@ -409,19 +409,12 @@ async function queueRunWithLog(options: QueueRunOptions, log: QueueRunLog): Prom
   // below is built from `options.env`, so an omitted one becomes this process's environment plus the capture, and
   // housekeeping running beside the round in the same process stays out of it. A check's environment is built,
   // never inherited, so a check's own git is not counted here.
-  // `seams` is what makes the row answer "who": without it `YRD_SEAM` is not among the variables git records,
-  // and every millisecond lands in `seam.unattributed` — the round counted its remote time and could not name a
-  // caller for one line of it (29697 row 1). The labels are set by the round's own call sites.
   const traceDirectory = join(options.workdir, "logs", log.id, "trace2")
-  const traced = traceRemoteCalls(traceDirectory, {
-    refresh: true,
-    seams: true,
-    ...(options.env === undefined ? {} : { env: options.env }),
-  })
+  const traced = traceRemoteCalls(traceDirectory, options.env)
   options = { ...options, env: { ...(options.env ?? process.env), ...traced.env } }
   resources.defer(() => {
     try {
-      log.write(remoteCallsClosingRecord(traced.end(), traceDirectory, BEYOND_REFRESH_LIMIT))
+      log.write(remoteCallsClosingRecord(traced.end(), traceDirectory))
     } catch (error) {
       // The count is evidence about the round, never its outcome: an unreadable trace is a named warning row.
       log.write({

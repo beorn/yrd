@@ -9,7 +9,7 @@ import { createProcess } from "@yrd/process"
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterAll, describe, expect, it, vi } from "vitest"
+import { afterAll, describe, expect, it } from "vitest"
 import { Conflict } from "gitomic"
 import {
   appendChangeEvent,
@@ -163,15 +163,8 @@ async function noPublication(w: World): Promise<void> {
 describe("submit reuses a fenced admission observation", () => {
   it("saves the repeated chain read on an unchanged event queue", async () => {
     const w = await world()
-    // The CLI selects event format before its admission phase. Keep that
-    // boundary here, then count real SSH transport children inside admission.
     expect(await queueFormat(createEventStore(w.work, "origin", selectionFor(w.git)), "main")).toBe("event")
-    const ssh = join(w.root, "fake-ssh")
-    writeFileSync(ssh, '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n')
-    chmodSync(ssh, 0o755)
-    await w.git(["remote", "set-url", "origin", `ssh://calls.invalid${w.remote}`])
-    vi.stubEnv("GIT_SSH_COMMAND", ssh)
-    const trace = traceRemoteCalls(join(w.root, "trace"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace"))
     // 25626: the capture travels in the runner's own environment, as the CLI's submit hands it over.
     const runner = gitIn(w.work, undefined, undefined, { env: { ...process.env, ...trace.env } })
     let calls: ReturnType<typeof trace.end>
@@ -180,9 +173,8 @@ describe("submit reuses a fenced admission observation", () => {
       expect(result.retry).toBe(false)
     } finally {
       calls = trace.end()
-      vi.unstubAllEnvs()
     }
-    expect(calls.seams.inspectSubmit?.ssh_children, JSON.stringify(calls.seams)).toBe(2)
+    expect(calls.seams.inspectSubmit, JSON.stringify(calls.seams)).toEqual({ fetch: 2, remote_ms: expect.any(Number) })
     // 28867 B3: the branch lease rides the branch history's exact fetch, so the event lists the queue and the chain tip only.
     expect(calls.seams.submitEvent).toMatchObject({ "ls-remote": 2, push: 1 })
     // 27957: the one fetch is submit's exact hot+cold custody read. A branch with no hot history may have an
@@ -245,7 +237,7 @@ process.exit(result.status ?? 1)
   it("bounds one-push reads when only the queue tip advances after admission", async () => {
     const w = await world()
     const store = createEventStore(w.work, "origin", selectionFor(w.git))
-    const trace = traceRemoteCalls(join(w.root, "trace-moved-queue"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-moved-queue"))
     let mutated = false
     let calls: ReturnType<typeof trace.end>
     try {
@@ -299,7 +291,7 @@ process.exit(result.status ?? 1)
       at: new Date(),
       reason: "withdrawn",
     })
-    const trace = traceRemoteCalls(join(w.root, "trace-stale-stuck"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-stale-stuck"))
     let mutated = false
     let calls: ReturnType<typeof trace.end>
     try {
@@ -352,7 +344,7 @@ process.exit(result.status ?? 1)
   it("admits submit without an override-ref read when a stale ref appears before publication (26235)", async () => {
     const w = await world()
     const legacyRef = "refs/yrd/main/override"
-    const trace = traceRemoteCalls(join(w.root, "trace-legacy-ref"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-legacy-ref"))
     let calls: ReturnType<typeof trace.end>
     try {
       const result = await submit(
@@ -422,7 +414,7 @@ process.exit(result.status ?? 1)
     })
     // The CLI classifies the queue before admission; keep that boundary so admission's own reads are what is counted.
     expect(await queueFormat(store, "main")).toBe("event")
-    const trace = traceRemoteCalls(join(w.root, "trace-stuck"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-stuck"))
     w.git = gitIn(w.work, undefined, selectionFor(w.git), { env: { ...process.env, ...trace.env } })
     let calls: ReturnType<typeof trace.end>
     try {
@@ -501,7 +493,7 @@ exec git "$@"
 `,
     )
     chmodSync(script, 0o755)
-    const trace = traceRemoteCalls(join(w.root, "trace-batch-fail"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-batch-fail"))
     const runner = gitIn(
       w.work,
       undefined,
@@ -555,7 +547,7 @@ exec git "$@"
 `,
     )
     chmodSync(script, 0o755)
-    const trace = traceRemoteCalls(join(w.root, "trace-maintenance"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-maintenance"))
     const runner = gitIn(
       w.work,
       undefined,
@@ -604,7 +596,7 @@ exec git "$@"
 `,
     )
     chmodSync(script, 0o755)
-    const trace = traceRemoteCalls(join(w.root, "trace-operator-race"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-operator-race"))
     const runner = gitIn(
       w.work,
       undefined,
@@ -651,7 +643,7 @@ exec git "$@"
 `,
     )
     chmodSync(script, 0o755)
-    const trace = traceRemoteCalls(join(w.root, "trace-fail"), { seams: true })
+    const trace = traceRemoteCalls(join(w.root, "trace-fail"))
     const runner = gitIn(
       w.work,
       undefined,

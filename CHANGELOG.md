@@ -5,6 +5,11 @@
 - `yrd env close --dry-run` runs git-super's own dry run for an environment with components, so it refuses where the real
   close would, a `yrd` started without its launcher included. Before, it said yes and the close then refused (hh #47740).
 
+- Yrd no longer counts SSH sessions (hh #49288): Git goes over HTTPS, and no round measured in December had any. In a round's `remote-calls` row
+  `ssh_children` and the `refresh_*`, `derive_*`, `beyond_refresh_*`, `capture_*`, `ssh_split*` and `excluded_calls` fields are gone; remote calls by verb
+  and by seam, their time and `unreadable` stay. Unreadable lines are counted there and no longer replace the row with a warning.
+  `yrd submit` prints one line on its remote calls instead of two, and says "unknown" when nothing was recorded.
+
 - A folder resting after a refused close stays at rest when a branch it wasn't opened for merges. Before, each start of the
   queue forgot that rest and tried the folder again (hh #49288).
 

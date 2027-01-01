@@ -32,7 +32,7 @@ import { join, resolve } from "node:path"
 import { localMainsAtPin } from "git-super/local-main"
 import { ensureCommitObject } from "git-super/objects"
 import { CLONE_KEEPS_OBJECTS, GitExit, gitlinkRows, runnerFor, seamProcess, type Git } from "./git.ts"
-import { DERIVE_COMPONENT_MAIN_SEAM, withRemoteSeam } from "./remote-calls.ts"
+import { withRemoteSeam } from "./remote-calls.ts"
 import { preflightQueueGitConfig, queueTransportUrl, type GitAuthCure } from "./remote.ts"
 
 /** One store this run created, as the caller records it. */
@@ -227,11 +227,7 @@ export async function readComponentMain(
   if (!existsSync(store)) return undefined
   const storeGit = gitIn(store)
   try {
-    // 29730 R2 (@cto 316f70ff): this fetch is a component-main read made by yrd's own code, so it carries no
-    // git-super refresh tag and used to trip the round's refresh guard, losing the round's whole attribution
-    // row. It names itself instead: the round's seam is on, and this name is what the classifier accepts as
-    // the round's own derive read, in its own bucket beside `refresh_ssh_children`.
-    await withRemoteSeam(DERIVE_COMPONENT_MAIN_SEAM, () =>
+    await withRemoteSeam("deriveComponentMain", () =>
       storeGit([
         "fetch",
         "--quiet",

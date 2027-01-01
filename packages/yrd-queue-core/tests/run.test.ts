@@ -1174,22 +1174,7 @@ it("closes the round's journal with every remote call it made, counted from git'
   expect(counted).toMatchObject({
     kind: "remote-calls",
     unreadable: 0,
-    refresh_boundary: "GIT_SUPER_PHASE=refresh on component-main fetch",
-    refresh_calls: expect.any(Array),
-    beyond_refresh_calls: expect.any(Array),
-    // 34390: a real round's own children carry the capture chain, so its limit is decided, never left unproven
-    // by a marker that only the tests set. The verdict is a measurement: within-limit and over-limit both pass.
-    capture_boundary: "YRD_REMOTE_CAPTURE chain on the trace2 capture",
-    capture_unknown_ssh_children: 0,
-    excluded_calls: [],
   })
-  expect(["within-limit", "over-limit"]).toContain(counted?.beyond_refresh_verdict)
-  // Reconciled: the ownership arms add up to the raw total this round observed, whatever that total is.
-  expect(
-    Number(counted?.capture_owned_ssh_children) +
-      Number(counted?.capture_foreign_ssh_children) +
-      Number(counted?.capture_unknown_ssh_children),
-  ).toBe(counted?.ssh_children)
   // The merge fetched and published: both are real remote calls, and every git process wrote its log.
   expect(counted?.fetch).toEqual(expect.any(Number))
   expect(counted?.push).toEqual(expect.any(Number))
@@ -1201,24 +1186,20 @@ it("closes the round's journal with every remote call it made, counted from git'
 /**
  * An unrelated process beside an operation, as post-merge housekeeping runs beside a round in the service: each read
  * is spawned with no environment option, so it inherits this process's process.env as it is at that moment, and
- * makes one real SSH ls-remote through a stand-in ssh from a repository of its own, until stopped (25626).
+ * makes one real pull, a verb no round runs, in a repository of its own, until stopped (25626).
  */
 function besideTheOperation(root: string, remote: string) {
-  const ssh = join(root, "beside-ssh")
-  writeFileSync(ssh, '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n')
-  chmodSync(ssh, 0o755)
   const elsewhere = join(root, "housekeeping")
   mkdirSync(elsewhere)
   spawnSync("git", ["init", "--quiet", elsewhere])
-  const script = `GIT_SSH_COMMAND='${ssh}' git ls-remote 'ssh://calls.invalid${remote}' refs/heads/main >/dev/null`
   let stopped = false
   let reads = 0
   let sawCapture = false
   const loop = (async () => {
     while (!stopped) {
-      if (process.env.GIT_TRACE2_EVENT !== undefined || process.env.YRD_REMOTE_CAPTURE !== undefined) sawCapture = true
+      if (process.env.GIT_TRACE2_EVENT !== undefined) sawCapture = true
       await new Promise<void>((done, fail) => {
-        const child = spawn("sh", ["-c", script], { cwd: elsewhere, stdio: "ignore" })
+        const child = spawn("git", ["pull", "--quiet", remote, "main"], { cwd: elsewhere, stdio: "ignore" })
         child.once("error", fail)
         child.once("exit", (code) => (code === 0 ? done() : fail(new Error(`unrelated read exited ${String(code)}`))))
       })
@@ -1236,10 +1217,9 @@ function besideTheOperation(root: string, remote: string) {
 
 /**
  * @failure 25626: the round's capture was written into the service's process.env, so housekeeping spawned beside a
- *          round from that process.env was counted as the round's own SSH work (78 owned beyond-refresh children
- *          against fifteen). The round now carries its capture in its own environment, given or not.
- * @level   l3 (a real queue round, real git and git-super, beside a real inherited-env SSH child)
- * @consumer the round's remote-calls journal row and its beyond_refresh_verdict
+ *          round from that process.env was counted as the round's own work. The round now carries its capture in its own environment, given or not.
+ * @level   l3 (a real queue round, real git and git-super, beside a real inherited-env Git child)
+ * @consumer the round's remote-calls journal row
  * @testonly none
  */
 it.each(["omitted", "provided"] as const)(
@@ -1255,7 +1235,7 @@ it.each(["omitted", "provided"] as const)(
     const callerSnapshot = { ...callerEnv }
     // Omitted: the round runs on this process's environment, which carries what the world's would.
     if (given === "omitted") vi.stubEnv("PATH", worldEnv.PATH)
-    const before = { trace: process.env.GIT_TRACE2_EVENT, capture: process.env.YRD_REMOTE_CAPTURE }
+    const before = process.env.GIT_TRACE2_EVENT
     const beside = besideTheOperation(dirname(w.workdir), w.remote)
     let outcome: QueueRunOutcome
     let unrelated: Awaited<ReturnType<typeof beside.stop>>
@@ -1274,19 +1254,16 @@ it.each(["omitted", "provided"] as const)(
     // Nothing process-wide: the inherited-env reads never saw a capture, and the caller's own env is untouched.
     expect(unrelated.reads).toBeGreaterThan(0)
     expect(unrelated.sawCapture).toBe(false)
-    expect({ trace: process.env.GIT_TRACE2_EVENT, capture: process.env.YRD_REMOTE_CAPTURE }).toEqual(before)
+    expect(process.env.GIT_TRACE2_EVENT).toBe(before)
     expect(callerEnv).toEqual(callerSnapshot)
     const counted = logRecords(outcome).at(-1)
     // The round's own git, Gitomic and git-super children all wrote the log: a fetch, a push, and more processes.
-    expect(counted).toMatchObject({ kind: "remote-calls", unreadable: 0, excluded_calls: [] })
+    expect(counted).toMatchObject({ kind: "remote-calls", unreadable: 0 })
     expect(counted?.fetch).toEqual(expect.any(Number))
     expect(counted?.push).toEqual(expect.any(Number))
     expect(Number(counted?.processes)).toBeGreaterThan(Number(counted?.fetch) + Number(counted?.push))
     expect(Object.keys(counted ?? {})).toContain("seam.merge.push")
-    // The round's own remote is local, so every SSH child in its log would be the unrelated one: there are none.
-    expect(counted?.ssh_children).toBe(0)
-    expect(counted?.beyond_refresh_calls).toEqual([])
-    expect(counted?.beyond_refresh_verdict).toBe("within-limit")
+    expect(counted).not.toHaveProperty("pull")
   },
   60_000,
 )

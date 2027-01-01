@@ -213,16 +213,10 @@ export const LOG_KINDS = [
   // A merged notice the round queued instead of delivering (#41244): the journal key, the ending, the entry and the
   // head. The detached drain journals its outcome; the merge step no longer waits for the entry.
   "notice-queued",
-  // The round's remote calls, counted from git's trace2 log when the round ends (25570 row 3): processes,
-  // ssh_children (an upper bound on logins), remote_ms, unreadable lines and one field per remote verb. The
-  // capture_* / beyond_refresh_* fields reconcile those raw totals by ownership (34390): owned children count
-  // against the ADR-0022 limit, a foreign capture's children are named in excluded_calls, an unproven one makes
-  // beyond_refresh_verdict `unproven`, and the raw beyond_refresh_ssh_children stays as observed. Readers match
-  // kinds by equality, so this closing row breaks none of them.
+  // The round's remote calls by verb and seam, their time and the unreadable lines, from git's trace2 log.
   "remote-calls",
   // One remote call the round made outside a timed step (queue-30s phase 0(d)): its calling site, `start`, `ms`,
-  // and `threw` when it ended by throwing. One row per call, written as it ends. Timed at Yrd's own call, so it
-  // holds on every transport; `remote-calls` above counts ssh children and reads 0 on an HTTPS remote.
+  // and `threw` when it ended by throwing. One row per call, written as it ends.
   "remote",
   // #42942: one numbered append's wait split three ways, beside its `remote` row: `readMs`/`reads` (the queue and
   // run-index read), `stageMs` (local staging up to the prepared callback), `pushMs` (the push after it), and

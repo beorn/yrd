@@ -325,6 +325,13 @@ async function gitlinkVectorWorld(
   }
 }
 
+function submitCallsOf(stderr: string): { detail: string; row: Record<string, number> } {
+  const detail = /^yrd: submit remote calls: (processes=.*)$/mu.exec(stderr)?.[1]
+  if (detail === undefined) throw new Error(`the submit said no remote calls: ${stderr}`)
+  const fields = detail.split(" ").map((field) => field.split("="))
+  return { detail, row: Object.fromEntries(fields.map(([name, count]) => [name, Number(count)])) }
+}
+
 describe("yrd queue up, the service", () => {
   /**
    * @failure Restart forgets terminal cleanup after a durable merge interrupted its provider attempt,
@@ -3836,12 +3843,7 @@ describe("yrd queue up, the service", () => {
         { json: true, workdir: w.workdir },
       ),
     ).resolves.toBe(0)
-    const detail = run
-      .stderr()
-      .trimEnd()
-      .split("\n")
-      .find((line) => line.startsWith("yrd: submit remote call detail: "))
-    const row = JSON.parse(detail!.slice("yrd: submit remote call detail: ".length)) as Record<string, unknown>
+    const { detail, row } = submitCallsOf(run.stderr())
     expect(row["seam.declaration.fetch"], detail).toBe(1)
     // The format comes from that fetch, and admission reads its ops from it: neither seam reaches the remote.
     expect(
@@ -3858,8 +3860,8 @@ describe("yrd queue up, the service", () => {
    * @failure 25626: submit's capture was written into process.env and only an explicitly supplied environment was
    *          handed the trace, so anything beside the submit that inherited process.env joined its count, and an
    *          omitted environment kept its own Git captured only through that same process-wide write.
-   * @level   l3 (the real submit command, real git, beside a real inherited-env SSH child)
-   * @consumer submit's remote-call summary and detail on stderr
+   * @level   l3 (the real submit command, real git, beside a real inherited-env Git child)
+   * @consumer submit's remote-call summary on stderr
    * @testonly none
    */
   it.each(["omitted", "provided"] as const)(
@@ -3872,24 +3874,21 @@ describe("yrd queue up, the service", () => {
       await w.git(["add", "change.txt"])
       await w.git(["commit", "--quiet", "-m", "own capture\n\nRefs: 25626"])
       const root = dirname(w.work)
-      const ssh = join(root, "beside-ssh")
-      writeFileSync(ssh, '#!/bin/sh\nfor last; do :; done\nexec sh -c "$last"\n')
-      chmodSync(ssh, 0o755)
       const elsewhere = join(root, "housekeeping")
       mkdirSync(elsewhere)
       execFileSync("git", ["init", "--quiet", elsewhere])
       // Beside the submit: each read takes no environment option, so it inherits process.env as it is right then.
-      const script = `GIT_SSH_COMMAND='${ssh}' git ls-remote 'ssh://calls.invalid${join(root, "remote.git")}' refs/heads/main >/dev/null`
       let stopped = false
       let reads = 0
       let sawCapture = false
       const beside = (async () => {
         while (!stopped) {
-          if (process.env.GIT_TRACE2_EVENT !== undefined || process.env.YRD_REMOTE_CAPTURE !== undefined) {
+          if (process.env.GIT_TRACE2_EVENT !== undefined) {
             sawCapture = true
           }
           await new Promise<void>((done, fail) => {
-            const child = spawn("sh", ["-c", script], { cwd: elsewhere, stdio: "ignore" })
+            const from = ["pull", "--quiet", join(root, "remote.git"), "main"]
+            const child = spawn("git", from, { cwd: elsewhere, stdio: "ignore" })
             child.once("error", fail)
             child.once("exit", (code) =>
               code === 0 ? done() : fail(new Error(`unrelated read exited ${String(code)}`)),
@@ -3917,21 +3916,12 @@ describe("yrd queue up, the service", () => {
       expect(reads).toBeGreaterThan(0)
       expect(sawCapture).toBe(false)
       expect(env).toEqual(snapshot)
-      const detail = run
-        .stderr()
-        .trimEnd()
-        .split("\n")
-        .find((line) => line.startsWith("yrd: submit remote call detail: "))
-      expect(detail, run.stderr()).toBeDefined()
-      const row = JSON.parse(detail!.slice("yrd: submit remote call detail: ".length)) as Record<string, unknown>
+      const { detail, row } = submitCallsOf(run.stderr())
       // Its own Git is counted, whichever environment it was given: the declaration fetch and the push.
       expect(row["seam.declaration.fetch"], detail).toBe(1)
       expect(row.push, detail).toBe(1)
       expect(row.unreadable).toBe(0)
-      // The submit's own remote is local, so any SSH child in its log would be the unrelated one: there are none.
-      expect(row.ssh_children, detail).toBe(0)
-      expect(row.beyond_refresh_calls).toEqual([])
-      expect(row.excluded_calls).toEqual([])
+      expect(row, detail).not.toHaveProperty("pull")
     },
     60_000,
   )
@@ -3970,21 +3960,11 @@ describe("yrd queue up, the service", () => {
 
       if (valid) {
         await expect(attempt).resolves.toBe(0)
-        // Keep the aggregate count and the refresh split in the durable submit receipt.
         const stderrLines = run.stderr().trimEnd().split("\n")
         const summary = stderrLines.find((line) => line.startsWith("yrd: submit remote calls: "))
-        const detail = stderrLines.find((line) => line.startsWith("yrd: submit remote call detail: "))
         expect(`${summary}\n`).toMatch(
-          /^yrd: submit remote calls: processes=\d+ ssh_children=0 remote_ms=\d+ unreadable=0 (?=.*\bpush=1\b)[^\n]*\n$/u,
+          /^yrd: submit remote calls: processes=\d+ remote_ms=\d+ unreadable=0 (?=.*\bpush=1\b)[^\n]*\n$/u,
         )
-        expect(detail).toMatch(/^yrd: submit remote call detail: /u)
-        expect(JSON.parse(detail!.slice("yrd: submit remote call detail: ".length))).toMatchObject({
-          refresh_boundary: "GIT_SUPER_PHASE=refresh on component-main fetch",
-          refresh_ssh_children: 0,
-          beyond_refresh_ssh_children: 0,
-          refresh_calls: [],
-          beyond_refresh_calls: [],
-        })
         expect(records(run)[0]).toMatchObject({ head })
         const ref = changesRef("main", branch)
         const history = await (

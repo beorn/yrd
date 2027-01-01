@@ -519,16 +519,8 @@ export {
   yrdEntryRevisionArgs,
 } from "./runtime-components.ts"
 
-export {
-  BEYOND_REFRESH_LIMIT,
-  REMOTE_CAPTURE_VARIABLE,
-  readRemoteCalls,
-  remoteCallsLine,
-  roundRemoteCallsRow,
-  traceRemoteCalls,
-  withRemoteSeam,
-} from "./remote-calls.ts"
-export type { RemoteCalls, SshCall, SshOwnership } from "./remote-calls.ts"
+export { readRemoteCalls, remoteCallsLine, traceRemoteCalls, withRemoteSeam } from "./remote-calls.ts"
+export type { RemoteCalls } from "./remote-calls.ts"
 export {
   MIRROR_LOCK_WAIT_MS,
   MIRROR_REFRESH_DUE,
